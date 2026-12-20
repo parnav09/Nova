@@ -37,6 +37,7 @@ import com.example.domain.StatusAutomationEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
 import com.example.domain.TrendingLoopBuffer
+import com.example.domain.UniverseMixer
 import com.example.domain.WatchTimeLogEntry
 import com.example.ui.design.ActionMutex
 import com.example.ui.splash.SplashColdStartGate
@@ -781,20 +782,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadUniverseDiscovery(category: String, resetPage: Boolean, forceRefresh: Boolean = false) {
+        val normalizedCategory = if (category == "kdrama") "series" else category
         val nowMs = NovaTextUtils.utcNowMs()
         val tmdbReady = repo.tmdb.isConfigured
-        val categoryExpectsTmdb = category in setOf("all", "movies", "series", "kdrama")
+        val categoryExpectsTmdb = normalizedCategory in setOf("all", "movies", "series")
 
         // Session cache fast-path: skip refiring API calls within TTL,
         // EXCEPT if TMDB is configured and previously returned zero/error notice for a TMDB-mixed tab.
         if (resetPage && !forceRefresh) {
-            val cached = universeSessionCache[category]
+            val cached = universeSessionCache[normalizedCategory]
             val staleBecauseMissingTmdb = categoryExpectsTmdb && tmdbReady && (
                 cached?.tmdbAuthNotice != null || cached?.trending?.none { it.source == "tmdb" } == true
                 )
             if (cached != null && !staleBecauseMissingTmdb && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
                 _universeState.value = _universeState.value.copy(
-                    selectedCategory = category,
+                    selectedCategory = normalizedCategory,
                     trending = cached.trending,
                     upcoming = cached.upcoming,
                     sections = cached.sections,
@@ -872,196 +874,242 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             coroutineScope {
-                when (category) {
+                when (normalizedCategory) {
                     "anime" -> {
-                        val trendingDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 25) }
+                        // Strict 100% Anime Only (zero live-action movies or TV series)
+                        val trendingDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 24) }
                         if (resetPage) {
-                            val airingDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "RELEASING", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 25) }
-                            val topDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 20) }
-                            val upDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 16) }
-                            val ovaDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("OVA", "SPECIAL"), page = 1, perPage = 14) }
+                            val airingDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "RELEASING", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 24) }
+                            val upDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 20) }
+                            val moviesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), page = 1, perPage = 22) }
+                            val actionDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Action"), page = 1, perPage = 22) }
+                            val topDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", formats = listOf("TV", "TV_SHORT", "ONA", "MOVIE"), page = 1, perPage = 24) }
 
-                            val trendingAnime = enrichAndDedupe(trackAniResult(trendingDef.await()).filter { it.mediaType == "anime" })
-                            val airingNow = enrichAndDedupe(trackAniResult(airingDef.await()).filter { it.mediaType == "anime" })
-                            val topRated = enrichAndDedupe(trackAniResult(topDef.await()).filter { it.mediaType == "anime" })
-                            val upcomingSeasons = enrichAndDedupe(trackAniResult(upDef.await()).filter { it.mediaType == "anime" })
-                            val ovas = enrichAndDedupe(trackAniResult(ovaDef.await()).filter { it.mediaType == "anime" })
+                            val trendingAnime = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(trendingDef.await()), 20))
+                            val airingNow = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(airingDef.await()), 20))
+                            val upcomingAnime = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(upDef.await()), 18))
+                            val animeMovies = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(moviesDef.await()), 20))
+                            val actionShonen = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(actionDef.await()), 20))
+                            val topClassics = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(topDef.await()), 20))
 
-                            val trendingLoop = enrichAndDedupe(trendingAnime + airingNow + topRated).take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            results.addAll(trendingLoop)
-                            upcomingList = upcomingSeasons
-                            if (trendingLoop.isNotEmpty()) newSections.add(UnifiedSection("anime_trending", "Trending Anime", "${trendingLoop.size} looping", trendingLoop))
-                            if (airingNow.isNotEmpty()) newSections.add(UnifiedSection("anime_airing", "Seasonal & Airing Now", "This season", airingNow))
-                            if (topRated.isNotEmpty()) newSections.add(UnifiedSection("anime_top", "Top Rated Anime", "Fan favorites", topRated))
-                            if (upcomingSeasons.isNotEmpty()) newSections.add(UnifiedSection("anime_upcoming", "Upcoming Seasons", "Next drops", upcomingSeasons))
-                            if (ovas.isNotEmpty()) newSections.add(UnifiedSection("anime_ovas", "OVAs & Specials", "Bonus releases", ovas))
+                            val heroLoop = UniverseMixer.dedupe(trendingAnime + airingNow + topClassics).take(24)
+                            results.addAll(heroLoop)
+                            upcomingList = upcomingAnime
+
+                            if (trendingAnime.isNotEmpty()) newSections.add(UnifiedSection("anime_trending", "Trending Anime", "${trendingAnime.size} titles", trendingAnime))
+                            if (airingNow.isNotEmpty()) newSections.add(UnifiedSection("anime_airing", "Airing This Season", "Releasing now", airingNow))
+                            if (upcomingAnime.isNotEmpty()) newSections.add(UnifiedSection("anime_upcoming", "Upcoming Anime", "Next drops", upcomingAnime))
+                            if (animeMovies.isNotEmpty()) newSections.add(UnifiedSection("anime_movies", "Anime Movies", "Feature films", animeMovies))
+                            if (actionShonen.isNotEmpty()) newSections.add(UnifiedSection("anime_action", "Action & Shonen", "High-energy picks", actionShonen))
+                            if (topClassics.isNotEmpty()) newSections.add(UnifiedSection("anime_top", "Top Rated Classics", "All-time best", topClassics))
                         } else {
-                            results.addAll(trackAniResult(trendingDef.await()).filter { it.mediaType == "anime" })
+                            results.addAll(UniverseMixer.strictlyAnime(trackAniResult(trendingDef.await()), 24))
                         }
                     }
 
                     "manga" -> {
-                        val trendingDef = async { repo.aniList.fetchDiscovery("MANGA", "TRENDING_DESC", page = page, perPage = 25) }
+                        // Strict 100% Manga Only
+                        val trendingDef = async { repo.aniList.fetchDiscovery("MANGA", "TRENDING_DESC", page = page, perPage = 24) }
                         if (resetPage) {
-                            val manhwaDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", countryOfOrigin = "KR", page = 1, perPage = 20) }
-                            val popularDef = async { repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", page = 1, perPage = 25) }
-                            val publishingDef = async { repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", status = "RELEASING", page = 1, perPage = 16) }
+                            val ongoingDef = async { repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", status = "RELEASING", page = 1, perPage = 22) }
+                            val actionDarkDef = async { repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", genres = listOf("Action", "Supernatural"), page = 1, perPage = 22) }
+                            val topDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", page = 1, perPage = 24) }
 
-                            val trendingManga = trackAniResult(trendingDef.await()).filter { it.mediaType == "manga" }
-                            val topManhwa = trackAniResult(manhwaDef.await()).filter { it.mediaType == "manga" }
-                            val popularManga = trackAniResult(popularDef.await()).filter { it.mediaType == "manga" }
-                            val publishingNow = trackAniResult(publishingDef.await()).filter { it.mediaType == "manga" }
+                            val trendingManga = UniverseMixer.strictlyManga(trackAniResult(trendingDef.await()), 20)
+                            val popularOngoing = UniverseMixer.strictlyManga(trackAniResult(ongoingDef.await()), 20)
+                            val actionDark = UniverseMixer.strictlyManga(trackAniResult(actionDarkDef.await()), 20)
+                            val topManga = UniverseMixer.strictlyManga(trackAniResult(topDef.await()), 20)
 
-                            val trendingLoop = interleaveLists(listOf(trendingManga, popularManga, topManhwa))
-                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            results.addAll(trendingLoop)
-                            upcomingList = publishingNow
-                            if (trendingLoop.isNotEmpty()) newSections.add(UnifiedSection("manga_trending", "Trending Manga", "${trendingLoop.size} looping", trendingLoop))
-                            if (topManhwa.isNotEmpty()) newSections.add(UnifiedSection("manga_manhwa", "Top Manhwa", "Korean webtoons", topManhwa))
-                            if (popularManga.isNotEmpty()) newSections.add(UnifiedSection("manga_popular", "Popular Releases", "All-time hits", popularManga))
-                            if (publishingNow.isNotEmpty()) newSections.add(UnifiedSection("manga_publishing", "Publishing Now", "Ongoing", publishingNow))
+                            val heroLoop = UniverseMixer.dedupe(trendingManga + topManga).take(24)
+                            results.addAll(heroLoop)
+                            upcomingList = popularOngoing
+
+                            if (trendingManga.isNotEmpty()) newSections.add(UnifiedSection("manga_trending", "Trending Manga", "${trendingManga.size} titles", trendingManga))
+                            if (popularOngoing.isNotEmpty()) newSections.add(UnifiedSection("manga_ongoing", "Popular Ongoing", "Publishing now", popularOngoing))
+                            if (actionDark.isNotEmpty()) newSections.add(UnifiedSection("manga_action_dark", "Action & Dark Fantasy", "Fan favorites", actionDark))
+                            if (topManga.isNotEmpty()) newSections.add(UnifiedSection("manga_top", "Top Rated Manga", "Critically acclaimed", topManga))
                         } else {
-                            results.addAll(trackAniResult(trendingDef.await()).filter { it.mediaType == "manga" })
-                        }
-                    }
-
-                    "kdrama" -> {
-                        val kdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = page, posterWidth = width) } else null
-                        if (resetPage) {
-                            val kdramaPage2Def = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 2, posterWidth = width) } else null
-                            val topTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
-                            val manhwaDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", countryOfOrigin = "KR", page = 1, perPage = 16) }
-
-                            val kdramas = kdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val kdramasMore = kdramaPage2Def?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val topKr = topTvDef?.let { trackTmdbResult(it.await()) }.orEmpty().filter { it.originCountry.equals("KR", ignoreCase = true) }
-                            val manhwa = trackAniResult(manhwaDef.await()).filter { it.mediaType == "manga" }
-
-                            val combinedLoop = interleaveLists(listOf(kdramas, kdramasMore, topKr))
-                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            results.addAll(combinedLoop.ifEmpty { manhwa })
-                            upcomingList = kdramasMore.take(14)
-                            if (combinedLoop.isNotEmpty()) newSections.add(UnifiedSection("kdrama_trending", "Popular K-Dramas", "${combinedLoop.size} looping", combinedLoop))
-                            if (topKr.isNotEmpty()) newSections.add(UnifiedSection("kdrama_top", "Top Rated Korean Series", "Critically acclaimed", topKr))
-                            if (manhwa.isNotEmpty()) newSections.add(UnifiedSection("kdrama_manhwa", "Trending Korean Manhwa", "Webtoon originals", manhwa))
-                        } else {
-                            results.addAll(kdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty())
+                            results.addAll(UniverseMixer.strictlyManga(trackAniResult(trendingDef.await()), 24))
                         }
                     }
 
                     "movies" -> {
-                        val aniMoviesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), page = page, perPage = 22) }
-                        val tmdbTrendDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page) } else null
+                        // Strict 70% Live-Action / Global Movies (TMDB) + 30% Anime Movies
+                        val tmdbTrendDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page, excludeJpAnimation = true) } else null
+                        val aniMoviesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), page = page, perPage = 20) }
                         if (resetPage) {
-                            val tmdbAnimeMoviesDef = if (tmdbReady) async { repo.tmdb.fetchAnimeMovies(page = 1, posterWidth = width) } else null
-                            val tmdbActionDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|878", page = 1, posterWidth = width) } else null
                             val tmdbUpcomingDef = if (tmdbReady) async { repo.tmdb.fetchUpcomingMovies(page = 1, posterWidth = width) } else null
                             val tmdbAnticipatedDef = if (tmdbReady) async { repo.tmdb.fetchAnticipatedMovies(page = 1, posterWidth = width) } else null
+                            val tmdbActionDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|12", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                            val tmdbSciFiDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "878|53", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
                             val tmdbTopDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedMovies(page = 1, posterWidth = width) } else null
-                            val aniUpcomingMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", formats = listOf("MOVIE"), page = 1, perPage = 12) }
+                            val tmdbAnimeMoviesDef = if (tmdbReady) async { repo.tmdb.fetchAnimeMovies(page = 1, posterWidth = width) } else null
+
+                            val aniUpMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", formats = listOf("MOVIE"), page = 1, perPage = 16) }
+                            val aniActionMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), genres = listOf("Action"), page = 1, perPage = 16) }
+                            val aniSciFiMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), genres = listOf("Sci-Fi", "Thriller"), page = 1, perPage = 16) }
+                            val aniTopMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", formats = listOf("MOVIE"), page = 1, perPage = 16) }
+
+                            val tmdbTrend = tmdbTrendDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbUpcoming = tmdbUpcomingDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbAnticipated = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbAction = tmdbActionDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbSciFi = tmdbSciFiDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbTop = tmdbTopDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbAnimeMovies = tmdbAnimeMoviesDef?.let { trackTmdbResult(it.await()) }.orEmpty()
 
                             val aniMovies = trackAniResult(aniMoviesDef.await()).map { it.copy(mediaType = "movie") }
-                            val tmdbTrend = tmdbTrendDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val tmdbAnimeMovies = tmdbAnimeMoviesDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val actionSciFi = tmdbActionDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val upcomingGlobal = tmdbUpcomingDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val anticipatedGlobal = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val aniUpcomingMovies = trackAniResult(aniUpcomingMovieDef.await()).map { it.copy(mediaType = "movie") }
-                            val topRated = tmdbTopDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val aniUpcoming = trackAniResult(aniUpMovieDef.await()).map { it.copy(mediaType = "movie") }
+                            val aniAction = trackAniResult(aniActionMovieDef.await()).map { it.copy(mediaType = "movie") }
+                            val aniSciFi = trackAniResult(aniSciFiMovieDef.await()).map { it.copy(mediaType = "movie") }
+                            val aniTop = trackAniResult(aniTopMovieDef.await()).map { it.copy(mediaType = "movie") }
 
-                            val combinedAnimeMovies = (aniMovies + tmdbAnimeMovies).distinctBy { "${it.source}:${it.providerId}" }
-                            val combinedTrending = interleaveLists(listOf(tmdbTrend, actionSciFi, aniMovies))
-                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            val combinedUpcoming = interleaveLists(listOf(anticipatedGlobal, upcomingGlobal, aniUpcomingMovies))
+                            val animeMoviesAll = UniverseMixer.dedupe(aniMovies + tmdbAnimeMovies).take(20)
+                            val trendingRow = UniverseMixer.mixMoviesTab(tmdbTrend, animeMoviesAll, targetCount = 20)
+                            val upcomingLive = UniverseMixer.dedupe(tmdbAnticipated + tmdbUpcoming)
+                            val upcomingRow = UniverseMixer.mixMoviesTab(upcomingLive, aniUpcoming, targetCount = 20)
+                            val actionRow = UniverseMixer.mixMoviesTab(tmdbAction, aniAction, targetCount = 20)
+                            val sciFiRow = UniverseMixer.mixMoviesTab(tmdbSciFi, aniSciFi, targetCount = 20)
+                            val topRow = UniverseMixer.mixMoviesTab(tmdbTop, aniTop, targetCount = 20)
 
-                            results.addAll(combinedTrending)
-                            upcomingList = combinedUpcoming
-                            if (combinedTrending.isNotEmpty()) newSections.add(UnifiedSection("movies_trending", "Trending Movies Now", "${combinedTrending.size} looping", combinedTrending))
-                            if (actionSciFi.isNotEmpty()) newSections.add(UnifiedSection("movies_action", "Popular Action & Sci-Fi", "Blockbusters", actionSciFi))
-                            if (combinedUpcoming.isNotEmpty()) newSections.add(UnifiedSection("movies_upcoming", "Upcoming & Anticipated", "Coming soon", combinedUpcoming))
-                            if (combinedAnimeMovies.isNotEmpty()) newSections.add(UnifiedSection("movies_anime", "Top Anime Movies", "Feature films", combinedAnimeMovies))
-                            if (topRated.isNotEmpty()) newSections.add(UnifiedSection("movies_top", "Top Rated / Acclaimed", "Must watch", topRated))
+                            results.addAll(trendingRow)
+                            upcomingList = upcomingRow
+
+                            if (trendingRow.isNotEmpty()) newSections.add(UnifiedSection("movies_trending", "Trending Movies", "Live-Action & Anime", trendingRow))
+                            if (upcomingRow.isNotEmpty()) newSections.add(UnifiedSection("movies_upcoming", "Upcoming Movies", "Coming soon", upcomingRow))
+                            if (actionRow.isNotEmpty()) newSections.add(UnifiedSection("movies_action", "Action & Blockbusters", "Big-screen hits", actionRow))
+                            if (animeMoviesAll.isNotEmpty()) newSections.add(UnifiedSection("movies_anime", "Anime Movies", "Feature films", animeMoviesAll))
+                            if (sciFiRow.isNotEmpty()) newSections.add(UnifiedSection("movies_scifi", "Sci-Fi & Thriller", "Edge of your seat", sciFiRow))
+                            if (topRow.isNotEmpty()) newSections.add(UnifiedSection("movies_top", "Top Rated Cinema", "Acclaimed films", topRow))
                         } else {
-                            val aniMore = trackAniResult(aniMoviesDef.await()).map { it.copy(mediaType = "movie") }
                             val tmdbMore = tmdbTrendDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            results.addAll(interleaveLists(listOf(tmdbMore, aniMore)))
+                            val aniMore = trackAniResult(aniMoviesDef.await()).map { it.copy(mediaType = "movie") }
+                            results.addAll(UniverseMixer.mixMoviesTab(tmdbMore, aniMore, targetCount = 20))
                         }
                     }
 
                     "series" -> {
-                        val aniSeriesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = page, perPage = 24) }
-                        val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page) } else null
+                        // Strict 60% Live-Action TV & K-Dramas (TMDB) + 40% Anime Series
+                        val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page, excludeJpAnimation = true) } else null
+                        val aniSeriesDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = page, perPage = 22) }
                         if (resetPage) {
-                            val aniTrendingTvDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 18) }
+                            val tmdbBingeDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
                             val tmdbKdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width) } else null
+                            val tmdbSciFiMysDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10765|9648", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
                             val tmdbTopTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
 
-                            val aniPopular = enrichAndDedupe(trackAniResult(aniSeriesDef.await()).filter { it.mediaType == "anime" })
-                            val aniTrending = enrichAndDedupe(trackAniResult(aniTrendingTvDef.await()).filter { it.mediaType == "anime" })
-                            val tmdbTv = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val aniPopularDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 22) }
+                            val aniSciFiMysDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), genres = listOf("Sci-Fi", "Mystery"), page = 1, perPage = 18) }
+                            val aniTopTvDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 20) }
+
+                            val tmdbTrend = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbBinge = tmdbBingeDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val kdramas = tmdbKdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val topTv = tmdbTopTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbSciFiMys = tmdbSciFiMysDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tmdbTopTv = tmdbTopTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
 
-                            val multiSeasonAnime = enrichAndDedupe((aniTrending + aniPopular)).sortedByDescending {
-                                (if (it.isMultiSeason || (it.seasonCount ?: 1) > 1) 100 else 0) + (it.publicRating?.toInt() ?: 0)
-                            }
-                            val blendedHitSeries = interleaveLists(listOf(tmdbTv, kdramas, multiSeasonAnime, topTv))
-                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
+                            val aniTrend = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniSeriesDef.await()), 22))
+                            val aniPopular = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniPopularDef.await()), 22))
+                            val aniSciFiMys = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniSciFiMysDef.await()), 18))
+                            val aniTopTv = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniTopTvDef.await()), 20))
 
-                            results.addAll(blendedHitSeries)
-                            upcomingList = multiSeasonAnime.filter { it.airingStatus == "airing" || it.airingStatus == "upcoming" }.take(14)
-                            if (blendedHitSeries.isNotEmpty()) newSections.add(UnifiedSection("series_hits", "Trending Series", "${blendedHitSeries.size} looping", blendedHitSeries))
-                            if (kdramas.isNotEmpty()) newSections.add(UnifiedSection("series_kdrama", "Popular K-Dramas", "Trending KR", kdramas))
-                            if (topTv.isNotEmpty()) newSections.add(UnifiedSection("series_top", "Top Rated Series", "Critically acclaimed", topTv))
-                            if (multiSeasonAnime.isNotEmpty()) newSections.add(UnifiedSection("series_multiseason", "Multi-Season Anime Series", "All seasons", multiSeasonAnime))
+                            val liveTrendingPool = UniverseMixer.dedupe(tmdbTrend + kdramas.take(6))
+                            val trendingRow = UniverseMixer.mixSeriesTab(liveTrendingPool, aniTrend, targetCount = 20)
+                            val bingeLivePool = UniverseMixer.dedupe(tmdbBinge + kdramas)
+                            val bingeRow = UniverseMixer.mixSeriesTab(bingeLivePool, aniPopular, targetCount = 20)
+                            val kdramaRow = UniverseMixer.dedupe(kdramas).take(20)
+                            val animePicksRow = UniverseMixer.dedupe(aniTrend + aniPopular).take(20)
+                            val sciFiMysRow = UniverseMixer.mixSeriesTab(tmdbSciFiMys, aniSciFiMys, targetCount = 20)
+                            val topSeriesRow = UniverseMixer.mixSeriesTab(tmdbTopTv, aniTopTv, targetCount = 20)
+
+                            results.addAll(trendingRow)
+                            upcomingList = aniTrend.filter { it.airingStatus == "airing" || it.airingStatus == "upcoming" }.take(16)
+
+                            if (trendingRow.isNotEmpty()) newSections.add(UnifiedSection("series_trending", "Trending Series", "TV, K-Dramas & Anime", trendingRow))
+                            if (bingeRow.isNotEmpty()) newSections.add(UnifiedSection("series_binge", "Popular Binge-Worthy Shows", "Must-watch seasons", bingeRow))
+                            if (kdramaRow.isNotEmpty()) newSections.add(UnifiedSection("series_kdramas", "K-Dramas", "Trending Korean series", kdramaRow))
+                            if (animePicksRow.isNotEmpty()) newSections.add(UnifiedSection("series_anime_picks", "Anime Series Picks", "Top anime shows", animePicksRow))
+                            if (sciFiMysRow.isNotEmpty()) newSections.add(UnifiedSection("series_scifi_mystery", "Sci-Fi & Mystery", "Mind-bending TV", sciFiMysRow))
+                            if (topSeriesRow.isNotEmpty()) newSections.add(UnifiedSection("series_top", "Top Rated Series", "Critically acclaimed", topSeriesRow))
                         } else {
-                            val aniMore = enrichAndDedupe(trackAniResult(aniSeriesDef.await()).filter { it.mediaType == "anime" })
                             val tmdbMore = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            results.addAll(interleaveLists(listOf(tmdbMore, aniMore)))
+                            val aniMore = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniSeriesDef.await()), 20))
+                            results.addAll(UniverseMixer.mixSeriesTab(tmdbMore, aniMore, targetCount = 20))
                         }
                     }
 
                     else -> {
-                        // "all": richly interleave TMDB Movies + TV Series + K-Dramas + Anticipated + AniList Anime & Manga
-                        val aniAnimeDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 20) }
+                        // "all": Strict 35% Movies · 30% Series · 25% Anime · 10% Manga
+                        val tmdbMovieDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page, excludeJpAnimation = true) } else null
+                        val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page, excludeJpAnimation = true) } else null
+                        val aniAnimeDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 22) }
                         val aniMangaDef = async { repo.aniList.fetchDiscovery("MANGA", "TRENDING_DESC", page = page, perPage = 16) }
-                        val tmdbMovieDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page) } else null
-                        val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page) } else null
 
                         if (resetPage) {
-                            val tmdbKdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width) } else null
                             val tmdbAnticipatedDef = if (tmdbReady) async { repo.tmdb.fetchAnticipatedMovies(page = 1, posterWidth = width) } else null
-                            val aniPopularFallbackDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", page = 1, perPage = 16) }
-                            val upDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 14) }
+                            val tmdbUpcomingTvDef = if (tmdbReady) async { repo.tmdb.fetchUpcomingTv(page = 1, posterWidth = width) } else null
+                            val tmdbActionMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|53", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                            val tmdbActionTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10759|80", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                            val tmdbSciFiMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "878|14", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                            val tmdbSciFiTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10765", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                            val tmdbTopMovieDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedMovies(page = 1, posterWidth = width) } else null
+                            val tmdbTopTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
+                            val tmdbKdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width) } else null
 
-                            val movieList = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val tvList = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val kdramaList = tmdbKdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val aniUpDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 16) }
+                            val aniActionDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Action", "Thriller"), page = 1, perPage = 18) }
+                            val aniSciFiDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Sci-Fi", "Fantasy"), page = 1, perPage = 18) }
+                            val aniTopDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", page = 1, perPage = 18) }
+                            val mangaTopDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", page = 1, perPage = 12) }
+
+                            val movieTrend = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tvTrend = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val kdramas = tmdbKdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val anticipatedMovies = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val animeList = enrichAndDedupe(trackAniResult(aniAnimeDef.await()).filter { it.mediaType == "anime" || it.mediaType == "movie" })
-                            val animePopular = enrichAndDedupe(trackAniResult(aniPopularFallbackDef.await()).filter { it.mediaType == "anime" || it.mediaType == "movie" })
-                            val mangaList = trackAniResult(aniMangaDef.await()).filter { it.mediaType == "manga" }
-                            val aniUpList = enrichAndDedupe(trackAniResult(upDef.await()))
-                            val upList = interleaveLists(listOf(anticipatedMovies, aniUpList))
+                            val upcomingTv = tmdbUpcomingTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val actionMovies = tmdbActionMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val actionTv = tmdbActionTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val sciFiMovies = tmdbSciFiMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val sciFiTv = tmdbSciFiTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val topMovies = tmdbTopMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val topTv = tmdbTopTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
 
-                            val blendedLoop = interleaveLists(listOf(movieList, animeList, tvList, kdramaList, mangaList, animePopular))
-                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            results.addAll(blendedLoop)
-                            upcomingList = upList
+                            val animeTrend = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniAnimeDef.await()), 20))
+                            val mangaTrend = UniverseMixer.strictlyManga(trackAniResult(aniMangaDef.await()), 14)
+                            val animeUp = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniUpDef.await()), 16))
+                            val animeAction = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniActionDef.await()), 18))
+                            val animeSciFi = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniSciFiDef.await()), 18))
+                            val animeTop = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniTopDef.await()), 18))
+                            val mangaTop = UniverseMixer.strictlyManga(trackAniResult(mangaTopDef.await()), 12)
 
-                            if (blendedLoop.isNotEmpty()) newSections.add(UnifiedSection("all_trending_mix", "Trending Now", "${blendedLoop.size} looping", blendedLoop))
-                            if (movieList.isNotEmpty()) newSections.add(UnifiedSection("all_movies", "Popular Movies", "TMDB live", movieList))
-                            if (tvList.isNotEmpty()) newSections.add(UnifiedSection("all_series", "Hit Web Series", "TMDB live", tvList))
-                            if (kdramaList.isNotEmpty()) newSections.add(UnifiedSection("all_kdramas", "Popular K-Dramas", "Trending KR", kdramaList))
-                            if (animeList.isNotEmpty()) newSections.add(UnifiedSection("all_anime", "Trending Anime", "AniList live", animeList))
-                            if (mangaList.isNotEmpty()) newSections.add(UnifiedSection("all_manga", "Top Manga", "Reading now", mangaList))
-                            if (upList.isNotEmpty()) newSections.add(UnifiedSection("all_upcoming", "Upcoming Releases", "Movies & Anime", upList))
+                            val seriesMixPool = UniverseMixer.dedupe(tvTrend + kdramas.take(6))
+                            val trendingRow = UniverseMixer.mixAllTab(movieTrend, seriesMixPool, animeTrend, mangaTrend, targetCount = 20)
+                            val upcomingRow = UniverseMixer.mixByWeights(
+                                buckets = listOf(
+                                    UniverseMixer.WeightedBucket("up_movies", 40, anticipatedMovies),
+                                    UniverseMixer.WeightedBucket("up_series", 30, upcomingTv),
+                                    UniverseMixer.WeightedBucket("up_anime", 30, animeUp)
+                                ),
+                                targetCount = 20
+                            )
+                            val actionRow = UniverseMixer.mixAllTab(actionMovies, actionTv, animeAction, mangaTrend, targetCount = 20)
+                            val sciFiRow = UniverseMixer.mixAllTab(sciFiMovies, sciFiTv, animeSciFi, mangaTop, targetCount = 20)
+                            val topRow = UniverseMixer.mixAllTab(topMovies, topTv, animeTop, mangaTop, targetCount = 20)
+
+                            results.addAll(trendingRow)
+                            upcomingList = upcomingRow
+
+                            if (trendingRow.isNotEmpty()) newSections.add(UnifiedSection("all_trending_now", "Trending Now", "Movies · Series · Anime · Manga", trendingRow))
+                            if (upcomingRow.isNotEmpty()) newSections.add(UnifiedSection("all_upcoming_hype", "Upcoming Hype", "Most anticipated", upcomingRow))
+                            if (actionRow.isNotEmpty()) newSections.add(UnifiedSection("all_action_thriller", "Action & Thriller", "Global adrenaline", actionRow))
+                            if (sciFiRow.isNotEmpty()) newSections.add(UnifiedSection("all_scifi_fantasy", "Sci-Fi & Fantasy", "Otherworldly picks", sciFiRow))
+                            if (topRow.isNotEmpty()) newSections.add(UnifiedSection("all_top_worldwide", "Top Rated Worldwide", "Highest acclaim", topRow))
                         } else {
-                            val animeMore = trackAniResult(aniAnimeDef.await())
-                            val mangaMore = trackAniResult(aniMangaDef.await())
                             val movieMore = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val tvMore = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            results.addAll(interleaveLists(listOf(movieMore, animeMore, tvMore, mangaMore)))
+                            val animeMore = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniAnimeDef.await()), 18))
+                            val mangaMore = UniverseMixer.strictlyManga(trackAniResult(aniMangaDef.await()), 12)
+                            results.addAll(UniverseMixer.mixAllTab(movieMore, tvMore, animeMore, mangaMore, targetCount = 20))
                         }
                     }
                 }
@@ -1072,8 +1120,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     repo.logSystemHealth(
                         category = "sync",
                         title = "TMDB Feed Notice",
-                        humanText = authNotice ?: "TMDB returned no items for '$category'. Check TMDB_API_KEY and network connection.",
-                        rawDetails = "category=$category, tmdbReady=$tmdbReady"
+                        humanText = authNotice ?: "TMDB returned no items for '$normalizedCategory'. Check TMDB_API_KEY and network connection.",
+                        rawDetails = "category=$normalizedCategory, tmdbReady=$tmdbReady"
                     )
                 }
             }
@@ -1082,13 +1130,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             if (resetPage) {
                 if (anySuccess) {
                     launch(Dispatchers.IO) {
-                        repo.saveCachedSummaries("universe_${category}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
-                        if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${category}_up", upcomingList.take(24))
+                        repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
+                        if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
                         newSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
                     }
                 } else {
-                    val cachedMain = repo.loadCachedSummaries("universe_${category}_main")
-                    val cachedUp = repo.loadCachedSummaries("universe_${category}_up")
+                    val cachedMain = repo.loadCachedSummaries("universe_${normalizedCategory}_main")
+                    val cachedUp = repo.loadCachedSummaries("universe_${normalizedCategory}_up")
                     if (cachedMain.isNotEmpty()) {
                         results.addAll(cachedMain)
                         if (upcomingList.isEmpty()) upcomingList = cachedUp
@@ -1098,13 +1146,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val merged = if (resetPage) {
-                enrichAndDedupe(results)
+                UniverseMixer.dedupe(enrichAndDedupe(results))
             } else {
-                enrichAndDedupe(_universeState.value.trending + results)
+                UniverseMixer.dedupe(enrichAndDedupe(_universeState.value.trending + results))
             }
             val finalSections = if (resetPage) {
                 newSections.ifEmpty {
-                    if (merged.isNotEmpty()) listOf(UnifiedSection("${category}_cached", "Trending Now", "${merged.size} looping", merged.take(TrendingLoopBuffer.MAX_TRENDING_POOL)))
+                    if (merged.isNotEmpty()) listOf(UnifiedSection("${normalizedCategory}_cached", "Trending Now", "${merged.size} titles", merged.take(20)))
                     else emptyList()
                 }
             } else {
@@ -1114,7 +1162,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             // Do NOT lock session cache into AniList-only mode if TMDB is configured and errored!
             val cacheable = resetPage && anySuccess && merged.isNotEmpty() && !(categoryExpectsTmdb && tmdbReady && !anyTmdbSuccess && sawTmdbError)
             if (cacheable) {
-                universeSessionCache[category] = CachedUniverseTab(
+                universeSessionCache[normalizedCategory] = CachedUniverseTab(
                     fetchedAtMs = NovaTextUtils.utcNowMs(),
                     trending = merged,
                     upcoming = upcomingList,

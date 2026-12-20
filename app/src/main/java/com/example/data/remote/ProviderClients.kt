@@ -54,16 +54,20 @@ class AniListClient(
         status: String? = null,
         formats: List<String>? = null,
         countryOfOrigin: String? = null,
+        genres: List<String>? = null,
         page: Int = 1,
         perPage: Int = 20
     ): ProviderResult<List<UnifiedMediaSummary>> {
         val statusClause = if (status != null) ", status: $status" else ""
         val formatClause = if (!formats.isNullOrEmpty()) ", format_in: [${formats.joinToString(", ")}]" else ""
         val countryClause = if (!countryOfOrigin.isNullOrBlank()) ", countryOfOrigin: \"$countryOfOrigin\"" else ""
+        val genreClause = if (!genres.isNullOrEmpty()) {
+            ", genre_in: [${genres.joinToString(", ") { "\"$it\"" }}]"
+        } else ""
         val query = """
             query (${"$"}page: Int, ${"$"}perPage: Int) {
               Page(page: ${"$"}page, perPage: ${"$"}perPage) {
-                media(type: $mediaType, sort: [$sort], isAdult: false$statusClause$formatClause$countryClause) {
+                media(type: $mediaType, sort: [$sort], isAdult: false$statusClause$formatClause$countryClause$genreClause) {
                   id
                   type
                   format
@@ -578,25 +582,99 @@ class TmdbClient(
         return "https://image.tmdb.org/t/p/$safeW$path"
     }
 
-    suspend fun fetchTrending(type: String, posterWidth: Int = 342, page: Int = 1): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+    @Volatile
+    private var startupLogged = false
+
+    private fun logStartupConfigOnce() {
+        if (!startupLogged) {
+            startupLogged = true
+            val mode = if (isBearerToken) "v4_bearer" else "v3_api_key"
+            Log.i(logTag, "TMDB config status: configured=$isConfigured, mode=$mode, keyLen=${rawCredential.length}")
+        }
+    }
+
+    suspend fun fetchTrending(
+        type: String,
+        posterWidth: Int = 780,
+        page: Int = 1,
+        excludeJpAnimation: Boolean = (type != "movie")
+    ): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/trending/$type/week")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         val endpoint = if (type == "movie") "/trending/movie/week" else "/trending/tv/week"
-        return fetchList("$endpoint?language=en-US&page=$page", type, posterWidth, excludeJpAnimatedTv = (type != "movie"))
+        return fetchList(
+            "$endpoint?language=en-US&page=$page",
+            type,
+            posterWidth,
+            excludeJpAnimatedTv = (type != "movie"),
+            excludeJpAnimatedMovies = (type == "movie" && excludeJpAnimation)
+        )
     }
 
     suspend fun fetchDiscoverMovies(
         sortBy: String = "popularity.desc",
         withGenres: String? = null,
         page: Int = 1,
-        posterWidth: Int = 342
+        posterWidth: Int = 780,
+        excludeJpAnimation: Boolean = true,
+        minVotes: Int = 120
     ): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/discover/movie")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         val genreClause = if (!withGenres.isNullOrBlank()) "&with_genres=$withGenres" else ""
         return fetchList(
-            "/discover/movie?language=en-US&include_adult=false&sort_by=$sortBy&vote_count.gte=120$genreClause&page=$page",
+            "/discover/movie?language=en-US&include_adult=false&sort_by=$sortBy&vote_count.gte=$minVotes$genreClause&page=$page",
             "movie",
             posterWidth,
-            excludeJpAnimatedTv = false
+            excludeJpAnimatedTv = false,
+            excludeJpAnimatedMovies = excludeJpAnimation
+        )
+    }
+
+    suspend fun fetchDiscoverTv(
+        sortBy: String = "popularity.desc",
+        withGenres: String? = null,
+        withOriginCountry: String? = null,
+        page: Int = 1,
+        posterWidth: Int = 780,
+        excludeJpAnimation: Boolean = true,
+        minVotes: Int = 60
+    ): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/discover/tv")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
+        val genreClause = if (!withGenres.isNullOrBlank()) "&with_genres=$withGenres" else ""
+        val originClause = if (!withOriginCountry.isNullOrBlank()) "&with_origin_country=$withOriginCountry" else ""
+        return fetchList(
+            "/discover/tv?language=en-US&include_adult=false&sort_by=$sortBy&vote_count.gte=$minVotes$genreClause$originClause&page=$page",
+            "tv",
+            posterWidth,
+            excludeJpAnimatedTv = excludeJpAnimation,
+            excludeJpAnimatedMovies = false
+        )
+    }
+
+    suspend fun fetchUpcomingTv(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/discover/tv?upcoming")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
+        val today = NovaTextUtils.localDayKey(NovaTextUtils.utcNowMs())
+        return fetchList(
+            "/discover/tv?language=en-US&include_adult=false&sort_by=popularity.desc&first_air_date.gte=$today&page=$page",
+            "tv",
+            posterWidth,
+            excludeJpAnimatedTv = true,
+            excludeJpAnimatedMovies = false
         )
     }
 
@@ -667,33 +745,48 @@ class TmdbClient(
         return null
     }
 
-    suspend fun fetchTopRatedMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+    suspend fun fetchTopRatedMovies(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/movie/top_rated")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         return fetchList(
             "/movie/top_rated?language=en-US&page=$page",
             "movie",
             posterWidth,
-            excludeJpAnimatedTv = false
+            excludeJpAnimatedTv = false,
+            excludeJpAnimatedMovies = true
         )
     }
 
-    suspend fun fetchTopRatedTv(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+    suspend fun fetchTopRatedTv(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/tv/top_rated")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         return fetchList(
             "/tv/top_rated?language=en-US&page=$page",
             "tv",
             posterWidth,
-            excludeJpAnimatedTv = true
+            excludeJpAnimatedTv = true,
+            excludeJpAnimatedMovies = false
         )
     }
 
-    suspend fun fetchKoreanDramas(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+    suspend fun fetchKoreanDramas(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
+        logStartupConfigOnce()
+        if (!isConfigured) {
+            logMisconfigured("/discover/tv?origin=KR")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         return fetchList(
             "/discover/tv?language=en-US&include_adult=false&with_origin_country=KR&sort_by=popularity.desc&page=$page",
             "tv",
             posterWidth,
-            excludeJpAnimatedTv = false
+            excludeJpAnimatedTv = false,
+            excludeJpAnimatedMovies = false
         )
     }
 
@@ -853,7 +946,8 @@ class TmdbClient(
         pathWithQuery: String,
         forcedType: String?,
         posterWidth: Int,
-        excludeJpAnimatedTv: Boolean = true
+        excludeJpAnimatedTv: Boolean = true,
+        excludeJpAnimatedMovies: Boolean = false
     ): ProviderResult<List<UnifiedMediaSummary>> = withContext(Dispatchers.IO) {
         val backoff = longArrayOf(0L, 650L, 1600L)
         var lastError: ProviderResult.Error? = null
@@ -896,11 +990,14 @@ class TmdbClient(
                         )
                         val isMovie = resolvedType == "movie"
                         val origin = o.optJSONArray("origin_country")?.optString(0).orEmpty()
+                        val origLang = o.optString("original_language", "").takeIf { it != "null" }.orEmpty()
                         val genreIds = mutableListOf<Int>()
                         o.optJSONArray("genre_ids")?.let { g ->
                             for (j in 0 until g.length()) genreIds.add(g.optInt(j))
                         }
-                        if (excludeJpAnimatedTv && !isMovie && origin == "JP" && 16 in genreIds) continue
+                        if (excludeJpAnimatedTv && !isMovie && (origin == "JP" || origLang == "ja") && 16 in genreIds) continue
+                        if (excludeJpAnimatedMovies && isMovie && origLang == "ja" && 16 in genreIds) continue
+                        val mappedGenres = genreIds.mapNotNull { tmdbGenreName(it) }.distinct().take(3)
                         val title = if (isMovie) o.optString("title") else o.optString("name")
                         if (title.isBlank()) continue
                         val origTitle = if (isMovie) o.optString("original_title") else o.optString("original_name")
@@ -916,7 +1013,8 @@ class TmdbClient(
                                 backdropUrl = imageUrl(o.optString("backdrop_path"), 1280, isBackdrop = true),
                                 publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
                                 providerFormat = if (isMovie) "MOVIE" else "TV",
-                                originCountry = origin.takeIf { it.isNotBlank() },
+                                originCountry = origin.takeIf { it.isNotBlank() } ?: origLang.uppercase().takeIf { it.isNotBlank() },
+                                genres = mappedGenres,
                                 releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
                                 synopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", "")),
                                 seasonNumber = if (!isMovie) FranchiseSeasonEngine.extractSeasonNumber(title) else null,
@@ -937,5 +1035,32 @@ class TmdbClient(
             }
         }
         lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
+    }
+
+    private fun tmdbGenreName(id: Int): String? = when (id) {
+        28 -> "Action"
+        12 -> "Adventure"
+        16 -> "Animation"
+        35 -> "Comedy"
+        80 -> "Crime"
+        99 -> "Documentary"
+        18 -> "Drama"
+        10751 -> "Family"
+        14 -> "Fantasy"
+        36 -> "History"
+        27 -> "Horror"
+        10402 -> "Music"
+        9648 -> "Mystery"
+        10749 -> "Romance"
+        878 -> "Sci-Fi"
+        10770 -> "TV Movie"
+        53 -> "Thriller"
+        10752 -> "War"
+        37 -> "Western"
+        10759 -> "Action"
+        10762 -> "Kids"
+        10765 -> "Sci-Fi & Fantasy"
+        10768 -> "War & Politics"
+        else -> null
     }
 }

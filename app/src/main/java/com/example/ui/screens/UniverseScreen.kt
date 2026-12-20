@@ -142,12 +142,11 @@ fun UniverseScreen(
         "all" to "All",
         "movies" to "Movies",
         "series" to "Series",
-        "kdrama" to "K-Dramas",
         "anime" to "Anime",
         "manga" to "Manga"
     )
 
-    // Scroll Fast, Load on Settle for vertical Explore More grid (~135ms debounce)
+    // Scroll Fast, Load on Settle for vertical carousel rows (~135ms debounce)
     var isVerticalSettled by remember { mutableStateOf(true) }
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }
@@ -160,19 +159,6 @@ fun UniverseScreen(
                     isVerticalSettled = true
                 }
             }
-    }
-
-    // Infinite scroll paging near bottom using derivedStateOf for 60-120fps smoothness
-    val shouldLoadMore by remember(state.trending.size, state.isLoading, state.isLoadingMore, state.searchQuery) {
-        derivedStateOf {
-            val totalItems = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            totalItems > 0 && !state.isLoading && !state.isLoadingMore &&
-                state.searchQuery.isBlank() && lastVisible >= totalItems - 3
-        }
-    }
-    LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) onLoadMore()
     }
 
     Column(
@@ -506,18 +492,18 @@ fun UniverseScreen(
 
             // Never block Series tab with a dead-end empty screen! Multi-season anime loads seamlessly alongside TMDB.
 
-            // Loading Skeleton Gloss (NO spinners anywhere!)
+            // Loading Skeleton Gloss matching flagship hero + horizontal carousels (NO spinners anywhere!)
             "loading" -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 120.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
                     item {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 42.dp)
+                                .padding(horizontal = 56.dp)
                         ) {
                             SkeletonGloss(
                                 modifier = Modifier
@@ -527,18 +513,27 @@ fun UniverseScreen(
                             )
                         }
                     }
-                    item {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(3) {
-                                SkeletonGloss(
-                                    modifier = Modifier
-                                        .width(136.dp)
-                                        .aspectRatio(2f / 3f),
-                                    shape = RoundedCornerShape(16.dp)
-                                )
+                    items(2) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SkeletonGloss(
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp)
+                                    .width(156.dp)
+                                    .height(18.dp),
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(4) {
+                                    SkeletonGloss(
+                                        modifier = Modifier
+                                            .width(142.dp)
+                                            .height(213.dp),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -604,7 +599,7 @@ fun UniverseScreen(
                     }
 
                     // Subtle non-blocking notice if TMDB is missing or returned an error on any TMDB-mixed tab
-                    if (state.tmdbAuthNotice != null && state.selectedCategory in setOf("all", "movies", "series", "kdrama")) {
+                    if (state.tmdbAuthNotice != null && state.selectedCategory in setOf("all", "movies", "series")) {
                         item(key = "tmdb_notice") {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -615,7 +610,7 @@ fun UniverseScreen(
                                     .padding(horizontal = 16.dp)
                             ) {
                                 Text(
-                                    text = state.tmdbAuthNotice ?: "TMDB unavailable. Check TMDB_API_KEY in Secrets for live Movies, Series, and K-Dramas.",
+                                    text = state.tmdbAuthNotice ?: "TMDB unavailable. Check TMDB_API_KEY in Secrets for live Movies and Series.",
                                     color = TextSecondary,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -667,71 +662,6 @@ fun UniverseScreen(
                                     onQuickAdd(item)
                                 }
                             )
-                        }
-                    }
-
-                    // Bento Discovery Grid (remaining paginated items, load-on-settle for off-screen rows)
-                    val gridItems = state.trending.drop(6)
-                    if (gridItems.isNotEmpty()) {
-                        item(key = "explore_header") {
-                            SectionHeader("Explore More", "${state.trending.size} titles")
-                        }
-                        val chunked = gridItems.chunked(2)
-                        items(
-                            count = chunked.size,
-                            key = { idx -> "grid_${state.selectedCategory}_$idx" },
-                            contentType = { "universe_grid_row" }
-                        ) { rowIdx ->
-                            val row = chunked[rowIdx]
-                            val allowRowLoad = isVerticalSettled || rowIdx < 5
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                row.forEach { item ->
-                                    UniversePosterCard(
-                                        summary = item,
-                                        inVaultItem = vaultMap["${item.source}:${item.providerId}"],
-                                        onOpen = { onOpenSummary(item) },
-                                        onQuickAdd = {
-                                            val existing = vaultMap["${item.source}:${item.providerId}"]
-                                            if (existing == null && item.mediaType == "movie") {
-                                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                                            } else {
-                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            }
-                                            onQuickAdd(item)
-                                        },
-                                        allowNetworkLoad = allowRowLoad,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (row.size == 1) Spacer(Modifier.weight(1f))
-                            }
-                        }
-                    }
-
-                    if (state.isLoadingMore) {
-                        item {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                SkeletonGloss(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(2f / 3f)
-                                )
-                                SkeletonGloss(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(2f / 3f)
-                                )
-                            }
                         }
                     }
                 }
