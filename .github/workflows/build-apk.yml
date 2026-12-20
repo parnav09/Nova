@@ -22,10 +22,23 @@ jobs:
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+      - name: Accept licenses and install Android 37 SDK
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: $SDK_DIR"
+          yes | sdkmanager --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+          sdkmanager --sdk_root="$SDK_DIR" "platform-tools" "build-tools;37.0.0" || true
+          if ! sdkmanager --sdk_root="$SDK_DIR" "platforms;android-37.0"; then
+            sdkmanager --sdk_root="$SDK_DIR" "platforms;android-37" || true
+          fi
+          if [ -d "$SDK_DIR/platforms/android-37.0" ] && [ ! -e "$SDK_DIR/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK_DIR/platforms/android-37"
+          fi
+          ls -la "$SDK_DIR/platforms" || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
