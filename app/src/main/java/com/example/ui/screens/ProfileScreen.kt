@@ -1,0 +1,586 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.HealthAndSafety
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.example.data.local.MediaItemEntity
+import com.example.domain.NovaTextUtils
+import com.example.platform.HardwareSnapshot
+import com.example.platform.PhantomProfiler
+import com.example.ui.VaultStats
+import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.CompletedMint
+import com.example.ui.theme.DroppedSoftRed
+import com.example.ui.theme.FrostCyan
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.OnHoldAmber
+import com.example.ui.theme.Onyx
+import com.example.ui.theme.OnyxRaised
+import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PerformanceTier
+import com.example.ui.theme.PureWhite
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.TierPreference
+import com.example.ui.theme.ToastSpeed
+import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
+import kotlinx.coroutines.launch
+import java.io.File
+
+@Composable
+fun ProfileScreen(
+    displayName: String,
+    items: List<MediaItemEntity>,
+    trashCount: Int,
+    unreadHealthCount: Int,
+    stats: VaultStats,
+    hardware: HardwareSnapshot,
+    tierPref: TierPreference,
+    activeTier: PerformanceTier,
+    hapticsEnabled: Boolean,
+    toastSpeed: ToastSpeed,
+    remindersOn: Boolean,
+    autoPauseOn: Boolean,
+    notifOn: Boolean,
+    showBacklog: Boolean,
+    notesCapacityMode: String,
+    lastBackupAt: Long?,
+    onDisplayNameChange: (String) -> Unit,
+    onTierPrefChange: (TierPreference) -> Unit,
+    onHapticsChange: (Boolean) -> Unit,
+    onToastSpeedChange: (ToastSpeed) -> Unit,
+    onRemindersChange: (Boolean) -> Unit,
+    onAutoPauseChange: (Boolean) -> Unit,
+    onNotifChange: (Boolean) -> Unit,
+    onShowBacklogChange: (Boolean) -> Unit,
+    onNotesCapacityChange: (String) -> Unit,
+    onCreateBackup: suspend () -> File,
+    onRestoreUri: (android.net.Uri) -> Unit,
+    onForgetGhostMemory: () -> Unit,
+    onClearCache: () -> Unit,
+    onOpenTrash: () -> Unit,
+    onOpenHealth: () -> Unit,
+    onOpenDataSources: () -> Unit,
+    onOpenDevLogs: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var versionTaps by remember { mutableIntStateOf(0) }
+    var editingName by remember { mutableStateOf(false) }
+    var nameDraft by remember(displayName) { mutableStateOf(displayName) }
+    var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+
+    val usedBytes = remember { PhantomProfiler.getUsedAppStorageBytes(context) }
+    val availBytes = remember { PhantomProfiler.getAvailableStorageBytes(context) }
+    val ceilingBytes = PhantomProfiler.virtualStorageCeilingBytes(usedBytes)
+    val usedMb = usedBytes / (1024f * 1024f)
+    val ceilingMb = ceilingBytes / (1024f * 1024f)
+    val backupOverdue = lastBackupAt == null || (NovaTextUtils.utcNowMs() - lastBackupAt) > 30L * 86_400_000L
+
+    // Notification permission requested STRICTLY when user toggles Alerts ON (Blueprint 3.8, 4.8)
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        onNotifChange(granted)
+    }
+
+    // File picker for Restore Backup
+    val restorePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) pendingRestoreUri = uri
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(VoidBlack)
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 128.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 1. Header Avatar + Key Stats
+        item {
+            SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), auroraAccent = FrostCyan) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(CircleShape)
+                                .background(FrostCyan.copy(alpha = 0.2f))
+                                .border(1.dp, FrostCyan.copy(alpha = 0.7f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                displayName.trim().firstOrNull()?.uppercase() ?: "N",
+                                fontFamily = OutfitFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 24.sp,
+                                color = PureWhite
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f).clickable { editingName = true }) {
+                            Text(displayName, fontFamily = OutfitFontFamily, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = PureWhite)
+                            Text("Local Vault · Tap name to edit", color = TextTertiary, fontSize = 12.sp)
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        ProfileStat("Watch Time", NovaTextUtils.formatMinutes(stats.totalWatchMinutes))
+                        ProfileStat("Today", NovaTextUtils.formatMinutes(stats.todayWatchMinutes))
+                        ProfileStat("Reading", NovaTextUtils.formatMinutes(stats.totalReadingMinutes))
+                    }
+                    if (showBacklog) {
+                        Text(
+                            text = "Backlog: ${NovaTextUtils.formatMinutes(stats.backlogMinutes, true)} across Watching & Watchlist",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Watching ${items.count { it.status == "watching" }}", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Plan ${items.count { it.status == "watchlist" }}", color = WatchlistGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Done ${items.count { it.status == "completed" }}", color = CompletedMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Hold ${items.count { it.status == "onhold" }}", color = OnHoldAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Gentle 30-day backup honesty reminder (Blueprint 4.6, D-25)
+        if (backupOverdue && items.isNotEmpty()) {
+            item {
+                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), auroraAccent = WatchlistGold) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep a private backup", color = WatchlistGold, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("All data stays on this phone. Clearing storage erases it.", color = TextSecondary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Display & Performance (Hardware-vetoed, plain tier names, NO Level 1/2/3!)
+        item {
+            SettingsCard("Display & Performance") {
+                Text(
+                    "Active: ${activeTier.displayName}  ·  Detected up to ${hardware.maxRefreshHz} Hz",
+                    color = FrostCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(6.dp))
+                val allowedPrefs = buildList {
+                    add(TierPreference.AUTO)
+                    if (PerformanceTier.APEX in hardware.allowedTiers) add(TierPreference.APEX)
+                    add(TierPreference.ADAPTIVE)
+                    add(TierPreference.ECO_VAULT)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    allowedPrefs.forEach { pref ->
+                        val selected = tierPref == pref
+                        Surface(
+                            onClick = { onTierPrefChange(pref) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) FrostCyan.copy(alpha = 0.22f) else OnyxRaised,
+                            border = BorderStroke(1.dp, if (selected) FrostCyan else GlassBorder),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                Text(
+                                    pref.displayName.removeSuffix(" Mode"),
+                                    color = if (selected) FrostCyan else TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+                SettingsSwitchRow("Haptics", "Tactile ticks and confirm feedback", hapticsEnabled, onHapticsChange)
+            }
+        }
+
+        // 3. Toast Speed & Preferences
+        item {
+            SettingsCard("Experience") {
+                Text("Toast Speed", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ToastSpeed.entries.forEach { sp ->
+                        val sel = toastSpeed == sp
+                        Surface(
+                            onClick = { onToastSpeedChange(sp) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (sel) FrostCyan.copy(alpha = 0.2f) else OnyxRaised,
+                            border = BorderStroke(1.dp, if (sel) FrostCyan else GlassBorder),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(sp.displayName, color = if (sel) FrostCyan else TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+                SettingsSwitchRow("7-Day Inactivity Reminder", "Gentle Home card for Watching titles", remindersOn, onRemindersChange)
+                SettingsSwitchRow("45-Day Auto-Pause", "Moves quiet titles to On Hold", autoPauseOn, onAutoPauseChange)
+                SettingsSwitchRow("Show Backlog Time", "Display remaining hours in stats", showBacklog, onShowBacklogChange)
+                SettingsSwitchRow("Episode Release Alerts", "Local alerts for Watching titles only", notifOn) { enable ->
+                    if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                        if (granted) onNotifChange(true) else notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        onNotifChange(enable)
+                    }
+                }
+            }
+        }
+
+        // 4. Data & Backup
+        item {
+            SettingsCard("Data & Backup") {
+                Text(
+                    "Backups are plain JSON files stored wherever you share them. Keep them private.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            if (backupBusy) return@Button
+                            backupBusy = true
+                            scope.launch {
+                                val file = onCreateBackup()
+                                backupBusy = false
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/json"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Save NOVA Backup"))
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("backup_export_button")
+                    ) {
+                        Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (backupBusy) "Processing" else "Backup", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                    Surface(
+                        onClick = { restorePicker.launch(arrayOf("application/json", "*/*")) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("backup_restore_button")
+                    ) {
+                        Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Restore, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Restore", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Storage Manager (Virtual Tier Ceiling)
+        item {
+            SettingsCard("Storage Manager") {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Used: ${String.format("%.1f", usedMb)} MB", color = PureWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Tier cap: ${ceilingMb.toInt()} MB", color = TextSecondary, fontSize = 12.sp)
+                }
+                LinearProgressIndicator(
+                    progress = { (usedBytes.toFloat() / ceilingBytes.toFloat()).coerceIn(0.02f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+                    color = FrostCyan,
+                    trackColor = OnyxRaised
+                )
+                Text(
+                    "Device free space: ${String.format("%.1f", availBytes / (1024f * 1024f * 1024f))} GB",
+                    color = TextTertiary,
+                    fontSize = 11.sp
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        onClick = onClearCache,
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("Clear Cache", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Surface(
+                        onClick = onForgetGhostMemory,
+                        shape = RoundedCornerShape(999.dp),
+                        color = DroppedSoftRed.copy(alpha = 0.14f),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("Forget Deleted", color = DroppedSoftRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Vault Control Links: Trash, System Health, Data Sources
+        item {
+            SettingsCard("Vault & System") {
+                NavSettingRow(Icons.Rounded.DeleteOutline, "Trash (60-day recovery)", "$trashCount items", onOpenTrash)
+                NavSettingRow(
+                    Icons.Rounded.HealthAndSafety,
+                    "System Health Inbox",
+                    if (unreadHealthCount > 0) "$unreadHealthCount unread" else "Healthy",
+                    onOpenHealth,
+                    badgeDot = unreadHealthCount > 0
+                )
+                NavSettingRow(Icons.Rounded.Info, "Data Sources & Legal", "TMDB · AniList", onOpenDataSources)
+                NavSettingRow(
+                    Icons.Rounded.Storage,
+                    "Notes Capacity",
+                    notesCapacityMode.replaceFirstChar { it.uppercase() },
+                    {
+                        val next = when (notesCapacityMode) {
+                            "auto" -> "light"
+                            "light" -> "detailed"
+                            "detailed" -> "hoarder"
+                            else -> "auto"
+                        }
+                        onNotesCapacityChange(next)
+                    }
+                )
+            }
+        }
+
+        // 7. About (7 taps on version opens hidden Developer Logs + Design Lab!)
+        item {
+            SpatialGlassSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        versionTaps++
+                        if (versionTaps >= 7) {
+                            versionTaps = 0
+                            onOpenDevLogs()
+                        }
+                    }
+                    .testTag("about_version_card"),
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Anime Tracker Nova", color = PureWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text("Version 1.0.0 · Local-First Edition", color = TextTertiary, fontSize = 12.sp)
+                    }
+                    if (versionTaps in 3..6) {
+                        Text("${7 - versionTaps} taps", color = FrostCyan, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+    }
+
+    // Edit display name dialog
+    if (editingName) {
+        AlertDialog(
+            onDismissRequest = { editingName = false },
+            containerColor = Onyx,
+            title = { Text("Display Name", color = PureWhite) },
+            text = {
+                OutlinedTextField(
+                    value = nameDraft,
+                    onValueChange = { nameDraft = it },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { onDisplayNameChange(nameDraft); editingName = false }) {
+                    Text("Save", color = FrostCyan)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingName = false }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
+    // Irreversible confirmation #2 allowed by Blueprint D-10: Restore Backup
+    pendingRestoreUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreUri = null },
+            containerColor = Onyx,
+            title = { Text("Restore backup?", color = PureWhite) },
+            text = {
+                Text(
+                    "Your current library will be merged safely by newest progress time, and a 7-day rollback snapshot is saved first.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { onRestoreUri(uri); pendingRestoreUri = null }) {
+                    Text("Restore Backup", color = FrostCyan, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreUri = null }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title.uppercase(), color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ProfileStat(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(value, fontFamily = OutfitFontFamily, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = PureWhite)
+        Text(label, color = TextTertiary, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = TextTertiary, fontSize = 11.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedThumbColor = VoidBlack, checkedTrackColor = FrostCyan)
+        )
+    }
+}
+
+@Composable
+private fun NavSettingRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    trailing: String,
+    onClick: () -> Unit,
+    badgeDot: Boolean = false
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(20.dp))
+        Text(title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        if (badgeDot) {
+            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(AlertDotRed))
+        }
+        Text(trailing, color = TextSecondary, fontSize = 12.sp)
+        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(18.dp))
+    }
+}

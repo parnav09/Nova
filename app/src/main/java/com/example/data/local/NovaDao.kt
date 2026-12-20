@@ -1,0 +1,221 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface NovaDao {
+    // --- Items ---
+    @Query("SELECT * FROM items WHERE deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC")
+    fun observeActiveItems(): Flow<List<MediaItemEntity>>
+
+    @Query("SELECT * FROM items WHERE deleted_at IS NULL")
+    suspend fun getAllActiveItems(): List<MediaItemEntity>
+
+    @Query("SELECT * FROM items")
+    suspend fun getAllItemsIncludingDeleted(): List<MediaItemEntity>
+
+    @Query("SELECT * FROM items WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC")
+    fun observeTrashItems(): Flow<List<MediaItemEntity>>
+
+    @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
+    suspend fun getItemById(id: String): MediaItemEntity?
+
+    @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
+    fun observeItemById(id: String): Flow<MediaItemEntity?>
+
+    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveByProvider(source: String, providerId: String): MediaItemEntity?
+
+    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND deleted_at IS NOT NULL LIMIT 1")
+    suspend fun findTrashedByProvider(source: String, providerId: String): MediaItemEntity?
+
+    @Query("SELECT * FROM items WHERE title_norm = :titleNorm AND media_type = :mediaType AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveByNormalizedTitle(titleNorm: String, mediaType: String): MediaItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertItem(item: MediaItemEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertItems(items: List<MediaItemEntity>)
+
+    @Update
+    suspend fun updateItem(item: MediaItemEntity)
+
+    @Query("DELETE FROM items WHERE id = :id")
+    suspend fun hardDeleteItem(id: String)
+
+    @Query("DELETE FROM items WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
+    suspend fun purgeExpiredTrash(nowUtc: Long)
+
+    @Query("DELETE FROM items WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
+    suspend fun purgeExpiredTrashCount(nowUtc: Long): Int
+
+    // --- Tags ---
+    @Query("SELECT * FROM tags ORDER BY name ASC")
+    fun observeTags(): Flow<List<TagEntity>>
+
+    @Query("SELECT * FROM tags ORDER BY name ASC")
+    suspend fun getAllTags(): List<TagEntity>
+
+    @Query("SELECT * FROM tags WHERE name = :name LIMIT 1")
+    suspend fun findTagByName(name: String): TagEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTag(tag: TagEntity)
+
+    @Query("SELECT * FROM item_tags")
+    fun observeItemTags(): Flow<List<ItemTagEntity>>
+
+    @Query("SELECT * FROM item_tags")
+    suspend fun getAllItemTags(): List<ItemTagEntity>
+
+    @Query("SELECT tag_id FROM item_tags WHERE item_id = :itemId")
+    suspend fun getTagIdsForItem(itemId: String): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun attachTag(link: ItemTagEntity)
+
+    @Query("DELETE FROM item_tags WHERE item_id = :itemId")
+    suspend fun clearTagsForItem(itemId: String)
+
+    @Query("DELETE FROM item_tags WHERE item_id = :itemId AND tag_id = :tagId")
+    suspend fun detachTag(itemId: String, tagId: String)
+
+    @Query("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM item_tags)")
+    suspend fun sweepOrphanTags()
+
+    // --- Item Links ---
+    @Query("SELECT * FROM item_links")
+    fun observeAllLinks(): Flow<List<ItemLinkEntity>>
+
+    @Query("SELECT * FROM item_links WHERE from_item_id = :itemId OR to_item_id = :itemId")
+    fun observeLinksForItem(itemId: String): Flow<List<ItemLinkEntity>>
+
+    @Query("SELECT * FROM item_links")
+    suspend fun getAllLinks(): List<ItemLinkEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLink(link: ItemLinkEntity)
+
+    @Query("DELETE FROM item_links WHERE from_item_id = :itemId OR to_item_id = :itemId")
+    suspend fun deleteLinksForItem(itemId: String)
+
+    // --- Notes ---
+    @Query("SELECT * FROM notes WHERE item_id = :itemId ORDER BY page_index ASC")
+    fun observeNotesForItem(itemId: String): Flow<List<NotePageEntity>>
+
+    @Query("SELECT * FROM notes")
+    suspend fun getAllNotes(): List<NotePageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertNotePage(note: NotePageEntity)
+
+    @Query("DELETE FROM notes WHERE item_id = :itemId")
+    suspend fun deleteNotesForItem(itemId: String)
+
+    // --- Progress Log ---
+    @Query("SELECT * FROM progress_log ORDER BY at_utc DESC")
+    fun observeProgressLogs(): Flow<List<ProgressLogEntity>>
+
+    @Query("SELECT * FROM progress_log")
+    suspend fun getAllProgressLogs(): List<ProgressLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertProgressLog(log: ProgressLogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertProgressLogs(logs: List<ProgressLogEntity>)
+
+    // --- Ghost Memory ---
+    @Query("SELECT * FROM ghost_memory WHERE provider_key = :providerKey LIMIT 1")
+    suspend fun getGhostMemory(providerKey: String): GhostMemoryEntity?
+
+    @Query("SELECT * FROM ghost_memory")
+    suspend fun getAllGhostMemory(): List<GhostMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertGhostMemory(ghost: GhostMemoryEntity)
+
+    @Query("DELETE FROM ghost_memory")
+    suspend fun clearAllGhostMemory()
+
+    // --- Drafts ---
+    @Query("SELECT * FROM drafts WHERE key = :key LIMIT 1")
+    suspend fun getDraft(key: String): DraftEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDraft(draft: DraftEntity)
+
+    @Query("DELETE FROM drafts WHERE key = :key")
+    suspend fun deleteDraft(key: String)
+
+    // --- Meta Cache ---
+    @Query("SELECT * FROM meta_cache WHERE key = :key LIMIT 1")
+    suspend fun getMetaCache(key: String): MetaCacheEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMetaCache(entry: MetaCacheEntity)
+
+    @Query("DELETE FROM meta_cache WHERE expires_at <= :nowUtc")
+    suspend fun purgeExpiredMetaCache(nowUtc: Long)
+
+    @Query("DELETE FROM meta_cache")
+    suspend fun clearAllMetaCache()
+
+    // --- System Logs (NOVA Inbox) ---
+    @Query("SELECT * FROM system_logs WHERE resolved_at IS NULL ORDER BY last_at DESC")
+    fun observeSystemLogs(): Flow<List<SystemLogEntity>>
+
+    @Query("SELECT * FROM system_logs WHERE hash = :hash AND resolved_at IS NULL LIMIT 1")
+    suspend fun findOpenLogByHash(hash: String): SystemLogEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSystemLog(log: SystemLogEntity)
+
+    @Query("UPDATE system_logs SET read_at = :readAt WHERE read_at IS NULL")
+    suspend fun markAllLogsRead(readAt: Long)
+
+    @Query("DELETE FROM system_logs WHERE read_at IS NOT NULL AND read_at <= :cutoffUtc")
+    suspend fun purgeOldReadLogs(cutoffUtc: Long)
+
+    @Query("DELETE FROM system_logs")
+    suspend fun clearAllLogs()
+
+    // --- Radar ---
+    @Query("SELECT * FROM radar_state WHERE item_id = :itemId LIMIT 1")
+    suspend fun getRadarState(itemId: String): RadarStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRadarState(state: RadarStateEntity)
+
+    @Query("DELETE FROM radar_state WHERE item_id = :itemId")
+    suspend fun deleteRadarState(itemId: String)
+
+    // --- Settings ---
+    @Query("SELECT * FROM settings")
+    fun observeSettings(): Flow<List<SettingEntity>>
+
+    @Query("SELECT * FROM settings")
+    suspend fun getAllSettings(): List<SettingEntity>
+
+    @Query("SELECT value FROM settings WHERE key = :key LIMIT 1")
+    suspend fun getSetting(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSetting(setting: SettingEntity)
+
+    // --- Sync Queue ---
+    @Query("SELECT * FROM sync_queue ORDER BY created_at ASC")
+    suspend fun getSyncQueue(): List<SyncQueueEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun enqueueSync(entry: SyncQueueEntity)
+
+    @Query("DELETE FROM sync_queue WHERE id = :id")
+    suspend fun removeSync(id: String)
+}

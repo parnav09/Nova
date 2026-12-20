@@ -1,0 +1,48 @@
+<resources>
+    <string name="app_name">Anime Tracker Nova</string>
+    <string name="app_short_name">NOVA</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_universe">Universe</string>
+    <string name="nav_add">Add</string>
+    <string name="nav_timelines">Timelines</string>
+    <string name="nav_profile">Profile</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_search">Search</string>
+    <string name="cd_clear">Clear</string>
+    <string name="cd_close">Close</string>
+
+    <!-- Empty & Offline States -->
+    <string name="home_empty_title">Your list is empty! Let\'s add your first Anime.</string>
+    <string name="home_empty_action">+ Add Show</string>
+    <string name="search_empty_title">This universe doesn\'t exist yet… try a different name.</string>
+    <string name="search_empty_action">Not found? Create Custom Card</string>
+    <string name="universe_offline_title">The Universe is Sleeping.</string>
+    <string name="universe_offline_action">Access Offline Vault</string>
+    <string name="storage_full_banner">Storage Full. Running in Zero-Footprint Mode.</string>
+    <string name="error_boundary_title">Something went wrong. Your data is safe.</string>
+    <string name="error_boundary_restart">Restart</string>
+
+    <!-- Actions & Confirmations -->
+    <string name="action_add_to_vault">Add to Vault</string>
+    <string name="action_saved">Saved</string>
+    <string name="action_added">Added</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_restore">Restore</string>
+    <string name="action_delete_forever">Delete forever</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save_and_add_another">Save and Add Another</string>
+    <string name="action_continue_draft">Continue</string>
+    <string name="action_start_fresh">Start Fresh</string>
+    <string name="action_dismiss">Dismiss</string>
+
+    <!-- Attribution (Exact Blueprint 3.11) -->
+    <string name="attribution_tmdb">Movies &amp; Series data provided by TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.</string>
+    <string name="attribution_anilist">Anime and manga metadata powered by the AniList API.</string>
+
+    <!-- Backup Errors -->
+    <string name="backup_invalid_message">This backup file is invalid or damaged. Nothing was changed.</string>
+    <string name="spoiler_shield_title">Spoilers Ahead. Tap to Shatter</string>
+    <string name="draft_found_message">Unsaved draft found.</string>
+</resources>

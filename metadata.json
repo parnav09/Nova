@@ -1,0 +1,6 @@
+{
+  "name": "Anime Tracker Nova",
+  "description": "Offline-first spatial glass tracker for anime, manga, series, and movies with live AniList discovery, optional TMDB support, and adaptive performance tiers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

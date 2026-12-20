@@ -1,0 +1,619 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Book
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.data.local.MediaItemEntity
+import com.example.data.remote.UnifiedMediaDetails
+import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.NovaTextUtils
+import com.example.domain.TrackingEngine
+import com.example.ui.VaultStats
+import com.example.ui.design.BackChevronButton
+import com.example.ui.design.NovaPosterImage
+import com.example.ui.design.PulsingLiveDot
+import com.example.ui.design.SkeletonGloss
+import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.statusAccentColor
+import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.CompletedMint
+import com.example.ui.theme.FrostCyan
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.LocalNovaTier
+import com.example.ui.theme.Onyx
+import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PureWhite
+import com.example.ui.theme.SpoilerGlassRed
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+
+@Composable
+fun DetailsScreen(
+    localItem: MediaItemEntity?,
+    fallbackSummary: UnifiedMediaSummary?,
+    remoteDetails: UnifiedMediaDetails?,
+    isLoadingRemote: Boolean,
+    stats: VaultStats,
+    onBack: () -> Unit,
+    onAddOrOpenPlus: (UnifiedMediaSummary) -> Unit,
+    onEditItem: (String) -> Unit,
+    onStepProgress: (MediaItemEntity, Int) -> Unit,
+    onOpenNotes: (String, String, Int) -> Unit,
+    onOpenRelation: (UnifiedMediaSummary) -> Unit,
+    onAddSuggestedPath: (String?, List<UnifiedMediaSummary>) -> Unit
+) {
+    val tier = LocalNovaTier.current
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var spoilerShattered by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(false) }
+    var actionLocked by remember { mutableStateOf(false) }
+
+    val title = localItem?.title ?: remoteDetails?.summary?.title ?: fallbackSummary?.title ?: "Details"
+    val posterUrl = localItem?.posterUrl ?: remoteDetails?.summary?.posterUrl ?: fallbackSummary?.posterUrl
+    val backdropUrl = localItem?.backdropUrl ?: remoteDetails?.summary?.backdropUrl ?: fallbackSummary?.backdropUrl ?: posterUrl
+    val accentA = localItem?.accentA ?: remoteDetails?.summary?.accentHex ?: fallbackSummary?.accentHex
+    val publicRating = localItem?.publicRating ?: remoteDetails?.summary?.publicRating ?: fallbackSummary?.publicRating
+    val mediaType = localItem?.mediaType ?: remoteDetails?.summary?.mediaType ?: fallbackSummary?.mediaType ?: "anime"
+    val fullSynopsis = remoteDetails?.fullSynopsis?.takeIf { it.isNotBlank() }
+        ?: localItem?.synopsis?.takeIf { it.isNotBlank() }
+        ?: fallbackSummary?.synopsis.orEmpty()
+    val hook = remoteDetails?.hook?.takeIf { it.isNotBlank() }
+        ?: localItem?.hook?.takeIf { it.isNotBlank() }
+        ?: NovaTextUtils.buildHook(fullSynopsis)
+    val genres = remoteDetails?.summary?.genres?.takeIf { it.isNotEmpty() }
+        ?: localItem?.genresJson?.let { json ->
+            runCatching {
+                val arr = JSONArray(json)
+                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+            }.getOrDefault(emptyList())
+        } ?: emptyList()
+    val airingStatus = remoteDetails?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
+    val studio = remoteDetails?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
+    val totalEpisodes = remoteDetails?.summary?.totalEpisodes ?: localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes
+    val totalChapters = remoteDetails?.summary?.totalChapters ?: localItem?.totalChapters ?: fallbackSummary?.totalChapters
+    val airedCount = remoteDetails?.airedCount ?: localItem?.airedCount
+    val runtimeMin = localItem?.runtimeMin ?: remoteDetails?.summary?.runtimeMin ?: 24
+    val runtimeSource = localItem?.runtimeSource ?: if (remoteDetails?.summary?.runtimeMin != null) "provider" else "estimated"
+
+    val parallaxOffset = if (tier.allowParallax && listState.firstVisibleItemIndex == 0) {
+        listState.firstVisibleItemScrollOffset * 0.25f
+    } else 0f
+
+    Box(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 128.dp)
+        ) {
+            // 1. Immersive Cinematic Header with bottom glass strip & Apex parallax
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(380.dp)
+                ) {
+                    NovaPosterImage(
+                        title = title,
+                        posterUrlOrPath = backdropUrl ?: posterUrl,
+                        accentHexA = accentA,
+                        accentHexB = localItem?.accentB,
+                        aspectRatioValue = 16f / 14f,
+                        shape = RoundedCornerShape(0.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { translationY = parallaxOffset }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color(0x66000000),
+                                        Color(0x22000000),
+                                        Color(0xCC06060A),
+                                        VoidBlack
+                                    )
+                                )
+                            )
+                    )
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (airingStatus == "airing") {
+                                PulsingLiveDot(color = AlertDotRed, size = 8.dp, contentDescriptionText = "Currently airing")
+                            }
+                            Text(
+                                text = buildString {
+                                    append(mediaType.uppercase())
+                                    if (airingStatus != "unknown") {
+                                        append(" · ")
+                                        append(airingStatus.uppercase())
+                                    }
+                                },
+                                color = FrostCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp
+                            )
+                            if (publicRating != null && publicRating > 0f) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color(0xAA0A0A10),
+                                    border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.5f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(12.dp))
+                                        Text(String.format("%.1f", publicRating), color = PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = title,
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 30.sp,
+                            lineHeight = 35.sp,
+                            color = PureWhite,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // 2. Bento Content Grid
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Progress Card (if tracked)
+                    if (localItem != null) {
+                        val accent = statusAccentColor(localItem.status)
+                        val remaining = TrackingEngine.remainingCount(
+                            localItem.primaryProgress, localItem.primaryTotal, airedCount, localItem.isOngoing
+                        )
+                        val finishEstimate = TrackingEngine.estimateFinishLabel(
+                            remainingUnits = remaining,
+                            recentEntriesLast14Days = stats.recentEntries14Days,
+                            totalUnitsLast14Days = stats.recentUnits14Days
+                        )
+                        val frac = localItem.primaryTotal?.takeIf { it > 0 }?.let {
+                            (localItem.primaryProgress.toFloat() / it).coerceIn(0f, 1f)
+                        }
+                        SpatialGlassSurface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            auroraAccent = accent
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("YOUR PROGRESS", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                                    Surface(
+                                        onClick = { onEditItem(localItem.id) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = GlassFillBright,
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(14.dp))
+                                            Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    StatMini("Watched", localItem.primaryProgress.toString())
+                                    StatMini("Aired", airedCount?.toString() ?: "—")
+                                    StatMini("Total", localItem.primaryTotal?.toString() ?: if (localItem.isOngoing) "Ongoing" else "TBA")
+                                    StatMini(
+                                        "Time Left",
+                                        if (remaining != null) NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated") else "—"
+                                    )
+                                }
+                                if (frac != null) {
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                        color = accent,
+                                        trackColor = Color(0x26FFFFFF)
+                                    )
+                                }
+                                if (finishEstimate != null) {
+                                    Text(finishEstimate, color = CompletedMint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+
+                    // Hook Card
+                    if (hook.isNotBlank()) {
+                        SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("HOOK", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                                Text(hook, color = TextPrimary, fontSize = 15.sp, lineHeight = 22.sp)
+                            }
+                        }
+                    }
+
+                    // Synopsis Card with Spoiler Glass Red Shield (Blueprint 3.6)
+                    if (fullSynopsis.length > hook.length + 12) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(if (spoilerShattered) Onyx else SpoilerGlassRed)
+                                .border(
+                                    1.dp,
+                                    if (spoilerShattered) GlassBorder else AlertDotRed.copy(alpha = 0.45f),
+                                    RoundedCornerShape(20.dp)
+                                )
+                                .clickable { spoilerShattered = true }
+                                .testTag("spoiler_shield_card")
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (!spoilerShattered) {
+                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = PureWhite, modifier = Modifier.size(16.dp))
+                                    }
+                                    Text(
+                                        text = if (spoilerShattered) "FULL SYNOPSIS" else stringResource(R.string.spoiler_shield_title),
+                                        color = if (spoilerShattered) TextTertiary else PureWhite,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = if (spoilerShattered) 1.2.sp else 0.2.sp
+                                    )
+                                }
+                                AnimatedVisibility(visible = spoilerShattered) {
+                                    Text(fullSynopsis, color = TextSecondary, fontSize = 14.sp, lineHeight = 21.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    // Micro-stats & Genre Pills
+                    SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("INFO", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                StatMini("Runtime", NovaTextUtils.formatMinutes(runtimeMin, runtimeSource == "estimated"))
+                                StatMini("Count", (totalEpisodes ?: totalChapters)?.toString() ?: "TBA")
+                                StatMini("Studio", studio.ifBlank { "—" })
+                            }
+                            if (genres.isNotEmpty()) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(genres) { genre ->
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = GlassFillBright,
+                                            border = BorderStroke(1.dp, GlassBorder)
+                                        ) {
+                                            Text(
+                                                text = genre,
+                                                color = TextSecondary,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Secret Notes Entry (when tracked)
+                    if (localItem != null) {
+                        SpatialGlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenNotes(localItem.id, localItem.title, localItem.notesPageLimit) }
+                                .testTag("open_notes_card"),
+                            shape = RoundedCornerShape(20.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Icon(Icons.Rounded.Book, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(22.dp))
+                                    Column {
+                                        Text("Secret Notes Diary", color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("${localItem.notesPageLimit} private plain-text pages", color = TextSecondary, fontSize = 12.sp)
+                                    }
+                                }
+                                Text("Open", color = FrostCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    // Skeleton while remote Cast & Relations load (ZERO spinners!)
+                    if (isLoadingRemote && remoteDetails == null) {
+                        SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
+                    }
+
+                    // Cast Carousel
+                    if (remoteDetails != null && remoteDetails.cast.isNotEmpty()) {
+                        Text(
+                            "Cast & Characters",
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = TextPrimary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(remoteDetails.cast) { member ->
+                                Column(
+                                    modifier = Modifier.width(78.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(CircleShape)
+                                            .background(GlassFillBright)
+                                            .border(1.dp, GlassBorder, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (!member.imageUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = member.imageUrl,
+                                                contentDescription = member.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Text(member.name.take(1), color = PureWhite, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Text(member.name, color = TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(member.role, color = TextTertiary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+
+                    // Relations & Suggested Path (Blueprint 10.3, D-48)
+                    if (remoteDetails != null && remoteDetails.relations.isNotEmpty()) {
+                        SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Icon(Icons.Rounded.Link, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(18.dp))
+                                        Text("Suggested Path", color = PureWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            onAddSuggestedPath(
+                                                localItem?.id,
+                                                remoteDetails.relations.map { it.summary }
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = FrostCyan.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.5f)),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                            Text("Add all in order", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items(remoteDetails.relations) { rel ->
+                                        Column(
+                                            modifier = Modifier
+                                                .width(104.dp)
+                                                .clickable { onOpenRelation(rel.summary) },
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            NovaPosterImage(
+                                                title = rel.summary.title,
+                                                posterUrlOrPath = rel.summary.posterUrl,
+                                                accentHexA = rel.summary.accentHex,
+                                                accentHexB = null,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                rel.relationType.replace("_", " "),
+                                                color = FrostCyan,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                            Text(rel.summary.title, color = TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top Back Chevron (48dp touch target)
+        BackChevronButton(
+            onClick = onBack,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 12.dp, top = 8.dp)
+        )
+
+        // Floating Thumb-Zone Action Pill (2s spam lock, Blueprint 3.6)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 18.dp)
+        ) {
+            if (localItem != null) {
+                Surface(
+                    onClick = {
+                        if (actionLocked) return@Surface
+                        actionLocked = true
+                        onStepProgress(localItem, 1)
+                        scope.launch {
+                            delay(2000L)
+                            actionLocked = false
+                        }
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (actionLocked) CompletedMint else FrostCyan,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .testTag("details_action_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 22.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            if (actionLocked) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = VoidBlack,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        val unit = if (localItem.mediaType == "manga") "Ch" else "Ep"
+                        val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
+                        Text(
+                            text = if (actionLocked) "Added!" else "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1",
+                            color = VoidBlack,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+            } else {
+                val targetSummary = remoteDetails?.summary ?: fallbackSummary
+                if (targetSummary != null) {
+                    Button(
+                        onClick = { onAddOrOpenPlus(targetSummary) },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .testTag("details_add_vault_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.action_add_to_vault), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatMini(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = TextTertiary, fontSize = 11.sp, maxLines = 1)
+        Text(value, color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
