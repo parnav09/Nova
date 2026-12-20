@@ -2,7 +2,13 @@ name: Build Android APK
 
 on:
   push:
+    tags-ignore:
+      - '**'
   workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -80,8 +86,12 @@ jobs:
       - name: Publish Direct APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Anime Tracker Nova APK
-          body: Direct APK download built automatically by GitHub Actions.
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Anime Tracker Nova APK (Build #${{ github.run_number }})
+          body: |
+            Fresh APK built automatically by GitHub Actions.
+            - Commit: `${{ github.sha }}`
+            - Branch: `${{ github.ref_name }}`
           files: AnimeTrackerNova.apk
           make_latest: true
