@@ -1,11 +1,18 @@
 package com.example.ui.design
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,12 +42,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -308,6 +317,7 @@ data class NovaToastState(
     val actionLabel: String? = null,
     val isUndo: Boolean = false,
     val accent: Color = FrostCyan,
+    val coalescingKey: String? = null,
     val onAction: (() -> Unit)? = null
 )
 
@@ -341,15 +351,24 @@ fun NovaToastPill(
                     .clip(CircleShape)
                     .background(toast.accent)
             )
-            Text(
-                text = toast.message,
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
-            )
+            AnimatedContent(
+                targetState = toast.message,
+                transitionSpec = {
+                    (slideInVertically(tween(110)) { it / 3 } + fadeIn(tween(110))) togetherWith
+                        (slideOutVertically(tween(90)) { -it / 3 } + fadeOut(tween(90)))
+                },
+                modifier = Modifier.weight(1f, fill = false),
+                label = "nova_toast_msg"
+            ) { msg ->
+                Text(
+                    text = msg,
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (toast.actionLabel != null) {
                 Surface(
                     onClick = onActionClick,
@@ -388,4 +407,24 @@ fun FullSizeOverlayScrim(
     content: @Composable BoxScope.() -> Unit
 ) {
     Box(modifier = modifier.fillMaxSize(), content = content)
+}
+
+/**
+ * GPU-accelerated tactile press feedback with zero layout shift (60-120fps smooth).
+ * Scales subtly on press and rebounds cleanly with the active tier's spring curve.
+ */
+fun Modifier.tactilePressScale(
+    pressed: Boolean,
+    pressedScale: Float = 0.94f
+): Modifier = composed {
+    val tier = LocalNovaTier.current
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = tier.pressSpringSpec(),
+        label = "tactile_press_scale"
+    )
+    graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
 }

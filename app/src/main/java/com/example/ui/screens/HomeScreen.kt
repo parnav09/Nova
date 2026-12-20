@@ -1,12 +1,24 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.ui.graphics.graphicsLayer
+import com.example.ui.design.NovaTabEase
+import com.example.ui.design.NovaTabEnterMs
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,7 +87,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.MediaItemEntity
+import com.example.domain.ActiveStackKey
 import com.example.domain.FuzzySearchEngine
+import com.example.domain.HomeStackEngine
+import com.example.domain.HomeStackEntry
 import com.example.domain.NovaTextUtils
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.TrackingEngine
@@ -89,6 +105,7 @@ import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.NovaWordmark
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.statusAccentColor
+import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.DroppedSoftRed
 import com.example.ui.theme.FrostCyan
@@ -137,6 +154,12 @@ fun HomeScreen(
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
     var contextMenuItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var lastContextMenuItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    if (contextMenuItem != null) {
+        lastContextMenuItem = contextMenuItem
+    }
+    var activeStackKey by remember { mutableStateOf<ActiveStackKey?>(null) }
+    var lastActiveStackMeta by remember { mutableStateOf<HomeStackEntry.Stacked?>(null) }
 
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -152,8 +175,27 @@ fun HomeScreen(
         statusOrder.associateWith { st -> mediaFiltered.count { it.status == st } }
     }
 
-    val displayedItems = remember(mediaFiltered, filter) {
-        val byStatus = if (filter.searchQuery.isNotBlank()) {
+    val mediaOrder = remember { listOf("all", "anime", "manga", "series", "movie") }
+    var prevFilterPair by remember { mutableStateOf(filter.status to filter.mediaType) }
+    val gridAlpha = remember { Animatable(1f) }
+    val gridOffsetX = remember { Animatable(0f) }
+    LaunchedEffect(filter.status, filter.mediaType) {
+        val (prevStatus, prevMedia) = prevFilterPair
+        if (prevStatus == filter.status && prevMedia == filter.mediaType) return@LaunchedEffect
+        val dir = if (prevStatus != filter.status) {
+            if (statusOrder.indexOf(filter.status) >= statusOrder.indexOf(prevStatus)) 1f else -1f
+        } else {
+            if (mediaOrder.indexOf(filter.mediaType) >= mediaOrder.indexOf(prevMedia)) 1f else -1f
+        }
+        prevFilterPair = filter.status to filter.mediaType
+        gridAlpha.snapTo(0.24f)
+        gridOffsetX.snapTo(dir * 26f)
+        launch { gridAlpha.animateTo(1f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
+        launch { gridOffsetX.animateTo(0f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
+    }
+
+    val displayedItems = remember(mediaFiltered, allItems, filter.status, filter.searchQuery) {
+        if (filter.searchQuery.isNotBlank()) {
             allItems.filter { item ->
                 val alts = runCatching {
                     val arr = JSONArray(item.altTitlesJson)
@@ -164,13 +206,44 @@ fun HomeScreen(
         } else {
             mediaFiltered.filter { it.status == filter.status }
         }
-        when {
-            filter.status == "watchlist" && filter.searchQuery.isBlank() ->
-                byStatus.sortedWith(compareBy<MediaItemEntity> { !it.pinned }.thenBy { it.sortOrder }.thenByDescending { it.updatedAt })
-            filter.sortMode == "az" -> byStatus.sortedWith(compareBy<MediaItemEntity> { !it.pinned }.thenBy { it.title.lowercase() })
-            filter.sortMode == "added" -> byStatus.sortedWith(compareBy<MediaItemEntity> { !it.pinned }.thenByDescending { it.createdAt })
-            filter.sortMode == "progress" -> byStatus.sortedWith(compareBy<MediaItemEntity> { !it.pinned }.thenByDescending { it.primaryProgress })
-            else -> byStatus.sortedWith(compareBy<MediaItemEntity> { !it.pinned }.thenByDescending { it.updatedAt })
+    }
+
+    // Pure UI-layer franchise stacking strictly isolated within each of the 5 status sections.
+    // Reorder mode on Watchlist temporarily flattens cards so up/down arrows move single items cleanly.
+    val isManualReorder = filter.reorderMode && filter.status == "watchlist" && filter.searchQuery.isBlank()
+    val effectiveSortMode = when {
+        isManualReorder -> "manual"
+        filter.sortMode == "az" -> "az"
+        filter.sortMode == "added" -> "added"
+        filter.sortMode == "progress" -> "recent"
+        else -> "smart" // Default: highest Episodes watched -> Minutes watched -> most recently updated
+    }
+    val stackedEntries = remember(displayedItems, effectiveSortMode, isManualReorder) {
+        if (isManualReorder) {
+            val ordered = displayedItems.sortedWith(
+                compareBy<MediaItemEntity> { !it.pinned }
+                    .thenBy { it.sortOrder }
+                    .thenByDescending { it.updatedAt }
+            )
+            HomeStackEngine.build(ordered, sortMode = "manual", stackingEnabled = false)
+                .sortedWith(compareBy<HomeStackEntry> { !it.isPinned }.thenBy { it.coverItem.sortOrder })
+        } else {
+            HomeStackEngine.build(
+                items = displayedItems,
+                sortMode = effectiveSortMode,
+                stackingEnabled = true
+            )
+        }
+    }
+
+    // Live items for the open Bento Stack drawer (never stale when stepping +1/-1 or moving status)
+    val drawerSourceItems = if (filter.searchQuery.isNotBlank()) allItems else mediaFiltered
+    val activeStackItems = remember(drawerSourceItems, activeStackKey) {
+        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(drawerSourceItems, key) }.orEmpty()
+    }
+    LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
+        if (activeStackKey != null && activeStackItems.isEmpty()) {
+            activeStackKey = null
         }
     }
 
@@ -204,18 +277,31 @@ fun HomeScreen(
     }
 
     // One-line section summary (Blueprint 10.2)
-    val sectionSummary = remember(displayedItems, filter.status) {
-        val totalLeft = displayedItems.sumOf {
-            TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
+    val sectionSummary = remember(displayedItems, stackedEntries, filter.status) {
+        val stackCount = stackedEntries.count { it is HomeStackEntry.Stacked }
+        val totalLeftUnits = displayedItems.sumOf {
+            if (it.isMovie) 0
+            else TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
         }
         val totalMins = displayedItems.sumOf {
-            val left = TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
-            left * it.runtimeMin
+            if (it.isMovie) (it.runtimeMin - it.watchedMinutes).coerceAtLeast(0)
+            else {
+                val left = TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
+                left * it.runtimeMin
+            }
         }
-        if (totalLeft > 0) {
-            "${displayedItems.size} titles · $totalLeft left · ${NovaTextUtils.formatMinutes(totalMins, true)}"
-        } else {
-            "${displayedItems.size} ${if (displayedItems.size == 1) "title" else "titles"}"
+        val stackSuffix = when {
+            stackCount == 1 -> " · 1 stack"
+            stackCount > 1 -> " · $stackCount stacks"
+            else -> ""
+        }
+        when {
+            totalLeftUnits > 0 ->
+                "${displayedItems.size} titles$stackSuffix · $totalLeftUnits left · ${NovaTextUtils.formatMinutes(totalMins, true)}"
+            totalMins > 0 ->
+                "${displayedItems.size} titles$stackSuffix · ${NovaTextUtils.formatMinutes(totalMins, true)} left"
+            else ->
+                "${displayedItems.size} ${if (displayedItems.size == 1) "title" else "titles"}$stackSuffix"
         }
     }
 
@@ -238,6 +324,7 @@ fun HomeScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
+                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                             searchExpanded = !searchExpanded
                             if (!searchExpanded) onSearchChange("")
                         },
@@ -385,7 +472,10 @@ fun HomeScreen(
                                             )
                                         }
                                         Surface(
-                                            onClick = { onDismissReminder(dueReminder.id) },
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                onDismissReminder(dueReminder.id)
+                                            },
                                             shape = RoundedCornerShape(999.dp),
                                             color = GlassFillBright,
                                             modifier = Modifier.heightIn(min = 48.dp)
@@ -519,7 +609,10 @@ fun HomeScreen(
                                 )
                                 if (filter.status == "watchlist" && filter.searchQuery.isBlank()) {
                                     Surface(
-                                        onClick = onToggleReorder,
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onToggleReorder()
+                                        },
                                         shape = RoundedCornerShape(999.dp),
                                         color = if (filter.reorderMode) FrostCyan.copy(alpha = 0.2f) else GlassFillBright,
                                         border = BorderStroke(1.dp, if (filter.reorderMode) FrostCyan else GlassBorder),
@@ -549,11 +642,14 @@ fun HomeScreen(
                                     val sortLabel = when (filter.sortMode) {
                                         "az" -> "A–Z"
                                         "added" -> "Added"
-                                        "progress" -> "Progress"
-                                        else -> "Recent"
+                                        "progress" -> "Recent"
+                                        else -> "Smart"
                                     }
                                     Surface(
-                                        onClick = { onSortChange(nextSort) },
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onSortChange(nextSort)
+                                        },
                                         shape = RoundedCornerShape(999.dp),
                                         color = GlassFillBright,
                                         border = BorderStroke(1.dp, GlassBorder),
@@ -568,11 +664,15 @@ fun HomeScreen(
                         }
 
                         // 7. Virtualized Responsive Bento Grid (2 cols compact, 3-4 expanded)
-                        if (displayedItems.isEmpty()) {
+                        if (stackedEntries.isEmpty()) {
                             item {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .graphicsLayer {
+                                            alpha = gridAlpha.value
+                                            translationX = gridOffsetX.value
+                                        }
                                         .padding(horizontal = 24.dp, vertical = 40.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -589,31 +689,75 @@ fun HomeScreen(
                                 }
                             }
                         } else {
-                            val rows = displayedItems.chunked(columnCount)
-                            items(rows.size, key = { idx -> rows[idx].joinToString("_") { it.id } }) { rowIdx ->
+                            val rows = stackedEntries.chunked(columnCount)
+                            items(rows.size, key = { idx -> rows[idx].joinToString("_") { it.entryKey } }) { rowIdx ->
                                 val row = rows[rowIdx]
+                                val hasStackInRow = row.any { it is HomeStackEntry.Stacked }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp),
+                                        .graphicsLayer {
+                                            alpha = gridAlpha.value
+                                            translationX = gridOffsetX.value
+                                        }
+                                        .padding(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = if (hasStackInRow) 6.dp else 0.dp
+                                        ),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    row.forEach { item ->
-                                        VaultBentoCard(
-                                            item = item,
-                                            reorderMode = filter.reorderMode && filter.status == "watchlist",
-                                            onOpen = { onOpenDetails(item.id) },
-                                            onLongPress = {
-                                                haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
-                                                contextMenuItem = item
-                                            },
-                                            onIncrement = { onStepProgress(item, 1) },
-                                            onDecrement = { onStepProgress(item, -1) },
-                                            onOpenMiniPad = { onOpenMiniPad(item) },
-                                            onMoveUp = { onMoveOrder(item.id, -1) },
-                                            onMoveDown = { onMoveOrder(item.id, 1) },
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                    row.forEach { entry ->
+                                        when (entry) {
+                                            is HomeStackEntry.Single -> {
+                                                val item = entry.item
+                                                VaultBentoCard(
+                                                    item = item,
+                                                    reorderMode = isManualReorder,
+                                                    onOpen = { onOpenDetails(item.id) },
+                                                    onLongPress = {
+                                                        haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                                                        contextMenuItem = item
+                                                    },
+                                                    onIncrement = { onStepProgress(item, 1) },
+                                                    onDecrement = {
+                                                        haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onStepProgress(item, -1)
+                                                    },
+                                                    onOpenMiniPad = {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onOpenMiniPad(item)
+                                                    },
+                                                    onMoveUp = {
+                                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onMoveOrder(item.id, -1)
+                                                    },
+                                                    onMoveDown = {
+                                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onMoveOrder(item.id, 1)
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            is HomeStackEntry.Stacked -> {
+                                                StackedVaultBentoCard(
+                                                    entry = entry,
+                                                    onOpenStack = {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        lastActiveStackMeta = entry
+                                                        activeStackKey = ActiveStackKey(
+                                                            status = entry.status,
+                                                            franchiseKey = entry.franchiseKey
+                                                        )
+                                                    },
+                                                    onLongPressCover = {
+                                                        haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                                                        contextMenuItem = entry.coverItem
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                        }
                                     }
                                     repeat(columnCount - row.size) {
                                         Spacer(Modifier.weight(1f))
@@ -626,24 +770,69 @@ fun HomeScreen(
             }
         }
 
+        // Sleek Bento-style Franchise Stack Drawer (strictly scoped to one status section)
+        val drawerMeta = lastActiveStackMeta
+        if (drawerMeta != null) {
+            FranchiseStackDrawer(
+                visible = activeStackKey != null && activeStackItems.isNotEmpty(),
+                franchiseName = drawerMeta.franchiseName,
+                emblem = drawerMeta.emblem,
+                accentHex = drawerMeta.accentHex,
+                monogram = drawerMeta.monogram,
+                status = activeStackKey?.status ?: drawerMeta.status,
+                items = activeStackItems,
+                onDismiss = {
+                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                    activeStackKey = null
+                },
+                onOpenDetails = { id ->
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    activeStackKey = null
+                    onOpenDetails(id)
+                },
+                onLongPressItem = { item ->
+                    haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                    contextMenuItem = item
+                },
+                onIncrement = { item -> onStepProgress(item, 1) },
+                onDecrement = { item ->
+                    haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
+                    onStepProgress(item, -1)
+                },
+                onOpenMiniPad = { item ->
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onOpenMiniPad(item)
+                }
+            )
+        }
+
         // Long-press glass context menu overlay (Blueprint 3.3, replaces swipe-to-delete!)
-        contextMenuItem?.let { item ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(ScrimDim)
-                    .clickable { contextMenuItem = null }
-                    .testTag("context_menu_scrim"),
-                contentAlignment = Alignment.Center
-            ) {
-                SpatialGlassSurface(
+        AnimatedVisibility(
+            visible = contextMenuItem != null,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(130))
+        ) {
+            lastContextMenuItem?.let { item ->
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 28.dp)
-                        .clickable(onClick = {}),
-                    shape = RoundedCornerShape(24.dp),
-                    isSheetLayer = true
+                        .fillMaxSize()
+                        .background(ScrimDim)
+                        .clickable { contextMenuItem = null }
+                        .testTag("context_menu_scrim"),
+                    contentAlignment = Alignment.Center
                 ) {
+                    SpatialGlassSurface(
+                        modifier = Modifier
+                            .animateEnterExit(
+                                enter = scaleIn(initialScale = 0.90f, animationSpec = tier.sheetSpringSpec()) + fadeIn(tween(140)),
+                                exit = scaleOut(targetScale = 0.94f, animationSpec = tween(120)) + fadeOut(tween(110))
+                            )
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp)
+                            .clickable(onClick = {}),
+                        shape = RoundedCornerShape(24.dp),
+                        isSheetLayer = true
+                    ) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = item.title,
@@ -660,10 +849,12 @@ fun HomeScreen(
                             fontSize = 12.sp
                         )
                         ContextActionRow(Icons.Rounded.Edit, "Edit / Update", FrostCyan) {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             contextMenuItem = null
                             onEditItem(item.id)
                         }
                         ContextActionRow(Icons.Rounded.PushPin, if (item.pinned) "Unpin" else "Pin to Top", WatchlistGold) {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             contextMenuItem = null
                             onTogglePin(item.id)
                         }
@@ -671,6 +862,7 @@ fun HomeScreen(
                             listOf("watching", "completed", "onhold").forEach { st ->
                                 Surface(
                                     onClick = {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                         contextMenuItem = null
                                         onSetStatus(item.id, st)
                                     },
@@ -697,12 +889,14 @@ fun HomeScreen(
                             }
                         }
                         ContextActionRow(Icons.Rounded.DeleteOutline, "Move to Trash (60 days)", DroppedSoftRed) {
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                             contextMenuItem = null
                             onDeleteItem(item)
                         }
                     }
                 }
             }
+        }
         }
     }
 }
@@ -745,10 +939,12 @@ private fun CrownHeroCard(
     val progressFraction = if (total != null && total > 0) {
         (item.primaryProgress.toFloat() / total.toFloat()).coerceIn(0f, 1f)
     } else 0.35f
-    val nextNum = if (item.mediaType == "movie") 1 else item.primaryProgress + 1
+    val nextNum = if (item.isMovie) 1 else item.primaryProgress + 1
     val ctaLabel = when (item.mediaType) {
         "manga" -> "Resume Ch $nextNum"
-        "movie" -> "Open Details"
+        "movie" -> if (item.status == "watching" && item.runtimeMin > 0) {
+            "Resume · ${(item.runtimeMin - item.watchedMinutes).coerceAtLeast(0)}m left"
+        } else "Open Details"
         else -> "Resume Ep $nextNum"
     }
 
@@ -769,6 +965,8 @@ private fun CrownHeroCard(
             accentHexB = item.accentB,
             aspectRatioValue = 16f / 9f,
             shape = RoundedCornerShape(24.dp),
+            targetWidthPx = 1080,
+            targetHeightPx = 608,
             modifier = Modifier.matchParentSize()
         )
         Box(
@@ -854,7 +1052,9 @@ private fun VaultBentoCard(
         volume = item.volume,
         totalChapters = item.totalChapters,
         watchCount = item.watchCount,
-        status = item.status
+        status = item.status,
+        watchedMinutes = item.watchedMinutes,
+        runtimeMin = item.runtimeMin
     )
     val timeLeftText = TrackingEngine.formatTimeLeftLine(
         mediaType = item.mediaType,
@@ -866,22 +1066,33 @@ private fun VaultBentoCard(
         runtimeSource = item.runtimeSource,
         status = item.status
     )
-    val newEps = TrackingEngine.newAiredEpisodes(item.primaryProgress, item.airedCount, item.isOngoing)
+    val newEps = if (item.isMovie) 0 else TrackingEngine.newAiredEpisodes(item.primaryProgress, item.airedCount, item.isOngoing)
     val total = item.primaryTotal
     val progressFraction = if (total != null && total > 0) (item.primaryProgress.toFloat() / total).coerceIn(0f, 1f) else null
+    val isCompletedOrCap = if (item.isMovie) {
+        item.status.equals("completed", ignoreCase = true) ||
+            (item.runtimeMin > 0 && item.watchedMinutes >= item.runtimeMin)
+    } else {
+        TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
+    }
+    val isFinalStep = if (item.isMovie) {
+        item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
+    } else {
+        !item.isOngoing && total != null && total > 0 && !isCompletedOrCap && (item.primaryProgress + 1) >= total
+    }
 
     SpatialGlassSurface(
-        modifier = modifier
-            .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
-            .testTag("vault_card_${item.id}"),
+        modifier = modifier.testTag("vault_card_${item.id}"),
         shape = RoundedCornerShape(16.dp)
     ) {
         Column {
-            // Poster with title inside bottom glass gradient (NO ratings on Home cards, D-18!)
+            // Poster + title area ONLY opens Details / context menu — strictly isolated from +/- controls!
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(2f / 3f)
+                    .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
+                    .testTag("vault_card_open_${item.id}")
             ) {
                 NovaPosterImage(
                     title = item.title,
@@ -889,6 +1100,8 @@ private fun VaultBentoCard(
                     accentHexA = item.accentA,
                     accentHexB = item.accentB,
                     shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                    targetWidthPx = 520,
+                    targetHeightPx = 780,
                     modifier = Modifier.fillMaxSize()
                 )
                 if (item.pinned || newEps > 0) {
@@ -947,7 +1160,7 @@ private fun VaultBentoCard(
                 )
             }
 
-            // Counter, time left, and +1 / -1 controls
+            // Counter, time left, and isolated -1 / +1 controls
             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier
@@ -996,33 +1209,74 @@ private fun VaultBentoCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val decInteraction = remember { MutableInteractionSource() }
+                        val decPressed by decInteraction.collectIsPressedAsState()
+                        val canDecrement = if (item.isMovie) item.watchedMinutes > 0 || item.status.equals("completed", ignoreCase = true) else item.primaryProgress > 0
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(GlassFillBright)
-                                .border(1.dp, GlassBorder, RoundedCornerShape(12.dp))
-                                .clickable(enabled = item.primaryProgress > 0, onClick = onDecrement)
+                                .size(48.dp)
+                                .tactilePressScale(decPressed && canDecrement, pressedScale = 0.88f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(
+                                    interactionSource = decInteraction,
+                                    indication = null,
+                                    enabled = canDecrement,
+                                    onClick = onDecrement
+                                )
                                 .semantics { contentDescription = "Decrease ${item.title}" }
                                 .testTag("decrement_${item.id}"),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Rounded.Remove,
-                                contentDescription = null,
-                                tint = if (item.primaryProgress > 0) TextSecondary else TextTertiary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(GlassFillBright)
+                                    .border(1.dp, GlassBorder, RoundedCornerShape(12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Remove,
+                                    contentDescription = null,
+                                    tint = if (canDecrement) TextSecondary else TextTertiary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
-                        CounterHoldButton(
-                            onIncrement = onIncrement,
-                            label = if (item.mediaType == "manga") "+1" else "+1",
-                            accent = accent,
-                            testTag = "increment_${item.id}",
-                            contentDescriptionText = "Add one to ${item.title}"
-                        )
+                        if (isCompletedOrCap) {
+                            Surface(
+                                onClick = onOpen,
+                                shape = RoundedCornerShape(16.dp),
+                                color = CompletedMint.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.42f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .weight(1f)
+                                    .testTag("completed_details_${item.id}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                    Text(
+                                        text = "Details",
+                                        color = CompletedMint,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        } else {
+                            CounterHoldButton(
+                                onIncrement = onIncrement,
+                                label = if (item.isMovie) "+15m" else "+1",
+                                accent = accent,
+                                testTag = "increment_${item.id}",
+                                contentDescriptionText = if (item.isMovie) "Add 15 minutes to ${item.title}" else "Add one to ${item.title}",
+                                enabled = true,
+                                isFinalStep = isFinalStep
+                            )
+                        }
                     }
                 }
             }

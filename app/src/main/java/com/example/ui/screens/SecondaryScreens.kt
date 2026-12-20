@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -58,16 +59,21 @@ import com.example.data.local.NotePageEntity
 import com.example.data.local.SystemLogEntity
 import com.example.data.local.TagEntity
 import com.example.domain.NovaTextUtils
+import com.example.domain.SmartIdentityEngine
 import com.example.ui.design.BackChevronButton
+import com.example.ui.design.ChameleonColor
+import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SkeletonGloss
 import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.DroppedSoftRed
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.LogoViolet
 import com.example.ui.theme.OnHoldAmber
 import com.example.ui.theme.Onyx
@@ -192,11 +198,29 @@ fun SuperTagScreen(
                     val done = list.count { it.status == "completed" }
                     "${type.replaceFirstChar { it.uppercase() }} $done/${list.size}"
                 }
-                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), auroraAccent = FrostCyan) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("FRANCHISE OVERVIEW", color = FrostCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
-                        Spacer(Modifier.height(6.dp))
-                        Text(summaryLine.ifBlank { "No linked items" }, color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                val visual = tag?.let { SmartIdentityEngine.resolveTagVisual(it.name) }
+                val tagAccent = tag?.let { ChameleonColor.parseHexOrNull(it.colorHex) }
+                    ?: visual?.let { ChameleonColor.parseHexOrNull(it.accentHex) }
+                    ?: FrostCyan
+                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), auroraAccent = tagAccent) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        if (visual != null) {
+                            NovaEmblemBadge(
+                                emblem = visual.emblem,
+                                monogram = visual.monogram,
+                                accentColor = tagAccent,
+                                size = 46.dp
+                            )
+                        }
+                        Column {
+                            Text("FRANCHISE OVERVIEW", color = tagAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                            Spacer(Modifier.height(6.dp))
+                            Text(summaryLine.ifBlank { "No linked items" }, color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -242,6 +266,9 @@ fun TrashScreen(
     onDeleteForever: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     var confirmDelete by remember { mutableStateOf<MediaItemEntity?>(null) }
 
     Column(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
@@ -270,7 +297,10 @@ fun TrashScreen(
                                 Text("Expires in $daysLeft days", color = TextTertiary, fontSize = 12.sp)
                             }
                             Surface(
-                                onClick = { onRestore(item.id) },
+                                onClick = {
+                                    haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    onRestore(item.id)
+                                },
                                 shape = RoundedCornerShape(999.dp),
                                 color = CompletedMint.copy(alpha = 0.16f),
                                 modifier = Modifier.heightIn(min = 48.dp)
@@ -305,7 +335,11 @@ fun TrashScreen(
             title = { Text("Delete forever?", color = PureWhite) },
             text = { Text("\"${target.title}\" and its notes will be removed permanently.", color = TextSecondary) },
             confirmButton = {
-                TextButton(onClick = { onDeleteForever(target.id); confirmDelete = null }) {
+                TextButton(onClick = {
+                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                    onDeleteForever(target.id)
+                    confirmDelete = null
+                }) {
                     Text(stringResource(R.string.action_delete_forever), color = DroppedSoftRed, fontWeight = FontWeight.Bold)
                 }
             },
@@ -324,6 +358,9 @@ fun SystemHealthScreen(
     onClearAll: () -> Unit,
     onBack: () -> Unit
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     LaunchedEffect(Unit) { onMarkRead() }
     Column(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
         SubScreenHeader("System Health", onBack)
@@ -366,7 +403,10 @@ fun SystemHealthScreen(
                 }
                 item {
                     Surface(
-                        onClick = onClearAll,
+                        onClick = {
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                            onClearAll()
+                        },
                         shape = RoundedCornerShape(999.dp),
                         color = GlassFillBright,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)

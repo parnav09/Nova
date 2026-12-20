@@ -58,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,7 +70,9 @@ import com.example.domain.NovaTextUtils
 import com.example.platform.HardwareSnapshot
 import com.example.platform.PhantomProfiler
 import com.example.ui.VaultStats
+import com.example.ui.design.SlidingSegmentedControl
 import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.DroppedSoftRed
@@ -130,6 +133,8 @@ fun ProfileScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     val scope = rememberCoroutineScope()
     var versionTaps by remember { mutableIntStateOf(0) }
     var editingName by remember { mutableStateOf(false) }
@@ -249,29 +254,17 @@ fun ProfileScreen(
                     add(TierPreference.ADAPTIVE)
                     add(TierPreference.ECO_VAULT)
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    allowedPrefs.forEach { pref ->
-                        val selected = tierPref == pref
-                        Surface(
-                            onClick = { onTierPrefChange(pref) },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) FrostCyan.copy(alpha = 0.22f) else OnyxRaised,
-                            border = BorderStroke(1.dp, if (selected) FrostCyan else GlassBorder),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
-                                Text(
-                                    pref.displayName.removeSuffix(" Mode"),
-                                    color = if (selected) FrostCyan else TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
+                SlidingSegmentedControl(
+                    options = allowedPrefs.map { it to it.displayName.removeSuffix(" Mode") },
+                    selected = tierPref,
+                    onSelect = onTierPrefChange,
+                    compact = true,
+                    tagPrefix = "tier_pref"
+                )
+                SettingsSwitchRow("Haptics", "Tactile ticks and confirm feedback", hapticsEnabled) { enabled ->
+                    if (enabled) haptics.selection(view, enabled = true, tier = activeTier)
+                    onHapticsChange(enabled)
                 }
-                SettingsSwitchRow("Haptics", "Tactile ticks and confirm feedback", hapticsEnabled, onHapticsChange)
             }
         }
 
@@ -279,26 +272,27 @@ fun ProfileScreen(
         item {
             SettingsCard("Experience") {
                 Text("Toast Speed", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToastSpeed.entries.forEach { sp ->
-                        val sel = toastSpeed == sp
-                        Surface(
-                            onClick = { onToastSpeedChange(sp) },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (sel) FrostCyan.copy(alpha = 0.2f) else OnyxRaised,
-                            border = BorderStroke(1.dp, if (sel) FrostCyan else GlassBorder),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(sp.displayName, color = if (sel) FrostCyan else TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
+                SlidingSegmentedControl(
+                    options = ToastSpeed.entries.map { it to it.displayName },
+                    selected = toastSpeed,
+                    onSelect = onToastSpeedChange,
+                    compact = true,
+                    tagPrefix = "toast_speed"
+                )
+                SettingsSwitchRow("7-Day Inactivity Reminder", "Gentle Home card for Watching titles", remindersOn) {
+                    haptics.selection(view, hapticsEnabled, activeTier)
+                    onRemindersChange(it)
                 }
-                SettingsSwitchRow("7-Day Inactivity Reminder", "Gentle Home card for Watching titles", remindersOn, onRemindersChange)
-                SettingsSwitchRow("45-Day Auto-Pause", "Moves quiet titles to On Hold", autoPauseOn, onAutoPauseChange)
-                SettingsSwitchRow("Show Backlog Time", "Display remaining hours in stats", showBacklog, onShowBacklogChange)
+                SettingsSwitchRow("45-Day Auto-Pause", "Moves quiet titles to On Hold", autoPauseOn) {
+                    haptics.selection(view, hapticsEnabled, activeTier)
+                    onAutoPauseChange(it)
+                }
+                SettingsSwitchRow("Show Backlog Time", "Display remaining hours in stats", showBacklog) {
+                    haptics.selection(view, hapticsEnabled, activeTier)
+                    onShowBacklogChange(it)
+                }
                 SettingsSwitchRow("Episode Release Alerts", "Local alerts for Watching titles only", notifOn) { enable ->
+                    haptics.selection(view, hapticsEnabled, activeTier)
                     if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
                         if (granted) onNotifChange(true) else notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -381,7 +375,10 @@ fun ProfileScreen(
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Surface(
-                        onClick = onClearCache,
+                        onClick = {
+                            haptics.warning(view, hapticsEnabled, activeTier)
+                            onClearCache()
+                        },
                         shape = RoundedCornerShape(999.dp),
                         color = GlassFillBright,
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp)
@@ -391,7 +388,10 @@ fun ProfileScreen(
                         }
                     }
                     Surface(
-                        onClick = onForgetGhostMemory,
+                        onClick = {
+                            haptics.warning(view, hapticsEnabled, activeTier)
+                            onForgetGhostMemory()
+                        },
                         shape = RoundedCornerShape(999.dp),
                         color = DroppedSoftRed.copy(alpha = 0.14f),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp)
@@ -427,6 +427,7 @@ fun ProfileScreen(
                             "detailed" -> "hoarder"
                             else -> "auto"
                         }
+                        haptics.selection(view, hapticsEnabled, activeTier)
                         onNotesCapacityChange(next)
                     }
                 )
@@ -502,7 +503,11 @@ fun ProfileScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = { onRestoreUri(uri); pendingRestoreUri = null }) {
+                TextButton(onClick = {
+                    haptics.success(view, hapticsEnabled, activeTier)
+                    onRestoreUri(uri)
+                    pendingRestoreUri = null
+                }) {
                     Text("Restore Backup", color = FrostCyan, fontWeight = FontWeight.Bold)
                 }
             },

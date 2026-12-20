@@ -1,7 +1,9 @@
 package com.example.domain
 
 import java.text.BreakIterator
+import java.text.Normalizer
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -122,42 +124,221 @@ object NovaTextUtils {
         return if (isEstimated && safe > 0) "about $raw" else raw
     }
 
-    fun isSameLocalDay(aUtcMs: Long, bUtcMs: Long): Boolean {
-        val fmt = SimpleDateFormat("yyyyMMdd", Locale.US)
-        fmt.timeZone = TimeZone.getDefault()
-        return fmt.format(Date(aUtcMs)) == fmt.format(Date(bUtcMs))
+    fun localDayKey(utcMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String {
+        val cal = Calendar.getInstance(timeZone)
+        cal.timeInMillis = utcMs
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH) + 1
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        return String.format(Locale.US, "%04d-%02d-%02d", year, month, day)
+    }
+
+    fun msUntilNextLocalMidnight(nowUtcMs: Long, timeZone: TimeZone = TimeZone.getDefault()): Long {
+        val cal = Calendar.getInstance(timeZone)
+        cal.timeInMillis = nowUtcMs
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        cal.add(Calendar.DAY_OF_MONTH, 1)
+        return (cal.timeInMillis - nowUtcMs).coerceAtLeast(1_000L)
+    }
+
+    fun isSameLocalDay(
+        aUtcMs: Long,
+        bUtcMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Boolean {
+        return localDayKey(aUtcMs, timeZone) == localDayKey(bUtcMs, timeZone)
+    }
+}
+
+/** Pure value object representing a progress ledger row for daily watch-time calculation. */
+data class WatchTimeLogEntry(
+    val mediaType: String,
+    val delta: Int,
+    val runtimeMin: Int,
+    val kind: String,
+    val atUtc: Long
+)
+
+/**
+ * Pure daily watch-time engine computing "Today's Minutes" strictly by local YYYY-MM-DD bucket.
+ * Includes every active delta (single +1, rapid binge, bulk jumps, movie watches/completions,
+ * marking remaining episodes Completed, and negative decrement/undo corrections) while excluding
+ * manga reading logs and pre-existing non-movie initial backlog imports.
+ */
+object TodayWatchTimeEngine {
+    const val INITIAL_IMPORT_KIND = "initial_import"
+
+    const val DEFAULT_ANIME_RUNTIME_MIN = 24
+    const val DEFAULT_SERIES_RUNTIME_MIN = 45
+    const val DEFAULT_MOVIE_RUNTIME_MIN = 90
+    const val DEFAULT_MANGA_RUNTIME_MIN = 10
+
+    fun safeRuntimeMinutes(mediaType: String, runtimeMin: Int): Int {
+        if (runtimeMin > 0) return runtimeMin
+        return when (mediaType.lowercase(Locale.ROOT)) {
+            "movie" -> DEFAULT_MOVIE_RUNTIME_MIN
+            "series" -> DEFAULT_SERIES_RUNTIME_MIN
+            "manga" -> DEFAULT_MANGA_RUNTIME_MIN
+            else -> DEFAULT_ANIME_RUNTIME_MIN
+        }
+    }
+
+    fun computeTodayWatchMinutes(
+        logs: List<WatchTimeLogEntry>,
+        todayDayKey: String,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Int {
+        var total = 0
+        for (log in logs) {
+            if (log.mediaType.equals("manga", ignoreCase = true)) continue
+            if (log.kind == INITIAL_IMPORT_KIND) continue
+            if (NovaTextUtils.localDayKey(log.atUtc, timeZone) != todayDayKey) continue
+            val effectiveRuntime = safeRuntimeMinutes(log.mediaType, log.runtimeMin)
+            total += log.delta * effectiveRuntime
+        }
+        return total.coerceAtLeast(0)
+    }
+
+    fun computeDeltaMinutes(
+        mediaType: String,
+        previousProgress: Int,
+        newProgress: Int,
+        runtimeMin: Int
+    ): Int {
+        val delta = newProgress - previousProgress
+        if (delta == 0) return 0
+        return if (mediaType.equals("movie", ignoreCase = true)) {
+            delta
+        } else {
+            delta * safeRuntimeMinutes(mediaType, runtimeMin)
+        }
     }
 }
 
 /**
- * Pure Fuzzy Search Engine (Blueprint 3.3, 3.4: finds "One Piece" from "One Peice").
+ * Pure Fuzzy Search Engine (Blueprint 3.3, 3.4):
+ * - Space-, hyphen-, colon-, punctuation-, accent-, and case-insensitive matching
+ *   so "BlueLock", "blue-lock", and "Blue Lock" return identical complete matches.
+ * - Typo tolerance (Levenshtein + transposition + token/prefix overlap)
+ *   so "Jujitsu Kaisen", "Bluelok", and "Attak on Titan" resolve accurately.
  */
 object FuzzySearchEngine {
+    /** Strips accents, spaces, hyphens, colons, apostrophes, and punctuation for exact compound matching. */
+    fun compactKey(raw: String): String {
+        val decomposed = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+        return decomposed.replace(Regex("[\\s\\-_:'\".,!?/&()\\[\\]{}·•]+"), "")
+    }
+
+    /** Generates alternate spaced search strings for no-space/camelCase queries (e.g. "BlueLock" -> "Blue Lock"). */
+    fun expandSearchQueries(query: String): List<String> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val variants = linkedSetOf(trimmed)
+
+        // CamelCase / PascalCase split: "BlueLock" -> "Blue Lock", "AttackOnTitan" -> "Attack On Titan"
+        val camelSplit = trimmed
+            .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
+            .replace(Regex("([A-Z]+)([A-Z][a-z])"), "$1 $2")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (camelSplit.isNotEmpty()) variants.add(camelSplit)
+
+        // Replace hyphens/underscores/colons with spaces
+        val punctSplit = trimmed.replace(Regex("[\\-_.:]+"), " ").replace(Regex("\\s+"), " ").trim()
+        if (punctSplit.isNotEmpty()) variants.add(punctSplit)
+
+        // Lowercase compound fallback for popular glued anime words
+        if (!trimmed.contains(' ') && trimmed.length >= 6) {
+            val lower = trimmed.lowercase(Locale.ROOT)
+            val knownSuffixes = listOf(
+                "kaisen", "piece", "lock", "slayer", "titan", "ball", "note", "punch",
+                "ghoul", "hero", "clover", "saga", "gate", "zero", "shippuden", "art",
+                "online", "family", "bizarre", "adventure", "academia", "exorcist",
+                "alchemist", "hunter", "bleach", "chainsaw", "man", "leveling", "frieren",
+                "dandadan", "mob", "psycho", "vinland", "berserk", "kingdom", "haikyuu",
+                "gintama", "monster", "naruto", "boruto", "drstone", "stone", "punchman"
+            )
+            for (suffix in knownSuffixes) {
+                if (lower.endsWith(suffix) && lower.length > suffix.length + 1) {
+                    val prefix = lower.removeSuffix(suffix).trim()
+                    if (prefix.length >= 2) {
+                        variants.add("$prefix $suffix")
+                        break
+                    }
+                }
+            }
+        }
+        return variants.toList()
+    }
+
     fun score(query: String, title: String, altTitles: List<String> = emptyList()): Int {
         val q = NovaTextUtils.normalizeTitle(query)
-        if (q.isEmpty()) return 100
-        val candidates = (listOf(title) + altTitles).map { NovaTextUtils.normalizeTitle(it) }
+        val qCompact = compactKey(query)
+        if (q.isEmpty() || qCompact.isEmpty()) return 100
+        val qTokens = q.split(Regex("[\\s\\-_:'\".,!?/&()]+")).filter { it.length >= 2 }
+
+        val candidates = (listOf(title) + altTitles).filter { it.isNotBlank() }
         var best = 0
-        for (candidate in candidates) {
-            if (candidate.isEmpty()) continue
+        for (rawCandidate in candidates) {
+            val candidate = NovaTextUtils.normalizeTitle(rawCandidate)
+            val cCompact = compactKey(rawCandidate)
+            if (candidate.isEmpty() || cCompact.isEmpty()) continue
+
             val candidateScore = when {
-                candidate == q -> 100
+                cCompact == qCompact || candidate == q -> 100
+                cCompact.startsWith(qCompact) -> 94
                 candidate.startsWith(q) -> 92
-                candidate.contains(q) -> 80
+                cCompact.contains(qCompact) -> 86
+                candidate.contains(q) -> 82
                 else -> {
-                    val dist = levenshtein(q, candidate)
-                    val maxLen = max(q.length, candidate.length).coerceAtLeast(1)
-                    val wholeSim = ((1f - dist.toFloat() / maxLen) * 70f).roundToInt()
-                    val words = candidate.split(" ")
-                    val wordBest = words.maxOfOrNull { word ->
-                        val wd = levenshtein(q, word)
-                        val wMax = max(q.length, word.length).coerceAtLeast(1)
+                    val cWords = candidate.split(Regex("[\\s\\-_:'\".,!?/&()]+")).filter { it.isNotBlank() }
+                    val tokenOverlapScore = if (qTokens.size >= 2) {
+                        val matched = qTokens.count { qt ->
+                            cWords.any { cw -> cw == qt || cw.startsWith(qt) || levenshtein(qt, cw) <= 1 }
+                        }
+                        if (matched == qTokens.size) 80
+                        else ((matched.toFloat() / qTokens.size) * 70f).roundToInt()
+                    } else 0
+
+                    val compactDist = levenshtein(qCompact, cCompact)
+                    val compactMax = max(qCompact.length, cCompact.length).coerceAtLeast(1)
+                    val compactSim = ((1f - compactDist.toFloat() / compactMax) * 78f).roundToInt()
+
+                    // Prefix fuzzy match: compare query against the first len(q)+2 chars of candidate
+                    val prefixSlice = cCompact.take((qCompact.length + 2).coerceAtMost(cCompact.length))
+                    val prefixDist = levenshtein(qCompact, prefixSlice)
+                    val prefixMax = max(qCompact.length, prefixSlice.length).coerceAtLeast(1)
+                    val prefixSim = ((1f - prefixDist.toFloat() / prefixMax) * 76f).roundToInt()
+
+                    val wordBest = cWords.maxOfOrNull { word ->
+                        val wd = levenshtein(qCompact, compactKey(word))
+                        val wMax = max(qCompact.length, word.length).coerceAtLeast(1)
                         ((1f - wd.toFloat() / wMax) * 75f).roundToInt()
                     } ?: 0
-                    val transpositionsMatch = if (isOneTranspositionAway(q, candidate) ||
-                        words.any { isOneTranspositionAway(q, it) }
+
+                    // Sliding window compact match for typos like "jujitsukaisen" inside longer title
+                    val windowBest = if (qCompact.length >= 4 && cCompact.length > qCompact.length) {
+                        val winLen = qCompact.length
+                        var localMax = 0
+                        val maxStart = (cCompact.length - winLen).coerceAtMost(24)
+                        for (start in 0..maxStart) {
+                            val sub = cCompact.substring(start, start + winLen)
+                            val d = levenshtein(qCompact, sub)
+                            val sim = ((1f - d.toFloat() / winLen) * 78f).roundToInt()
+                            if (sim > localMax) localMax = sim
+                        }
+                        localMax
+                    } else 0
+
+                    val transpositionsMatch = if (isOneTranspositionAway(qCompact, cCompact) ||
+                        cWords.any { isOneTranspositionAway(qCompact, compactKey(it)) }
                     ) 74 else 0
-                    max(max(wholeSim, wordBest), transpositionsMatch)
+
+                    maxOf(tokenOverlapScore, compactSim, prefixSim, wordBest, windowBest, transpositionsMatch)
                 }
             }
             if (candidateScore > best) best = candidateScore
@@ -167,7 +348,7 @@ object FuzzySearchEngine {
 
     fun matches(query: String, title: String, altTitles: List<String> = emptyList()): Boolean {
         if (query.isBlank()) return true
-        return score(query, title, altTitles) >= 48
+        return score(query, title, altTitles) >= 46
     }
 
     private fun isOneTranspositionAway(a: String, b: String): Boolean {
@@ -195,6 +376,145 @@ object FuzzySearchEngine {
         }
         return prev[b.length]
     }
+}
+
+/**
+ * Pure Multi-Season & Franchise Grouping Engine:
+ * Extracts season numbers from anime/series titles and produces canonical franchise keys
+ * so multi-season titles (JoJo's, Jujutsu Kaisen, Demon Slayer, Blue Lock, etc.)
+ * display accurate season numbers, season counts, and upcoming season indicators.
+ */
+object FranchiseSeasonEngine {
+    private val seasonRegexes = listOf(
+        Regex("(?i)\\bseason\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\b(\\d{1,2})(?:st|nd|rd|th)\\s+season\\b"),
+        Regex("(?i)\\bs(\\d{1,2})\\b"),
+        Regex("(?i)\\bpart\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\bcour\\s*(\\d{1,2})\\b")
+    )
+
+    private val romanSeasonRegex = Regex("(?i)(?:^|[\\s:\\-])(II|III|IV|V|VI|VII|VIII|IX|X)(?:$|\\s|:|\\-)")
+
+    private val stripSeasonSuffixRegex = Regex(
+        "(?i)(?:\\s*[:\\-–]\\s*)?(?:the\\s+)?(?:final\\s+season|season\\s*\\d+|\\d+(?:st|nd|rd|th)\\s+season|part\\s*\\d+|cour\\s*\\d+|s\\d+|\\b(?:ii|iii|iv|v|vi)\\b).*$"
+    )
+
+    fun extractSeasonNumber(title: String): Int? {
+        for (regex in seasonRegexes) {
+            val match = regex.find(title)
+            val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (num != null && num in 1..30) return num
+        }
+        val roman = romanSeasonRegex.find(title)?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+        return when (roman) {
+            "II" -> 2
+            "III" -> 3
+            "IV" -> 4
+            "V" -> 5
+            "VI" -> 6
+            "VII" -> 7
+            "VIII" -> 8
+            "IX" -> 9
+            "X" -> 10
+            else -> null
+        }
+    }
+
+    fun isUpcomingSeasonTitle(title: String, airingStatus: String): Boolean {
+        return airingStatus.equals("upcoming", ignoreCase = true) ||
+            title.contains("final season", ignoreCase = true)
+    }
+
+    fun franchiseKey(title: String): String {
+        val beforeColon = title.substringBefore(":").substringBefore(" – ").substringBefore(" - ")
+        val stripped = beforeColon.replace(stripSeasonSuffixRegex, "").trim()
+        val base = if (stripped.length >= 3) stripped else title.replace(stripSeasonSuffixRegex, "").trim()
+        return FuzzySearchEngine.compactKey(base.ifBlank { title })
+    }
+}
+
+/**
+ * Pure Search Result Ranker enforcing strict media-type priority ordering:
+ * - Default / General: (1) Exact/Primary Anime -> (2) Related Manga/Manhwa -> (3) Movies / Series
+ * - Context-aware Movies exception: (1) Movies -> (2) Series / Anime -> (3) Manga
+ */
+object SearchRanker {
+    private val movieIntentRegex = Regex("(?i)\\b(movie|film|the movie|gekijouban|ova)\\b")
+
+    fun shouldPrioritizeMovies(query: String, categoryContext: String, hasAnimeMatch: Boolean, hasMovieMatch: Boolean): Boolean {
+        if (categoryContext.equals("movies", ignoreCase = true)) return true
+        if (movieIntentRegex.containsMatchIn(query)) return true
+        return hasMovieMatch && !hasAnimeMatch
+    }
+
+    fun bucketFor(mediaType: String, prioritizeMovies: Boolean): Int {
+        val type = mediaType.lowercase(Locale.ROOT)
+        return if (prioritizeMovies) {
+            when (type) {
+                "movie" -> 0
+                "series", "anime" -> 1
+                else -> 2
+            }
+        } else {
+            when (type) {
+                "anime" -> 0
+                "manga" -> 1
+                "movie", "series" -> 2
+                else -> 3
+            }
+        }
+    }
+}
+
+/**
+ * Pure modulo ring-buffer engine for seamless infinite-loop Bento Grid rails:
+ * - Double-buffered centered start index (identical forward & backward momentum)
+ * - Guaranteed unique composite keys across loop cycles
+ * - Wrap boundary detection (last item -> #1 and reverse #1 -> last item)
+ * - Warm initial pre-cache window (~14 cards) for instant first paint without decode jank
+ */
+object TrendingLoopBuffer {
+    const val VIRTUAL_COUNT = 10_000
+    const val MIN_LOOP_SIZE = 4
+    const val DEFAULT_WARM_BUFFER = 14
+    const val MAX_TRENDING_POOL = 50
+
+    fun isLoopEnabled(itemCount: Int): Boolean = itemCount >= MIN_LOOP_SIZE
+
+    fun virtualCount(itemCount: Int): Int =
+        if (isLoopEnabled(itemCount)) VIRTUAL_COUNT else itemCount.coerceAtLeast(0)
+
+    fun startIndex(itemCount: Int): Int {
+        if (!isLoopEnabled(itemCount)) return 0
+        val mid = VIRTUAL_COUNT / 2
+        return mid - (mid % itemCount)
+    }
+
+    fun realIndex(virtualIdx: Int, itemCount: Int): Int {
+        if (itemCount <= 0) return 0
+        val mod = virtualIdx % itemCount
+        return if (mod < 0) mod + itemCount else mod
+    }
+
+    fun didWrapBoundary(previousVirtualIdx: Int, currentVirtualIdx: Int, itemCount: Int): Boolean {
+        if (!isLoopEnabled(itemCount) || previousVirtualIdx == currentVirtualIdx) return false
+        val prevReal = realIndex(previousVirtualIdx, itemCount)
+        val currReal = realIndex(currentVirtualIdx, itemCount)
+        val forwardWrap = prevReal == itemCount - 1 && currReal == 0
+        val backwardWrap = prevReal == 0 && currReal == itemCount - 1
+        return forwardWrap || backwardWrap
+    }
+
+    fun isInWarmBuffer(realIdx: Int, warmCount: Int = DEFAULT_WARM_BUFFER): Boolean =
+        realIdx in 0 until warmCount
+
+    fun progressFraction(realIdx: Int, itemCount: Int): Float {
+        if (itemCount <= 1) return 1f
+        return ((realIdx.coerceIn(0, itemCount - 1) + 1).toFloat() / itemCount.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun compositeKey(sectionId: String, virtualIdx: Int, source: String, providerId: String): String =
+        "${sectionId}_loop${virtualIdx}_${source}:$providerId"
 }
 
 /**
@@ -226,21 +546,109 @@ object ContentClassifierAndRuntimeResolver {
 
     private val asianCountries = setOf("KR", "CN", "JP", "TW", "TH", "HK")
 
+    /**
+     * Authoritative media-type resolver used across API parsers, Repository, ViewModel, and UI.
+     * Strictly prioritizes explicit API type/format fields and never defaults unknown/movie entries to "manga".
+     */
+    fun resolveMediaType(
+        source: String? = null,
+        rawType: String? = null,
+        rawFormat: String? = null,
+        durationMin: Int? = null,
+        fallbackMediaType: String? = null
+    ): String {
+        val src = source?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val type = rawType?.takeIf { !it.equals("null", ignoreCase = true) }?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        val fmt = rawFormat?.takeIf { !it.equals("null", ignoreCase = true) }?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        val fb = fallbackMediaType?.takeIf { !it.equals("null", ignoreCase = true) }?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val hasMovieRuntime = durationMin != null && durationMin > 0
+
+        if (src == "tmdb") {
+            return when {
+                fmt == "MOVIE" || type == "MOVIE" -> "movie"
+                fmt == "TV" || fmt == "SERIES" || type == "TV" || type == "SERIES" -> "series"
+                fb == "movie" || fb == "series" -> fb
+                else -> "series"
+            }
+        }
+
+        // 1. Explicit AniList/provider format takes highest precedence when it unambiguously names the medium
+        if (fmt == "MOVIE") return "movie"
+        if (fmt in setOf("TV", "TV_SHORT", "OVA", "ONA", "SPECIAL", "MUSIC")) return "anime"
+        if (fmt in setOf("MANGA", "NOVEL", "ONE_SHOT")) {
+            // Defensive guard: a manga/novel entry should never carry a movie runtime in minutes
+            return if (hasMovieRuntime) "movie" else "manga"
+        }
+
+        // 2. Explicit API type field
+        when (type) {
+            "MOVIE" -> return "movie"
+            "TV", "SERIES" -> return "series"
+            "ANIME" -> {
+                // Missing format + movie-length runtime => treat strictly as Movie
+                return if (durationMin != null && durationMin >= 45) "movie" else "anime"
+            }
+            "MANGA" -> {
+                return if (hasMovieRuntime) "movie" else "manga"
+            }
+        }
+
+        // 3. Fallback — NEVER default unknown or movie-runtime entries to "manga"
+        if (durationMin != null && durationMin >= 45 && (fb.isEmpty() || fb == "movie" || fb == "anime" || fb == "manga")) {
+            return "movie"
+        }
+        return when (fb) {
+            "movie", "anime", "series", "manga" -> fb
+            else -> "anime"
+        }
+    }
+
+    fun formatMediaTypeBadge(
+        mediaType: String,
+        providerFormat: String? = null,
+        subtype: String? = null
+    ): String {
+        val type = mediaType.lowercase(Locale.ROOT)
+        val fmt = providerFormat?.uppercase(Locale.ROOT).orEmpty()
+        val sub = subtype?.lowercase(Locale.ROOT).orEmpty()
+        return when (type) {
+            "movie" -> if (sub == "anime_movie" || fmt == "MOVIE") "Anime Movie" else "Movie"
+            "manga" -> "Manga"
+            "series" -> "Series"
+            else -> "Anime"
+        }
+    }
+
+    fun clampMovieWatchedMinutes(minutes: Int, runtimeMin: Int?): Int {
+        val safeMin = minutes.coerceAtLeast(0)
+        return if (runtimeMin != null && runtimeMin > 0) {
+            safeMin.coerceAtMost(runtimeMin)
+        } else {
+            safeMin
+        }
+    }
+
     fun classifySubtype(
         mediaType: String,
         providerFormat: String?,
         originCountry: String?,
         genres: List<String>,
-        totalEpisodes: Int?
+        totalEpisodes: Int?,
+        source: String? = null
     ): String {
         val type = mediaType.lowercase(Locale.ROOT)
         val fmt = providerFormat?.uppercase(Locale.ROOT).orEmpty()
         val country = originCountry?.uppercase(Locale.ROOT).orEmpty()
+        val src = source?.lowercase(Locale.ROOT).orEmpty()
         val lowerGenres = genres.map { it.lowercase(Locale.ROOT) }
 
         return when (type) {
             "manga" -> "manga"
-            "movie" -> if (country == "JP" && lowerGenres.any { it.contains("animat") }) "anime_movie" else "movie"
+            "movie" -> if (
+                src == "anilist" ||
+                fmt == "MOVIE" ||
+                (country == "JP" && lowerGenres.any { it.contains("animat") })
+            ) "anime_movie" else "movie"
             "anime" -> when (fmt) {
                 "MOVIE" -> "anime_movie"
                 "ONA" -> "anime_ona"
@@ -269,9 +677,10 @@ object ContentClassifierAndRuntimeResolver {
         genres: List<String> = emptyList(),
         totalEpisodes: Int? = null,
         providerRuntimeMin: Int? = null,
-        userOverrideMin: Int? = null
+        userOverrideMin: Int? = null,
+        source: String? = null
     ): RuntimeResolution {
-        val subtype = classifySubtype(mediaType, providerFormat, originCountry, genres, totalEpisodes)
+        val subtype = classifySubtype(mediaType, providerFormat, originCountry, genres, totalEpisodes, source)
         // Priority 1: User override
         if (userOverrideMin != null && userOverrideMin > 0) {
             return RuntimeResolution(subtype, userOverrideMin.coerceIn(1, 600), "user")
@@ -304,7 +713,9 @@ data class ProgressStepResult(
     val completedNow: Boolean,
     val movedToWatching: Boolean,
     val ledgerKind: String, // "live", "catchup", "correction"
-    val rubberBandedAtLimit: Boolean
+    val rubberBandedAtLimit: Boolean,
+    val revertedFromCompleted: Boolean = false,
+    val movedToWatchlist: Boolean = false
 )
 
 object TrackingEngine {
@@ -321,6 +732,17 @@ object TrackingEngine {
         }
     }
 
+    /** True when the entry is Completed or has reached its finite total episode/chapter count. */
+    fun isAtCompletionCap(
+        status: String,
+        progress: Int,
+        total: Int?,
+        isOngoing: Boolean
+    ): Boolean {
+        if (status.equals("completed", ignoreCase = true)) return true
+        return !isOngoing && total != null && total > 0 && progress >= total
+    }
+
     fun step(
         currentStatus: String,
         currentProgress: Int,
@@ -329,6 +751,7 @@ object TrackingEngine {
         isOngoing: Boolean,
         unlockPlusOne: Boolean = false
     ): ProgressStepResult {
+        val statusLower = currentStatus.lowercase(Locale.ROOT)
         val safeCurrent = currentProgress.coerceAtLeast(0)
         val upper = maxAllowed(total, isOngoing, unlockPlusOne)
         val clamped = targetProgress.coerceIn(0, upper)
@@ -339,15 +762,25 @@ object TrackingEngine {
             delta > CATCHUP_THRESHOLD -> "catchup"
             else -> "live"
         }
-        val movedToWatching = currentStatus.equals("watchlist", ignoreCase = true) && safeCurrent == 0 && clamped >= 1
-        val completedNow = !isOngoing && total != null && total > 0 && clamped >= total && safeCurrent < total
+
+        val hasFiniteTotal = total != null && total > 0
+        val completedNow = !isOngoing && hasFiniteTotal && clamped >= total && (safeCurrent < total || statusLower != "completed")
+        val isCompletedAndDroppedBelow = statusLower == "completed" && clamped > 0 && (
+            (hasFiniteTotal && clamped < total) || (!hasFiniteTotal && delta < 0)
+            )
+        val movedToWatchlist = clamped == 0 && (statusLower == "watching" || statusLower == "completed")
+        val movedToWatching = (statusLower == "watchlist" && clamped > 0 && delta > 0 && !completedNow) ||
+            isCompletedAndDroppedBelow
+
         return ProgressStepResult(
             nextProgress = clamped,
             delta = delta,
             completedNow = completedNow,
             movedToWatching = movedToWatching,
             ledgerKind = ledgerKind,
-            rubberBandedAtLimit = rubberBanded
+            rubberBandedAtLimit = rubberBanded,
+            revertedFromCompleted = isCompletedAndDroppedBelow,
+            movedToWatchlist = movedToWatchlist
         )
     }
 
@@ -380,7 +813,9 @@ object TrackingEngine {
         volume: Int,
         totalChapters: Int?,
         watchCount: Int,
-        status: String
+        status: String,
+        watchedMinutes: Int = 0,
+        runtimeMin: Int = 0
     ): String = when (mediaType.lowercase(Locale.ROOT)) {
         "manga" -> buildString {
             append("Ch $chapter")
@@ -389,7 +824,11 @@ object TrackingEngine {
         }
         "movie" -> when {
             watchCount >= 2 -> "Watched x$watchCount"
-            status.equals("completed", ignoreCase = true) || watchCount == 1 -> "Watched"
+            status.equals("completed", ignoreCase = true) ||
+                (runtimeMin > 0 && watchedMinutes >= runtimeMin) -> "Watched"
+            watchedMinutes > 0 && runtimeMin > 0 -> "$watchedMinutes / $runtimeMin min"
+            watchedMinutes > 0 -> "$watchedMinutes min"
+            watchCount == 1 -> "Watched"
             else -> "Not watched"
         }
         "series" -> buildString {
@@ -414,10 +853,12 @@ object TrackingEngine {
     ): String {
         val isEst = runtimeSource == "estimated"
         if (mediaType.equals("movie", ignoreCase = true)) {
-            return if (status.equals("completed", ignoreCase = true)) {
-                "Finished · ${NovaTextUtils.formatMinutes(runtimeMin, isEst)}"
-            } else {
-                NovaTextUtils.formatMinutes(runtimeMin, isEst)
+            return when {
+                status.equals("completed", ignoreCase = true) || (runtimeMin > 0 && progress >= runtimeMin) ->
+                    "Finished · ${NovaTextUtils.formatMinutes(runtimeMin, isEst)}"
+                progress > 0 && runtimeMin > 0 ->
+                    "${NovaTextUtils.formatMinutes((runtimeMin - progress).coerceAtLeast(0), isEst)} left · ${NovaTextUtils.formatMinutes(runtimeMin, isEst)}"
+                else -> NovaTextUtils.formatMinutes(runtimeMin, isEst)
             }
         }
         if (isOngoing && isCaughtUp(progress, airedCount, total, true)) {

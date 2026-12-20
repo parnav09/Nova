@@ -72,17 +72,30 @@ data class MediaItemEntity(
     @ColumnInfo(name = "provider_missing") val providerMissing: Boolean = false,
     @ColumnInfo(name = "schema_ver") val schemaVer: Int = 1
 ) {
+    val isMovie: Boolean
+        get() = mediaType.equals("movie", ignoreCase = true)
+
+    val watchedMinutes: Int
+        get() = if (!isMovie) 0 else {
+            val cap = runtimeMin.takeIf { it > 0 }
+            when {
+                episode > 0 -> if (cap != null) episode.coerceIn(0, cap) else episode
+                status.equals("completed", ignoreCase = true) || watchCount >= 1 -> cap ?: 0
+                else -> 0
+            }
+        }
+
     val primaryProgress: Int
         get() = when (mediaType.lowercase()) {
             "manga" -> chapter
-            "movie" -> watchCount
+            "movie" -> watchedMinutes
             else -> episode
         }
 
     val primaryTotal: Int?
         get() = when (mediaType.lowercase()) {
             "manga" -> totalChapters
-            "movie" -> 1
+            "movie" -> runtimeMin.takeIf { it > 0 }
             else -> totalEpisodes
         }
 }

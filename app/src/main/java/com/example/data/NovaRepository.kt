@@ -24,7 +24,10 @@ import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
+import com.example.domain.PosterUrlUpgrader
+import com.example.domain.SmartIdentityEngine
 import com.example.domain.StatusAutomationEngine
+import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
 import com.example.ui.design.ChameleonColor
 import kotlinx.coroutines.flow.Flow
@@ -73,7 +76,189 @@ class NovaRepository(
         dao.purgeExpiredMetaCache(now)
         dao.purgeOldReadLogs(now - 7L * 86_400_000L)
         dao.sweepOrphanTags()
+        sanitizeExistingVaultItems(now)
+        backfillSmartTagsSilently()
         applyAutoPauseIfEnabled(now)
+    }
+
+    /**
+     * Silently detects iconic franchise emblems + studio/genre tags for every active Vault
+     * item in the background (idempotent, zero UI blocking, zero noisy notices).
+     */
+    private suspend fun backfillSmartTagsSilently() {
+        val items = dao.getAllActiveItems()
+        for (item in items) {
+            attachSmartTagsSilently(item)
+        }
+    }
+
+    suspend fun attachSmartTagsSilently(item: MediaItemEntity) {
+        val identity = SmartIdentityEngine.resolveForItem(item)
+        if (identity.autoTagNames.isEmpty()) return
+        val existingIds = dao.getTagIdsForItem(item.id).toSet()
+        val now = NovaTextUtils.utcNowMs()
+        for (raw in identity.autoTagNames) {
+            val clean = NovaTextUtils.toTitleCaseTag(NovaTextUtils.sanitizePlainText(raw))
+            if (clean.isEmpty()) continue
+            val visual = SmartIdentityEngine.resolveTagVisual(clean)
+            val existingTag = dao.findTagByName(clean)
+            val tag = if (existingTag != null) {
+                if (visual.isFranchiseTag && existingTag.colorHex != visual.accentHex) {
+                    existingTag.copy(colorHex = visual.accentHex).also { dao.upsertTag(it) }
+                } else existingTag
+            } else {
+                TagEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = clean,
+                    colorHex = visual.accentHex,
+                    createdAt = now
+                ).also { dao.upsertTag(it) }
+            }
+            if (tag.id !in existingIds) {
+                dao.attachTag(ItemTagEntity(item.id, tag.id))
+            }
+        }
+    }
+
+    /**
+     * Lightweight sanitization check ensuring previously misclassified Vault items
+     * (e.g., an anime movie mistakenly saved as manga or with unclamped runtime) self-heal cleanly.
+     */
+    private suspend fun sanitizeExistingVaultItems(now: Long) {
+        val items = dao.getAllActiveItems()
+        for (item in items) {
+            val normalizedType = when {
+                item.subtype.equals("anime_movie", ignoreCase = true) ||
+                    item.subtype.equals("movie", ignoreCase = true) -> "movie"
+                item.mediaType.lowercase() !in setOf("anime", "manga", "series", "movie") ->
+                    ContentClassifierAndRuntimeResolver.resolveMediaType(
+                        source = item.source,
+                        rawType = item.mediaType,
+                        durationMin = item.runtimeMin.takeIf { it >= 45 && item.totalChapters == null }
+                    )
+                else -> item.mediaType.lowercase()
+            }
+            val safeEpisode = if (normalizedType == "movie" && item.runtimeMin > 0) {
+                ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(item.episode, item.runtimeMin)
+            } else {
+                item.episode.coerceAtLeast(0)
+            }
+            val fixedStatus = if (normalizedType == "movie" && item.runtimeMin > 0 && safeEpisode >= item.runtimeMin) {
+                "completed"
+            } else item.status
+            if (normalizedType != item.mediaType || safeEpisode != item.episode || fixedStatus != item.status) {
+                val fixed = if (normalizedType == "movie") {
+                    item.copy(
+                        mediaType = "movie",
+                        chapter = 0,
+                        volume = 0,
+                        totalChapters = null,
+                        episode = safeEpisode,
+                        totalEpisodes = 1,
+                        status = fixedStatus,
+                        watchCount = if (fixedStatus == "completed") item.watchCount.coerceAtLeast(1) else item.watchCount,
+                        updatedAt = now
+                    )
+                } else {
+                    item.copy(
+                        mediaType = normalizedType,
+                        episode = safeEpisode,
+                        updatedAt = now
+                    )
+                }
+                dao.updateItem(fixed)
+            }
+        }
+    }
+
+    /**
+     * Authoritative sync when remote details refresh for a tracked Vault item.
+     * Repairs misclassified media types & refreshes non-overridden provider runtimes without losing progress.
+     */
+    suspend fun syncItemFromProviderSummary(itemId: String, summary: UnifiedMediaSummary): MediaItemEntity? {
+        val existing = dao.getItemById(itemId) ?: return null
+        val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = summary.source,
+            rawType = summary.mediaType,
+            rawFormat = summary.providerFormat,
+            durationMin = summary.runtimeMin,
+            fallbackMediaType = existing.mediaType
+        )
+        val resolved = ContentClassifierAndRuntimeResolver.resolve(
+            mediaType = authoritativeType,
+            providerFormat = summary.providerFormat,
+            originCountry = summary.originCountry ?: existing.originCountry,
+            network = existing.network,
+            genres = summary.genres.ifEmpty { parseJsonStringList(existing.genresJson) },
+            totalEpisodes = summary.totalEpisodes ?: existing.totalEpisodes,
+            providerRuntimeMin = summary.runtimeMin ?: existing.runtimeMin.takeIf { existing.runtimeSource == "provider" },
+            userOverrideMin = existing.runtimeUserOverride,
+            source = summary.source
+        )
+        val typeChanged = !existing.mediaType.equals(authoritativeType, ignoreCase = true)
+        val runtimeChanged = existing.runtimeMin != resolved.runtimeMin || existing.runtimeSource != resolved.runtimeSource
+        val subtypeChanged = existing.subtype != resolved.subtype
+        val totalChanged = (authoritativeType == "manga" && summary.totalChapters != null && summary.totalChapters != existing.totalChapters) ||
+            (authoritativeType != "manga" && summary.totalEpisodes != null && summary.totalEpisodes != existing.totalEpisodes)
+        val airingChanged = (summary.airingStatus != "unknown" && summary.airingStatus != existing.airingStatus) ||
+            summary.nextAiringAtUtcMs != existing.nextAiringAt ||
+            summary.nextAiringEp != existing.nextAiringEp
+
+        if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged) {
+            return existing
+        }
+
+        val now = NovaTextUtils.utcNowMs()
+        val updated = if (authoritativeType == "movie") {
+            val clampedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
+                if (typeChanged && existing.status == "completed") resolved.runtimeMin else existing.episode,
+                resolved.runtimeMin
+            )
+            val nextStatus = when {
+                resolved.runtimeMin > 0 && clampedMinutes >= resolved.runtimeMin -> "completed"
+                clampedMinutes > 0 && existing.status == "watchlist" -> "watching"
+                else -> existing.status
+            }
+            existing.copy(
+                mediaType = "movie",
+                subtype = resolved.subtype,
+                runtimeMin = resolved.runtimeMin,
+                runtimeSource = resolved.runtimeSource,
+                episode = clampedMinutes,
+                totalEpisodes = 1,
+                chapter = 0,
+                volume = 0,
+                totalChapters = null,
+                status = nextStatus,
+                watchCount = if (nextStatus == "completed") existing.watchCount.coerceAtLeast(1) else existing.watchCount,
+                airingStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus,
+                isOngoing = false,
+                originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
+                genresJson = if (summary.genres.isNotEmpty()) JSONArray(summary.genres).toString() else existing.genresJson,
+                providerSyncedAt = now,
+                updatedAt = now
+            )
+        } else {
+            existing.copy(
+                mediaType = authoritativeType,
+                subtype = resolved.subtype,
+                runtimeMin = resolved.runtimeMin,
+                runtimeSource = resolved.runtimeSource,
+                totalEpisodes = if (authoritativeType == "manga") null else (summary.totalEpisodes ?: existing.totalEpisodes),
+                totalChapters = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else null,
+                airingStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus,
+                isOngoing = summary.isOngoing,
+                nextAiringAt = summary.nextAiringAtUtcMs,
+                nextAiringEp = summary.nextAiringEp,
+                originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
+                genresJson = if (summary.genres.isNotEmpty()) JSONArray(summary.genres).toString() else existing.genresJson,
+                providerSyncedAt = now,
+                updatedAt = now
+            )
+        }
+        dao.updateItem(updated)
+        attachSmartTagsSilently(updated)
+        return updated
     }
 
     private suspend fun applyAutoPauseIfEnabled(now: Long) {
@@ -121,28 +306,65 @@ class NovaRepository(
             } else item
         } else item
 
+        val normalizedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = restoredItem.source,
+            rawType = restoredItem.mediaType,
+            rawFormat = if (restoredItem.subtype == "anime_movie") "MOVIE" else null,
+            durationMin = restoredItem.runtimeMin.takeIf { restoredItem.runtimeSource == "provider" && it >= 45 },
+            fallbackMediaType = restoredItem.mediaType
+        )
         val resolved = ContentClassifierAndRuntimeResolver.resolve(
-            mediaType = restoredItem.mediaType,
+            mediaType = normalizedType,
+            providerFormat = if (restoredItem.subtype == "anime_movie") "MOVIE" else null,
             originCountry = restoredItem.originCountry,
             network = restoredItem.network,
             genres = parseJsonStringList(restoredItem.genresJson),
-            totalEpisodes = restoredItem.totalEpisodes,
+            totalEpisodes = if (normalizedType == "movie") 1 else restoredItem.totalEpisodes,
             providerRuntimeMin = if (restoredItem.runtimeSource == "provider") restoredItem.runtimeMin else null,
-            userOverrideMin = restoredItem.runtimeUserOverride
+            userOverrideMin = restoredItem.runtimeUserOverride,
+            source = restoredItem.source
         )
-        val noteCapacity = computeSmartNoteCapacity(restoredItem.mediaType, restoredItem.totalEpisodes)
-        val finalItem = restoredItem.copy(
-            subtype = resolved.subtype,
-            runtimeMin = resolved.runtimeMin,
-            runtimeSource = resolved.runtimeSource,
-            notesPageLimit = noteCapacity
-        )
+        val noteCapacity = computeSmartNoteCapacity(normalizedType, restoredItem.totalEpisodes)
+        val finalItem = if (normalizedType == "movie") {
+            val clampedMin = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(restoredItem.episode, resolved.runtimeMin)
+            val nextStatus = when {
+                resolved.runtimeMin > 0 && clampedMin >= resolved.runtimeMin -> "completed"
+                restoredItem.status == "completed" -> "completed"
+                clampedMin > 0 && restoredItem.status == "watchlist" -> "watching"
+                else -> restoredItem.status
+            }
+            val finalMin = if (nextStatus == "completed" && resolved.runtimeMin > 0) resolved.runtimeMin else clampedMin
+            restoredItem.copy(
+                mediaType = "movie",
+                subtype = resolved.subtype,
+                runtimeMin = resolved.runtimeMin,
+                runtimeSource = resolved.runtimeSource,
+                episode = finalMin,
+                totalEpisodes = 1,
+                chapter = 0,
+                volume = 0,
+                totalChapters = null,
+                isOngoing = false,
+                status = nextStatus,
+                watchCount = if (nextStatus == "completed") restoredItem.watchCount.coerceAtLeast(1) else 0,
+                notesPageLimit = noteCapacity
+            )
+        } else {
+            restoredItem.copy(
+                mediaType = normalizedType,
+                subtype = resolved.subtype,
+                runtimeMin = resolved.runtimeMin,
+                runtimeSource = resolved.runtimeSource,
+                notesPageLimit = noteCapacity
+            )
+        }
 
         db.withTransaction {
             dao.upsertItem(finalItem)
             if (tagNames.isNotEmpty()) {
                 attachTagsByNames(finalItem.id, tagNames)
             }
+            attachSmartTagsSilently(finalItem)
             if (finalItem.primaryProgress > 0) {
                 dao.insertProgressLog(
                     ProgressLogEntity(
@@ -150,8 +372,8 @@ class NovaRepository(
                         itemId = finalItem.id,
                         mediaType = finalItem.mediaType,
                         delta = finalItem.primaryProgress,
-                        runtimeMin = finalItem.runtimeMin,
-                        kind = "catchup",
+                        runtimeMin = if (finalItem.isMovie) 1 else TodayWatchTimeEngine.safeRuntimeMinutes(finalItem.mediaType, finalItem.runtimeMin),
+                        kind = if (finalItem.isMovie) "live" else TodayWatchTimeEngine.INITIAL_IMPORT_KIND,
                         atUtc = finalItem.createdAt
                     )
                 )
@@ -166,13 +388,21 @@ class NovaRepository(
         initialProgress: Int = 0
     ): AddItemOutcome {
         val now = NovaTextUtils.utcNowMs()
+        val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = summary.source,
+            rawType = summary.mediaType,
+            rawFormat = summary.providerFormat,
+            durationMin = summary.runtimeMin,
+            fallbackMediaType = summary.mediaType
+        )
         val resolved = ContentClassifierAndRuntimeResolver.resolve(
-            mediaType = summary.mediaType,
+            mediaType = authoritativeType,
             providerFormat = summary.providerFormat,
             originCountry = summary.originCountry,
             genres = summary.genres,
-            totalEpisodes = summary.totalEpisodes,
-            providerRuntimeMin = summary.runtimeMin
+            totalEpisodes = if (authoritativeType == "movie") 1 else summary.totalEpisodes,
+            providerRuntimeMin = summary.runtimeMin,
+            source = summary.source
         )
         val (accentA, accentB) = if (!summary.accentHex.isNullOrBlank()) {
             val base = ChameleonColor.parseHexOrNull(summary.accentHex)
@@ -188,21 +418,30 @@ class NovaRepository(
             ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
         }
 
+        val movieWatched = if (authoritativeType == "movie") {
+            if (status == "completed") resolved.runtimeMin
+            else ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(initialProgress, resolved.runtimeMin)
+        } else 0
+
         val item = MediaItemEntity(
             id = UUID.randomUUID().toString(),
             source = summary.source,
             providerId = summary.providerId,
-            mediaType = summary.mediaType,
+            mediaType = authoritativeType,
             title = summary.title,
             titleNorm = NovaTextUtils.normalizeTitle(summary.title),
             altTitlesJson = JSONArray(summary.altTitles).toString(),
             status = status,
-            isOngoing = summary.isOngoing,
-            episode = if (summary.mediaType == "manga" || summary.mediaType == "movie") 0 else initialProgress,
-            totalEpisodes = summary.totalEpisodes,
-            chapter = if (summary.mediaType == "manga") initialProgress else 0,
-            totalChapters = summary.totalChapters,
-            watchCount = if (summary.mediaType == "movie" && status == "completed") 1 else 0,
+            isOngoing = if (authoritativeType == "movie") false else summary.isOngoing,
+            episode = when (authoritativeType) {
+                "manga" -> 0
+                "movie" -> movieWatched
+                else -> initialProgress
+            },
+            totalEpisodes = if (authoritativeType == "movie") 1 else if (authoritativeType == "manga") null else summary.totalEpisodes,
+            chapter = if (authoritativeType == "manga") initialProgress else 0,
+            totalChapters = if (authoritativeType == "manga") summary.totalChapters else null,
+            watchCount = if (authoritativeType == "movie" && (status == "completed" || (resolved.runtimeMin > 0 && movieWatched >= resolved.runtimeMin))) 1 else 0,
             runtimeMin = resolved.runtimeMin,
             runtimeSource = resolved.runtimeSource,
             subtype = resolved.subtype,
@@ -231,7 +470,33 @@ class NovaRepository(
     suspend fun updateItemAndTags(item: MediaItemEntity, tagNames: List<String>? = null) {
         val now = NovaTextUtils.utcNowMs()
         db.withTransaction {
-            dao.upsertItem(item.copy(updatedAt = now))
+            val previous = dao.getItemById(item.id)
+            val updatedItem = item.copy(updatedAt = now)
+            dao.upsertItem(updatedItem)
+            if (previous != null) {
+                val sameUnitFamily = previous.isMovie == updatedItem.isMovie &&
+                    (previous.mediaType.equals("manga", ignoreCase = true) == updatedItem.mediaType.equals("manga", ignoreCase = true))
+                if (sameUnitFamily) {
+                    val delta = updatedItem.primaryProgress - previous.primaryProgress
+                    if (delta != 0) {
+                        dao.insertProgressLog(
+                            ProgressLogEntity(
+                                id = UUID.randomUUID().toString(),
+                                itemId = updatedItem.id,
+                                mediaType = updatedItem.mediaType,
+                                delta = delta,
+                                runtimeMin = if (updatedItem.isMovie) {
+                                    1
+                                } else {
+                                    TodayWatchTimeEngine.safeRuntimeMinutes(updatedItem.mediaType, updatedItem.runtimeMin)
+                                },
+                                kind = if (delta < 0) "correction" else "live",
+                                atUtc = now
+                            )
+                        )
+                    }
+                }
+            }
             if (tagNames != null) {
                 dao.clearTagsForItem(item.id)
                 attachTagsByNames(item.id, tagNames)
@@ -249,6 +514,50 @@ class NovaRepository(
         val item = dao.getItemById(itemId) ?: return null
         val now = NovaTextUtils.utcNowMs()
 
+        if (item.isMovie) {
+            val totalRuntime = item.runtimeMin.takeIf { it > 0 }
+            val prevMinutes = item.watchedMinutes
+            val clampedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(targetProgress, totalRuntime)
+            val deltaMin = clampedMinutes - prevMinutes
+            val reachedEnd = totalRuntime != null && clampedMinutes >= totalRuntime
+            val nextStatus = when {
+                reachedEnd -> "completed"
+                clampedMinutes > 0 -> if (item.status == "watchlist" || item.status == "completed") "watching" else item.status
+                item.status == "watching" || item.status == "completed" -> "watchlist"
+                else -> item.status
+            }
+            val nextWatchCount = when {
+                reachedEnd -> item.watchCount.coerceAtLeast(1)
+                clampedMinutes == 0 -> 0
+                else -> item.watchCount
+            }
+            val updated = item.copy(
+                episode = clampedMinutes,
+                watchCount = nextWatchCount,
+                status = nextStatus,
+                holdReason = if (nextStatus == "watching") "" else item.holdReason,
+                updatedAt = now,
+                lastProgressAt = now
+            )
+            db.withTransaction {
+                dao.updateItem(updated)
+                if (deltaMin != 0) {
+                    dao.insertProgressLog(
+                        ProgressLogEntity(
+                            id = UUID.randomUUID().toString(),
+                            itemId = item.id,
+                            mediaType = "movie",
+                            delta = deltaMin,
+                            runtimeMin = 1,
+                            kind = if (deltaMin < 0) "correction" else "live",
+                            atUtc = now
+                        )
+                    )
+                }
+            }
+            return updated
+        }
+
         val result = TrackingEngine.step(
             currentStatus = item.status,
             currentProgress = item.primaryProgress,
@@ -260,23 +569,18 @@ class NovaRepository(
 
         val nextStatus = when {
             result.completedNow -> "completed"
+            result.movedToWatchlist -> "watchlist"
             result.movedToWatching -> "watching"
             item.holdReason == "awaiting_season" && result.delta > 0 -> "watching"
             else -> item.status
         }
-        val nextHoldReason = if (nextStatus == "watching") "" else item.holdReason
+        val nextHoldReason = if (nextStatus == "watching" || nextStatus == "watchlist" || nextStatus == "completed") "" else item.holdReason
 
         val updated = when (item.mediaType.lowercase()) {
             "manga" -> item.copy(
                 chapter = result.nextProgress,
                 status = nextStatus,
                 holdReason = nextHoldReason,
-                updatedAt = now,
-                lastProgressAt = now
-            )
-            "movie" -> item.copy(
-                watchCount = result.nextProgress,
-                status = if (result.nextProgress >= 1) "completed" else "watchlist",
                 updatedAt = now,
                 lastProgressAt = now
             )
@@ -298,8 +602,8 @@ class NovaRepository(
                         itemId = item.id,
                         mediaType = item.mediaType,
                         delta = result.delta,
-                        runtimeMin = item.runtimeMin,
-                        kind = result.ledgerKind,
+                        runtimeMin = TodayWatchTimeEngine.safeRuntimeMinutes(item.mediaType, item.runtimeMin),
+                        kind = if (result.delta < 0) "correction" else "live",
                         atUtc = now
                     )
                 )
@@ -326,9 +630,77 @@ class NovaRepository(
     }
 
     suspend fun setStatus(itemId: String, status: String, holdReason: String = "") {
-        val item = dao.getItemById(itemId) ?: return
         val now = NovaTextUtils.utcNowMs()
-        dao.updateItem(item.copy(status = status, holdReason = holdReason, updatedAt = now))
+        db.withTransaction {
+            val item = dao.getItemById(itemId) ?: return@withTransaction
+            if (status.equals("completed", ignoreCase = true)) {
+                if (item.isMovie) {
+                    val targetMin = TodayWatchTimeEngine.safeRuntimeMinutes("movie", item.runtimeMin)
+                    val finalMin = maxOf(item.watchedMinutes, targetMin)
+                    val deltaMin = finalMin - item.watchedMinutes
+                    val updated = item.copy(
+                        status = status,
+                        holdReason = holdReason,
+                        episode = finalMin,
+                        runtimeMin = if (item.runtimeMin > 0) item.runtimeMin else targetMin,
+                        watchCount = item.watchCount.coerceAtLeast(1),
+                        updatedAt = now,
+                        lastProgressAt = if (deltaMin != 0) now else item.lastProgressAt
+                    )
+                    dao.updateItem(updated)
+                    if (deltaMin > 0) {
+                        dao.insertProgressLog(
+                            ProgressLogEntity(
+                                id = UUID.randomUUID().toString(),
+                                itemId = item.id,
+                                mediaType = "movie",
+                                delta = deltaMin,
+                                runtimeMin = 1,
+                                kind = "live",
+                                atUtc = now
+                            )
+                        )
+                    }
+                } else {
+                    val total = item.primaryTotal
+                    val prevProgress = item.primaryProgress
+                    val nextProgress = if (total != null && total > prevProgress) total else prevProgress
+                    val delta = nextProgress - prevProgress
+                    val updated = when (item.mediaType.lowercase()) {
+                        "manga" -> item.copy(
+                            status = status,
+                            holdReason = holdReason,
+                            chapter = nextProgress,
+                            updatedAt = now,
+                            lastProgressAt = if (delta != 0) now else item.lastProgressAt
+                        )
+                        else -> item.copy(
+                            status = status,
+                            holdReason = holdReason,
+                            episode = nextProgress,
+                            updatedAt = now,
+                            lastProgressAt = if (delta != 0) now else item.lastProgressAt
+                        )
+                    }
+                    dao.updateItem(updated)
+                    if (delta > 0) {
+                        dao.insertProgressLog(
+                            ProgressLogEntity(
+                                id = UUID.randomUUID().toString(),
+                                itemId = item.id,
+                                mediaType = item.mediaType,
+                                delta = delta,
+                                runtimeMin = TodayWatchTimeEngine.safeRuntimeMinutes(item.mediaType, item.runtimeMin),
+                                kind = "live",
+                                atUtc = now
+                            )
+                        )
+                    }
+                }
+            } else {
+                dao.updateItem(item.copy(status = status, holdReason = holdReason, updatedAt = now))
+            }
+        }
     }
 
     suspend fun togglePin(itemId: String) {
@@ -401,11 +773,12 @@ class NovaRepository(
         for (raw in rawNames) {
             val clean = NovaTextUtils.toTitleCaseTag(NovaTextUtils.sanitizePlainText(raw))
             if (clean.isEmpty()) continue
+            val visual = SmartIdentityEngine.resolveTagVisual(clean)
             val existing = dao.findTagByName(clean)
             val tag = existing ?: TagEntity(
                 id = UUID.randomUUID().toString(),
                 name = clean,
-                colorHex = ChameleonColor.tagColorHex(clean),
+                colorHex = if (visual.isFranchiseTag) visual.accentHex else ChameleonColor.tagColorHex(clean),
                 createdAt = now
             ).also { dao.upsertTag(it) }
             dao.attachTag(ItemTagEntity(itemId, tag.id))
@@ -427,6 +800,104 @@ class NovaRepository(
 
     suspend fun forgetGhostMemory() = dao.clearAllGhostMemory()
     suspend fun clearMetaCache() = dao.clearAllMetaCache()
+
+    /** Caches Universe discovery lists in Room meta_cache for instant offline fallback. */
+    suspend fun saveCachedSummaries(key: String, items: List<UnifiedMediaSummary>, ttlMs: Long = 6L * 3600_000L) {
+        if (items.isEmpty()) return
+        runCatching {
+            val arr = JSONArray()
+            for (item in items) {
+                arr.put(
+                    org.json.JSONObject().apply {
+                        put("source", item.source)
+                        put("providerId", item.providerId)
+                        put("mediaType", item.mediaType)
+                        put("title", item.title)
+                        put("altTitles", JSONArray(item.altTitles))
+                        put("posterUrl", PosterUrlUpgrader.upgradeForWidth(item.posterUrl, 780, isBackdrop = false) ?: org.json.JSONObject.NULL)
+                        put("backdropUrl", PosterUrlUpgrader.upgradeForWidth(item.backdropUrl, 1280, isBackdrop = true) ?: org.json.JSONObject.NULL)
+                        put("accentHex", item.accentHex ?: org.json.JSONObject.NULL)
+                        if (item.publicRating != null) put("publicRating", item.publicRating.toDouble())
+                        if (item.totalEpisodes != null) put("totalEpisodes", item.totalEpisodes)
+                        if (item.totalChapters != null) put("totalChapters", item.totalChapters)
+                        if (item.runtimeMin != null) put("runtimeMin", item.runtimeMin)
+                        put("providerFormat", item.providerFormat ?: org.json.JSONObject.NULL)
+                        put("originCountry", item.originCountry ?: org.json.JSONObject.NULL)
+                        put("genres", JSONArray(item.genres))
+                        put("airingStatus", item.airingStatus)
+                        put("isOngoing", item.isOngoing)
+                        put("releaseDate", item.releaseDate)
+                        if (item.nextAiringAtUtcMs != null) put("nextAiringAtUtcMs", item.nextAiringAtUtcMs)
+                        if (item.nextAiringEp != null) put("nextAiringEp", item.nextAiringEp)
+                        put("synopsis", item.synopsis)
+                        put("studio", item.studio)
+                        if (item.seasonNumber != null) put("seasonNumber", item.seasonNumber)
+                        if (item.seasonCount != null) put("seasonCount", item.seasonCount)
+                        put("isMultiSeason", item.isMultiSeason)
+                        put("franchiseKey", item.franchiseKey ?: org.json.JSONObject.NULL)
+                    }
+                )
+            }
+            val now = NovaTextUtils.utcNowMs()
+            dao.upsertMetaCache(MetaCacheEntity(key, arr.toString(), now, now + ttlMs))
+        }
+    }
+
+    suspend fun loadCachedSummaries(key: String): List<UnifiedMediaSummary> = runCatching {
+        val entry = dao.getMetaCache(key) ?: return emptyList()
+        val arr = JSONArray(entry.json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val alts = mutableListOf<String>()
+                o.optJSONArray("altTitles")?.let { a ->
+                    for (j in 0 until a.length()) a.optString(j).takeIf { it.isNotBlank() }?.let(alts::add)
+                }
+                val genres = mutableListOf<String>()
+                o.optJSONArray("genres")?.let { g ->
+                    for (j in 0 until g.length()) g.optString(j).takeIf { it.isNotBlank() }?.let(genres::add)
+                }
+                add(
+                    UnifiedMediaSummary(
+                        source = o.optString("source", "anilist"),
+                        providerId = o.optString("providerId", ""),
+                        mediaType = o.optString("mediaType", "anime"),
+                        title = o.optString("title", "Untitled"),
+                        altTitles = alts,
+                        posterUrl = PosterUrlUpgrader.upgradeForWidth(
+                            o.optString("posterUrl").takeIf { it.isNotBlank() && it != "null" },
+                            targetWidthPx = 780,
+                            isBackdrop = false
+                        ),
+                        backdropUrl = PosterUrlUpgrader.upgradeForWidth(
+                            o.optString("backdropUrl").takeIf { it.isNotBlank() && it != "null" },
+                            targetWidthPx = 1280,
+                            isBackdrop = true
+                        ),
+                        accentHex = o.optString("accentHex").takeIf { it.isNotBlank() && it != "null" },
+                        publicRating = if (o.has("publicRating") && !o.isNull("publicRating")) o.optDouble("publicRating").toFloat() else null,
+                        totalEpisodes = if (o.has("totalEpisodes") && !o.isNull("totalEpisodes")) o.optInt("totalEpisodes") else null,
+                        totalChapters = if (o.has("totalChapters") && !o.isNull("totalChapters")) o.optInt("totalChapters") else null,
+                        runtimeMin = if (o.has("runtimeMin") && !o.isNull("runtimeMin")) o.optInt("runtimeMin") else null,
+                        providerFormat = o.optString("providerFormat").takeIf { it.isNotBlank() && it != "null" },
+                        originCountry = o.optString("originCountry").takeIf { it.isNotBlank() && it != "null" },
+                        genres = genres,
+                        airingStatus = o.optString("airingStatus", "unknown"),
+                        isOngoing = o.optBoolean("isOngoing", false),
+                        releaseDate = o.optString("releaseDate", ""),
+                        nextAiringAtUtcMs = if (o.has("nextAiringAtUtcMs") && !o.isNull("nextAiringAtUtcMs")) o.optLong("nextAiringAtUtcMs") else null,
+                        nextAiringEp = if (o.has("nextAiringEp") && !o.isNull("nextAiringEp")) o.optInt("nextAiringEp") else null,
+                        synopsis = o.optString("synopsis", ""),
+                        studio = o.optString("studio", ""),
+                        seasonNumber = if (o.has("seasonNumber") && !o.isNull("seasonNumber")) o.optInt("seasonNumber") else null,
+                        seasonCount = if (o.has("seasonCount") && !o.isNull("seasonCount")) o.optInt("seasonCount") else null,
+                        isMultiSeason = o.optBoolean("isMultiSeason", false),
+                        franchiseKey = o.optString("franchiseKey").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
 
     /** System Health Inbox smart grouping (Blueprint 3.10): dedup by hash, 5-card visible cap. */
     suspend fun logSystemHealth(

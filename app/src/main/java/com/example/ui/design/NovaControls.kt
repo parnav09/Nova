@@ -1,10 +1,21 @@
 package com.example.ui.design
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,8 +23,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -47,10 +60,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,11 +76,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -78,7 +106,12 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
+import coil.imageLoader
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
+import com.example.domain.PosterUrlUpgrader
 import com.example.ui.theme.BrightScrim
 import com.example.ui.theme.EcoBorder
 import com.example.ui.theme.FrostCyan
@@ -99,10 +132,19 @@ import com.example.ui.theme.WheelActiveStyle
 import com.example.ui.theme.WheelNeighborStyle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.util.lerp
 import java.io.File
 import kotlin.math.abs
 
-/** Media filter chip row with >=48dp touch targets. */
+/** Shared flagship cubic-bezier easing for crisp, snappy 120fps tab & section transitions. */
+val NovaTabEase = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+const val NovaTabEnterMs = 190
+const val NovaTabExitMs = 125
+
+/**
+ * Media/Category filter chip row with a single continuous GPU-accelerated sliding pill indicator
+ * (`drawRoundRect` with spring-interpolated float bounds — zero layout re-measurement or corner stretch).
+ */
 @Composable
 fun MediaFilterChipRow(
     options: List<Pair<String, String>>,
@@ -110,42 +152,256 @@ fun MediaFilterChipRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        items(options, key = { it.first }) { (key, label) ->
-            val selected = key == selectedKey
-            val bg by animateColorAsState(
-                if (selected) FrostCyan.copy(alpha = 0.18f) else Color(0xFF111116),
-                label = "media_chip_bg"
-            )
-            val border = if (selected) FrostCyan.copy(alpha = 0.6f) else GlassBorder
-            val fg = if (selected) FrostCyan else TextSecondary
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val chipBounds = remember { mutableStateMapOf<String, Pair<Float, Float>>() } // key -> (leftPx, widthPx)
+    val activeBounds = chipBounds[selectedKey]
+    val hasBounds = activeBounds != null
 
-            Surface(
-                onClick = { onSelect(key) },
-                shape = RoundedCornerShape(999.dp),
-                color = bg,
-                border = BorderStroke(1.dp, border),
+    val pillSpring = remember(tier.effectiveMotionTier) {
+        tier.motionSpec<Float>()
+    }
+    val targetLeft = activeBounds?.first ?: 0f
+    val targetWidth = activeBounds?.second ?: 0f
+    val animatedLeft by animateFloatAsState(
+        targetValue = targetLeft,
+        animationSpec = pillSpring,
+        label = "chip_pill_left"
+    )
+    val animatedWidth by animateFloatAsState(
+        targetValue = targetWidth,
+        animationSpec = pillSpring,
+        label = "chip_pill_width"
+    )
+    val pillAlpha by animateFloatAsState(
+        targetValue = if (hasBounds) 1f else 0f,
+        animationSpec = tween(140, easing = NovaTabEase),
+        label = "chip_pill_alpha"
+    )
+
+    // Gently keep the newly selected chip framed inside the viewport without abrupt jumps
+    LaunchedEffect(selectedKey, activeBounds) {
+        val bounds = activeBounds ?: return@LaunchedEffect
+        val padPx = with(density) { 24.dp.toPx() }
+        val chipLeft = bounds.first
+        val chipRight = bounds.first + bounds.second
+        val viewLeft = scrollState.value.toFloat()
+        val viewportWidth = scrollState.viewportSize.toFloat()
+        if (viewportWidth <= 0f) return@LaunchedEffect
+        val targetScroll = when {
+            chipLeft - padPx < viewLeft -> (chipLeft - padPx).coerceAtLeast(0f)
+            chipRight + padPx > viewLeft + viewportWidth ->
+                (chipRight + padPx - viewportWidth).coerceAtMost(scrollState.maxValue.toFloat())
+            else -> null
+        }
+        if (targetScroll != null) {
+            scrollState.animateScrollTo(targetScroll.toInt(), tween(220, easing = NovaTabEase))
+        }
+    }
+
+    val strokePx = with(density) { 1.dp.toPx() }
+    val fillActive = FrostCyan.copy(alpha = 0.18f)
+    val borderActive = FrostCyan.copy(alpha = 0.65f)
+    val fillInactive = Color(0xFF111116)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 16.dp)
+            .drawBehind {
+                if (pillAlpha > 0.01f && animatedWidth > 1f) {
+                    val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                    drawRoundRect(
+                        color = fillActive.copy(alpha = fillActive.alpha * pillAlpha),
+                        topLeft = Offset(animatedLeft, 0f),
+                        size = Size(animatedWidth, size.height),
+                        cornerRadius = corner
+                    )
+                    drawRoundRect(
+                        color = borderActive.copy(alpha = borderActive.alpha * pillAlpha),
+                        topLeft = Offset(animatedLeft + strokePx / 2f, strokePx / 2f),
+                        size = Size((animatedWidth - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                        cornerRadius = corner,
+                        style = Stroke(width = strokePx)
+                    )
+                }
+            },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        options.forEach { (key, label) ->
+            val selected = key == selectedKey
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
+            val fg by animateColorAsState(
+                targetValue = if (selected) FrostCyan else TextSecondary,
+                animationSpec = tween(160, easing = NovaTabEase),
+                label = "media_chip_fg"
+            )
+            val borderAlpha by animateFloatAsState(
+                targetValue = if (selected) 0f else 1f,
+                animationSpec = tween(140, easing = NovaTabEase),
+                label = "media_chip_inactive_border"
+            )
+
+            Box(
                 modifier = Modifier
+                    .onGloballyPositioned { coords ->
+                        val left = coords.positionInParent().x
+                        val w = coords.size.width.toFloat()
+                        val prev = chipBounds[key]
+                        if (prev == null || abs(prev.first - left) > 0.5f || abs(prev.second - w) > 0.5f) {
+                            chipBounds[key] = left to w
+                        }
+                    }
                     .minimumInteractiveComponentSize()
                     .heightIn(min = 48.dp)
-                    .testTag("media_chip_$key")
+                    .tactilePressScale(pressed, pressedScale = 0.94f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .drawBehind {
+                        if (borderAlpha > 0.01f) {
+                            val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                            drawRoundRect(
+                                color = fillInactive.copy(alpha = borderAlpha),
+                                cornerRadius = corner
+                            )
+                            drawRoundRect(
+                                color = GlassBorder.copy(alpha = GlassBorder.alpha * borderAlpha),
+                                topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                                size = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                                cornerRadius = corner,
+                                style = Stroke(width = strokePx)
+                            )
+                        }
+                    }
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null
+                    ) {
+                        if (key != selectedKey) {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        }
+                        onSelect(key)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("media_chip_$key"),
+                contentAlignment = Alignment.Center
             ) {
+                Text(
+                    text = label,
+                    color = fg,
+                    fontFamily = InterFontFamily,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Reusable spring-driven Sliding Segmented Control using zero-layout-pass GPU `drawRoundRect`
+ * so switching inner tabs (Timelines/Tags, Release/My Order, Performance Tier, Toast Speed)
+ * glides smoothly at 60-120fps with subtle selection() haptics.
+ */
+@Composable
+fun <T> SlidingSegmentedControl(
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    accentColor: Color = FrostCyan,
+    containerColor: Color = OnyxRaised,
+    tagPrefix: String = "segment"
+) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+    val density = LocalDensity.current
+    val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+    val count = options.size.coerceAtLeast(1)
+
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = tier.motionSpec(),
+        label = "sliding_seg_idx"
+    )
+    val strokePx = with(density) { 1.dp.toPx() }
+    val fillActive = accentColor.copy(alpha = 0.20f)
+    val borderActive = accentColor.copy(alpha = 0.58f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(containerColor)
+            .border(1.dp, GlassBorder, RoundedCornerShape(999.dp))
+            .padding(4.dp)
+            .drawBehind {
+                val segWidth = size.width / count.toFloat()
+                val left = segWidth * animatedIndex
+                val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = fillActive,
+                    topLeft = Offset(left, 0f),
+                    size = Size(segWidth, size.height),
+                    cornerRadius = corner
+                )
+                drawRoundRect(
+                    color = borderActive,
+                    topLeft = Offset(left + strokePx / 2f, strokePx / 2f),
+                    size = Size((segWidth - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                    cornerRadius = corner,
+                    style = Stroke(width = strokePx)
+                )
+            }
+    ) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            options.forEach { (key, label) ->
+                val isSelected = key == selected
+                val fg by animateColorAsState(
+                    targetValue = if (isSelected) accentColor else TextSecondary,
+                    animationSpec = tween(160, easing = NovaTabEase),
+                    label = "seg_fg"
+                )
+                val interactionSource = remember { MutableInteractionSource() }
+                val pressed by interactionSource.collectIsPressedAsState()
                 Box(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = if (compact) 40.dp else 44.dp)
+                        .minimumInteractiveComponentSize()
+                        .tactilePressScale(pressed, pressedScale = 0.95f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null
+                        ) {
+                            if (key != selected) {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            }
+                            onSelect(key)
+                        }
+                        .padding(horizontal = if (compact) 6.dp else 10.dp)
+                        .testTag("${tagPrefix}_$key"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
                         color = fg,
                         fontFamily = InterFontFamily,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontSize = 13.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = if (compact) 11.sp else 13.sp,
                         maxLines = 1,
-                        softWrap = false
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -167,6 +423,9 @@ fun ExpandingStatusChipRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -179,14 +438,27 @@ fun ExpandingStatusChipRow(
             val accent = statusAccentColor(status)
             val label = statusDisplayLabel(status, isMangaOnly)
             val count = counts[status] ?: 0
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
             val bg by animateColorAsState(
-                if (active) accent.copy(alpha = 0.18f) else Color(0xFF111116),
+                targetValue = if (active) accent.copy(alpha = 0.18f) else Color(0xFF111116),
+                animationSpec = tier.motionSpec(),
                 label = "status_chip_bg"
             )
-            val borderColor = if (active) accent.copy(alpha = 0.65f) else GlassBorder
+            val borderColor by animateColorAsState(
+                targetValue = if (active) accent.copy(alpha = 0.65f) else GlassBorder,
+                animationSpec = tier.motionSpec(),
+                label = "status_chip_border"
+            )
 
             Surface(
-                onClick = { onSelect(status) },
+                onClick = {
+                    if (status != selectedStatus) {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    }
+                    onSelect(status)
+                },
+                interactionSource = interactionSource,
                 shape = RoundedCornerShape(999.dp),
                 color = bg,
                 border = BorderStroke(1.dp, borderColor),
@@ -194,6 +466,7 @@ fun ExpandingStatusChipRow(
                     .minimumInteractiveComponentSize()
                     .heightIn(min = 48.dp)
                     .then(if (active) Modifier.weight(1f, fill = false) else Modifier.widthIn(min = 48.dp))
+                    .tactilePressScale(pressed, pressedScale = 0.94f)
                     .testTag("status_chip_$status")
                     .semantics { contentDescription = "$label, $count items" }
             ) {
@@ -207,7 +480,11 @@ fun ExpandingStatusChipRow(
                         size = 18.dp,
                         tintOverride = if (active) accent else TextSecondary
                     )
-                    AnimatedVisibility(visible = active) {
+                    AnimatedVisibility(
+                        visible = active,
+                        enter = expandHorizontally(animationSpec = tier.motionSpec()) + fadeIn(tween(tier.morphDurationMs)),
+                        exit = shrinkHorizontally(animationSpec = tier.motionSpec()) + fadeOut(tween(120))
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Spacer(Modifier.width(6.dp))
                             Text(
@@ -249,34 +526,50 @@ fun MagneticStatusTrack(
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     val selectedIndex = options.indexOf(selectedStatus).coerceAtLeast(0)
+    val density = LocalDensity.current
+    val strokePx = with(density) { 1.dp.toPx() }
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = tier.motionSpec(),
+        label = "magnetic_indicator_idx"
+    )
+    val targetAccent = statusAccentColor(selectedStatus)
+    val activeColor by animateColorAsState(
+        targetValue = targetAccent,
+        animationSpec = tween(180, easing = NovaTabEase),
+        label = "magnetic_color"
+    )
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(999.dp))
             .background(OnyxRaised)
             .border(1.dp, GlassBorder, RoundedCornerShape(999.dp))
             .padding(4.dp)
+            .drawBehind {
+                val count = options.size.coerceAtLeast(1)
+                val segWidth = size.width / count.toFloat()
+                val left = segWidth * animatedIndex
+                val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = activeColor.copy(alpha = 0.22f),
+                    topLeft = Offset(left, 0f),
+                    size = Size(segWidth, size.height),
+                    cornerRadius = corner
+                )
+                drawRoundRect(
+                    color = activeColor.copy(alpha = 0.55f),
+                    topLeft = Offset(left + strokePx / 2f, strokePx / 2f),
+                    size = Size((segWidth - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                    cornerRadius = corner,
+                    style = Stroke(width = strokePx)
+                )
+            }
     ) {
-        val segmentWidth = maxWidth / options.size.coerceAtLeast(1)
-        val indicatorOffset by animateDpAsState(
-            targetValue = segmentWidth * selectedIndex,
-            animationSpec = tier.motionSpec(),
-            label = "magnetic_indicator"
-        )
-        val activeColor = statusAccentColor(selectedStatus)
-
-        Box(
-            modifier = Modifier
-                .offset(x = indicatorOffset)
-                .width(segmentWidth)
-                .height(44.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(activeColor.copy(alpha = 0.22f))
-                .border(1.dp, activeColor.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-        )
-
         Row(modifier = Modifier.fillMaxWidth()) {
             options.forEach { status ->
                 val selected = status == selectedStatus
@@ -294,7 +587,12 @@ fun MagneticStatusTrack(
                         .weight(1f)
                         .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .clickable { onSelect(status) }
+                        .clickable {
+                            if (status != selectedStatus) {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            }
+                            onSelect(status)
+                        }
                         .testTag("track_status_$status"),
                     contentAlignment = Alignment.Center
                 ) {
@@ -326,57 +624,106 @@ fun CounterHoldButton(
     label: String = "+1",
     accent: Color = FrostCyan,
     testTag: String = "increment_button",
-    contentDescriptionText: String = "Add one episode"
+    contentDescriptionText: String = "Add one episode",
+    enabled: Boolean = true,
+    isFinalStep: Boolean = false
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val context = LocalContext.current
     val haptics = remember(context) { NovaHaptics(context) }
     val latestOnIncrement by rememberUpdatedState(onIncrement)
+    val latestIsFinalStep by rememberUpdatedState(isFinalStep)
+    val latestEnabled by rememberUpdatedState(enabled)
     val scope = rememberCoroutineScope()
     var pressed by remember { mutableStateOf(false) }
+
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> GlassFillBright.copy(alpha = 0.4f)
+            pressed -> accent.copy(alpha = 0.34f)
+            else -> accent.copy(alpha = 0.18f)
+        },
+        animationSpec = tween(durationMillis = if (pressed) 70 else 160),
+        label = "counter_btn_bg"
+    )
+    val borderAlpha by animateFloatAsState(
+        targetValue = when {
+            !enabled -> 0.2f
+            pressed -> 0.9f
+            else -> 0.55f
+        },
+        animationSpec = tier.pressSpringSpec(),
+        label = "counter_btn_border"
+    )
 
     Box(
         modifier = modifier
             .size(56.dp)
+            .tactilePressScale(pressed && enabled, pressedScale = 0.90f)
             .testTag(testTag)
             .semantics { contentDescription = contentDescriptionText }
             .clip(RoundedCornerShape(16.dp))
-            .background(if (pressed) accent.copy(alpha = 0.34f) else accent.copy(alpha = 0.18f))
-            .border(1.dp, accent.copy(alpha = if (pressed) 0.9f else 0.55f), RoundedCornerShape(16.dp))
+            .background(bgColor)
+            .border(1.dp, accent.copy(alpha = borderAlpha), RoundedCornerShape(16.dp))
             .pointerInput(tier.hapticsEnabled, tier.activeTier) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume() // Prevent tap leakage to parent card/row clickables
+                    if (!latestEnabled) {
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        } while (event.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
                     pressed = true
+                    val hitFinal = latestIsFinalStep
                     latestOnIncrement()
-                    haptics.snap(view, tier.hapticsEnabled, tier.activeTier)
+                    if (hitFinal) {
+                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                    } else {
+                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                    }
 
                     val holdStart = System.currentTimeMillis()
                     var nextTickAt = holdStart + 450L
                     val holdJob = scope.launch {
-                        while (true) {
+                        while (latestEnabled) {
                             val now = System.currentTimeMillis()
                             val elapsed = now - holdStart
                             val interval = if (elapsed < 2000L) 400L else 250L // Gear shift, capped 4/sec
                             if (now >= nextTickAt) {
+                                val stepFinal = latestIsFinalStep
                                 latestOnIncrement()
-                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                if (stepFinal) {
+                                    haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    break
+                                } else {
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                }
                                 nextTickAt = now + interval
                             }
                             delay(40L)
                         }
                     }
 
-                    waitForUpOrCancellation()
-                    holdJob.cancel()
-                    pressed = false
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        holdJob.cancel()
+                        pressed = false
+                    }
                 }
             },
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = accent,
+            color = if (enabled) accent else TextTertiary,
             fontFamily = InterFontFamily,
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,
@@ -410,9 +757,14 @@ fun HapticPickerWheel(
     }
     val initialIndex = (value - minValue).coerceIn(0, (range.size - 1).coerceAtLeast(0))
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
+    val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
+    val scope = rememberCoroutineScope()
     val itemHeightDp = 48.dp
     val density = LocalDensity.current
     val itemHeightPx = with(density) { itemHeightDp.toPx() }
+    var lastHapticValue by remember { mutableIntStateOf(value) }
+    val latestValue by rememberUpdatedState(value)
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
 
     val centeredIndex by remember {
         derivedStateOf {
@@ -424,20 +776,35 @@ fun HapticPickerWheel(
 
     LaunchedEffect(centeredIndex) {
         val newVal = range.getOrNull(centeredIndex) ?: return@LaunchedEffect
-        if (newVal != value) {
-            onValueChange(newVal)
+        if (newVal != lastHapticValue && newVal != latestValue) {
+            lastHapticValue = newVal
             haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+            latestOnValueChange(newVal)
         }
     }
 
     LaunchedEffect(value, minValue, maxValue) {
+        lastHapticValue = value
         val targetIdx = (value - minValue).coerceIn(0, (range.size - 1).coerceAtLeast(0))
         if (abs(listState.firstVisibleItemIndex - targetIdx) > 0 && !listState.isScrollInProgress) {
             listState.scrollToItem(targetIdx)
         }
     }
 
-    val accent = if (isOngoingUnlockActive) FrostCyan else GlassBorder
+    val accent by animateColorAsState(
+        targetValue = if (isOngoingUnlockActive || listState.isScrollInProgress) FrostCyan.copy(alpha = if (isOngoingUnlockActive) 1f else 0.45f) else GlassBorder,
+        animationSpec = tier.motionSpec(),
+        label = "wheel_border"
+    )
+    val centerBandBg by animateColorAsState(
+        targetValue = when {
+            isOngoingUnlockActive -> FrostCyan.copy(alpha = 0.14f)
+            listState.isScrollInProgress -> Color(0x26FFFFFF)
+            else -> GlassFillBright
+        },
+        animationSpec = tier.motionSpec(),
+        label = "wheel_band_bg"
+    )
 
     Column(
         modifier = modifier,
@@ -468,24 +835,43 @@ fun HapticPickerWheel(
                     .padding(horizontal = 8.dp)
                     .height(itemHeightDp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(if (isOngoingUnlockActive) FrostCyan.copy(alpha = 0.14f) else GlassFillBright)
+                    .background(centerBandBg)
             )
             LazyColumn(
                 state = listState,
+                flingBehavior = snapFlingBehavior,
                 contentPadding = PaddingValues(vertical = itemHeightDp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(range, key = { it }) { number ->
-                    val isCenter = number == range.getOrNull(centeredIndex)
+                items(range.size, key = { range[it] }) { idx ->
+                    val number = range[idx]
+                    val isCenter = idx == centeredIndex
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(itemHeightDp)
-                            .clickable {
-                                val idx = (number - minValue).coerceIn(0, (range.size - 1).coerceAtLeast(0))
-                                onValueChange(number)
-                                haptics.snap(view, tier.hapticsEnabled, tier.activeTier)
+                            .graphicsLayer {
+                                val scrollPos = listState.firstVisibleItemIndex + (listState.firstVisibleItemScrollOffset / itemHeightPx)
+                                val distance = abs(idx - scrollPos).coerceIn(0f, 1.5f)
+                                val factor = 1f - (distance / 1.5f).coerceIn(0f, 1f)
+                                val scale = lerp(0.76f, 1.0f, factor)
+                                scaleX = scale
+                                scaleY = scale
+                                alpha = lerp(0.28f, 1.0f, factor)
+                            }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                if (number != value) {
+                                    lastHapticValue = number
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onValueChange(number)
+                                    scope.launch {
+                                        listState.animateScrollToItem(idx)
+                                    }
+                                }
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -516,8 +902,14 @@ fun HapticPickerWheel(
                         .size(28.dp)
                         .clip(CircleShape)
                         .clickable(enabled = value > minValue) {
-                            onValueChange((value - 1).coerceAtLeast(minValue))
-                            haptics.snap(view, tier.hapticsEnabled, tier.activeTier)
+                            val nextVal = (value - 1).coerceAtLeast(minValue)
+                            if (nextVal != value) {
+                                lastHapticValue = nextVal
+                                haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
+                                onValueChange(nextVal)
+                                val targetIdx = (nextVal - minValue).coerceIn(0, (range.size - 1).coerceAtLeast(0))
+                                scope.launch { listState.animateScrollToItem(targetIdx) }
+                            }
                         }
                         .semantics { contentDescription = "Decrease $label" },
                     contentAlignment = Alignment.Center
@@ -530,8 +922,14 @@ fun HapticPickerWheel(
                         .size(28.dp)
                         .clip(CircleShape)
                         .clickable(enabled = value < maxValue) {
-                            onValueChange((value + 1).coerceAtMost(maxValue))
-                            haptics.snap(view, tier.hapticsEnabled, tier.activeTier)
+                            val nextVal = (value + 1).coerceAtMost(maxValue)
+                            if (nextVal != value) {
+                                lastHapticValue = nextVal
+                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                onValueChange(nextVal)
+                                val targetIdx = (nextVal - minValue).coerceIn(0, (range.size - 1).coerceAtLeast(0))
+                                scope.launch { listState.animateScrollToItem(targetIdx) }
+                            }
                         }
                         .semantics { contentDescription = "Increase $label" },
                     contentAlignment = Alignment.Center
@@ -553,11 +951,17 @@ fun MiniPadDialog(
     currentValue: Int,
     maxValue: Int?,
     onConfirm: (Int) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    cardModifier: Modifier = Modifier,
+    unitLabel: String = ""
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     var buffer by remember(currentValue) { mutableStateOf("") }
     val displayText = if (buffer.isEmpty()) currentValue.toString() else buffer
-    val limitLabel = maxValue?.let { "Max $it" } ?: "Ongoing (max 9999)"
+    val unitSuffix = if (unitLabel.isNotBlank()) " $unitLabel" else ""
+    val limitLabel = maxValue?.let { "Max $it$unitSuffix" } ?: "Ongoing (max 9999)"
 
     Box(
         modifier = Modifier
@@ -572,7 +976,7 @@ fun MiniPadDialog(
         contentAlignment = Alignment.Center
     ) {
         SpatialGlassSurface(
-            modifier = Modifier
+            modifier = cardModifier
                 .widthIn(max = 312.dp)
                 .padding(horizontal = 24.dp)
                 .clickable(
@@ -595,14 +999,23 @@ fun MiniPadDialog(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    text = displayText,
-                    fontFamily = OutfitFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 40.sp,
-                    color = if (buffer.isEmpty()) TextSecondary else PureWhite,
-                    maxLines = 1
-                )
+                AnimatedContent(
+                    targetState = displayText,
+                    transitionSpec = {
+                        (slideInVertically(tween(130)) { it / 4 } + fadeIn(tween(130)) + scaleIn(initialScale = 0.92f, animationSpec = tween(130))) togetherWith
+                            (slideOutVertically(tween(90)) { -it / 4 } + fadeOut(tween(90)))
+                    },
+                    label = "minipad_digit_roll"
+                ) { shown ->
+                    Text(
+                        text = shown,
+                        fontFamily = OutfitFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 40.sp,
+                        color = if (buffer.isEmpty()) TextSecondary else PureWhite,
+                        maxLines = 1
+                    )
+                }
                 Text(
                     text = limitLabel,
                     color = TextTertiary,
@@ -626,28 +1039,50 @@ fun MiniPadDialog(
                         row.forEach { key ->
                             val isConfirm = key == "OK"
                             val isBackspace = key == "BS"
+                            val interactionSource = remember { MutableInteractionSource() }
+                            val pressed by interactionSource.collectIsPressedAsState()
+                            val keyBg by animateColorAsState(
+                                targetValue = when {
+                                    isConfirm && pressed -> FrostCyan.copy(alpha = 0.82f)
+                                    isConfirm -> FrostCyan
+                                    pressed -> Color(0x2EFFFFFF)
+                                    else -> GlassFillBright
+                                },
+                                animationSpec = tween(70),
+                                label = "minipad_key_bg_$key"
+                            )
                             Surface(
                                 onClick = {
                                     when {
-                                        isBackspace -> if (buffer.isNotEmpty()) buffer = buffer.dropLast(1)
+                                        isBackspace -> {
+                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                            if (buffer.isNotEmpty()) buffer = buffer.dropLast(1)
+                                        }
                                         isConfirm -> {
                                             val parsed = buffer.toIntOrNull()
                                             if (parsed == null) {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                 onDismiss() // Empty/invalid reverts cleanly
                                             } else {
+                                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                                 val upper = maxValue ?: 9999
                                                 onConfirm(parsed.coerceIn(0, upper))
                                             }
                                         }
-                                        buffer.length < 4 -> buffer += key
+                                        else -> {
+                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                            if (buffer.length < 4) buffer += key
+                                        }
                                     }
                                 },
+                                interactionSource = interactionSource,
                                 shape = RoundedCornerShape(16.dp),
-                                color = if (isConfirm) FrostCyan else GlassFillBright,
+                                color = keyBg,
                                 border = BorderStroke(1.dp, if (isConfirm) FrostCyan else GlassBorder),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 52.dp)
+                                    .tactilePressScale(pressed, pressedScale = 0.90f)
                                     .testTag("minipad_key_$key")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -688,6 +1123,29 @@ fun MiniPadDialog(
  * 2) Skeleton Gloss while decoding
  * 3) Deterministic Outfit Bold initial glass tile (never shows a broken-image icon!)
  */
+/** Subtle OLED-calibrated micro-contrast & richness filter so posters pop crisply off Void Black. */
+private val PosterCrispnessColorFilter: ColorFilter by lazy {
+    val contrast = 1.07f
+    val brightness = -5.0f
+    val saturation = 1.08f
+    val lumR = 0.2126f
+    val lumG = 0.7152f
+    val lumB = 0.0722f
+    val invSat = 1f - saturation
+    val r = invSat * lumR
+    val g = invSat * lumG
+    val b = invSat * lumB
+    val matrix = ColorMatrix(
+        floatArrayOf(
+            (r + saturation) * contrast, g * contrast, b * contrast, 0f, brightness,
+            r * contrast, (g + saturation) * contrast, b * contrast, 0f, brightness,
+            r * contrast, g * contrast, (b + saturation) * contrast, 0f, brightness,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    ColorFilter.colorMatrix(matrix)
+}
+
 @Composable
 fun NovaPosterImage(
     title: String,
@@ -697,9 +1155,13 @@ fun NovaPosterImage(
     modifier: Modifier = Modifier,
     aspectRatioValue: Float = 2f / 3f,
     shape: Shape = RoundedCornerShape(16.dp),
-    applyBrightScrim: Boolean = false
+    applyBrightScrim: Boolean = false,
+    allowNetworkLoad: Boolean = true,
+    targetWidthPx: Int = 520,
+    targetHeightPx: Int = 780
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val (fallbackA, fallbackB) = remember(title, accentHexA, accentHexB) {
         val parsedA = ChameleonColor.parseHexOrNull(accentHexA)
         val parsedB = ChameleonColor.parseHexOrNull(accentHexB)
@@ -712,35 +1174,109 @@ fun NovaPosterImage(
         }
     }
 
-    val modelData: Any? = remember(posterUrlOrPath) {
-        if (posterUrlOrPath.isNullOrBlank()) null
-        else if (posterUrlOrPath.startsWith("http://") || posterUrlOrPath.startsWith("https://")) posterUrlOrPath
-        else File(posterUrlOrPath).takeIf { it.exists() }
+    val tier = LocalNovaTier.current
+    val maxTierDecodeW = when (tier.activeTier) {
+        com.example.ui.theme.PerformanceTier.APEX -> 1280
+        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 840
+        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 520
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .aspectRatio(aspectRatioValue)
             .clip(shape)
             .background(Brush.linearGradient(listOf(fallbackA.copy(alpha = 0.65f), fallbackB.copy(alpha = 0.45f), Onyx)))
             .border(1.dp, GlassBorder, shape)
     ) {
-        if (modelData != null) {
+        // Compute razor-sharp decode resolution from actual rendered slot size (bounded by tier)
+        val measuredW = with(density) { maxWidth.toPx().toInt() }.takeIf { it in 1..4096 } ?: targetWidthPx
+        val decodeW = maxOf(measuredW, (targetWidthPx * 0.9f).toInt()).coerceIn(96, maxTierDecodeW)
+        val decodeH = (decodeW / aspectRatioValue.coerceAtLeast(0.4f)).toInt().coerceIn(96, (maxTierDecodeW * 1.6f).toInt())
+
+        val isBackdropSlot = aspectRatioValue >= 1.0f
+        val upgradedUrl = remember(posterUrlOrPath, decodeW, isBackdropSlot) {
+            if (posterUrlOrPath != null && (posterUrlOrPath.startsWith("http://") || posterUrlOrPath.startsWith("https://"))) {
+                PosterUrlUpgrader.upgradeForWidth(posterUrlOrPath, decodeW, isBackdrop = isBackdropSlot)
+            } else {
+                posterUrlOrPath
+            }
+        }
+        val sizeBucket = PosterUrlUpgrader.cacheSizeBucket(decodeW)
+        val memCacheKey = remember(upgradedUrl, sizeBucket) {
+            if (upgradedUrl.isNullOrBlank()) null else "${upgradedUrl}@$sizeBucket"
+        }
+
+        val modelData: Any? = remember(upgradedUrl) {
+            if (upgradedUrl.isNullOrBlank()) null
+            else if (upgradedUrl.startsWith("http://") || upgradedUrl.startsWith("https://")) upgradedUrl
+            else File(upgradedUrl).takeIf { it.exists() }
+        }
+
+        // O(1) Coil memory-cache hit check scoped to resolution bucket so thumbnails never blur heroes
+        val isInMemoryCache = remember(memCacheKey) {
+            memCacheKey != null && context.imageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null
+        }
+        val shouldLoadImage = modelData != null && (allowNetworkLoad || isInMemoryCache)
+
+        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey) {
+            if (!shouldLoadImage) null
+            else ImageRequest.Builder(context)
+                .data(modelData)
+                .memoryCacheKey(memCacheKey)
+                .diskCacheKey(upgradedUrl)
+                .size(decodeW, decodeH)
+                .scale(Scale.FILL)
+                .precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                .crossfade(
+                    when (tier.activeTier) {
+                        com.example.ui.theme.PerformanceTier.APEX -> 160
+                        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 110
+                        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 70
+                    }
+                )
+                .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
+                .build()
+        }
+
+        if (imageRequest != null) {
             SubcomposeAsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(modelData)
-                    .crossfade(220)
-                    .build(),
+                model = imageRequest,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
+                colorFilter = if (tier.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT) {
+                    PosterCrispnessColorFilter
+                } else null,
                 modifier = Modifier.fillMaxSize()
             ) {
                 when (painter.state) {
                     is AsyncImagePainter.State.Success -> SubcomposeAsyncImageContent()
-                    is AsyncImagePainter.State.Loading -> SkeletonGloss(modifier = Modifier.fillMaxSize(), shape = shape)
+                    is AsyncImagePainter.State.Loading -> {
+                        // Ultra-lightweight color-matched placeholder during settle/decode
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(fallbackA.copy(alpha = 0.45f), fallbackB.copy(alpha = 0.30f), Color(0xFF0E0E14))
+                                    )
+                                )
+                        )
+                    }
                     else -> GeneratedPosterFallback(title, fallbackA, fallbackB)
                 }
             }
+        } else if (modelData != null) {
+            // Fast-scroll deferred state: zero network/decode overhead, locked layout
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.linearGradient(
+                            listOf(fallbackA.copy(alpha = 0.50f), fallbackB.copy(alpha = 0.34f), Color(0xFF0D0D13))
+                        )
+                    )
+            )
         } else {
             GeneratedPosterFallback(title, fallbackA, fallbackB)
         }

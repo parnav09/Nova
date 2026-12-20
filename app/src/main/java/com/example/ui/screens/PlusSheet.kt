@@ -5,11 +5,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,10 +40,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +54,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -62,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -71,15 +83,19 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.ui.PlusSheetState
 import com.example.ui.design.HapticPickerWheel
 import com.example.ui.design.MagneticStatusTrack
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
@@ -126,16 +142,61 @@ fun PlusBottomSheet(
         studio: String,
         releaseDate: String,
         tagsRaw: String,
+        providerFormat: String?,
+        originCountry: String,
+        genres: List<String>,
+        watchedMinutes: Int,
         saveAndAddAnother: Boolean
     ) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    sheetModifier: Modifier = Modifier
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
 
-    var source by remember(state, existingItem) { mutableStateOf(existingItem?.source ?: prefill?.source ?: "custom") }
+    val initialSource = existingItem?.source ?: prefill?.source ?: "custom"
+    val initialFormat = prefill?.providerFormat
+        ?: if (existingItem?.subtype == "anime_movie") "MOVIE" else null
+    val initialProviderRuntime = prefill?.runtimeMin
+        ?: existingItem?.runtimeMin?.takeIf { existingItem.runtimeSource == "provider" }
+    val initialMediaType = remember(state, existingItem) {
+        when {
+            existingItem != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
+                source = existingItem.source,
+                rawType = existingItem.mediaType,
+                rawFormat = initialFormat,
+                durationMin = initialProviderRuntime?.takeIf { existingItem.subtype == "anime_movie" || existingItem.mediaType == "movie" },
+                fallbackMediaType = existingItem.mediaType
+            )
+            prefill != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
+                source = prefill.source,
+                rawType = prefill.mediaType,
+                rawFormat = prefill.providerFormat,
+                durationMin = prefill.runtimeMin,
+                fallbackMediaType = prefill.mediaType
+            )
+            else -> "anime"
+        }
+    }
+
+    var source by remember(state, existingItem) { mutableStateOf(initialSource) }
     var providerId by remember(state, existingItem) { mutableStateOf(existingItem?.providerId ?: prefill?.providerId ?: "") }
-    var mediaType by remember(state, existingItem) { mutableStateOf(existingItem?.mediaType ?: prefill?.mediaType ?: "anime") }
+    var providerFormat by remember(state, existingItem) { mutableStateOf(initialFormat) }
+    var originCountry by remember(state, existingItem) { mutableStateOf(existingItem?.originCountry ?: prefill?.originCountry ?: "") }
+    var genres by remember(state, existingItem) {
+        mutableStateOf(
+            prefill?.genres?.takeIf { it.isNotEmpty() } ?: existingItem?.genresJson?.let { json ->
+                runCatching {
+                    val arr = org.json.JSONArray(json)
+                    List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+            } ?: emptyList()
+        )
+    }
+    var mediaType by remember(state, existingItem) { mutableStateOf(initialMediaType) }
     var title by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
     var status by remember(state, existingItem) { mutableStateOf(existingItem?.status ?: "watchlist") }
     var isOngoing by remember(state, existingItem) { mutableStateOf(existingItem?.isOngoing ?: prefill?.isOngoing ?: false) }
@@ -146,10 +207,10 @@ fun PlusBottomSheet(
     var volume by remember(state, existingItem) { mutableIntStateOf(existingItem?.volume ?: 0) }
     var totalChapters by remember(state, existingItem) { mutableStateOf(existingItem?.totalChapters ?: prefill?.totalChapters) }
     var watchCount by remember(state, existingItem) { mutableIntStateOf(existingItem?.watchCount ?: 0) }
+    var watchedMinutes by remember(state, existingItem) { mutableIntStateOf(existingItem?.watchedMinutes ?: 0) }
     var runtimeOverride by remember(state, existingItem) { mutableStateOf(existingItem?.runtimeUserOverride) }
-    var providerRuntime by remember(state, existingItem) {
-        mutableStateOf(prefill?.runtimeMin ?: existingItem?.runtimeMin?.takeIf { existingItem.runtimeSource == "provider" })
-    }
+    var providerRuntime by remember(state, existingItem) { mutableStateOf(initialProviderRuntime) }
+    var allowMovieRuntimeEdit by remember(state, existingItem) { mutableStateOf(false) }
     var posterUrl by remember(state, existingItem) { mutableStateOf(existingItem?.posterUrl ?: prefill?.posterUrl) }
     var backdropUrl by remember(state, existingItem) { mutableStateOf(existingItem?.backdropUrl ?: prefill?.backdropUrl) }
     var accentHex by remember(state, existingItem) { mutableStateOf(existingItem?.accentA ?: prefill?.accentHex) }
@@ -209,7 +270,7 @@ fun PlusBottomSheet(
         contentAlignment = Alignment.BottomCenter
     ) {
         SpatialGlassSurface(
-            modifier = Modifier
+            modifier = sheetModifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.86f)
                 .clickable(
@@ -253,7 +314,13 @@ fun PlusBottomSheet(
                         fontSize = 22.sp,
                         color = PureWhite
                     )
-                    IconButton(onClick = onDismiss, modifier = Modifier.testTag("plus_close_button")) {
+                    IconButton(
+                        onClick = {
+                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                            onDismiss()
+                        },
+                        modifier = Modifier.testTag("plus_close_button")
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_close), tint = TextSecondary)
                     }
                 }
@@ -288,10 +355,16 @@ fun PlusBottomSheet(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Surface(
                                         onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                             runCatching {
                                                 val o = JSONObject(draft.fieldsJson)
                                                 title = o.optString("title", title)
-                                                mediaType = o.optString("mediaType", mediaType)
+                                                mediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                                                    source = source,
+                                                    rawType = o.optString("mediaType", mediaType),
+                                                    rawFormat = providerFormat,
+                                                    fallbackMediaType = mediaType
+                                                )
                                                 status = o.optString("status", status)
                                                 posterUrl = draft.imagePath ?: posterUrl
                                             }
@@ -306,7 +379,10 @@ fun PlusBottomSheet(
                                         }
                                     }
                                     Surface(
-                                        onClick = onDiscardDraft,
+                                        onClick = {
+                                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                            onDiscardDraft()
+                                        },
                                         shape = RoundedCornerShape(999.dp),
                                         color = GlassFillBright,
                                         modifier = Modifier.heightIn(min = 48.dp)
@@ -384,17 +460,40 @@ fun PlusBottomSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Suggestions", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             searchResults.take(4).forEach { result ->
+                                val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                                    source = result.source,
+                                    rawType = result.mediaType,
+                                    rawFormat = result.providerFormat,
+                                    durationMin = result.runtimeMin,
+                                    fallbackMediaType = result.mediaType
+                                )
+                                val badgeLabel = buildString {
+                                    append(ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, result.providerFormat))
+                                    if (resolvedType == "movie" && result.runtimeMin != null && result.runtimeMin > 0) {
+                                        append(" · ${result.runtimeMin} min")
+                                    }
+                                }
                                 Surface(
                                     onClick = {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                         source = result.source
                                         providerId = result.providerId
-                                        mediaType = result.mediaType
+                                        providerFormat = result.providerFormat
+                                        originCountry = result.originCountry.orEmpty()
+                                        genres = result.genres
+                                        mediaType = resolvedType
                                         title = result.title
-                                        isOngoing = result.isOngoing
-                                        totalEpisodes = result.totalEpisodes
-                                        totalChapters = result.totalChapters
-                                        totalInputText = (result.totalEpisodes ?: result.totalChapters)?.toString().orEmpty()
+                                        isOngoing = if (resolvedType == "movie") false else result.isOngoing
+                                        totalEpisodes = if (resolvedType == "movie") 1 else result.totalEpisodes
+                                        totalChapters = if (resolvedType == "manga") result.totalChapters else null
+                                        totalInputText = if (resolvedType == "movie") "" else (result.totalEpisodes ?: result.totalChapters)?.toString().orEmpty()
                                         providerRuntime = result.runtimeMin
+                                        runtimeOverride = null
+                                        allowMovieRuntimeEdit = false
+                                        watchedMinutes = 0
+                                        if (resolvedType == "movie" && status !in listOf("watchlist", "watching", "completed")) {
+                                            status = "watchlist"
+                                        }
                                         posterUrl = result.posterUrl
                                         backdropUrl = result.backdropUrl
                                         accentHex = result.accentHex
@@ -412,7 +511,7 @@ fun PlusBottomSheet(
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Text(
                                             result.title,
@@ -424,10 +523,11 @@ fun PlusBottomSheet(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Text(
-                                            result.mediaType.replaceFirstChar { it.uppercase() },
+                                            badgeLabel,
                                             color = FrostCyan,
                                             fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
                                         )
                                     }
                                 }
@@ -443,7 +543,21 @@ fun PlusBottomSheet(
                         listOf("anime" to "Anime", "manga" to "Manga", "series" to "Series", "movie" to "Movie").forEach { (k, label) ->
                             val selected = mediaType == k
                             Surface(
-                                onClick = { mediaType = k },
+                                onClick = {
+                                    if (mediaType != k) {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        mediaType = k
+                                        if (k == "movie") {
+                                            isOngoing = false
+                                            allowMovieRuntimeEdit = false
+                                            if (status !in listOf("watchlist", "watching", "completed")) {
+                                                status = "watchlist"
+                                            }
+                                            val cap = runtimeOverride ?: providerRuntime ?: 105
+                                            watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, cap)
+                                        }
+                                    }
+                                },
                                 shape = RoundedCornerShape(999.dp),
                                 color = if (selected) FrostCyan.copy(alpha = 0.2f) else OnyxRaised,
                                 border = BorderStroke(1.dp, if (selected) FrostCyan else GlassBorder),
@@ -467,7 +581,10 @@ fun PlusBottomSheet(
 
                     // Advanced Options Expander (collapsed by default for quick add)
                     Surface(
-                        onClick = { advancedExpanded = !advancedExpanded },
+                        onClick = {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            advancedExpanded = !advancedExpanded
+                        },
                         shape = RoundedCornerShape(14.dp),
                         color = GlassFillBright,
                         border = BorderStroke(1.dp, GlassBorder),
@@ -490,11 +607,17 @@ fun PlusBottomSheet(
                         }
                     }
 
-                    AnimatedVisibility(visible = advancedExpanded) {
+                    AnimatedVisibility(
+                        visible = advancedExpanded,
+                        enter = expandVertically(animationSpec = tier.sheetSpringSpec()) + fadeIn(tween(tier.morphDurationMs)),
+                        exit = shrinkVertically(animationSpec = tier.sheetSpringSpec()) + fadeOut(tween(130))
+                    ) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             // Magnetic Liquid-Morph Status Track (Blueprint 3.5)
+                            val effectiveMovieRuntime = (runtimeOverride ?: providerRuntime ?: 105).coerceAtLeast(1)
+                            val hasValidProviderMovieRuntime = providerRuntime != null && providerRuntime!! > 0
                             val statusOptions = if (mediaType == "movie") {
-                                listOf("watchlist", "completed")
+                                listOf("watchlist", "watching", "completed")
                             } else {
                                 listOf("watching", "watchlist", "completed", "onhold", "dropped")
                             }
@@ -502,7 +625,26 @@ fun PlusBottomSheet(
                                 options = statusOptions,
                                 selectedStatus = if (status in statusOptions) status else statusOptions.first(),
                                 isManga = mediaType == "manga",
-                                onSelect = { status = it }
+                                onSelect = { nextStatus ->
+                                    status = nextStatus
+                                    if (mediaType == "movie") {
+                                        when (nextStatus) {
+                                            "completed" -> {
+                                                watchedMinutes = effectiveMovieRuntime
+                                                watchCount = watchCount.coerceAtLeast(1)
+                                            }
+                                            "watchlist" -> {
+                                                watchedMinutes = 0
+                                                watchCount = 0
+                                            }
+                                            "watching" -> {
+                                                if (watchedMinutes >= effectiveMovieRuntime) {
+                                                    watchedMinutes = (effectiveMovieRuntime - 1).coerceAtLeast(0)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             )
 
                             if (mediaType != "movie") {
@@ -517,7 +659,10 @@ fun PlusBottomSheet(
                                     }
                                     Switch(
                                         checked = isOngoing,
-                                        onCheckedChange = { isOngoing = it },
+                                        onCheckedChange = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            isOngoing = it
+                                        },
                                         colors = SwitchDefaults.colors(checkedThumbColor = VoidBlack, checkedTrackColor = FrostCyan)
                                     )
                                 }
@@ -526,17 +671,112 @@ fun PlusBottomSheet(
                             // Type-morphing Progress Inputs (zero keyboard for numbers!)
                             when (mediaType) {
                                 "movie" -> {
-                                    Row(
+                                    val movieProgressFrac = (watchedMinutes.toFloat() / effectiveMovieRuntime.toFloat()).coerceIn(0f, 1f)
+                                    val updateMovieWatched: (Int) -> Unit = { raw ->
+                                        val clamped = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(raw, effectiveMovieRuntime)
+                                        val justCompleted = clamped >= effectiveMovieRuntime && watchedMinutes < effectiveMovieRuntime
+                                        watchedMinutes = clamped
+                                        when {
+                                            clamped >= effectiveMovieRuntime -> {
+                                                status = "completed"
+                                                watchCount = watchCount.coerceAtLeast(1)
+                                                if (justCompleted) {
+                                                    haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                                }
+                                            }
+                                            clamped > 0 -> {
+                                                if (status == "watchlist" || status == "completed") status = "watching"
+                                            }
+                                            else -> {
+                                                if (status == "watching" || status == "completed") status = "watchlist"
+                                                watchCount = 0
+                                            }
+                                        }
+                                    }
+                                    Column(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
-                                        Text("Times watched", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                        StepperPill(
-                                            value = watchCount,
-                                            onDec = { watchCount = (watchCount - 1).coerceAtLeast(0) },
-                                            onInc = { watchCount++; status = "completed" }
+                                        HapticPickerWheel(
+                                            label = "Time Watched (min)",
+                                            value = watchedMinutes.coerceIn(0, effectiveMovieRuntime),
+                                            minValue = 0,
+                                            maxValue = effectiveMovieRuntime,
+                                            onValueChange = updateMovieWatched
                                         )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "$watchedMinutes / $effectiveMovieRuntime min",
+                                                color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else TextSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Surface(
+                                                    onClick = {
+                                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                        updateMovieWatched(watchedMinutes + 15)
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = OnyxRaised,
+                                                    border = BorderStroke(1.dp, GlassBorder),
+                                                    modifier = Modifier.heightIn(min = 48.dp)
+                                                ) {
+                                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                                        Text("+15m", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                }
+                                                Surface(
+                                                    onClick = {
+                                                        updateMovieWatched(effectiveMovieRuntime)
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint.copy(alpha = 0.2f) else GlassFillBright,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else GlassBorder
+                                                    ),
+                                                    modifier = Modifier.heightIn(min = 48.dp)
+                                                ) {
+                                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = if (watchedMinutes >= effectiveMovieRuntime) "Completed" else "Mark Done",
+                                                            color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else TextPrimary,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { movieProgressFrac },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(999.dp)),
+                                            color = if (movieProgressFrac >= 1f) CompletedMint else FrostCyan,
+                                            trackColor = Color(0x26FFFFFF)
+                                        )
+                                    }
+                                    if (status == "completed" || watchCount > 0) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text("Times watched", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                            StepperPill(
+                                                value = watchCount.coerceAtLeast(1),
+                                                onDec = { watchCount = (watchCount - 1).coerceAtLeast(1) },
+                                                onInc = { watchCount++; status = "completed"; watchedMinutes = effectiveMovieRuntime }
+                                            )
+                                        }
                                     }
                                 }
                                 "manga" -> {
@@ -618,31 +858,133 @@ fun PlusBottomSheet(
                                 }
                             }
 
-                            // Episode / Movie length override stepper (Blueprint 10.5 Step 4)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Length override (min)", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text(
-                                        text = if (runtimeOverride != null) "Custom user value" else "Auto-resolved from content type",
-                                        color = TextTertiary,
-                                        fontSize = 11.sp
-                                    )
+                            // Total Runtime / Length override: locked read-only by default for Movies with a valid API runtime
+                            if (mediaType == "movie" && hasValidProviderMovieRuntime && !allowMovieRuntimeEdit && runtimeOverride == null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Lock,
+                                                contentDescription = "Locked runtime",
+                                                tint = TextTertiary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text("Total runtime", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        }
+                                        Text(
+                                            text = "Fixed from provider metadata",
+                                            color = TextTertiary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = OnyxRaised,
+                                            border = BorderStroke(1.dp, GlassBorder)
+                                        ) {
+                                            Text(
+                                                text = "$effectiveMovieRuntime min",
+                                                color = PureWhite,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 14.sp,
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                allowMovieRuntimeEdit = true
+                                            },
+                                            modifier = Modifier.testTag("movie_runtime_edit_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = "Override movie runtime",
+                                                tint = TextTertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
                                 }
-                                val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
-                                    "manga" -> 10
-                                    "movie" -> 105
-                                    "series" -> 45
-                                    else -> 24
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (mediaType == "movie") "Total runtime (min)" else "Length override (min)",
+                                            color = TextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = when {
+                                                runtimeOverride != null -> "Custom user value"
+                                                mediaType == "movie" && !hasValidProviderMovieRuntime -> "Missing from API — set manually"
+                                                else -> "Auto-resolved from content type"
+                                            },
+                                            color = TextTertiary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
+                                        "manga" -> 10
+                                        "movie" -> 105
+                                        "series" -> 45
+                                        else -> 24
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (mediaType == "movie" && hasValidProviderMovieRuntime) {
+                                            IconButton(
+                                                onClick = {
+                                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                    runtimeOverride = null
+                                                    allowMovieRuntimeEdit = false
+                                                    val resetCap = providerRuntime ?: 105
+                                                    watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, resetCap)
+                                                },
+                                                modifier = Modifier.testTag("movie_runtime_reset_button")
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Restore,
+                                                    contentDescription = "Restore fixed runtime",
+                                                    tint = FrostCyan,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        StepperPill(
+                                            value = shownLen,
+                                            onDec = {
+                                                val nextLen = (shownLen - 1).coerceAtLeast(1)
+                                                runtimeOverride = nextLen
+                                                if (mediaType == "movie") {
+                                                    watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, nextLen)
+                                                }
+                                            },
+                                            onInc = {
+                                                val nextLen = (shownLen + 1).coerceAtMost(360)
+                                                runtimeOverride = nextLen
+                                            }
+                                        )
+                                    }
                                 }
-                                StepperPill(
-                                    value = shownLen,
-                                    onDec = { runtimeOverride = (shownLen - 1).coerceAtLeast(1) },
-                                    onInc = { runtimeOverride = (shownLen + 1).coerceAtMost(360) }
-                                )
                             }
 
                             if (!isOngoing && mediaType != "movie") {
@@ -677,11 +1019,17 @@ fun PlusBottomSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { saveAndAddAnother = !saveAndAddAnother }
+                                        .clickable {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            saveAndAddAnother = !saveAndAddAnother
+                                        }
                                 ) {
                                     Checkbox(
                                         checked = saveAndAddAnother,
-                                        onCheckedChange = { saveAndAddAnother = it },
+                                        onCheckedChange = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            saveAndAddAnother = it
+                                        },
                                         colors = CheckboxDefaults.colors(checkedColor = FrostCyan, checkmarkColor = VoidBlack)
                                     )
                                     Text(stringResource(R.string.action_save_and_add_another), color = TextSecondary, fontSize = 13.sp)
@@ -699,10 +1047,18 @@ fun PlusBottomSheet(
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 14.dp)
                 ) {
+                    val saveInteraction = remember { MutableInteractionSource() }
+                    val savePressed by saveInteraction.collectIsPressedAsState()
+                    val saveBg by animateColorAsState(
+                        targetValue = if (savedLock) CompletedMint else FrostCyan,
+                        animationSpec = tier.motionSpec(),
+                        label = "plus_save_bg"
+                    )
                     Button(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
                             savedLock = true
+                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                             onSave(
                                 existingItem?.id,
                                 source,
@@ -728,14 +1084,25 @@ fun PlusBottomSheet(
                                 studio,
                                 releaseDate,
                                 tagsRaw,
+                                providerFormat,
+                                originCountry,
+                                genres,
+                                watchedMinutes,
                                 saveAndAddAnother
                             )
                             if (saveAndAddAnother) {
                                 title = ""
                                 providerId = ""
                                 source = "custom"
+                                providerFormat = null
+                                originCountry = ""
+                                genres = emptyList()
                                 episode = 0
                                 chapter = 0
+                                watchedMinutes = 0
+                                allowMovieRuntimeEdit = false
+                                runtimeOverride = null
+                                providerRuntime = null
                                 posterUrl = null
                                 totalInputText = ""
                                 tagsRaw = ""
@@ -743,9 +1110,10 @@ fun PlusBottomSheet(
                             }
                         },
                         enabled = title.isNotBlank(),
+                        interactionSource = saveInteraction,
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (savedLock) CompletedMint else FrostCyan,
+                            containerColor = saveBg,
                             contentColor = VoidBlack,
                             disabledContainerColor = GlassFillBright,
                             disabledContentColor = TextTertiary
@@ -753,6 +1121,7 @@ fun PlusBottomSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
+                            .tactilePressScale(savePressed, pressedScale = 0.96f)
                             .testTag("plus_save_button")
                     ) {
                         if (savedLock) {
@@ -779,6 +1148,9 @@ private fun StepperPill(
     onDec: () -> Unit,
     onInc: () -> Unit
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -786,7 +1158,10 @@ private fun StepperPill(
             .background(OnyxRaised)
             .border(1.dp, GlassBorder, RoundedCornerShape(999.dp))
     ) {
-        IconButton(onClick = onDec) {
+        IconButton(onClick = {
+            haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
+            onDec()
+        }) {
             Icon(Icons.Rounded.Remove, contentDescription = "Decrease", tint = TextPrimary, modifier = Modifier.size(18.dp))
         }
         Text(
@@ -796,7 +1171,10 @@ private fun StepperPill(
             fontSize = 15.sp,
             modifier = Modifier.padding(horizontal = 8.dp)
         )
-        IconButton(onClick = onInc) {
+        IconButton(onClick = {
+            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+            onInc()
+        }) {
             Icon(Icons.Rounded.Add, contentDescription = "Increase", tint = FrostCyan, modifier = Modifier.size(18.dp))
         }
     }

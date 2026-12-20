@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,8 +56,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -66,7 +71,9 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
+import com.example.domain.PosterUrlUpgrader
 import com.example.domain.TrackingEngine
 import com.example.ui.VaultStats
 import com.example.ui.design.BackChevronButton
@@ -74,7 +81,9 @@ import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.PulsingLiveDot
 import com.example.ui.design.SkeletonGloss
 import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.design.statusAccentColor
+import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
@@ -110,6 +119,8 @@ fun DetailsScreen(
     onAddSuggestedPath: (String?, List<UnifiedMediaSummary>) -> Unit
 ) {
     val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var spoilerShattered by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(false) }
@@ -120,7 +131,40 @@ fun DetailsScreen(
     val backdropUrl = localItem?.backdropUrl ?: remoteDetails?.summary?.backdropUrl ?: fallbackSummary?.backdropUrl ?: posterUrl
     val accentA = localItem?.accentA ?: remoteDetails?.summary?.accentHex ?: fallbackSummary?.accentHex
     val publicRating = localItem?.publicRating ?: remoteDetails?.summary?.publicRating ?: fallbackSummary?.publicRating
-    val mediaType = localItem?.mediaType ?: remoteDetails?.summary?.mediaType ?: fallbackSummary?.mediaType ?: "anime"
+    val authoritativeRemoteType = remoteDetails?.summary?.let { s ->
+        ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = s.source,
+            rawType = s.mediaType,
+            rawFormat = s.providerFormat,
+            durationMin = s.runtimeMin,
+            fallbackMediaType = s.mediaType
+        )
+    }
+    val mediaType = when {
+        localItem != null && localItem.source != "custom" && authoritativeRemoteType != null -> authoritativeRemoteType
+        localItem != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = localItem.source,
+            rawType = localItem.mediaType,
+            rawFormat = if (localItem.subtype == "anime_movie") "MOVIE" else null,
+            durationMin = localItem.runtimeMin.takeIf { localItem.subtype == "anime_movie" || localItem.mediaType == "movie" },
+            fallbackMediaType = localItem.mediaType
+        )
+        authoritativeRemoteType != null -> authoritativeRemoteType
+        fallbackSummary != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = fallbackSummary.source,
+            rawType = fallbackSummary.mediaType,
+            rawFormat = fallbackSummary.providerFormat,
+            durationMin = fallbackSummary.runtimeMin,
+            fallbackMediaType = fallbackSummary.mediaType
+        )
+        else -> "anime"
+    }
+    val isMovie = mediaType == "movie"
+    val resolvedBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+        mediaType = mediaType,
+        providerFormat = remoteDetails?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
+        subtype = localItem?.subtype
+    )
     val fullSynopsis = remoteDetails?.fullSynopsis?.takeIf { it.isNotBlank() }
         ?: localItem?.synopsis?.takeIf { it.isNotBlank() }
         ?: fallbackSummary?.synopsis.orEmpty()
@@ -166,6 +210,8 @@ fun DetailsScreen(
                         accentHexB = localItem?.accentB,
                         aspectRatioValue = 16f / 14f,
                         shape = RoundedCornerShape(0.dp),
+                        targetWidthPx = 1080,
+                        targetHeightPx = 945,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer { translationY = parallaxOffset }
@@ -200,7 +246,7 @@ fun DetailsScreen(
                             }
                             Text(
                                 text = buildString {
-                                    append(mediaType.uppercase())
+                                    append(resolvedBadge.uppercase())
                                     if (airingStatus != "unknown") {
                                         append(" · ")
                                         append(airingStatus.uppercase())
@@ -256,7 +302,7 @@ fun DetailsScreen(
                         val remaining = TrackingEngine.remainingCount(
                             localItem.primaryProgress, localItem.primaryTotal, airedCount, localItem.isOngoing
                         )
-                        val finishEstimate = TrackingEngine.estimateFinishLabel(
+                        val finishEstimate = if (localItem.isMovie || isMovie) null else TrackingEngine.estimateFinishLabel(
                             remainingUnits = remaining,
                             recentEntriesLast14Days = stats.recentEntries14Days,
                             totalUnitsLast14Days = stats.recentUnits14Days
@@ -277,7 +323,10 @@ fun DetailsScreen(
                                 ) {
                                     Text("YOUR PROGRESS", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
                                     Surface(
-                                        onClick = { onEditItem(localItem.id) },
+                                        onClick = {
+                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                            onEditItem(localItem.id)
+                                        },
                                         shape = RoundedCornerShape(999.dp),
                                         color = GlassFillBright,
                                         modifier = Modifier.heightIn(min = 48.dp)
@@ -292,14 +341,25 @@ fun DetailsScreen(
                                         }
                                     }
                                 }
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    StatMini("Watched", localItem.primaryProgress.toString())
-                                    StatMini("Aired", airedCount?.toString() ?: "—")
-                                    StatMini("Total", localItem.primaryTotal?.toString() ?: if (localItem.isOngoing) "Ongoing" else "TBA")
-                                    StatMini(
-                                        "Time Left",
-                                        if (remaining != null) NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated") else "—"
-                                    )
+                                if (localItem.isMovie || isMovie) {
+                                    val movieTotal = (localItem.runtimeMin).coerceAtLeast(1)
+                                    val movieWatched = localItem.watchedMinutes.coerceIn(0, movieTotal)
+                                    val movieLeft = (movieTotal - movieWatched).coerceAtLeast(0)
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        StatMini("Watched", "${movieWatched}m")
+                                        StatMini("Total", "${movieTotal}m")
+                                        StatMini("Time Left", NovaTextUtils.formatMinutes(movieLeft, runtimeSource == "estimated"))
+                                    }
+                                } else {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        StatMini("Watched", localItem.primaryProgress.toString())
+                                        StatMini("Aired", airedCount?.toString() ?: "—")
+                                        StatMini("Total", localItem.primaryTotal?.toString() ?: if (localItem.isOngoing) "Ongoing" else "TBA")
+                                        StatMini(
+                                            "Time Left",
+                                            if (remaining != null) NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated") else "—"
+                                        )
+                                    }
                                 }
                                 if (frac != null) {
                                     LinearProgressIndicator(
@@ -338,7 +398,12 @@ fun DetailsScreen(
                                     if (spoilerShattered) GlassBorder else AlertDotRed.copy(alpha = 0.45f),
                                     RoundedCornerShape(20.dp)
                                 )
-                                .clickable { spoilerShattered = true }
+                                .clickable {
+                                    if (!spoilerShattered) {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    }
+                                    spoilerShattered = true
+                                }
                                 .testTag("spoiler_shield_card")
                         ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -370,7 +435,9 @@ fun DetailsScreen(
                             Text("INFO", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 StatMini("Runtime", NovaTextUtils.formatMinutes(runtimeMin, runtimeSource == "estimated"))
-                                StatMini("Count", (totalEpisodes ?: totalChapters)?.toString() ?: "TBA")
+                                if (!isMovie) {
+                                    StatMini("Count", (totalEpisodes ?: totalChapters)?.toString() ?: "TBA")
+                                }
                                 StatMini("Studio", studio.ifBlank { "—" })
                             }
                             if (genres.isNotEmpty()) {
@@ -425,6 +492,75 @@ fun DetailsScreen(
                         SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
                     }
 
+                    // Multi-Season Selector (shows all seasons including upcoming)
+                    if (remoteDetails != null && remoteDetails.seasons.size > 1) {
+                        SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("SEASONS", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                                    Text("${remoteDetails.seasons.size} total", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(remoteDetails.seasons, key = { "${it.source}_${it.providerId}_${it.seasonNumber}" }) { season ->
+                                        val isActive = season.isCurrent
+                                        val bg = when {
+                                            isActive -> FrostCyan.copy(alpha = 0.2f)
+                                            else -> GlassFillBright
+                                        }
+                                        val borderColor = when {
+                                            isActive -> FrostCyan.copy(alpha = 0.7f)
+                                            season.isUpcoming -> WatchlistGold.copy(alpha = 0.45f)
+                                            else -> GlassBorder
+                                        }
+                                        val meta = when {
+                                            season.isUpcoming -> "Upcoming"
+                                            season.episodeCount != null && season.episodeCount > 0 -> "${season.episodeCount} ep"
+                                            season.year.isNotBlank() -> season.year
+                                            else -> "Season ${season.seasonNumber}"
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                val target = season.summary
+                                                if (!isActive && target != null) {
+                                                    onOpenRelation(target)
+                                                }
+                                            },
+                                            enabled = !isActive && season.summary != null,
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = bg,
+                                            border = BorderStroke(1.dp, borderColor),
+                                            modifier = Modifier.heightIn(min = 48.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.Center
+                                            ) {
+                                                Text(
+                                                    text = "S${season.seasonNumber}",
+                                                    color = if (isActive) FrostCyan else PureWhite,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1
+                                                )
+                                                Text(
+                                                    text = meta,
+                                                    color = if (season.isUpcoming) WatchlistGold else TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Cast Carousel
                     if (remoteDetails != null && remoteDetails.cast.isNotEmpty()) {
                         Text(
@@ -452,9 +588,10 @@ fun DetailsScreen(
                                     ) {
                                         if (!member.imageUrl.isNullOrBlank()) {
                                             AsyncImage(
-                                                model = member.imageUrl,
+                                                model = PosterUrlUpgrader.upgradeForWidth(member.imageUrl, 780, isBackdrop = false),
                                                 contentDescription = member.name,
                                                 contentScale = ContentScale.Crop,
+                                                filterQuality = FilterQuality.High,
                                                 modifier = Modifier.fillMaxSize()
                                             )
                                         } else {
@@ -483,6 +620,7 @@ fun DetailsScreen(
                                     }
                                     Surface(
                                         onClick = {
+                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                             onAddSuggestedPath(
                                                 localItem?.id,
                                                 remoteDetails.relations.map { it.summary }
@@ -549,21 +687,57 @@ fun DetailsScreen(
                 .padding(horizontal = 24.dp, vertical = 18.dp)
         ) {
             if (localItem != null) {
+                val pillInteraction = remember { MutableInteractionSource() }
+                val pillPressed by pillInteraction.collectIsPressedAsState()
+                val isCompletedOrCap = if (localItem.isMovie) {
+                    localItem.status.equals("completed", ignoreCase = true) ||
+                        (localItem.runtimeMin > 0 && localItem.watchedMinutes >= localItem.runtimeMin)
+                } else {
+                    com.example.domain.TrackingEngine.isAtCompletionCap(
+                        localItem.status,
+                        localItem.primaryProgress,
+                        localItem.primaryTotal,
+                        localItem.isOngoing
+                    )
+                }
+                val isFinalStep = if (localItem.isMovie) {
+                    localItem.runtimeMin > 0 && !isCompletedOrCap && (localItem.watchedMinutes + 15) >= localItem.runtimeMin
+                } else {
+                    val tot = localItem.primaryTotal
+                    !localItem.isOngoing && tot != null && tot > 0 && !isCompletedOrCap && (localItem.primaryProgress + 1) >= tot
+                }
+                val pillColor by animateColorAsState(
+                    targetValue = if (actionLocked || isCompletedOrCap) CompletedMint else FrostCyan,
+                    animationSpec = tier.motionSpec(),
+                    label = "details_pill_bg"
+                )
                 Surface(
                     onClick = {
+                        if (isCompletedOrCap) {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            onEditItem(localItem.id)
+                            return@Surface
+                        }
                         if (actionLocked) return@Surface
                         actionLocked = true
+                        if (isFinalStep) {
+                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                        } else {
+                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                        }
                         onStepProgress(localItem, 1)
                         scope.launch {
                             delay(2000L)
                             actionLocked = false
                         }
                     },
+                    interactionSource = pillInteraction,
                     shape = RoundedCornerShape(999.dp),
-                    color = if (actionLocked) CompletedMint else FrostCyan,
+                    color = pillColor,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
+                        .tactilePressScale(pillPressed, pressedScale = 0.95f)
                         .testTag("details_action_pill")
                 ) {
                     Row(
@@ -572,16 +746,29 @@ fun DetailsScreen(
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(
-                            if (actionLocked) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
+                            if (actionLocked || isCompletedOrCap) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
                             contentDescription = null,
                             tint = VoidBlack,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        val unit = if (localItem.mediaType == "manga") "Ch" else "Ep"
-                        val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
+                        val pillText = if (localItem.isMovie) {
+                            when {
+                                isCompletedOrCap -> "Completed · ${localItem.runtimeMin}m · Edit"
+                                actionLocked -> "Added +15m!"
+                                else -> "${localItem.watchedMinutes} / ${localItem.runtimeMin}m  ·  Tap for +15m"
+                            }
+                        } else {
+                            val unit = if (localItem.mediaType == "manga") "Ch" else "Ep"
+                            val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
+                            when {
+                                isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
+                                actionLocked -> "Added!"
+                                else -> "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1"
+                            }
+                        }
                         Text(
-                            text = if (actionLocked) "Added!" else "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1",
+                            text = pillText,
                             color = VoidBlack,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
@@ -592,7 +779,10 @@ fun DetailsScreen(
                 val targetSummary = remoteDetails?.summary ?: fallbackSummary
                 if (targetSummary != null) {
                     Button(
-                        onClick = { onAddOrOpenPlus(targetSummary) },
+                        onClick = {
+                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                            onAddOrOpenPlus(targetSummary)
+                        },
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
                         modifier = Modifier

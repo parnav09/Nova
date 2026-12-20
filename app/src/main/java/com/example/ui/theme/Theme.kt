@@ -77,48 +77,78 @@ data class NovaTierConfig(
 
     val posterCardWidth: Int
         get() = when {
-            isMeteredOrSlow && activeTier == PerformanceTier.ECO_VAULT -> 185
-            isMeteredOrSlow -> 342
-            activeTier == PerformanceTier.APEX -> 500
-            activeTier == PerformanceTier.ADAPTIVE -> 342
-            else -> 185
-        }
-
-    val posterDetailWidth: Int
-        get() = when {
-            isMeteredOrSlow -> 342
+            isMeteredOrSlow && activeTier == PerformanceTier.ECO_VAULT -> 342
+            isMeteredOrSlow -> 500
             activeTier == PerformanceTier.APEX -> 780
             activeTier == PerformanceTier.ADAPTIVE -> 500
             else -> 342
         }
 
+    val posterDetailWidth: Int
+        get() = when {
+            isMeteredOrSlow -> 500
+            activeTier == PerformanceTier.APEX -> 1280
+            activeTier == PerformanceTier.ADAPTIVE -> 780
+            else -> 500
+        }
+
     fun <T> motionSpec(): FiniteAnimationSpec<T> = when (effectiveMotionTier) {
         PerformanceTier.APEX -> spring(
-            dampingRatio = 0.78f,
-            stiffness = 380f
+            dampingRatio = 0.80f,
+            stiffness = 460f
         )
         PerformanceTier.ADAPTIVE -> spring(
-            dampingRatio = 0.90f,
-            stiffness = 280f
+            dampingRatio = 0.88f,
+            stiffness = 360f
         )
         PerformanceTier.ECO_VAULT -> tween(
-            durationMillis = 180,
+            durationMillis = 160,
+            easing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
+        )
+    }
+
+    fun <T> sheetSpringSpec(): FiniteAnimationSpec<T> = when (effectiveMotionTier) {
+        PerformanceTier.APEX -> spring(
+            dampingRatio = 0.86f,
+            stiffness = 400f
+        )
+        PerformanceTier.ADAPTIVE -> spring(
+            dampingRatio = 0.92f,
+            stiffness = 320f
+        )
+        PerformanceTier.ECO_VAULT -> tween(
+            durationMillis = 170,
+            easing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
+        )
+    }
+
+    fun pressSpringSpec(): FiniteAnimationSpec<Float> = when (effectiveMotionTier) {
+        PerformanceTier.APEX -> spring(
+            dampingRatio = 0.65f,
+            stiffness = 750f
+        )
+        PerformanceTier.ADAPTIVE -> spring(
+            dampingRatio = 0.82f,
+            stiffness = 600f
+        )
+        PerformanceTier.ECO_VAULT -> tween(
+            durationMillis = 90,
             easing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
         )
     }
 
     val morphDurationMs: Int
         get() = when (effectiveMotionTier) {
-            PerformanceTier.APEX -> 300
-            PerformanceTier.ADAPTIVE -> 260
-            PerformanceTier.ECO_VAULT -> 160
+            PerformanceTier.APEX -> 260
+            PerformanceTier.ADAPTIVE -> 220
+            PerformanceTier.ECO_VAULT -> 150
         }
 
     val heroTransitionMs: Int
         get() = when (effectiveMotionTier) {
-            PerformanceTier.APEX -> 300
-            PerformanceTier.ADAPTIVE -> 240
-            PerformanceTier.ECO_VAULT -> 150
+            PerformanceTier.APEX -> 280
+            PerformanceTier.ADAPTIVE -> 220
+            PerformanceTier.ECO_VAULT -> 140
         }
 }
 

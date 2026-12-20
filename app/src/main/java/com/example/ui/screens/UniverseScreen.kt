@@ -1,6 +1,18 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import com.example.ui.design.NovaTabEase
+import com.example.ui.design.NovaTabEnterMs
+import com.example.ui.design.NovaTabExitMs
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -45,7 +58,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,7 +74,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -69,15 +89,18 @@ import androidx.compose.ui.util.lerp
 import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.data.remote.UnifiedSection
+import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.TrendingLoopBuffer
 import com.example.ui.UniverseState
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.MediaFilterChipRow
-import com.example.ui.design.NovaHaptics
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.NovaWordmark
 import com.example.ui.design.PulsingLiveDot
 import com.example.ui.design.SkeletonGloss
 import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.design.statusAccentColor
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.CompletedMint
@@ -111,6 +134,8 @@ fun UniverseScreen(
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
     val listState = rememberLazyListState()
     val vaultMap = vaultItems.associateBy { "${it.source}:${it.providerId}" }
     val categories = listOf(
@@ -121,14 +146,32 @@ fun UniverseScreen(
         "manga" to "Manga"
     )
 
-    // Infinite scroll paging near bottom (Blueprint 10.6: pages of 20)
-    LaunchedEffect(listState.firstVisibleItemIndex, state.trending.size) {
-        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        if (!state.isLoading && !state.isLoadingMore && state.trending.isNotEmpty() &&
-            lastVisible >= (state.trending.size / 2) + 2 && state.searchQuery.isBlank()
-        ) {
-            onLoadMore()
+    // Scroll Fast, Load on Settle for vertical Explore More grid (~135ms debounce)
+    var isVerticalSettled by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (scrolling) {
+                    isVerticalSettled = false
+                } else {
+                    delay(135L)
+                    isVerticalSettled = true
+                }
+            }
+    }
+
+    // Infinite scroll paging near bottom using derivedStateOf for 60-120fps smoothness
+    val shouldLoadMore by remember(state.trending.size, state.isLoading, state.isLoadingMore, state.searchQuery) {
+        derivedStateOf {
+            val totalItems = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            totalItems > 0 && !state.isLoading && !state.isLoadingMore &&
+                state.searchQuery.isBlank() && lastVisible >= totalItems - 3
         }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) onLoadMore()
     }
 
     Column(
@@ -228,9 +271,42 @@ fun UniverseScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        when {
+        val contentMode = when {
+            state.searchQuery.trim().length >= 2 -> "search"
+            state.isOffline -> "offline"
+            state.isLoading -> "loading"
+            else -> "discover"
+        }
+        val categoryOrder = remember { categories.map { it.first } }
+        LaunchedEffect(state.selectedCategory) {
+            if (contentMode == "discover" && listState.firstVisibleItemIndex > 0) {
+                listState.scrollToItem(0)
+            }
+        }
+
+        AnimatedContent(
+            targetState = contentMode to state.selectedCategory,
+            transitionSpec = {
+                val (fromMode, fromCat) = initialState
+                val (toMode, toCat) = targetState
+                if (fromMode == toMode && toMode == "discover") {
+                    val dir = if (categoryOrder.indexOf(toCat) >= categoryOrder.indexOf(fromCat)) 1 else -1
+                    (fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) +
+                        slideInHorizontally(tween(NovaTabEnterMs, easing = NovaTabEase)) { full -> (dir * (full / 36)).coerceIn(-34, 34) }) togetherWith
+                        (fadeOut(tween(NovaTabExitMs, easing = NovaTabEase)) +
+                            slideOutHorizontally(tween(NovaTabExitMs, easing = NovaTabEase)) { full -> (-dir * (full / 48)).coerceIn(-24, 24) })
+                } else {
+                    (fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) +
+                        slideInVertically(tween(NovaTabEnterMs, easing = NovaTabEase)) { 18 }) togetherWith
+                        fadeOut(tween(NovaTabExitMs, easing = NovaTabEase))
+                }
+            },
+            modifier = Modifier.weight(1f),
+            label = "universe_tab_content"
+        ) { (mode, _) ->
+            when (mode) {
             // Live text-only search results (Blueprint 3.4: zero image lag while typing!)
-            state.searchQuery.trim().length >= 2 -> {
+            "search" -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
@@ -281,12 +357,37 @@ fun UniverseScreen(
                                         )
                                         Spacer(Modifier.height(3.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                                                source = item.source,
+                                                rawType = item.mediaType,
+                                                rawFormat = item.providerFormat,
+                                                durationMin = item.runtimeMin,
+                                                fallbackMediaType = item.mediaType
+                                            )
+                                            val typeBadge = buildString {
+                                                append(ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, item.providerFormat))
+                                                if (resolvedType == "movie" && item.runtimeMin != null && item.runtimeMin > 0) {
+                                                    append(" · ${item.runtimeMin} min")
+                                                }
+                                            }
                                             Text(
-                                                text = item.mediaType.replaceFirstChar { it.uppercase() },
+                                                text = typeBadge,
                                                 color = FrostCyan,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
+                                            if ((item.seasonCount ?: 1) > 1 || item.seasonNumber != null) {
+                                                val sLabel = when {
+                                                    (item.seasonCount ?: 1) > 1 -> "${item.seasonCount} Seasons"
+                                                    else -> "S${item.seasonNumber}"
+                                                }
+                                                Text(
+                                                    text = sLabel,
+                                                    color = TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
                                             if (item.publicRating != null && item.publicRating > 0f) {
                                                 Text(
                                                     text = "★ ${String.format("%.1f", item.publicRating)}",
@@ -304,7 +405,14 @@ fun UniverseScreen(
                                             }
                                         }
                                     }
-                                    IconButton(onClick = { onQuickAdd(item) }) {
+                                    IconButton(onClick = {
+                                        if (inVault == null && item.mediaType == "movie") {
+                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                        } else {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        }
+                                        onQuickAdd(item)
+                                    }) {
                                         Icon(
                                             imageVector = if (inVault != null) Icons.Rounded.Check else Icons.Rounded.Add,
                                             contentDescription = if (inVault != null) "In Vault" else "Quick add ${item.title}",
@@ -340,7 +448,7 @@ fun UniverseScreen(
             }
 
             // Offline state (Blueprint 2.8, 3.4: "The Universe is Sleeping." + pulsing red dot)
-            state.isOffline -> {
+            "offline" -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -395,18 +503,10 @@ fun UniverseScreen(
                 }
             }
 
-            // Honest notice when Series category is picked without TMDB key configured
-            state.selectedCategory == "series" && !state.tmdbConfigured && !state.isLoading -> {
-                EmptyUniverseState(
-                    title = "Live-action series need an optional TMDB key.",
-                    subtitle = "Add TMDB_API_KEY in the AI Studio Secrets panel, or create any series right now as a Custom Card.",
-                    actionText = "Create Custom Series",
-                    onAction = onCreateCustom
-                )
-            }
+            // Never block Series tab with a dead-end empty screen! Multi-season anime loads seamlessly alongside TMDB.
 
             // Loading Skeleton Gloss (NO spinners anywhere!)
-            state.isLoading -> {
+            "loading" -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 120.dp),
@@ -456,9 +556,6 @@ fun UniverseScreen(
                     if (featured.isNotEmpty()) {
                         item {
                             val pagerState = rememberPagerState(initialPage = 0, pageCount = { featured.size })
-                            val view = LocalView.current
-                            val context = LocalContext.current
-                            val haptics = androidx.compose.runtime.remember(context) { NovaHaptics(context) }
 
                             LaunchedEffect(pagerState.currentPage) {
                                 if (pagerState.currentPage > 0) {
@@ -484,7 +581,14 @@ fun UniverseScreen(
                                     summary = item,
                                     inVaultItem = inVault,
                                     onOpen = { onOpenSummary(item) },
-                                    onQuickAdd = { onQuickAdd(item) },
+                                    onQuickAdd = {
+                                        if (inVault == null && item.mediaType == "movie") {
+                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                        } else {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        }
+                                        onQuickAdd(item)
+                                    },
                                     isHero = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -498,62 +602,87 @@ fun UniverseScreen(
                         }
                     }
 
-                    // Bento Rail: Trending Now
-                    if (state.trending.size > 1) {
-                        item {
-                            SectionHeader("Trending Now", "Live feed")
-                            Spacer(Modifier.height(10.dp))
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    // Subtle non-blocking notice only if TMDB actively rejected an invalid key
+                    if (state.tmdbAuthNotice != null && (state.selectedCategory == "series" || state.selectedCategory == "movies")) {
+                        item(key = "tmdb_notice") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = GlassFillBright,
+                                border = BorderStroke(1.dp, GlassBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
                             ) {
-                                items(state.trending.drop(1).take(12), key = { "tr_${it.source}:${it.providerId}" }) { item ->
-                                    UniversePosterCard(
-                                        summary = item,
-                                        inVaultItem = vaultMap["${item.source}:${item.providerId}"],
-                                        onOpen = { onOpenSummary(item) },
-                                        onQuickAdd = { onQuickAdd(item) },
-                                        modifier = Modifier.width(142.dp)
-                                    )
-                                }
+                                Text(
+                                    text = "Showing AniList catalog. Update TMDB_API_KEY in Secrets for live-action results.",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
                             }
                         }
                     }
 
-                    // Bento Rail: Upcoming / Airing
-                    if (state.upcoming.isNotEmpty()) {
-                        item {
-                            SectionHeader(
-                                if (state.selectedCategory == "manga") "Publishing Now" else "Upcoming Releases",
-                                "Next drops"
+                    // Curated Virtualized Infinite-Loop Horizontal Rails (top Trending rail prominently placed first!)
+                    val rails = state.sections
+                    if (rails.isNotEmpty()) {
+                        items(
+                            items = rails,
+                            key = { "sec_${it.id}" },
+                            contentType = { "universe_rail" }
+                        ) { section ->
+                            InfiniteLoopPosterRail(
+                                section = section,
+                                vaultMap = vaultMap,
+                                isParentSettled = isVerticalSettled,
+                                showLoopProgress = section.id == rails.firstOrNull()?.id,
+                                onOpen = onOpenSummary,
+                                onQuickAdd = { item ->
+                                    val existing = vaultMap["${item.source}:${item.providerId}"]
+                                    if (existing == null && item.mediaType == "movie") {
+                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    } else {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    }
+                                    onQuickAdd(item)
+                                }
                             )
-                            Spacer(Modifier.height(10.dp))
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                items(state.upcoming, key = { "up_${it.source}:${it.providerId}" }) { item ->
-                                    UniversePosterCard(
-                                        summary = item,
-                                        inVaultItem = vaultMap["${item.source}:${item.providerId}"],
-                                        onOpen = { onOpenSummary(item) },
-                                        onQuickAdd = { onQuickAdd(item) },
-                                        modifier = Modifier.width(142.dp)
-                                    )
+                        }
+                    } else if (state.trending.size > 1) {
+                        item(key = "fallback_trending_rail") {
+                            InfiniteLoopPosterRail(
+                                section = UnifiedSection("trending_now", "Trending Now", "${state.trending.size} looping", state.trending.take(TrendingLoopBuffer.MAX_TRENDING_POOL)),
+                                vaultMap = vaultMap,
+                                isParentSettled = isVerticalSettled,
+                                showLoopProgress = true,
+                                onOpen = onOpenSummary,
+                                onQuickAdd = { item ->
+                                    val existing = vaultMap["${item.source}:${item.providerId}"]
+                                    if (existing == null && item.mediaType == "movie") {
+                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    } else {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    }
+                                    onQuickAdd(item)
                                 }
-                            }
+                            )
                         }
                     }
 
-                    // Bento Discovery Grid (remaining paginated items)
+                    // Bento Discovery Grid (remaining paginated items, load-on-settle for off-screen rows)
                     val gridItems = state.trending.drop(6)
                     if (gridItems.isNotEmpty()) {
-                        item {
+                        item(key = "explore_header") {
                             SectionHeader("Explore More", "${state.trending.size} titles")
                         }
                         val chunked = gridItems.chunked(2)
-                        items(chunked.size) { rowIdx ->
+                        items(
+                            count = chunked.size,
+                            key = { idx -> "grid_${state.selectedCategory}_$idx" },
+                            contentType = { "universe_grid_row" }
+                        ) { rowIdx ->
                             val row = chunked[rowIdx]
+                            val allowRowLoad = isVerticalSettled || rowIdx < 3
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -565,7 +694,16 @@ fun UniverseScreen(
                                         summary = item,
                                         inVaultItem = vaultMap["${item.source}:${item.providerId}"],
                                         onOpen = { onOpenSummary(item) },
-                                        onQuickAdd = { onQuickAdd(item) },
+                                        onQuickAdd = {
+                                            val existing = vaultMap["${item.source}:${item.providerId}"]
+                                            if (existing == null && item.mediaType == "movie") {
+                                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                            } else {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            }
+                                            onQuickAdd(item)
+                                        },
+                                        allowNetworkLoad = allowRowLoad,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -596,6 +734,7 @@ fun UniverseScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -631,6 +770,168 @@ private fun SectionHeader(title: String, meta: String) {
     }
 }
 
+/**
+ * Virtualized infinite-loop horizontal Bento poster rail:
+ * - Centered modulo ring buffer (zero jump on wrap from item N -> #1)
+ * - "Scroll Fast, Load on Settle" (~135ms debounce) with warm initial buffer (~14 items)
+ * - Subtle loop-wrap indicator (hairline seam dot + header hairline progress reset + throttled selection detent)
+ * - Strictly locked 142×213.dp dimensions to eliminate layout shift (CLS = 0)
+ */
+@Composable
+private fun InfiniteLoopPosterRail(
+    section: UnifiedSection,
+    vaultMap: Map<String, MediaItemEntity>,
+    isParentSettled: Boolean,
+    showLoopProgress: Boolean,
+    onOpen: (UnifiedMediaSummary) -> Unit,
+    onQuickAdd: (UnifiedMediaSummary) -> Unit
+) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+    val items = section.items
+    if (items.isEmpty()) return
+
+    val loopEnabled = TrendingLoopBuffer.isLoopEnabled(items.size)
+    val virtualCount = TrendingLoopBuffer.virtualCount(items.size)
+    val startIndex = remember(section.id, items.size) {
+        TrendingLoopBuffer.startIndex(items.size)
+    }
+    val rowState = rememberLazyListState(initialFirstVisibleItemIndex = startIndex)
+    val snapFling = rememberSnapFlingBehavior(lazyListState = rowState)
+
+    // Scroll Fast, Load on Settle: defer off-screen network/decode until flick settles (~135ms idle)
+    var isRowSettled by remember(section.id) { mutableStateOf(true) }
+    LaunchedEffect(rowState) {
+        snapshotFlow { rowState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (scrolling) {
+                    isRowSettled = false
+                } else {
+                    delay(135L)
+                    isRowSettled = true
+                }
+            }
+    }
+
+    // Track discrete item index (NEVER per-pixel offset) for loop wrap detent + subtle hairline progress
+    val currentRealIndex by remember(items.size) {
+        derivedStateOf { TrendingLoopBuffer.realIndex(rowState.firstVisibleItemIndex, items.size) }
+    }
+    var lastObservedVirtualIdx by remember(section.id) { mutableIntStateOf(startIndex) }
+    var wrapPulseActive by remember(section.id) { mutableStateOf(false) }
+
+    LaunchedEffect(rowState, items.size) {
+        snapshotFlow { rowState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { idx ->
+                val prev = lastObservedVirtualIdx
+                lastObservedVirtualIdx = idx
+                if (TrendingLoopBuffer.didWrapBoundary(prev, idx, items.size)) {
+                    wrapPulseActive = true
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    delay(650L)
+                    wrapPulseActive = false
+                } else if (tier.activeTier == com.example.ui.theme.PerformanceTier.APEX && !rowState.isScrollInProgress) {
+                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier, isFlicking = false)
+                }
+            }
+    }
+
+    Column {
+        SectionHeader(section.title, section.meta)
+        if (showLoopProgress && loopEnabled) {
+            Spacer(Modifier.height(6.dp))
+            val frac = TrendingLoopBuffer.progressFraction(currentRealIndex, items.size)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x18FFFFFF))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(frac)
+                        .height(2.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (wrapPulseActive) FrostCyan else FrostCyan.copy(alpha = 0.5f))
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        LazyRow(
+            state = rowState,
+            flingBehavior = if (tier.activeTier == com.example.ui.theme.PerformanceTier.APEX) {
+                snapFling
+            } else {
+                androidx.compose.foundation.gestures.ScrollableDefaults.flingBehavior()
+            },
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(
+                count = virtualCount,
+                key = { idx ->
+                    val real = items[TrendingLoopBuffer.realIndex(idx, items.size)]
+                    TrendingLoopBuffer.compositeKey(section.id, idx, real.source, real.providerId)
+                },
+                contentType = { "universe_poster" }
+            ) { idx ->
+                val realIdx = TrendingLoopBuffer.realIndex(idx, items.size)
+                val item = items[realIdx]
+                val isWrapEnd = loopEnabled && realIdx == items.lastIndex
+                val allowLoad = TrendingLoopBuffer.isInWarmBuffer(realIdx) || (isRowSettled && isParentSettled)
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    UniversePosterCard(
+                        summary = item,
+                        inVaultItem = vaultMap["${item.source}:${item.providerId}"],
+                        onOpen = { onOpen(item) },
+                        onQuickAdd = { onQuickAdd(item) },
+                        allowNetworkLoad = allowLoad,
+                        modifier = Modifier
+                            .width(142.dp)
+                            .height(213.dp) // Locked dimensions: zero CLS
+                    )
+                    if (isWrapEnd) {
+                        // Delicate hairline + pulsing dot seam signaling loop back to #1
+                        Column(
+                            modifier = Modifier
+                                .padding(start = 10.dp)
+                                .height(160.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(56.dp)
+                                    .background(FrostCyan.copy(alpha = if (wrapPulseActive) 0.7f else 0.25f))
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            PulsingLiveDot(
+                                color = FrostCyan.copy(alpha = if (wrapPulseActive) 1f else 0.65f),
+                                size = 5.dp,
+                                contentDescriptionText = "Loops back to start"
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(56.dp)
+                                    .background(FrostCyan.copy(alpha = if (wrapPulseActive) 0.7f else 0.25f))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun UniversePosterCard(
     summary: UnifiedMediaSummary,
@@ -638,7 +939,8 @@ fun UniversePosterCard(
     onOpen: () -> Unit,
     onQuickAdd: () -> Unit,
     modifier: Modifier = Modifier,
-    isHero: Boolean = false
+    isHero: Boolean = false,
+    allowNetworkLoad: Boolean = true
 ) {
     val shape = RoundedCornerShape(if (isHero) 24.dp else 16.dp)
     val accentColor = ChameleonColor.parseHexOrNull(summary.accentHex) ?: FrostCyan
@@ -657,6 +959,9 @@ fun UniversePosterCard(
             accentHexA = summary.accentHex,
             accentHexB = null,
             shape = shape,
+            allowNetworkLoad = allowNetworkLoad,
+            targetWidthPx = if (isHero) 780 else 520,
+            targetHeightPx = if (isHero) 1170 else 780,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -768,9 +1073,18 @@ fun UniversePosterCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (isHero) {
+                    val heroBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                        mediaType = summary.mediaType,
+                        providerFormat = summary.providerFormat
+                    )
                     Text(
                         text = buildString {
-                            append(summary.mediaType.replaceFirstChar { it.uppercase() })
+                            append(heroBadge)
+                            if ((summary.seasonCount ?: 1) > 1) {
+                                append(" · ${summary.seasonCount} Seasons")
+                            } else if (summary.seasonNumber != null) {
+                                append(" · S${summary.seasonNumber}")
+                            }
                             summary.genres.take(2).takeIf { it.isNotEmpty() }?.let {
                                 append(" · ")
                                 append(it.joinToString(" / "))
@@ -780,6 +1094,14 @@ fun UniversePosterCard(
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                } else if ((summary.seasonCount ?: 1) > 1 || summary.seasonNumber != null) {
+                    Text(
+                        text = if ((summary.seasonCount ?: 1) > 1) "${summary.seasonCount} Seasons" else "Season ${summary.seasonNumber}",
+                        color = FrostCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                 }
             }

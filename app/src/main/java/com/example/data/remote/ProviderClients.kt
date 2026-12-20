@@ -1,6 +1,8 @@
 package com.example.data.remote
 
 import com.example.BuildConfig
+import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.FranchiseSeasonEngine
 import com.example.domain.NovaTextUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -36,27 +38,31 @@ class ProviderRateLimiter(private val minIntervalMs: Long) {
 
 /**
  * Live AniList GraphQL client (public, NO API key needed!).
- * Powers anime & manga discovery, search, details, relations, and airing schedules.
+ * Powers anime & manga discovery, search, details, relations, multi-season chains, and airing schedules.
  */
 class AniListClient(
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
     private val endpoint = "https://graphql.anilist.co"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val rateLimiter = ProviderRateLimiter(680L) // Respect ~90 req/min softly
+    private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
 
     suspend fun fetchDiscovery(
         mediaType: String, // "ANIME" or "MANGA"
         sort: String = "TRENDING_DESC",
         status: String? = null,
+        formats: List<String>? = null,
+        countryOfOrigin: String? = null,
         page: Int = 1,
         perPage: Int = 20
     ): ProviderResult<List<UnifiedMediaSummary>> {
         val statusClause = if (status != null) ", status: $status" else ""
+        val formatClause = if (!formats.isNullOrEmpty()) ", format_in: [${formats.joinToString(", ")}]" else ""
+        val countryClause = if (!countryOfOrigin.isNullOrBlank()) ", countryOfOrigin: \"$countryOfOrigin\"" else ""
         val query = """
             query (${"$"}page: Int, ${"$"}perPage: Int) {
               Page(page: ${"$"}page, perPage: ${"$"}perPage) {
-                media(type: $mediaType, sort: [$sort], isAdult: false$statusClause) {
+                media(type: $mediaType, sort: [$sort], isAdult: false$statusClause$formatClause$countryClause) {
                   id
                   type
                   format
@@ -84,7 +90,7 @@ class AniListClient(
         }
         return executeGraphQl(query, variables) { data ->
             val media = data.optJSONObject("Page")?.optJSONArray("media") ?: JSONArray()
-            parseMediaList(media)
+            annotateMultiSeason(parseMediaList(media))
         }
     }
 
@@ -127,7 +133,7 @@ class AniListClient(
         }
         return executeGraphQl(query, variables) { data ->
             val media = data.optJSONObject("Page")?.optJSONArray("media") ?: JSONArray()
-            parseMediaList(media)
+            annotateMultiSeason(parseMediaList(media))
         }
     }
 
@@ -159,7 +165,7 @@ class AniListClient(
                     role
                     node {
                       name { full }
-                      image { medium }
+                      image { large medium }
                     }
                   }
                 }
@@ -172,6 +178,7 @@ class AniListClient(
                       format
                       title { romaji english native }
                       coverImage { large extraLarge color }
+                      bannerImage
                       averageScore
                       episodes
                       chapters
@@ -209,30 +216,92 @@ class AniListClient(
                         UnifiedCastMember(
                             name = name,
                             role = edge.optString("role", "CAST").lowercase().replaceFirstChar { it.uppercase() },
-                            imageUrl = node.optJSONObject("image")?.optString("medium")?.takeIf { it.isNotBlank() }
+                            imageUrl = node.optJSONObject("image")?.let { img ->
+                                img.optString("large").takeIf { it.isNotBlank() && it != "null" }
+                                    ?: img.optString("medium").takeIf { it.isNotBlank() && it != "null" }
+                            }
                         )
                     )
                 }
             }
 
             val relations = mutableListOf<UnifiedRelation>()
+            val seasonCandidates = mutableListOf<UnifiedMediaSummary>()
+            if (summary.mediaType == "anime") {
+                seasonCandidates.add(summary)
+            }
             m.optJSONObject("relations")?.optJSONArray("edges")?.let { edges ->
                 for (i in 0 until edges.length()) {
                     val edge = edges.optJSONObject(i) ?: continue
                     val relType = edge.optString("relationType", "OTHER")
                     if (relType == "CHARACTER" || relType == "OTHER") continue
                     val node = edge.optJSONObject("node") ?: continue
-                    relations.add(UnifiedRelation(relType, parseMediaItem(node)))
+                    val relSummary = parseMediaItem(node)
+                    relations.add(UnifiedRelation(relType, relSummary))
+                    if (
+                        relType in setOf("PREQUEL", "SEQUEL") &&
+                        relSummary.mediaType == "anime" &&
+                        relSummary.providerFormat in setOf("TV", "TV_SHORT", "ONA", null)
+                    ) {
+                        seasonCandidates.add(relSummary)
+                    }
                 }
             }
 
+            val seasons = buildSeasonChain(summary, seasonCandidates)
+            val enrichedSummary = if (seasons.size > 1) {
+                summary.copy(
+                    seasonCount = seasons.size,
+                    isMultiSeason = true,
+                    seasonNumber = seasons.firstOrNull { it.isCurrent }?.seasonNumber ?: summary.seasonNumber
+                )
+            } else summary
+
             UnifiedMediaDetails(
-                summary = summary,
+                summary = enrichedSummary,
                 hook = NovaTextUtils.buildHook(fullSynopsis),
                 fullSynopsis = fullSynopsis,
+                totalSeasons = seasons.size.takeIf { it > 1 },
                 airedCount = airedCount,
                 cast = cast,
-                relations = relations
+                relations = relations,
+                seasons = seasons
+            )
+        }
+    }
+
+    private fun buildSeasonChain(
+        current: UnifiedMediaSummary,
+        candidates: List<UnifiedMediaSummary>
+    ): List<UnifiedSeasonInfo> {
+        val unique = candidates.distinctBy { it.providerId }
+        if (unique.size <= 1) return emptyList()
+        val sorted = unique.sortedWith(
+            compareBy<UnifiedMediaSummary>(
+                { it.releaseDate.ifBlank { "9999-99-99" } },
+                { it.seasonNumber ?: 99 },
+                { it.providerId.toIntOrNull() ?: Int.MAX_VALUE }
+            )
+        )
+        return sorted.mapIndexed { idx, s ->
+            val explicitSeason = s.seasonNumber ?: (idx + 1)
+            val isUpcoming = FranchiseSeasonEngine.isUpcomingSeasonTitle(s.title, s.airingStatus) && s.airingStatus == "upcoming"
+            UnifiedSeasonInfo(
+                seasonNumber = explicitSeason,
+                title = s.title,
+                episodeCount = s.totalEpisodes,
+                providerId = s.providerId,
+                source = s.source,
+                airingStatus = s.airingStatus,
+                posterUrl = s.posterUrl,
+                year = s.releaseDate.take(4),
+                isUpcoming = isUpcoming,
+                isCurrent = s.providerId == current.providerId,
+                summary = s.copy(
+                    seasonNumber = explicitSeason,
+                    seasonCount = sorted.size,
+                    isMultiSeason = true
+                )
             )
         }
     }
@@ -247,7 +316,7 @@ class AniListClient(
             put("variables", variables)
         }.toString()
 
-        val backoff = longArrayOf(0L, 1000L, 2000L, 4000L)
+        val backoff = longArrayOf(0L, 900L, 2000L)
         var lastError: ProviderResult.Error? = null
 
         for (attempt in backoff.indices) {
@@ -302,16 +371,19 @@ class AniListClient(
         val english = titleObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
         val romaji = titleObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
         val native = titleObj?.optString("native")?.takeIf { it.isNotBlank() && it != "null" }
-        val displayTitle = english ?: romaji ?: native ?: "Untitled"
-        val alts = listOfNotNull(romaji, native, english).filter { it != displayTitle }.distinct()
+        val rawDisplay = english ?: romaji ?: native ?: "Untitled"
+        val displayTitle = NovaTextUtils.sanitizePlainText(rawDisplay)
+        val alts = listOfNotNull(romaji, native, english).filter { it != rawDisplay }.distinct()
 
-        val typeStr = m.optString("type", "ANIME").uppercase()
-        val formatStr = m.optString("format", "").uppercase()
-        val mediaType = when {
-            typeStr == "MANGA" -> "manga"
-            formatStr == "MOVIE" -> "movie"
-            else -> "anime"
-        }
+        val typeStr = if (m.isNull("type")) "" else m.optString("type", "").takeIf { !it.equals("null", ignoreCase = true) }.orEmpty().trim().uppercase()
+        val formatStr = if (m.isNull("format")) "" else m.optString("format", "").takeIf { !it.equals("null", ignoreCase = true) }.orEmpty().trim().uppercase()
+        val duration = if (m.isNull("duration")) null else m.optInt("duration").takeIf { it > 0 }
+        val mediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = "anilist",
+            rawType = typeStr,
+            rawFormat = formatStr,
+            durationMin = duration
+        )
 
         val statusRaw = m.optString("status", "UNKNOWN").uppercase()
         val airingStatus = when (statusRaw) {
@@ -331,7 +403,6 @@ class AniListClient(
         val scoreRaw = if (m.isNull("averageScore")) null else m.optInt("averageScore") / 10f
         val episodes = if (m.isNull("episodes")) null else m.optInt("episodes").takeIf { it > 0 }
         val chapters = if (m.isNull("chapters")) null else m.optInt("chapters").takeIf { it > 0 }
-        val duration = if (m.isNull("duration")) null else m.optInt("duration").takeIf { it > 0 }
 
         val genres = mutableListOf<String>()
         m.optJSONArray("genres")?.let { arr ->
@@ -357,20 +428,28 @@ class AniListClient(
             ?.takeIf { it.isNotBlank() && it != "null" }
             .orEmpty()
 
+        val seasonNum = if (mediaType == "anime" || mediaType == "series") {
+            FranchiseSeasonEngine.extractSeasonNumber(displayTitle)
+                ?: romaji?.let { FranchiseSeasonEngine.extractSeasonNumber(it) }
+        } else null
+        val franchiseKey = if (mediaType == "anime" || mediaType == "series") {
+            FranchiseSeasonEngine.franchiseKey(displayTitle)
+        } else null
+
         return UnifiedMediaSummary(
             source = "anilist",
             providerId = m.optInt("id").toString(),
             mediaType = mediaType,
-            title = NovaTextUtils.sanitizePlainText(displayTitle),
+            title = displayTitle,
             altTitles = alts,
             posterUrl = posterUrl,
             backdropUrl = bannerUrl ?: posterUrl,
             accentHex = accentHex,
             publicRating = scoreRaw,
-            totalEpisodes = episodes,
-            totalChapters = chapters,
+            totalEpisodes = if (mediaType == "movie") 1 else episodes,
+            totalChapters = if (mediaType == "manga") chapters else null,
             runtimeMin = duration,
-            providerFormat = formatStr,
+            providerFormat = formatStr.ifBlank { if (mediaType == "movie") "MOVIE" else null },
             originCountry = m.optString("countryOfOrigin", "").takeIf { it != "null" },
             genres = genres,
             airingStatus = airingStatus,
@@ -379,181 +458,412 @@ class AniListClient(
             nextAiringAtUtcMs = nextAtMs,
             nextAiringEp = nextEp,
             synopsis = NovaTextUtils.sanitizePlainText(m.optString("description", "")),
-            studio = studio
+            studio = studio,
+            seasonNumber = seasonNum,
+            seasonCount = null,
+            isMultiSeason = seasonNum != null && seasonNum > 1,
+            franchiseKey = franchiseKey
         )
     }
 
     companion object {
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
             .build()
+
+        /**
+         * Groups anime/series summaries by canonical franchise key to expose accurate
+         * multi-season badges and season counts across rails and search results.
+         */
+        fun annotateMultiSeason(items: List<UnifiedMediaSummary>): List<UnifiedMediaSummary> {
+            val grouped = items
+                .filter { (it.mediaType == "anime" || it.mediaType == "series") && !it.franchiseKey.isNullOrBlank() }
+                .groupBy { it.franchiseKey!! }
+            return items.map { item ->
+                val fKey = item.franchiseKey
+                if (fKey.isNullOrBlank() || (item.mediaType != "anime" && item.mediaType != "series")) {
+                    item
+                } else {
+                    val siblings = grouped[fKey].orEmpty().distinctBy { "${it.source}:${it.providerId}" }
+                    val maxSeasonNum = siblings.mapNotNull { it.seasonNumber }.maxOrNull()
+                    val count = maxOf(siblings.size, maxSeasonNum ?: 1)
+                    if (count > 1) {
+                        item.copy(
+                            seasonCount = maxOf(item.seasonCount ?: 1, count),
+                            isMultiSeason = true
+                        )
+                    } else item
+                }
+            }
+        }
     }
 }
 
 /**
- * Optional TMDB REST v3 client reading TMDB_API_KEY from BuildConfig (via Secrets panel / .env).
- * Gracefully reports isConfigured = false when absent (zero crash, zero fake stubs).
+ * Live TMDB REST client reading TMDB_API_KEY from BuildConfig (via Secrets panel / .env).
+ * Seamlessly supports both TMDB v3 API Keys (?api_key=...) and v4 Read Access Bearer tokens
+ * (Authorization: Bearer ...) with graceful retry/backoff and offline cache friendliness.
  */
 class TmdbClient(
     private val httpClient: OkHttpClient = AniListClient.defaultHttpClient()
 ) {
-    private val apiKey: String
-        get() = runCatching { BuildConfig.TMDB_API_KEY.trim() }.getOrDefault("")
+    private val rawCredential: String
+        get() = runCatching { BuildConfig.TMDB_API_KEY.trim().trim('"', '\'') }.getOrDefault("")
+
+    private val isPlaceholder: Boolean
+        get() {
+            val upper = rawCredential.uppercase()
+            return rawCredential.isEmpty() ||
+                upper.startsWith("MY_") ||
+                upper.startsWith("YOUR_") ||
+                upper.contains("PLACEHOLDER") ||
+                upper.contains("CHANGEME") ||
+                rawCredential.startsWith("<")
+        }
+
+    private val isBearerToken: Boolean
+        get() = rawCredential.startsWith("eyJ") ||
+            (rawCredential.count { it == '.' } == 2 && rawCredential.length > 60)
 
     val isConfigured: Boolean
-        get() = apiKey.isNotEmpty() && !apiKey.startsWith("MY_")
+        get() = !isPlaceholder
 
     private val baseUrl = "https://api.themoviedb.org/3"
-    private val rateLimiter = ProviderRateLimiter(300L)
+    private val rateLimiter = ProviderRateLimiter(200L)
 
-    private fun imageUrl(path: String?, width: Int): String? {
+    private fun buildRequest(pathWithQuery: String): Request {
+        val separator = if (pathWithQuery.contains('?')) "&" else "?"
+        val finalUrl = if (isBearerToken) {
+            "$baseUrl$pathWithQuery"
+        } else {
+            val encodedKey = URLEncoder.encode(rawCredential, "UTF-8")
+            "$baseUrl$pathWithQuery${separator}api_key=$encodedKey"
+        }
+        return Request.Builder()
+            .url(finalUrl)
+            .header("Accept", "application/json")
+            .apply {
+                if (isBearerToken) header("Authorization", "Bearer $rawCredential")
+            }
+            .build()
+    }
+
+    private fun imageUrl(path: String?, width: Int, isBackdrop: Boolean = false): String? {
         if (path.isNullOrBlank() || path == "null") return null
-        val safeW = when {
-            width <= 185 -> "w185"
-            width <= 342 -> "w342"
-            width <= 500 -> "w500"
-            else -> "w780"
+        val safeW = if (isBackdrop) {
+            if (width >= 1400) "original" else "w1280"
+        } else {
+            when {
+                width >= 1200 -> "original"
+                else -> "w780"
+            }
         }
         return "https://image.tmdb.org/t/p/$safeW$path"
     }
 
-    suspend fun fetchTrending(type: String, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Success(emptyList())
+    suspend fun fetchTrending(type: String, posterWidth: Int = 342, page: Int = 1): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
         val endpoint = if (type == "movie") "/trending/movie/week" else "/trending/tv/week"
-        return fetchList("$baseUrl$endpoint?api_key=$apiKey&language=en-US", type, posterWidth)
+        return fetchList("$endpoint?language=en-US&page=$page", type, posterWidth, excludeJpAnimatedTv = (type != "movie"))
     }
 
-    suspend fun search(query: String, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+    suspend fun fetchDiscoverMovies(
+        sortBy: String = "popularity.desc",
+        withGenres: String? = null,
+        page: Int = 1,
+        posterWidth: Int = 342
+    ): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        val genreClause = if (!withGenres.isNullOrBlank()) "&with_genres=$withGenres" else ""
+        return fetchList(
+            "/discover/movie?language=en-US&include_adult=false&sort_by=$sortBy&vote_count.gte=120$genreClause&page=$page",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    suspend fun fetchAnimeMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        return fetchList(
+            "/discover/movie?language=en-US&include_adult=false&with_original_language=ja&with_genres=16&sort_by=popularity.desc&page=$page",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    suspend fun fetchUpcomingMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        return fetchList(
+            "/movie/upcoming?language=en-US&page=$page",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    suspend fun fetchTopRatedMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        return fetchList(
+            "/movie/top_rated?language=en-US&page=$page",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    suspend fun fetchTopRatedTv(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        return fetchList(
+            "/tv/top_rated?language=en-US&page=$page",
+            "tv",
+            posterWidth,
+            excludeJpAnimatedTv = true
+        )
+    }
+
+    suspend fun fetchKoreanDramas(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        return fetchList(
+            "/discover/tv?language=en-US&include_adult=false&with_origin_country=KR&sort_by=popularity.desc&page=$page",
+            "tv",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    suspend fun search(query: String, posterWidth: Int = 342, page: Int = 1): ProviderResult<List<UnifiedMediaSummary>> {
         if (!isConfigured) return ProviderResult.Success(emptyList())
         val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
-        return fetchList("$baseUrl/search/multi?api_key=$apiKey&language=en-US&include_adult=false&query=$encoded", null, posterWidth)
+        return fetchList(
+            "/search/multi?language=en-US&include_adult=false&page=$page&query=$encoded",
+            null,
+            posterWidth,
+            excludeJpAnimatedTv = true
+        )
     }
 
     suspend fun fetchDetails(providerId: String, mediaType: String, posterWidth: Int = 500): ProviderResult<UnifiedMediaDetails> =
         withContext(Dispatchers.IO) {
-            if (!isConfigured) return@withContext ProviderResult.Error("source", "TMDB key not configured")
+            if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB key not configured")
             val pathType = if (mediaType == "movie") "movie" else "tv"
-            rateLimiter.awaitSlot()
-            try {
-                val request = Request.Builder()
-                    .url("$baseUrl/$pathType/$providerId?api_key=$apiKey&language=en-US&append_to_response=credits")
-                    .build()
-                httpClient.newCall(request).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
-                    val o = JSONObject(res.body?.string().orEmpty())
-                    val isMovie = pathType == "movie"
-                    val title = if (isMovie) o.optString("title") else o.optString("name")
-                    val fullSynopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", ""))
-                    val runtime = if (isMovie) {
-                        o.optInt("runtime", 0).takeIf { it > 0 }
-                    } else {
-                        o.optJSONArray("episode_run_time")?.optInt(0)?.takeIf { it > 0 }
-                    }
-                    val country = if (isMovie) {
-                        o.optJSONArray("production_countries")?.optJSONObject(0)?.optString("iso_3166_1")
-                    } else {
-                        o.optJSONArray("origin_country")?.optString(0)
-                    }
-                    val network = o.optJSONArray("networks")?.optJSONObject(0)?.optString("name").orEmpty()
-                    val genres = mutableListOf<String>()
-                    o.optJSONArray("genres")?.let { arr ->
-                        for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("name")?.let(genres::add)
-                    }
-                    val cast = mutableListOf<UnifiedCastMember>()
-                    o.optJSONObject("credits")?.optJSONArray("cast")?.let { arr ->
-                        for (i in 0 until arr.length().coerceAtMost(10)) {
-                            val c = arr.optJSONObject(i) ?: continue
-                            cast.add(
-                                UnifiedCastMember(
-                                    name = c.optString("name", ""),
-                                    role = c.optString("character", ""),
-                                    imageUrl = imageUrl(c.optString("profile_path"), 185)
-                                )
-                            )
+            val backoff = longArrayOf(0L, 650L, 1600L)
+            var lastError: ProviderResult.Error? = null
+
+            for (attempt in backoff.indices) {
+                if (backoff[attempt] > 0) delay(backoff[attempt])
+                rateLimiter.awaitSlot()
+                try {
+                    val request = buildRequest("/$pathType/$providerId?language=en-US&append_to_response=credits")
+                    httpClient.newCall(request).execute().use { res ->
+                        if (res.code == 401 || res.code == 403) {
+                            return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
                         }
-                    }
-                    val summary = UnifiedMediaSummary(
-                        source = "tmdb",
-                        providerId = providerId,
-                        mediaType = if (isMovie) "movie" else "series",
-                        title = NovaTextUtils.sanitizePlainText(title),
-                        posterUrl = imageUrl(o.optString("poster_path"), posterWidth),
-                        backdropUrl = imageUrl(o.optString("backdrop_path"), 780),
-                        publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
-                        totalEpisodes = if (isMovie) 1 else o.optInt("number_of_episodes", 0).takeIf { it > 0 },
-                        runtimeMin = runtime,
-                        originCountry = country,
-                        genres = genres,
-                        airingStatus = if (o.optString("status") == "Returning Series") "airing" else "finished",
-                        isOngoing = o.optString("status") == "Returning Series",
-                        releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
-                        synopsis = fullSynopsis
-                    )
-                    ProviderResult.Success(
-                        UnifiedMediaDetails(
-                            summary = summary,
-                            hook = NovaTextUtils.buildHook(fullSynopsis),
-                            fullSynopsis = fullSynopsis,
-                            network = network,
-                            totalSeasons = if (isMovie) null else o.optInt("number_of_seasons", 0).takeIf { it > 0 },
-                            cast = cast
+                        if (res.code == 429) {
+                            val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 2L
+                            lastError = ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
+                            delay((retryAfter * 1000L).coerceAtMost(4000L))
+                            return@use
+                        }
+                        if (!res.isSuccessful) {
+                            lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                            return@use
+                        }
+                        val o = JSONObject(res.body?.string().orEmpty())
+                        val isMovie = pathType == "movie"
+                        val title = if (isMovie) o.optString("title") else o.optString("name")
+                        val fullSynopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", ""))
+                        val runtime = if (isMovie) {
+                            o.optInt("runtime", 0).takeIf { it > 0 }
+                        } else {
+                            o.optJSONArray("episode_run_time")?.optInt(0)?.takeIf { it > 0 }
+                        }
+                        val country = if (isMovie) {
+                            o.optJSONArray("production_countries")?.optJSONObject(0)?.optString("iso_3166_1")
+                        } else {
+                            o.optJSONArray("origin_country")?.optString(0)
+                        }
+                        val network = o.optJSONArray("networks")?.optJSONObject(0)?.optString("name").orEmpty()
+                        val genres = mutableListOf<String>()
+                        o.optJSONArray("genres")?.let { arr ->
+                            for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("name")?.let(genres::add)
+                        }
+                        val cast = mutableListOf<UnifiedCastMember>()
+                        o.optJSONObject("credits")?.optJSONArray("cast")?.let { arr ->
+                            for (i in 0 until arr.length().coerceAtMost(10)) {
+                                val c = arr.optJSONObject(i) ?: continue
+                                cast.add(
+                                    UnifiedCastMember(
+                                        name = c.optString("name", ""),
+                                        role = c.optString("character", ""),
+                                        imageUrl = imageUrl(c.optString("profile_path"), 780)
+                                    )
+                                )
+                            }
+                        }
+
+                        val seasons = mutableListOf<UnifiedSeasonInfo>()
+                        if (!isMovie) {
+                            o.optJSONArray("seasons")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val s = arr.optJSONObject(i) ?: continue
+                                    val sNum = s.optInt("season_number", 0)
+                                    val epCount = s.optInt("episode_count", 0).takeIf { it > 0 }
+                                    val airDate = s.optString("air_date", "").takeIf { it != "null" }.orEmpty()
+                                    val sName = s.optString("name", "Season $sNum").takeIf { it.isNotBlank() && it != "null" } ?: "Season $sNum"
+                                    val isUpcoming = airDate.isBlank() || (airDate >= NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs()).let { d ->
+                                        "${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6, 8)}"
+                                    })
+                                    seasons.add(
+                                        UnifiedSeasonInfo(
+                                            seasonNumber = sNum,
+                                            title = sName,
+                                            episodeCount = epCount,
+                                            providerId = "$providerId-s$sNum",
+                                            source = "tmdb",
+                                            airingStatus = if (isUpcoming) "upcoming" else "finished",
+                                            posterUrl = imageUrl(s.optString("poster_path"), 780),
+                                            year = airDate.take(4),
+                                            isUpcoming = isUpcoming,
+                                            isCurrent = sNum == 1
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        val regularSeasons = seasons.filter { it.seasonNumber > 0 }.ifEmpty { seasons }
+                        val resolvedMediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                            source = "tmdb",
+                            rawType = pathType,
+                            rawFormat = if (isMovie) "MOVIE" else "TV",
+                            durationMin = runtime
                         )
-                    )
+                        val totalSeasons = if (isMovie) null else o.optInt("number_of_seasons", 0).takeIf { it > 0 } ?: regularSeasons.size.takeIf { it > 0 }
+                        val summary = UnifiedMediaSummary(
+                            source = "tmdb",
+                            providerId = providerId,
+                            mediaType = resolvedMediaType,
+                            title = NovaTextUtils.sanitizePlainText(title),
+                            posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 1200)),
+                            backdropUrl = imageUrl(o.optString("backdrop_path"), 1400, isBackdrop = true),
+                            publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
+                            totalEpisodes = if (resolvedMediaType == "movie") 1 else o.optInt("number_of_episodes", 0).takeIf { it > 0 },
+                            runtimeMin = runtime,
+                            providerFormat = if (resolvedMediaType == "movie") "MOVIE" else "TV",
+                            originCountry = country,
+                            genres = genres,
+                            airingStatus = if (o.optString("status") == "Returning Series") "airing" else "finished",
+                            isOngoing = o.optString("status") == "Returning Series",
+                            releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
+                            synopsis = fullSynopsis,
+                            seasonCount = totalSeasons,
+                            isMultiSeason = (totalSeasons ?: 1) > 1
+                        )
+                        return@withContext ProviderResult.Success(
+                            UnifiedMediaDetails(
+                                summary = summary,
+                                hook = NovaTextUtils.buildHook(fullSynopsis),
+                                fullSynopsis = fullSynopsis,
+                                network = network,
+                                totalSeasons = totalSeasons,
+                                cast = cast,
+                                seasons = regularSeasons
+                            )
+                        )
+                    }
+                } catch (io: IOException) {
+                    lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+                    if (attempt >= 1) break
+                } catch (t: Throwable) {
+                    return@withContext ProviderResult.Error("anomaly", t.message ?: "TMDB error")
                 }
-            } catch (io: IOException) {
-                ProviderResult.Error("network", "Offline or timeout reaching TMDB")
-            } catch (t: Throwable) {
-                ProviderResult.Error("anomaly", t.message ?: "TMDB error")
             }
+            lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
         }
 
-    private suspend fun fetchList(url: String, forcedType: String?, posterWidth: Int): ProviderResult<List<UnifiedMediaSummary>> =
-        withContext(Dispatchers.IO) {
+    private suspend fun fetchList(
+        pathWithQuery: String,
+        forcedType: String?,
+        posterWidth: Int,
+        excludeJpAnimatedTv: Boolean = true
+    ): ProviderResult<List<UnifiedMediaSummary>> = withContext(Dispatchers.IO) {
+        val backoff = longArrayOf(0L, 650L, 1600L)
+        var lastError: ProviderResult.Error? = null
+
+        for (attempt in backoff.indices) {
+            if (backoff[attempt] > 0) delay(backoff[attempt])
             rateLimiter.awaitSlot()
             try {
-                val request = Request.Builder().url(url).build()
+                val request = buildRequest(pathWithQuery)
                 httpClient.newCall(request).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                    if (res.code == 401 || res.code == 403) {
+                        return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
+                    }
+                    if (res.code == 429) {
+                        val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 2L
+                        lastError = ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
+                        delay((retryAfter * 1000L).coerceAtMost(4000L))
+                        return@use
+                    }
+                    if (!res.isSuccessful) {
+                        lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                        return@use
+                    }
                     val root = JSONObject(res.body?.string().orEmpty())
                     val results = root.optJSONArray("results") ?: JSONArray()
                     val list = mutableListOf<UnifiedMediaSummary>()
                     for (i in 0 until results.length()) {
                         val o = results.optJSONObject(i) ?: continue
-                        val rawType = forcedType ?: o.optString("media_type", "movie")
+                        val rawType = (forcedType ?: o.optString("media_type", "").takeIf { !it.equals("null", ignoreCase = true) }.orEmpty())
+                            .trim()
+                            .lowercase()
                         if (rawType != "movie" && rawType != "tv" && rawType != "series") continue
-                        val isMovie = rawType == "movie"
+                        val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                            source = "tmdb",
+                            rawType = rawType
+                        )
+                        val isMovie = resolvedType == "movie"
                         val origin = o.optJSONArray("origin_country")?.optString(0).orEmpty()
                         val genreIds = mutableListOf<Int>()
                         o.optJSONArray("genre_ids")?.let { g ->
                             for (j in 0 until g.length()) genreIds.add(g.optInt(j))
                         }
-                        // Blueprint 10.5: anime-origin TV titles routed to AniList so no duplicates exist
-                        if (!isMovie && origin == "JP" && 16 in genreIds) continue
+                        if (excludeJpAnimatedTv && !isMovie && origin == "JP" && 16 in genreIds) continue
                         val title = if (isMovie) o.optString("title") else o.optString("name")
                         if (title.isBlank()) continue
+                        val origTitle = if (isMovie) o.optString("original_title") else o.optString("original_name")
+                        val alts = listOfNotNull(origTitle.takeIf { it.isNotBlank() && it != title && it != "null" })
                         list.add(
                             UnifiedMediaSummary(
                                 source = "tmdb",
                                 providerId = o.optInt("id").toString(),
-                                mediaType = if (isMovie) "movie" else "series",
+                                mediaType = resolvedType,
                                 title = NovaTextUtils.sanitizePlainText(title),
-                                posterUrl = imageUrl(o.optString("poster_path"), posterWidth),
-                                backdropUrl = imageUrl(o.optString("backdrop_path"), 780),
+                                altTitles = alts,
+                                posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 780)),
+                                backdropUrl = imageUrl(o.optString("backdrop_path"), 1280, isBackdrop = true),
                                 publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
+                                providerFormat = if (isMovie) "MOVIE" else "TV",
                                 originCountry = origin.takeIf { it.isNotBlank() },
                                 releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
-                                synopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", ""))
+                                synopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", "")),
+                                seasonNumber = if (!isMovie) FranchiseSeasonEngine.extractSeasonNumber(title) else null,
+                                franchiseKey = if (!isMovie) FranchiseSeasonEngine.franchiseKey(title) else null
                             )
                         )
                     }
-                    ProviderResult.Success(list)
+                    return@withContext ProviderResult.Success(list)
                 }
             } catch (io: IOException) {
-                ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+                lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+                if (attempt >= 1) break
             } catch (t: Throwable) {
-                ProviderResult.Error("anomaly", t.message ?: "TMDB error")
+                return@withContext ProviderResult.Error("anomaly", t.message ?: "TMDB error")
             }
         }
+        lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
+    }
 }

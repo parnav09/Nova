@@ -26,7 +26,32 @@ data class UnifiedMediaSummary(
     val nextAiringAtUtcMs: Long? = null,
     val nextAiringEp: Int? = null,
     val synopsis: String = "",
-    val studio: String = ""
+    val studio: String = "",
+    val seasonNumber: Int? = null,
+    val seasonCount: Int? = null,
+    val isMultiSeason: Boolean = false,
+    val franchiseKey: String? = null
+)
+
+data class UnifiedSeasonInfo(
+    val seasonNumber: Int,
+    val title: String,
+    val episodeCount: Int? = null,
+    val providerId: String = "",
+    val source: String = "anilist",
+    val airingStatus: String = "unknown",
+    val posterUrl: String? = null,
+    val year: String = "",
+    val isUpcoming: Boolean = false,
+    val isCurrent: Boolean = false,
+    val summary: UnifiedMediaSummary? = null
+)
+
+data class UnifiedSection(
+    val id: String,
+    val title: String,
+    val meta: String,
+    val items: List<UnifiedMediaSummary>
 )
 
 data class UnifiedCastMember(
@@ -48,7 +73,8 @@ data class UnifiedMediaDetails(
     val totalSeasons: Int? = null,
     val airedCount: Int? = null,
     val cast: List<UnifiedCastMember> = emptyList(),
-    val relations: List<UnifiedRelation> = emptyList()
+    val relations: List<UnifiedRelation> = emptyList(),
+    val seasons: List<UnifiedSeasonInfo> = emptyList()
 )
 
 sealed class ProviderResult<out T> {

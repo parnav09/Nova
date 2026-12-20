@@ -9,11 +9,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -21,6 +26,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +60,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
+import com.example.ui.design.NovaTabEase
+import com.example.ui.design.NovaTabEnterMs
+import com.example.ui.design.NovaTabExitMs
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,7 +80,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -76,6 +98,8 @@ import com.example.ui.NovaViewModel
 import com.example.ui.SubRoute
 import com.example.ui.design.MiniPadDialog
 import com.example.ui.design.NovaToastPill
+import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.design.tactilePressScale
 import com.example.ui.screens.DataSourcesScreen
 import com.example.ui.screens.DesignLabScreen
 import com.example.ui.screens.DetailsScreen
@@ -89,12 +113,13 @@ import com.example.ui.screens.SystemHealthScreen
 import com.example.ui.screens.TimelinesTagsScreen
 import com.example.ui.screens.TrashScreen
 import com.example.ui.screens.UniverseScreen
+import com.example.ui.splash.NovaVectorSplashPortal
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillStatic
-import com.example.ui.theme.LogoNavyBg
 import com.example.ui.theme.NovaTheme
+import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.PerformanceTier
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidBlack
@@ -104,9 +129,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel.configureLaunchSplash(hasSavedInstanceState = savedInstanceState != null)
+        // Transparent dark system bars let #03041A splash and #000000 live app flow edge-to-edge with zero seam
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
             NovaApp(viewModel = viewModel)
@@ -168,16 +195,38 @@ fun NovaApp(viewModel: NovaViewModel) {
         viewModel.handleBack()
     }
 
+    val homePortalScale = remember { mutableFloatStateOf(if (showSplash) 0.97f else 1f) }
+
     NovaTheme(tierConfig = tierConfig) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(VoidBlack)
         ) {
-            // Root tab content
+            // Live app layer stays mounted underneath for zero blank frame; settles subtly during Stage 4 dissolve
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val s = if (showSplash) homePortalScale.floatValue else 1f
+                        scaleX = s
+                        scaleY = s
+                    }
+            ) {
+            // Root tab content with crisp GPU cross-fade + subtle directional ~10dp slide
             AnimatedContent(
                 targetState = currentTab,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                transitionSpec = {
+                    val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
+                    val fromIdx = tabOrder.indexOf(initialState)
+                    val toIdx = tabOrder.indexOf(targetState)
+                    val direction = if (toIdx >= fromIdx) 1 else -1
+                    val enterSpec = tween<Float>(NovaTabEnterMs, easing = NovaTabEase)
+                    val slideEnterSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabEnterMs, easing = NovaTabEase)
+                    val slideExitSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabExitMs, easing = NovaTabEase)
+                    (fadeIn(enterSpec) + slideInHorizontally(slideEnterSpec) { full -> (direction * (full / 36)).coerceIn(-34, 34) }) togetherWith
+                        (fadeOut(tween(NovaTabExitMs, easing = NovaTabEase)) + slideOutHorizontally(slideExitSpec) { full -> (-direction * (full / 48)).coerceIn(-24, 24) })
+                },
                 label = "tab_content"
             ) { tab ->
                 when (tab) {
@@ -216,7 +265,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onCreateCustom = { viewModel.openPlusSheet() },
                         onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
                         onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
-                        onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true) }
+                        onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }
                     )
 
                     NovaTab.TIMELINES -> TimelinesTagsScreen(
@@ -266,8 +315,22 @@ fun NovaApp(viewModel: NovaViewModel) {
             }
 
             // Sub-route Stack Overlay (Details, Notes, SuperTag, Trash, System Health, etc.)
-            backStack.lastOrNull()?.let { route ->
+            AnimatedContent(
+                targetState = backStack.lastOrNull(),
+                transitionSpec = {
+                    val dur = tierConfig.heroTransitionMs
+                    if (targetState != null) {
+                        (fadeIn(tween(dur)) + scaleIn(initialScale = 0.97f, animationSpec = tween(dur))) togetherWith
+                            fadeOut(tween(dur / 2))
+                    } else {
+                        fadeIn(tween(140)) togetherWith
+                            (fadeOut(tween(160)) + scaleOut(targetScale = 0.97f, animationSpec = tween(160)))
+                    }
+                },
+                label = "subroute_overlay"
+            ) { route ->
                 when (route) {
+                    null -> {}
                     is SubRoute.Details -> DetailsScreen(
                         localItem = route.itemId?.let { id -> activeItems.firstOrNull { it.id == id } },
                         fallbackSummary = route.summary,
@@ -326,8 +389,8 @@ fun NovaApp(viewModel: NovaViewModel) {
             // Floating Onyx Island Bottom Navigation (5 items, Blueprint 3.1, hides on keyboard & sub-screens)
             AnimatedVisibility(
                 visible = backStack.isEmpty() && !imeVisible && !plusSheet.isOpen && miniPad == null,
-                enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+                enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
+                exit = slideOutVertically(animationSpec = tierConfig.sheetSpringSpec(), targetOffsetY = { it / 2 }) + fadeOut(tween(130)),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -345,8 +408,8 @@ fun NovaApp(viewModel: NovaViewModel) {
             // Toast Pill floating above Floating Onyx Island
             AnimatedVisibility(
                 visible = activeToast != null,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+                enter = fadeIn(tween(160)) + slideInVertically(animationSpec = tierConfig.motionSpec(), initialOffsetY = { it / 2 }),
+                exit = fadeOut(tween(140)) + slideOutVertically(animationSpec = tierConfig.motionSpec(), targetOffsetY = { it / 2 }),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -360,11 +423,11 @@ fun NovaApp(viewModel: NovaViewModel) {
                 }
             }
 
-            // Plus Sheet Overlay
+            // Plus Sheet Overlay with smooth scrim fade + spring sheet rise
             AnimatedVisibility(
                 visible = plusSheet.isOpen,
-                enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut()
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150))
             ) {
                 val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
                 PlusBottomSheet(
@@ -375,52 +438,61 @@ fun NovaApp(viewModel: NovaViewModel) {
                     onImportGallery = viewModel::importGalleryPoster,
                     onSaveDraft = viewModel::saveDraft,
                     onDiscardDraft = viewModel::discardDraft,
-                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, addMore ->
+                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore ->
                         viewModel.savePlusItem(
                             editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
-                            rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, addMore
+                            rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
+                            provFmt, origCountry, genres, watchedMin, addMore
                         ) {}
                     },
-                    onDismiss = viewModel::closePlusSheet
+                    onDismiss = viewModel::closePlusSheet,
+                    sheetModifier = Modifier.animateEnterExit(
+                        enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
+                        exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })
+                    )
                 )
             }
 
-            // Mini-Pad Numeric Replace Overlay
-            miniPad?.let { target ->
-                MiniPadDialog(
-                    title = target.title,
-                    currentValue = target.currentValue,
-                    maxValue = target.maxValue,
-                    onConfirm = viewModel::confirmMiniPad,
-                    onDismiss = viewModel::dismissMiniPad
-                )
+            // Mini-Pad Numeric Replace Overlay with smooth open/close transition
+            var lastMiniPad by remember { mutableStateOf(miniPad) }
+            if (miniPad != null) {
+                lastMiniPad = miniPad
             }
-
-            // Cold-start Portal Splash using your custom NOVA logo (Blueprint 1.3, 2.6, 3.2)
             AnimatedVisibility(
-                visible = showSplash,
-                exit = fadeOut(tween(380))
+                visible = miniPad != null,
+                enter = fadeIn(tween(160)),
+                exit = fadeOut(tween(140))
             ) {
-                val logoScale by animateFloatAsState(
-                    targetValue = if (tierConfig.activeTier == PerformanceTier.APEX) 1.06f else 1.0f,
-                    animationSpec = tween(durationMillis = 900),
-                    label = "splash_zoom"
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Brush.radialGradient(listOf(LogoNavyBg, VoidBlack))),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(R.drawable.nova_logo_art),
-                        contentDescription = stringResource(R.string.app_name),
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .size(260.dp)
-                            .scale(logoScale)
+                lastMiniPad?.let { target ->
+                    MiniPadDialog(
+                        title = target.title,
+                        currentValue = target.currentValue,
+                        maxValue = target.maxValue,
+                        onConfirm = viewModel::confirmMiniPad,
+                        onDismiss = viewModel::dismissMiniPad,
+                        unitLabel = if (target.isMinutes) "min" else "",
+                        cardModifier = Modifier.animateEnterExit(
+                            enter = scaleIn(initialScale = 0.90f, animationSpec = tierConfig.sheetSpringSpec()) +
+                                slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { 28 }) +
+                                fadeIn(tween(150)),
+                            exit = scaleOut(targetScale = 0.93f, animationSpec = tween(140)) + fadeOut(tween(130))
+                        )
                     )
                 }
+            }
+
+            }
+
+            // Dynamic Compose Vector Launch Portal (1.45s cold start only, zero PNG box, skips on warm resume)
+            if (showSplash) {
+                NovaVectorSplashPortal(
+                    onHomeScaleChange = { homePortalScale.floatValue = it },
+                    onInteractiveChange = { /* portal drops clickable modifier automatically at Stage 4 */ },
+                    onFinished = {
+                        homePortalScale.floatValue = 1f
+                        viewModel.dismissSplash()
+                    }
+                )
             }
         }
     }
@@ -438,6 +510,32 @@ private fun FloatingOnyxIsland(
     onSelectTab: (NovaTab) -> Unit,
     onOpenPlus: () -> Unit
 ) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+    val density = LocalDensity.current
+    val itemCenters = remember { mutableStateMapOf<NovaTab, Offset>() }
+    val activeCenter = itemCenters[currentTab]
+    val hasCenter = activeCenter != null
+
+    val animCenterX by animateFloatAsState(
+        targetValue = activeCenter?.x ?: 0f,
+        animationSpec = tier.motionSpec(),
+        label = "nav_gliding_x"
+    )
+    val animCenterY by animateFloatAsState(
+        targetValue = activeCenter?.y ?: 0f,
+        animationSpec = tier.motionSpec(),
+        label = "nav_gliding_y"
+    )
+    val indicatorAlpha by animateFloatAsState(
+        targetValue = if (hasCenter) 1f else 0f,
+        animationSpec = tween(150, easing = NovaTabEase),
+        label = "nav_gliding_alpha"
+    )
+    val pillRadiusPx = with(density) { 26.dp.toPx() }
+    val strokePx = with(density) { 1.dp.toPx() }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -451,7 +549,22 @@ private fun FloatingOnyxIsland(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 8.dp)
+                .drawBehind {
+                    if (indicatorAlpha > 0.01f) {
+                        drawCircle(
+                            color = FrostCyan.copy(alpha = 0.16f * indicatorAlpha),
+                            radius = pillRadiusPx,
+                            center = Offset(animCenterX, animCenterY)
+                        )
+                        drawCircle(
+                            color = FrostCyan.copy(alpha = 0.34f * indicatorAlpha),
+                            radius = pillRadiusPx - strokePx / 2f,
+                            center = Offset(animCenterX, animCenterY),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx)
+                        )
+                    }
+                },
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -459,25 +572,42 @@ private fun FloatingOnyxIsland(
                 selected = currentTab == NovaTab.HOME,
                 label = stringResource(R.string.nav_home),
                 icon = if (currentTab == NovaTab.HOME) Icons.Rounded.Home else Icons.Outlined.Home,
-                onClick = { onSelectTab(NovaTab.HOME) },
+                onClick = {
+                    if (currentTab != NovaTab.HOME) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onSelectTab(NovaTab.HOME)
+                },
+                onCenterMeasured = { itemCenters[NovaTab.HOME] = it },
                 testTag = "nav_home"
             )
             NavIslandItem(
                 selected = currentTab == NovaTab.UNIVERSE,
                 label = stringResource(R.string.nav_universe),
                 icon = if (currentTab == NovaTab.UNIVERSE) Icons.Rounded.Public else Icons.Outlined.Public,
-                onClick = { onSelectTab(NovaTab.UNIVERSE) },
+                onClick = {
+                    if (currentTab != NovaTab.UNIVERSE) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onSelectTab(NovaTab.UNIVERSE)
+                },
+                onCenterMeasured = { itemCenters[NovaTab.UNIVERSE] = it },
                 testTag = "nav_universe"
             )
 
             // Center Plus Button (larger, Frost Cyan glow)
+            val plusInteraction = remember { MutableInteractionSource() }
+            val plusPressed by plusInteraction.collectIsPressedAsState()
             Box(
                 modifier = Modifier
                     .size(52.dp)
+                    .tactilePressScale(plusPressed, pressedScale = 0.89f)
                     .shadow(12.dp, CircleShape, ambientColor = FrostCyan, spotColor = FrostCyan)
                     .clip(CircleShape)
                     .background(Brush.linearGradient(listOf(FrostCyan, Color(0xFF28B9E8))))
-                    .clickable(onClick = onOpenPlus)
+                    .clickable(
+                        interactionSource = plusInteraction,
+                        indication = null
+                    ) {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        onOpenPlus()
+                    }
                     .semantics { contentDescription = "Add title to Vault" }
                     .testTag("nav_plus"),
                 contentAlignment = Alignment.Center
@@ -489,7 +619,11 @@ private fun FloatingOnyxIsland(
                 selected = currentTab == NovaTab.TIMELINES,
                 label = stringResource(R.string.nav_timelines),
                 icon = if (currentTab == NovaTab.TIMELINES) Icons.Rounded.Timeline else Icons.Outlined.Timeline,
-                onClick = { onSelectTab(NovaTab.TIMELINES) },
+                onClick = {
+                    if (currentTab != NovaTab.TIMELINES) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onSelectTab(NovaTab.TIMELINES)
+                },
+                onCenterMeasured = { itemCenters[NovaTab.TIMELINES] = it },
                 testTag = "nav_timelines"
             )
             NavIslandItem(
@@ -497,7 +631,11 @@ private fun FloatingOnyxIsland(
                 label = stringResource(R.string.nav_profile),
                 icon = if (currentTab == NovaTab.PROFILE) Icons.Rounded.Person else Icons.Outlined.Person,
                 showAlertDot = unreadHealth,
-                onClick = { onSelectTab(NovaTab.PROFILE) },
+                onClick = {
+                    if (currentTab != NovaTab.PROFILE) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onSelectTab(NovaTab.PROFILE)
+                },
+                onCenterMeasured = { itemCenters[NovaTab.PROFILE] = it },
                 testTag = "nav_profile"
             )
         }
@@ -511,20 +649,51 @@ private fun NavIslandItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     showAlertDot: Boolean = false,
     onClick: () -> Unit,
+    onCenterMeasured: (Offset) -> Unit,
     testTag: String
 ) {
-    val tint = if (selected) FrostCyan else TextSecondary
+    val tier = LocalNovaTier.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val tint by animateColorAsState(
+        targetValue = if (selected) FrostCyan else TextSecondary,
+        animationSpec = tween(170, easing = NovaTabEase),
+        label = "nav_tint"
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected) 1.08f else 1.0f,
+        animationSpec = tier.motionSpec(),
+        label = "nav_scale"
+    )
     Box(
         modifier = Modifier
             .size(52.dp)
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionInParent()
+                onCenterMeasured(Offset(pos.x + coords.size.width / 2f, pos.y + coords.size.height / 2f))
+            }
+            .tactilePressScale(pressed, pressedScale = 0.88f)
             .clip(CircleShape)
-            .background(if (selected) FrostCyan.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
             .semantics { contentDescription = label }
             .testTag(testTag),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier
+                .size(24.dp)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
+        )
         if (showAlertDot) {
             Box(
                 modifier = Modifier
