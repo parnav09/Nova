@@ -1006,6 +1006,25 @@ class NovaRepository(
         }
     }
 
+    /**
+     * Tier-1 cross-API artwork fallback: if an entry (typically AniList OVA/special) lacks a poster
+     * or its cover fails to load, silently query TMDB for matching artwork and cache it in Room.
+     */
+    suspend fun resolveFallbackArtwork(item: MediaItemEntity): Boolean {
+        if (!tmdb.isConfigured) return false
+        val found = tmdb.fetchFallbackArtwork(item.title, item.isMovie) ?: return false
+        val (poster, backdrop) = found
+        if (poster.isNullOrBlank()) return false
+        val now = NovaTextUtils.utcNowMs()
+        dao.updateItemArtwork(
+            id = item.id,
+            posterUrl = poster,
+            backdropUrl = backdrop ?: item.backdropUrl ?: poster,
+            updatedAt = now
+        )
+        return true
+    }
+
     fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?): Int = when {
         mediaType.equals("movie", ignoreCase = true) -> 2
         totalEpisodes == null || totalEpisodes <= 30 -> 5

@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.BuildConfig
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseSeasonEngine
@@ -468,9 +469,10 @@ class AniListClient(
 
     companion object {
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(7, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
 
         /**
@@ -510,12 +512,20 @@ class TmdbClient(
     private val httpClient: OkHttpClient = AniListClient.defaultHttpClient()
 ) {
     private val rawCredential: String
-        get() = runCatching { BuildConfig.TMDB_API_KEY.trim().trim('"', '\'') }.getOrDefault("")
+        get() = runCatching {
+            BuildConfig.TMDB_API_KEY
+                .trim()
+                .trim('"', '\'')
+                .replace(Regex("\\s+"), "")
+        }.getOrDefault("")
 
     private val isPlaceholder: Boolean
         get() {
             val upper = rawCredential.uppercase()
             return rawCredential.isEmpty() ||
+                rawCredential.length < 16 ||
+                upper == "NULL" ||
+                upper == "UNDEFINED" ||
                 upper.startsWith("MY_") ||
                 upper.startsWith("YOUR_") ||
                 upper.contains("PLACEHOLDER") ||
@@ -531,7 +541,12 @@ class TmdbClient(
         get() = !isPlaceholder
 
     private val baseUrl = "https://api.themoviedb.org/3"
-    private val rateLimiter = ProviderRateLimiter(200L)
+    private val rateLimiter = ProviderRateLimiter(180L)
+    private val logTag = "NOVA_TMDB"
+
+    private fun logMisconfigured(endpoint: String) {
+        Log.e(logTag, "TMDB NOT CONFIGURED for $endpoint (keyLen=${rawCredential.length}, isBearer=$isBearerToken). Set TMDB_API_KEY in Secrets / .env.")
+    }
 
     private fun buildRequest(pathWithQuery: String): Request {
         val separator = if (pathWithQuery.contains('?')) "&" else "?"
@@ -596,13 +611,60 @@ class TmdbClient(
     }
 
     suspend fun fetchUpcomingMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Error("auth", "TMDB key not configured")
+        if (!isConfigured) {
+            logMisconfigured("/movie/upcoming")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         return fetchList(
             "/movie/upcoming?language=en-US&page=$page",
             "movie",
             posterWidth,
             excludeJpAnimatedTv = false
         )
+    }
+
+    /**
+     * Fetches anticipated upcoming global releases beyond the 30-day theatrical window
+     * (e.g. Avengers: Doomsday and major future blockbusters).
+     */
+    suspend fun fetchAnticipatedMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) {
+            logMisconfigured("/discover/movie?anticipated")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
+        val today = NovaTextUtils.localDayKey(NovaTextUtils.utcNowMs())
+        return fetchList(
+            "/discover/movie?language=en-US&include_adult=false&sort_by=popularity.desc&primary_release_date.gte=$today&page=$page",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false
+        )
+    }
+
+    /**
+     * Cross-API poster/backdrop recovery lookup for AniList entries missing artwork.
+     * Tries the exact title first, then the stripped franchise base title if needed.
+     */
+    suspend fun fetchFallbackArtwork(title: String, isMovie: Boolean): Pair<String?, String?>? {
+        if (!isConfigured || title.isBlank()) return null
+        val candidates = linkedSetOf(title.trim())
+        val baseTitle = title.substringBefore(":").substringBefore(" - ").trim()
+        if (baseTitle.length >= 3 && !baseTitle.equals(title.trim(), ignoreCase = true)) {
+            candidates.add(baseTitle)
+        }
+        val preferredType = if (isMovie) "movie" else "tv"
+        for (query in candidates) {
+            val res = search(query, posterWidth = 780, page = 1)
+            if (res is ProviderResult.Success && res.data.isNotEmpty()) {
+                val best = res.data.firstOrNull { !it.posterUrl.isNullOrBlank() && it.mediaType == preferredType }
+                    ?: res.data.firstOrNull { !it.posterUrl.isNullOrBlank() }
+                if (best != null && !best.posterUrl.isNullOrBlank()) {
+                    Log.d(logTag, "Cross-API artwork fallback matched '$title' -> '${best.title}' (${best.posterUrl})")
+                    return best.posterUrl to best.backdropUrl
+                }
+            }
+        }
+        return null
     }
 
     suspend fun fetchTopRatedMovies(page: Int = 1, posterWidth: Int = 342): ProviderResult<List<UnifiedMediaSummary>> {
@@ -636,7 +698,10 @@ class TmdbClient(
     }
 
     suspend fun search(query: String, posterWidth: Int = 342, page: Int = 1): ProviderResult<List<UnifiedMediaSummary>> {
-        if (!isConfigured) return ProviderResult.Success(emptyList())
+        if (!isConfigured) {
+            logMisconfigured("/search/multi?query=$query")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
         val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
         return fetchList(
             "/search/multi?language=en-US&include_adult=false&page=$page&query=$encoded",
@@ -800,15 +865,19 @@ class TmdbClient(
                 val request = buildRequest(pathWithQuery)
                 httpClient.newCall(request).execute().use { res ->
                     if (res.code == 401 || res.code == 403) {
+                        val msg = "TMDB rejected API key (HTTP ${res.code}) on $pathWithQuery"
+                        Log.e(logTag, msg)
                         return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
                     }
                     if (res.code == 429) {
                         val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 2L
+                        Log.w(logTag, "TMDB 429 rate limited on $pathWithQuery (attempt=${attempt + 1})")
                         lastError = ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
                         delay((retryAfter * 1000L).coerceAtMost(4000L))
                         return@use
                     }
                     if (!res.isSuccessful) {
+                        Log.e(logTag, "TMDB HTTP ${res.code} on $pathWithQuery")
                         lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
                         return@use
                     }
@@ -855,12 +924,15 @@ class TmdbClient(
                             )
                         )
                     }
+                    Log.d(logTag, "TMDB OK ${list.size} items from $pathWithQuery")
                     return@withContext ProviderResult.Success(list)
                 }
             } catch (io: IOException) {
+                Log.e(logTag, "TMDB IO failure on $pathWithQuery (attempt=${attempt + 1}): ${io.message}")
                 lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")
                 if (attempt >= 1) break
             } catch (t: Throwable) {
+                Log.e(logTag, "TMDB parse/runtime error on $pathWithQuery: ${t.message}", t)
                 return@withContext ProviderResult.Error("anomaly", t.message ?: "TMDB error")
             }
         }

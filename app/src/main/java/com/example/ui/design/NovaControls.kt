@@ -17,6 +17,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -84,6 +85,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -111,7 +113,9 @@ import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Scale
+import com.example.domain.EmblemKind
 import com.example.domain.PosterUrlUpgrader
+import com.example.domain.SmartIdentityEngine
 import com.example.ui.theme.BrightScrim
 import com.example.ui.theme.EcoBorder
 import com.example.ui.theme.FrostCyan
@@ -1158,7 +1162,11 @@ fun NovaPosterImage(
     applyBrightScrim: Boolean = false,
     allowNetworkLoad: Boolean = true,
     targetWidthPx: Int = 520,
-    targetHeightPx: Int = 780
+    targetHeightPx: Int = 780,
+    fallbackPosterUrl: String? = null,
+    franchiseEmblem: EmblemKind? = null,
+    franchiseMonogram: String? = null,
+    onPrimaryLoadFailed: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1173,6 +1181,16 @@ fun NovaPosterImage(
             ChameleonColor.deterministicPair(title)
         }
     }
+    val resolvedIdentity = remember(title, franchiseEmblem, franchiseMonogram) {
+        if (franchiseEmblem != null && !franchiseMonogram.isNullOrBlank()) {
+            franchiseEmblem to franchiseMonogram
+        } else {
+            val id = SmartIdentityEngine.resolve(title = title)
+            val emblem = franchiseEmblem ?: id.emblem
+            val mono = franchiseMonogram ?: id.monogram
+            emblem to mono
+        }
+    }
 
     val tier = LocalNovaTier.current
     val maxTierDecodeW = when (tier.activeTier) {
@@ -1181,11 +1199,32 @@ fun NovaPosterImage(
         com.example.ui.theme.PerformanceTier.ECO_VAULT -> 520
     }
 
+    // Track retries (up to 2) + fallback promotion when primary fails or is missing
+    var retryAttempt by remember(posterUrlOrPath) { mutableIntStateOf(0) }
+    var primaryExhausted by remember(posterUrlOrPath) { mutableStateOf(posterUrlOrPath.isNullOrBlank()) }
+    var fallbackFailed by remember(fallbackPosterUrl) { mutableStateOf(fallbackPosterUrl.isNullOrBlank()) }
+    var crossApiTriggered by remember(posterUrlOrPath, title) { mutableStateOf(false) }
+
+    // Tier-1 trigger when primary URL is completely missing
+    LaunchedEffect(posterUrlOrPath, title) {
+        if (posterUrlOrPath.isNullOrBlank() && onPrimaryLoadFailed != null && !crossApiTriggered) {
+            crossApiTriggered = true
+            onPrimaryLoadFailed.invoke()
+        }
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .aspectRatio(aspectRatioValue)
             .clip(shape)
-            .background(Brush.linearGradient(listOf(fallbackA.copy(alpha = 0.65f), fallbackB.copy(alpha = 0.45f), Onyx)))
+            .graphicsLayer {
+                compositingStrategy = CompositingStrategy.Auto
+            }
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xFF111521), Color(0xFF0A0D15), Color(0xFF06080E))
+                )
+            )
             .border(1.dp, GlassBorder, shape)
     ) {
         // Compute razor-sharp decode resolution from actual rendered slot size (bounded by tier)
@@ -1194,11 +1233,18 @@ fun NovaPosterImage(
         val decodeH = (decodeW / aspectRatioValue.coerceAtLeast(0.4f)).toInt().coerceIn(96, (maxTierDecodeW * 1.6f).toInt())
 
         val isBackdropSlot = aspectRatioValue >= 1.0f
-        val upgradedUrl = remember(posterUrlOrPath, decodeW, isBackdropSlot) {
-            if (posterUrlOrPath != null && (posterUrlOrPath.startsWith("http://") || posterUrlOrPath.startsWith("https://"))) {
-                PosterUrlUpgrader.upgradeForWidth(posterUrlOrPath, decodeW, isBackdrop = isBackdropSlot)
+        val usingParentFallback = primaryExhausted && !fallbackPosterUrl.isNullOrBlank() && !fallbackFailed
+        val activeRawUrl = when {
+            !primaryExhausted && !posterUrlOrPath.isNullOrBlank() -> posterUrlOrPath
+            usingParentFallback -> fallbackPosterUrl
+            else -> null
+        }
+
+        val upgradedUrl = remember(activeRawUrl, decodeW, isBackdropSlot) {
+            if (activeRawUrl != null && (activeRawUrl.startsWith("http://") || activeRawUrl.startsWith("https://"))) {
+                PosterUrlUpgrader.upgradeForWidth(activeRawUrl, decodeW, isBackdrop = isBackdropSlot)
             } else {
-                posterUrlOrPath
+                activeRawUrl
             }
         }
         val sizeBucket = PosterUrlUpgrader.cacheSizeBucket(decodeW)
@@ -1212,13 +1258,14 @@ fun NovaPosterImage(
             else File(upgradedUrl).takeIf { it.exists() }
         }
 
-        // O(1) Coil memory-cache hit check scoped to resolution bucket so thumbnails never blur heroes
-        val isInMemoryCache = remember(memCacheKey) {
-            memCacheKey != null && context.imageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null
-        }
-        val shouldLoadImage = modelData != null && (allowNetworkLoad || isInMemoryCache)
+        // O(1) cache check across Coil memory cache + process-wide loaded URL registry
+        val isCached = memCacheKey != null && (
+            context.imageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null ||
+                NovaImageCache.isLoaded(upgradedUrl)
+            )
+        val shouldLoadImage = modelData != null && (allowNetworkLoad || isCached)
 
-        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey) {
+        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached) {
             if (!shouldLoadImage) null
             else ImageRequest.Builder(context)
                 .data(modelData)
@@ -1227,14 +1274,16 @@ fun NovaPosterImage(
                 .size(decodeW, decodeH)
                 .scale(Scale.FILL)
                 .precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                // Instant snap on cache hits so fast scroll up/down never flashes blank
                 .crossfade(
-                    when (tier.activeTier) {
-                        com.example.ui.theme.PerformanceTier.APEX -> 160
-                        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 110
-                        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 70
+                    if (isCached) 0 else when (tier.activeTier) {
+                        com.example.ui.theme.PerformanceTier.APEX -> 140
+                        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 100
+                        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 0
                     }
                 )
                 .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
+                .setParameter("retryAttempt", retryAttempt, memoryCacheKey = null)
                 .build()
         }
 
@@ -1247,38 +1296,114 @@ fun NovaPosterImage(
                 colorFilter = if (tier.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT) {
                     PosterCrispnessColorFilter
                 } else null,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        compositingStrategy = CompositingStrategy.Auto
+                    }
             ) {
                 when (painter.state) {
-                    is AsyncImagePainter.State.Success -> SubcomposeAsyncImageContent()
+                    is AsyncImagePainter.State.Success -> {
+                        NovaImageCache.markLoaded(upgradedUrl)
+                        SubcomposeAsyncImageContent()
+                        if (usingParentFallback) {
+                            // Tier-2 glass + vector emblem overlay distinguishing franchise parent artwork
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color(0x4505070E), Color(0x70060811), Color(0xA605060C))
+                                        )
+                                    )
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .graphicsLayer { alpha = 0.92f }
+                                ) {
+                                    NovaEmblemBadge(
+                                        emblem = resolvedIdentity.first,
+                                        monogram = resolvedIdentity.second,
+                                        accentColor = fallbackA,
+                                        size = if (decodeW < 240) 26.dp else 40.dp,
+                                        circular = true
+                                    )
+                                }
+                            }
+                        }
+                    }
                     is AsyncImagePainter.State.Loading -> {
-                        // Ultra-lightweight color-matched placeholder during settle/decode
+                        // Subtle obsidian matte shimmer-tinted placeholder (never harsh green)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(
                                     Brush.linearGradient(
-                                        listOf(fallbackA.copy(alpha = 0.45f), fallbackB.copy(alpha = 0.30f), Color(0xFF0E0E14))
+                                        listOf(
+                                            Color(0xFF141824),
+                                            fallbackA.copy(alpha = 0.14f),
+                                            Color(0xFF0A0C14)
+                                        )
                                     )
                                 )
                         )
                     }
-                    else -> GeneratedPosterFallback(title, fallbackA, fallbackB)
+                    is AsyncImagePainter.State.Error -> {
+                        LaunchedEffect(upgradedUrl, retryAttempt, usingParentFallback) {
+                            val recentlyFailed = NovaImageCache.isRecentlyFailed(upgradedUrl)
+                            if (!usingParentFallback && !recentlyFailed && retryAttempt < 1) {
+                                delay(600L)
+                                retryAttempt += 1
+                            } else if (!usingParentFallback) {
+                                NovaImageCache.markFailed(upgradedUrl)
+                                if (onPrimaryLoadFailed != null && !crossApiTriggered) {
+                                    crossApiTriggered = true
+                                    onPrimaryLoadFailed.invoke()
+                                }
+                                primaryExhausted = true
+                            } else {
+                                fallbackFailed = true
+                            }
+                        }
+                        BrandedPosterFallback(
+                            title = title,
+                            emblem = resolvedIdentity.first,
+                            monogram = resolvedIdentity.second,
+                            accentA = fallbackA,
+                            accentB = fallbackB,
+                            compact = decodeW < 240
+                        )
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFF0C0F17))
+                        )
+                    }
                 }
             }
         } else if (modelData != null) {
-            // Fast-scroll deferred state: zero network/decode overhead, locked layout
+            // Fast-scroll deferred state: zero network/decode overhead, smooth obsidian tone
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.linearGradient(
-                            listOf(fallbackA.copy(alpha = 0.50f), fallbackB.copy(alpha = 0.34f), Color(0xFF0D0D13))
+                            listOf(Color(0xFF131722), fallbackA.copy(alpha = 0.12f), Color(0xFF090B12))
                         )
                     )
             )
         } else {
-            GeneratedPosterFallback(title, fallbackA, fallbackB)
+            BrandedPosterFallback(
+                title = title,
+                emblem = resolvedIdentity.first,
+                monogram = resolvedIdentity.second,
+                accentA = fallbackA,
+                accentB = fallbackB,
+                compact = decodeW < 240
+            )
         }
 
         if (applyBrightScrim || ChameleonColor.isMostlyBright(fallbackA)) {
@@ -1291,26 +1416,87 @@ fun NovaPosterImage(
     }
 }
 
+/**
+ * Tier-3 ultimate branded fallback: sleek obsidian matte gradient with delicate geometric
+ * ring watermark and crisp franchise vector emblem — never a raw giant letter on a flat green box.
+ */
 @Composable
-private fun GeneratedPosterFallback(title: String, colorA: Color, colorB: Color) {
-    val initial = title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "✦"
+private fun BrandedPosterFallback(
+    title: String,
+    emblem: EmblemKind,
+    monogram: String,
+    accentA: Color,
+    accentB: Color,
+    compact: Boolean
+) {
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.linearGradient(
-                    listOf(colorA.copy(alpha = 0.72f), colorB.copy(alpha = 0.55f), Color(0xFF0A0A10))
+                    listOf(
+                        Color(0xFF141826),
+                        Color(0xFF0C0F18),
+                        Color(0xFF07080E)
+                    )
                 )
-            ),
-        contentAlignment = Alignment.Center
+            )
     ) {
-        Text(
-            text = initial,
-            fontFamily = OutfitFontFamily,
-            fontWeight = FontWeight.Bold,
-            fontSize = 44.sp,
-            color = PureWhite.copy(alpha = 0.85f),
-            textAlign = TextAlign.Center
-        )
+        // Subtle radial ambient glow + hairline concentric ring motif
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width * 0.5f, size.height * 0.44f)
+            val minDim = size.minDimension
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(accentA.copy(alpha = 0.22f), accentB.copy(alpha = 0.08f), Color.Transparent),
+                    center = center,
+                    radius = minDim * 0.95f
+                ),
+                radius = minDim * 0.95f,
+                center = center
+            )
+            drawCircle(
+                color = PureWhite.copy(alpha = 0.06f),
+                radius = minDim * 0.36f,
+                center = center,
+                style = Stroke(width = 1.dp.toPx())
+            )
+            drawCircle(
+                color = accentA.copy(alpha = 0.14f),
+                radius = minDim * 0.50f,
+                center = center,
+                style = Stroke(width = 0.75.dp.toPx())
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (compact) 4.dp else 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            NovaEmblemBadge(
+                emblem = emblem,
+                monogram = monogram,
+                accentColor = accentA,
+                size = if (compact) 26.dp else 44.dp,
+                circular = true
+            )
+            if (!compact) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = title.trim().ifBlank { "NOVA" },
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.4.sp,
+                    color = PureWhite.copy(alpha = 0.58f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import android.media.ExifInterface
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AddItemOutcome
@@ -26,8 +27,10 @@ import com.example.data.remote.ProviderResult
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
+import com.example.domain.ActiveStackKey
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FuzzySearchEngine
+import com.example.domain.HomeStackEntry
 import com.example.domain.NovaTextUtils
 import com.example.domain.SearchRanker
 import com.example.domain.StatusAutomationEngine
@@ -285,6 +288,36 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _miniPad = MutableStateFlow<MiniPadTarget?>(null)
     val miniPad: StateFlow<MiniPadTarget?> = _miniPad.asStateFlow()
 
+    private val _activeStackKey = MutableStateFlow<ActiveStackKey?>(null)
+    val activeStackKey: StateFlow<ActiveStackKey?> = _activeStackKey.asStateFlow()
+
+    private val _lastActiveStackMeta = MutableStateFlow<HomeStackEntry.Stacked?>(null)
+    val lastActiveStackMeta: StateFlow<HomeStackEntry.Stacked?> = _lastActiveStackMeta.asStateFlow()
+
+    private val checkedArtworkIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun openStackDrawer(entry: HomeStackEntry.Stacked) {
+        _lastActiveStackMeta.value = entry
+        _activeStackKey.value = ActiveStackKey(status = entry.status, franchiseKey = entry.franchiseKey)
+    }
+
+    fun closeStackDrawer() {
+        _activeStackKey.value = null
+    }
+
+    /**
+     * Tier-1 cross-API artwork recovery: silently queries TMDB for a matching poster/backdrop
+     * whenever an AniList/custom item lacks artwork or fails to load, then caches it in Room.
+     */
+    fun resolveMissingArtwork(item: MediaItemEntity) {
+        if (!repo.tmdb.isConfigured) return
+        if (!checkedArtworkIds.add(item.id)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.resolveFallbackArtwork(item) }
+                .onFailure { Log.w("NOVA_TMDB", "Cross-API artwork lookup failed for '${item.title}': ${it.message}") }
+        }
+    }
+
     private val _activeToast = MutableStateFlow<NovaToastState?>(null)
     val activeToast: StateFlow<NovaToastState?> = _activeToast.asStateFlow()
     private var toastJob: Job? = null
@@ -440,6 +473,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (_plusSheet.value.isOpen) {
             closePlusSheet()
+            return true
+        }
+        if (_activeStackKey.value != null) {
+            closeStackDrawer()
             return true
         }
         if (_backStack.value.isNotEmpty()) {
@@ -746,11 +783,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun loadUniverseDiscovery(category: String, resetPage: Boolean, forceRefresh: Boolean = false) {
         val nowMs = NovaTextUtils.utcNowMs()
         val tmdbReady = repo.tmdb.isConfigured
+        val categoryExpectsTmdb = category in setOf("all", "movies", "series", "kdrama")
 
-        // Session cache fast-path: switching tabs or wrapping loops NEVER refires API calls within the freshness window
+        // Session cache fast-path: skip refiring API calls within TTL,
+        // EXCEPT if TMDB is configured and previously returned zero/error notice for a TMDB-mixed tab.
         if (resetPage && !forceRefresh) {
             val cached = universeSessionCache[category]
-            if (cached != null && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
+            val staleBecauseMissingTmdb = categoryExpectsTmdb && tmdbReady && (
+                cached?.tmdbAuthNotice != null || cached?.trending?.none { it.source == "tmdb" } == true
+                )
+            if (cached != null && !staleBecauseMissingTmdb && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
                 _universeState.value = _universeState.value.copy(
                     selectedCategory = category,
                     trending = cached.trending,
@@ -774,24 +816,41 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             tmdbConfigured = tmdbReady
         )
         viewModelScope.launch {
-            val width = tierConfig.value.posterCardWidth
+            val width = maxOf(tierConfig.value.posterCardWidth, 780)
             val results = mutableListOf<UnifiedMediaSummary>()
             var upcomingList = if (resetPage) emptyList() else _universeState.value.upcoming
             val newSections = mutableListOf<UnifiedSection>()
             var anySuccess = false
+            var anyTmdbSuccess = false
             var sawNetworkFail = false
-            var authNotice: String? = null
+            var sawTmdbError = false
+            var authNotice: String? = if (!tmdbReady && categoryExpectsTmdb) {
+                "TMDB_API_KEY is missing or placeholder. Add your key in Secrets for live Movies, Series, and K-Dramas."
+            } else null
+
+            if (!tmdbReady && categoryExpectsTmdb) {
+                Log.e("NOVA_TMDB", "TMDB disabled on category='$category' — TMDB_API_KEY missing/placeholder.")
+            }
 
             fun trackTmdbResult(res: ProviderResult<List<UnifiedMediaSummary>>): List<UnifiedMediaSummary> {
                 return when (res) {
                     is ProviderResult.Success -> {
-                        if (res.data.isNotEmpty()) anySuccess = true
+                        if (res.data.isNotEmpty()) {
+                            anySuccess = true
+                            anyTmdbSuccess = true
+                        }
                         res.data
                     }
                     is ProviderResult.Error -> {
+                        sawTmdbError = true
+                        Log.e("NOVA_TMDB", "TMDB fetch failed on '$category' [${res.category} / HTTP ${res.code}]: ${res.message}")
                         when (res.category) {
-                            "network" -> sawNetworkFail = true
+                            "network" -> {
+                                sawNetworkFail = true
+                                if (authNotice == null) authNotice = "Could not reach TMDB (${res.message}). Check connection or retry."
+                            }
                             "auth" -> authNotice = res.message
+                            else -> if (authNotice == null) authNotice = "TMDB temporarily unavailable: ${res.message}"
                         }
                         emptyList()
                     }
@@ -805,6 +864,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         res.data
                     }
                     is ProviderResult.Error -> {
+                        Log.w("NOVA_ANILIST", "AniList fetch failed on '$category' [${res.category} / HTTP ${res.code}]: ${res.message}")
                         if (res.category == "network") sawNetworkFail = true
                         emptyList()
                     }
@@ -814,7 +874,6 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             coroutineScope {
                 when (category) {
                     "anime" -> {
-                        // Strictly AniList Anime only — NO live-action TMDB mixed in
                         val trendingDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 25) }
                         if (resetPage) {
                             val airingDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "RELEASING", formats = listOf("TV", "TV_SHORT", "ONA"), page = 1, perPage = 25) }
@@ -842,7 +901,6 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     "manga" -> {
-                        // Strictly AniList Manga, Manhwa & Manhua only — NO unrelated media mixed in
                         val trendingDef = async { repo.aniList.fetchDiscovery("MANGA", "TRENDING_DESC", page = page, perPage = 25) }
                         if (resetPage) {
                             val manhwaDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", countryOfOrigin = "KR", page = 1, perPage = 20) }
@@ -867,6 +925,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
+                    "kdrama" -> {
+                        val kdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = page, posterWidth = width) } else null
+                        if (resetPage) {
+                            val kdramaPage2Def = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 2, posterWidth = width) } else null
+                            val topTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
+                            val manhwaDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", countryOfOrigin = "KR", page = 1, perPage = 16) }
+
+                            val kdramas = kdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val kdramasMore = kdramaPage2Def?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val topKr = topTvDef?.let { trackTmdbResult(it.await()) }.orEmpty().filter { it.originCountry.equals("KR", ignoreCase = true) }
+                            val manhwa = trackAniResult(manhwaDef.await()).filter { it.mediaType == "manga" }
+
+                            val combinedLoop = interleaveLists(listOf(kdramas, kdramasMore, topKr))
+                                .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
+                            results.addAll(combinedLoop.ifEmpty { manhwa })
+                            upcomingList = kdramasMore.take(14)
+                            if (combinedLoop.isNotEmpty()) newSections.add(UnifiedSection("kdrama_trending", "Popular K-Dramas", "${combinedLoop.size} looping", combinedLoop))
+                            if (topKr.isNotEmpty()) newSections.add(UnifiedSection("kdrama_top", "Top Rated Korean Series", "Critically acclaimed", topKr))
+                            if (manhwa.isNotEmpty()) newSections.add(UnifiedSection("kdrama_manhwa", "Trending Korean Manhwa", "Webtoon originals", manhwa))
+                        } else {
+                            results.addAll(kdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty())
+                        }
+                    }
+
                     "movies" -> {
                         val aniMoviesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), page = page, perPage = 22) }
                         val tmdbTrendDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page) } else null
@@ -874,6 +956,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             val tmdbAnimeMoviesDef = if (tmdbReady) async { repo.tmdb.fetchAnimeMovies(page = 1, posterWidth = width) } else null
                             val tmdbActionDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|878", page = 1, posterWidth = width) } else null
                             val tmdbUpcomingDef = if (tmdbReady) async { repo.tmdb.fetchUpcomingMovies(page = 1, posterWidth = width) } else null
+                            val tmdbAnticipatedDef = if (tmdbReady) async { repo.tmdb.fetchAnticipatedMovies(page = 1, posterWidth = width) } else null
                             val tmdbTopDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedMovies(page = 1, posterWidth = width) } else null
                             val aniUpcomingMovieDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", formats = listOf("MOVIE"), page = 1, perPage = 12) }
 
@@ -882,21 +965,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             val tmdbAnimeMovies = tmdbAnimeMoviesDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val actionSciFi = tmdbActionDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val upcomingGlobal = tmdbUpcomingDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val anticipatedGlobal = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val aniUpcomingMovies = trackAniResult(aniUpcomingMovieDef.await()).map { it.copy(mediaType = "movie") }
                             val topRated = tmdbTopDef?.let { trackTmdbResult(it.await()) }.orEmpty()
 
                             val combinedAnimeMovies = (aniMovies + tmdbAnimeMovies).distinctBy { "${it.source}:${it.providerId}" }
-                            val combinedTrending = interleaveLists(listOf(tmdbTrend, aniMovies, actionSciFi))
+                            val combinedTrending = interleaveLists(listOf(tmdbTrend, actionSciFi, aniMovies))
                                 .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
-                            val combinedUpcoming = interleaveLists(listOf(upcomingGlobal, aniUpcomingMovies))
+                            val combinedUpcoming = interleaveLists(listOf(anticipatedGlobal, upcomingGlobal, aniUpcomingMovies))
 
                             results.addAll(combinedTrending)
                             upcomingList = combinedUpcoming
                             if (combinedTrending.isNotEmpty()) newSections.add(UnifiedSection("movies_trending", "Trending Movies Now", "${combinedTrending.size} looping", combinedTrending))
+                            if (actionSciFi.isNotEmpty()) newSections.add(UnifiedSection("movies_action", "Popular Action & Sci-Fi", "Blockbusters", actionSciFi))
+                            if (combinedUpcoming.isNotEmpty()) newSections.add(UnifiedSection("movies_upcoming", "Upcoming & Anticipated", "Coming soon", combinedUpcoming))
                             if (combinedAnimeMovies.isNotEmpty()) newSections.add(UnifiedSection("movies_anime", "Top Anime Movies", "Feature films", combinedAnimeMovies))
-                            if (actionSciFi.isNotEmpty()) newSections.add(UnifiedSection("movies_action", "Popular Action & Sci-Fi Movies", "Blockbusters", actionSciFi))
-                            if (combinedUpcoming.isNotEmpty()) newSections.add(UnifiedSection("movies_upcoming", "Upcoming & Anticipated Releases", "Coming soon", combinedUpcoming))
-                            if (topRated.isNotEmpty()) newSections.add(UnifiedSection("movies_top", "Top Rated / Critically Acclaimed", "Must watch", topRated))
+                            if (topRated.isNotEmpty()) newSections.add(UnifiedSection("movies_top", "Top Rated / Acclaimed", "Must watch", topRated))
                         } else {
                             val aniMore = trackAniResult(aniMoviesDef.await()).map { it.copy(mediaType = "movie") }
                             val tmdbMore = tmdbTrendDef?.let { trackTmdbResult(it.await()) }.orEmpty()
@@ -905,7 +989,6 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     "series" -> {
-                        // Combine TMDB TV/Web Series & K-Dramas with Multi-Season Anime Series seamlessly (never dead-end!)
                         val aniSeriesDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = page, perPage = 24) }
                         val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page) } else null
                         if (resetPage) {
@@ -922,15 +1005,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             val multiSeasonAnime = enrichAndDedupe((aniTrending + aniPopular)).sortedByDescending {
                                 (if (it.isMultiSeason || (it.seasonCount ?: 1) > 1) 100 else 0) + (it.publicRating?.toInt() ?: 0)
                             }
-                            val blendedHitSeries = interleaveLists(listOf(tmdbTv, multiSeasonAnime, kdramas, topTv))
+                            val blendedHitSeries = interleaveLists(listOf(tmdbTv, kdramas, multiSeasonAnime, topTv))
                                 .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
 
                             results.addAll(blendedHitSeries)
                             upcomingList = multiSeasonAnime.filter { it.airingStatus == "airing" || it.airingStatus == "upcoming" }.take(14)
                             if (blendedHitSeries.isNotEmpty()) newSections.add(UnifiedSection("series_hits", "Trending Series", "${blendedHitSeries.size} looping", blendedHitSeries))
-                            if (multiSeasonAnime.isNotEmpty()) newSections.add(UnifiedSection("series_multiseason", "Multi-Season Anime Series", "All seasons", multiSeasonAnime))
                             if (kdramas.isNotEmpty()) newSections.add(UnifiedSection("series_kdrama", "Popular K-Dramas", "Trending KR", kdramas))
                             if (topTv.isNotEmpty()) newSections.add(UnifiedSection("series_top", "Top Rated Series", "Critically acclaimed", topTv))
+                            if (multiSeasonAnime.isNotEmpty()) newSections.add(UnifiedSection("series_multiseason", "Multi-Season Anime Series", "All seasons", multiSeasonAnime))
                         } else {
                             val aniMore = enrichAndDedupe(trackAniResult(aniSeriesDef.await()).filter { it.mediaType == "anime" })
                             val tmdbMore = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
@@ -939,41 +1022,59 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     else -> {
-                        // "all": dynamically merge & interleave BOTH TMDB & AniList into a 40-50 item Trending loop
+                        // "all": richly interleave TMDB Movies + TV Series + K-Dramas + Anticipated + AniList Anime & Manga
                         val aniAnimeDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 20) }
                         val aniMangaDef = async { repo.aniList.fetchDiscovery("MANGA", "TRENDING_DESC", page = page, perPage = 16) }
                         val tmdbMovieDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page) } else null
                         val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page) } else null
 
                         if (resetPage) {
+                            val tmdbKdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width) } else null
+                            val tmdbAnticipatedDef = if (tmdbReady) async { repo.tmdb.fetchAnticipatedMovies(page = 1, posterWidth = width) } else null
                             val aniPopularFallbackDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", page = 1, perPage = 16) }
                             val upDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 14) }
+
+                            val movieList = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val tvList = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val kdramaList = tmdbKdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            val anticipatedMovies = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val animeList = enrichAndDedupe(trackAniResult(aniAnimeDef.await()).filter { it.mediaType == "anime" || it.mediaType == "movie" })
                             val animePopular = enrichAndDedupe(trackAniResult(aniPopularFallbackDef.await()).filter { it.mediaType == "anime" || it.mediaType == "movie" })
                             val mangaList = trackAniResult(aniMangaDef.await()).filter { it.mediaType == "manga" }
-                            val movieList = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val tvList = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val upList = enrichAndDedupe(trackAniResult(upDef.await()))
+                            val aniUpList = enrichAndDedupe(trackAniResult(upDef.await()))
+                            val upList = interleaveLists(listOf(anticipatedMovies, aniUpList))
 
-                            val blendedLoop = interleaveLists(listOf(animeList, movieList, tvList, mangaList, animePopular))
+                            val blendedLoop = interleaveLists(listOf(movieList, animeList, tvList, kdramaList, mangaList, animePopular))
                                 .take(TrendingLoopBuffer.MAX_TRENDING_POOL)
                             results.addAll(blendedLoop)
                             upcomingList = upList
 
                             if (blendedLoop.isNotEmpty()) newSections.add(UnifiedSection("all_trending_mix", "Trending Now", "${blendedLoop.size} looping", blendedLoop))
-                            if (animeList.isNotEmpty()) newSections.add(UnifiedSection("all_anime", "Trending Anime", "Live feed", animeList))
-                            if (movieList.isNotEmpty()) newSections.add(UnifiedSection("all_movies", "Popular Movies", "Global hits", movieList))
+                            if (movieList.isNotEmpty()) newSections.add(UnifiedSection("all_movies", "Popular Movies", "TMDB live", movieList))
                             if (tvList.isNotEmpty()) newSections.add(UnifiedSection("all_series", "Hit Web Series", "TMDB live", tvList))
+                            if (kdramaList.isNotEmpty()) newSections.add(UnifiedSection("all_kdramas", "Popular K-Dramas", "Trending KR", kdramaList))
+                            if (animeList.isNotEmpty()) newSections.add(UnifiedSection("all_anime", "Trending Anime", "AniList live", animeList))
                             if (mangaList.isNotEmpty()) newSections.add(UnifiedSection("all_manga", "Top Manga", "Reading now", mangaList))
-                            if (upList.isNotEmpty()) newSections.add(UnifiedSection("all_upcoming", "Upcoming Releases", "Next drops", upList))
+                            if (upList.isNotEmpty()) newSections.add(UnifiedSection("all_upcoming", "Upcoming Releases", "Movies & Anime", upList))
                         } else {
                             val animeMore = trackAniResult(aniAnimeDef.await())
                             val mangaMore = trackAniResult(aniMangaDef.await())
                             val movieMore = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val tvMore = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            results.addAll(interleaveLists(listOf(animeMore, movieMore, tvMore, mangaMore)))
+                            results.addAll(interleaveLists(listOf(movieMore, animeMore, tvMore, mangaMore)))
                         }
                     }
+                }
+            }
+
+            if (categoryExpectsTmdb && tmdbReady && !anyTmdbSuccess && sawTmdbError) {
+                launch(Dispatchers.IO) {
+                    repo.logSystemHealth(
+                        category = "sync",
+                        title = "TMDB Feed Notice",
+                        humanText = authNotice ?: "TMDB returned no items for '$category'. Check TMDB_API_KEY and network connection.",
+                        rawDetails = "category=$category, tmdbReady=$tmdbReady"
+                    )
                 }
             }
 
@@ -1010,7 +1111,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _universeState.value.sections
             }
 
-            if (resetPage && anySuccess && merged.isNotEmpty()) {
+            // Do NOT lock session cache into AniList-only mode if TMDB is configured and errored!
+            val cacheable = resetPage && anySuccess && merged.isNotEmpty() && !(categoryExpectsTmdb && tmdbReady && !anyTmdbSuccess && sawTmdbError)
+            if (cacheable) {
                 universeSessionCache[category] = CachedUniverseTab(
                     fetchedAtMs = NovaTextUtils.utcNowMs(),
                     trending = merged,
@@ -1047,20 +1150,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val animePrimaryDef = async { repo.aniList.search(primaryQuery, "ANIME", perPage = 16) }
         val mangaPrimaryDef = async { repo.aniList.search(primaryQuery, "MANGA", perPage = 16) }
         val tmdbPrimaryDef = if (includeTmdb && repo.tmdb.isConfigured) {
-            async { repo.tmdb.search(primaryQuery, posterWidth) }
+            async { repo.tmdb.search(primaryQuery, maxOf(posterWidth, 780)) }
         } else null
 
         val animeSecondaryDef = secondaryQuery?.let { q -> async { repo.aniList.search(q, "ANIME", perPage = 16) } }
         val mangaSecondaryDef = secondaryQuery?.let { q -> async { repo.aniList.search(q, "MANGA", perPage = 16) } }
         val tmdbSecondaryDef = if (secondaryQuery != null && includeTmdb && repo.tmdb.isConfigured) {
-            async { repo.tmdb.search(secondaryQuery, posterWidth) }
+            async { repo.tmdb.search(secondaryQuery, maxOf(posterWidth, 780)) }
         } else null
 
         val pool = mutableListOf<UnifiedMediaSummary>()
         listOfNotNull(animePrimaryDef, mangaPrimaryDef, tmdbPrimaryDef, animeSecondaryDef, mangaSecondaryDef, tmdbSecondaryDef).forEach { def ->
             when (val res = def.await()) {
                 is ProviderResult.Success -> pool.addAll(res.data)
-                is ProviderResult.Error -> Unit
+                is ProviderResult.Error -> {
+                    Log.w("NOVA_TMDB", "Search provider error for '$trimmed' [${res.category} / HTTP ${res.code}]: ${res.message}")
+                }
             }
         }
 
@@ -1638,6 +1743,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun clearEphemeralCache() {
         viewModelScope.launch(Dispatchers.IO) {
             repo.clearMetaCache()
+            com.example.ui.design.NovaImageCache.clear()
+            checkedArtworkIds.clear()
             getApplication<Application>().cacheDir.deleteRecursively()
             withContext(Dispatchers.Main) {
                 showToast("Cache cleared", accent = CompletedMint)

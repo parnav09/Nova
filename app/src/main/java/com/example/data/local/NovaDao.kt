@@ -46,6 +46,9 @@ interface NovaDao {
     @Update
     suspend fun updateItem(item: MediaItemEntity)
 
+    @Query("UPDATE items SET poster_url = :posterUrl, backdrop_url = :backdropUrl, poster_kind = 'provider', updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateItemArtwork(id: String, posterUrl: String?, backdropUrl: String?, updatedAt: Long)
+
     @Query("DELETE FROM items WHERE id = :id")
     suspend fun hardDeleteItem(id: String)
 

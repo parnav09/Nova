@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -56,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -137,42 +139,50 @@ fun StackedVaultBentoCard(
 
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    val density = LocalDensity.current
+    val lip1OffsetPx = with(density) { 5.dp.toPx() }
+    val lip2OffsetPx = with(density) { 10.dp.toPx() }
 
     Box(
         modifier = modifier
+            .padding(top = 8.dp)
             .tactilePressScale(pressed, pressedScale = 0.965f)
             .testTag("stacked_card_${entry.status}_${entry.franchiseKey}")
             .semantics {
                 contentDescription = "${entry.franchiseName} stack, ${entry.items.size} items in $statusLabel"
             }
     ) {
-        // Subtle peeking layer #2 (deepest card lip — zero layout bloat, pure GPU depth)
+        // Layered card edge #2 (deepest luxury gold/accent lip)
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .graphicsLayer {
-                    scaleX = 0.90f
-                    scaleY = 0.97f
-                    translationY = -12f
-                    alpha = 0.55f
+                    scaleX = 0.87f
+                    scaleY = 0.98f
+                    translationY = -lip2OffsetPx
+                    alpha = 0.68f
                 }
                 .clip(RoundedCornerShape(16.dp))
-                .background(emblemAccent.copy(alpha = 0.14f))
-                .border(1.dp, emblemAccent.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(emblemAccent.copy(alpha = 0.22f), Color(0xFF0A0C12))
+                    )
+                )
+                .border(0.75.dp, emblemAccent.copy(alpha = 0.36f), RoundedCornerShape(16.dp))
         )
-        // Subtle peeking layer #1 (mid card lip)
+        // Layered card edge #1 (mid obsidian card lip)
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .graphicsLayer {
-                    scaleX = 0.95f
-                    scaleY = 0.985f
-                    translationY = -6f
-                    alpha = 0.78f
+                    scaleX = 0.935f
+                    scaleY = 0.99f
+                    translationY = -lip1OffsetPx
+                    alpha = 0.88f
                 }
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF0E1118))
-                .border(1.dp, GlassBorder.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                .background(Color(0xFF10131C))
+                .border(0.85.dp, Color(0x30FFFFFF), RoundedCornerShape(16.dp))
         )
 
         // Primary front card matching VaultBentoCard dimensions & glass styling
@@ -202,6 +212,9 @@ fun StackedVaultBentoCard(
                         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
                         targetWidthPx = 520,
                         targetHeightPx = 780,
+                        fallbackPosterUrl = entry.items.firstOrNull { !it.posterUrl.isNullOrBlank() && it.id != cover.id }?.posterUrl,
+                        franchiseEmblem = entry.emblem,
+                        franchiseMonogram = entry.monogram,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -319,74 +332,128 @@ fun StackedVaultBentoCard(
                     )
                 }
 
-                // Footer matching VaultBentoCard rhythm & control height
+                // Tight, cohesive card footer matching dark gold/obsidian palette
                 Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 9.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .padding(vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = metricLine,
-                                style = TabularCounterStyle,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        Text(
+                            text = metricLine,
+                            style = TabularCounterStyle.copy(fontSize = 14.sp),
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(statusAccent)
                             )
                             Text(
-                                text = "${entry.items.size} titles · $statusLabel",
-                                color = TextTertiary,
+                                text = "${entry.items.size} titles",
+                                color = TextSecondary,
                                 fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
 
-                    // Tactile Open Stack button matching height of -1 / +1 bar
-                    Surface(
-                        onClick = onOpenStack,
-                        shape = RoundedCornerShape(12.dp),
-                        color = statusAccent.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, statusAccent.copy(alpha = 0.42f)),
+                    Text(
+                        text = "$statusLabel collection",
+                        color = TextTertiary,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.2.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    // Sleek glassmorphic pill Open Stack action bar (48dp touch target, crisp 34dp visual pill)
+                    val actionInteraction = remember { MutableInteractionSource() }
+                    val actionPressed by actionInteraction.collectIsPressedAsState()
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .testTag("open_stack_${entry.status}_${entry.franchiseKey}")
+                            .tactilePressScale(actionPressed, pressedScale = 0.96f)
+                            .clickable(
+                                interactionSource = actionInteraction,
+                                indication = null,
+                                onClick = onOpenStack
+                            )
+                            .testTag("open_stack_${entry.status}_${entry.franchiseKey}"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            statusAccent.copy(alpha = 0.16f),
+                                            Color(0x1EFFFFFF),
+                                            statusAccent.copy(alpha = 0.10f)
+                                        )
+                                    )
+                                )
+                                .border(
+                                    width = 0.85.dp,
+                                    brush = Brush.horizontalGradient(
+                                        listOf(
+                                            statusAccent.copy(alpha = 0.48f),
+                                            Color(0x33FFFFFF),
+                                            statusAccent.copy(alpha = 0.28f)
+                                        )
+                                    ),
+                                    shape = RoundedCornerShape(999.dp)
+                                )
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Rounded.Layers,
-                                contentDescription = null,
-                                tint = statusAccent,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = "Open Stack",
-                                color = PureWhite,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                            Spacer(Modifier.width(2.dp))
-                            Icon(
-                                Icons.Rounded.ChevronRight,
-                                contentDescription = null,
-                                tint = statusAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Layers,
+                                        contentDescription = null,
+                                        tint = statusAccent,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "Open Stack",
+                                        color = PureWhite.copy(alpha = 0.94f),
+                                        fontFamily = OutfitFontFamily,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.2.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                                Icon(
+                                    Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = statusAccent.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -413,7 +480,8 @@ fun FranchiseStackDrawer(
     onLongPressItem: (MediaItemEntity) -> Unit,
     onIncrement: (MediaItemEntity) -> Unit,
     onDecrement: (MediaItemEntity) -> Unit,
-    onOpenMiniPad: (MediaItemEntity) -> Unit
+    onOpenMiniPad: (MediaItemEntity) -> Unit,
+    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {}
 ) {
     val tier = LocalNovaTier.current
     val statusAccent = statusAccentColor(status)
@@ -434,12 +502,16 @@ fun FranchiseStackDrawer(
         BackHandler(onBack = onDismiss)
     }
 
+    val parentArtworkUrl = remember(items) {
+        items.firstOrNull { !it.posterUrl.isNullOrBlank() }?.posterUrl
+    }
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(140))
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(ScrimDim)
@@ -451,6 +523,7 @@ fun FranchiseStackDrawer(
                 .testTag("stack_drawer_scrim"),
             contentAlignment = Alignment.BottomCenter
         ) {
+            val maxSheetHeight = (maxHeight * 0.80f).coerceAtMost(640.dp)
             SpatialGlassSurface(
                 modifier = Modifier
                     .animateEnterExit(
@@ -464,7 +537,7 @@ fun FranchiseStackDrawer(
                         ) + fadeOut(tween(120))
                     )
                     .fillMaxWidth()
-                    .heightIn(max = 560.dp)
+                    .heightIn(max = maxSheetHeight)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -581,16 +654,22 @@ fun FranchiseStackDrawer(
                     Spacer(Modifier.height(10.dp))
 
                     // Live list of items ONLY from this franchise + status section
+                    // Generous bottom padding ensures the very last card sits cleanly above gesture bar
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 18.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 28.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(items, key = { it.id }) { item ->
+                            val siblingFallback = parentArtworkUrl?.takeIf { it != item.posterUrl }
                             StackDrawerItemRow(
                                 item = item,
+                                fallbackPosterUrl = siblingFallback,
+                                franchiseEmblem = emblem,
+                                franchiseMonogram = monogram,
+                                onPrimaryLoadFailed = { onResolveMissingArtwork(item) },
                                 onOpenDetails = { onOpenDetails(item.id) },
                                 onLongPress = { onLongPressItem(item) },
                                 onIncrement = { onIncrement(item) },
@@ -647,6 +726,10 @@ private fun StackBentoMetricTile(
 @Composable
 private fun StackDrawerItemRow(
     item: MediaItemEntity,
+    fallbackPosterUrl: String?,
+    franchiseEmblem: com.example.domain.EmblemKind,
+    franchiseMonogram: String,
+    onPrimaryLoadFailed: () -> Unit,
     onOpenDetails: () -> Unit,
     onLongPress: () -> Unit,
     onIncrement: () -> Unit,
@@ -725,6 +808,10 @@ private fun StackDrawerItemRow(
                     shape = RoundedCornerShape(10.dp),
                     targetWidthPx = 180,
                     targetHeightPx = 270,
+                    fallbackPosterUrl = fallbackPosterUrl,
+                    franchiseEmblem = franchiseEmblem,
+                    franchiseMonogram = franchiseMonogram,
+                    onPrimaryLoadFailed = onPrimaryLoadFailed,
                     modifier = Modifier
                         .width(54.dp)
                         .aspectRatio(2f / 3f)

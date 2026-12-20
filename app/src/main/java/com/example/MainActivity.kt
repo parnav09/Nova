@@ -59,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -96,7 +97,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.NovaTab
 import com.example.ui.NovaViewModel
 import com.example.ui.SubRoute
+import com.example.domain.HomeStackEngine
 import com.example.ui.design.MiniPadDialog
+import com.example.ui.design.NovaImagePipeline
 import com.example.ui.design.NovaToastPill
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.design.tactilePressScale
@@ -104,6 +107,7 @@ import com.example.ui.screens.DataSourcesScreen
 import com.example.ui.screens.DesignLabScreen
 import com.example.ui.screens.DetailsScreen
 import com.example.ui.screens.DevLogsScreen
+import com.example.ui.screens.FranchiseStackDrawer
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.PlusBottomSheet
 import com.example.ui.screens.ProfileScreen
@@ -135,6 +139,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        NovaImagePipeline.install(this)
         setContent {
             NovaApp(viewModel = viewModel)
         }
@@ -174,9 +179,19 @@ fun NovaApp(viewModel: NovaViewModel) {
     val displayName by viewModel.displayName.collectAsStateWithLifecycle()
     val lastBackupAt by viewModel.lastBackupAt.collectAsStateWithLifecycle()
     val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
+    val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
+    val lastActiveStackMeta by viewModel.lastActiveStackMeta.collectAsStateWithLifecycle()
 
     val unreadHealthCount = systemLogs.count { it.readAt == null }
     val imeVisible = WindowInsets.isImeVisible
+    val activeStackItems = remember(activeItems, activeStackKey) {
+        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(activeItems, key) }.orEmpty()
+    }
+    LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
+        if (activeStackKey != null && activeStackItems.isEmpty()) {
+            viewModel.closeStackDrawer()
+        }
+    }
 
     // Re-evaluate hardware profile silently on resume (Battery Saver / network changes, C-01)
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -190,8 +205,8 @@ fun NovaApp(viewModel: NovaViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Exact Blueprint 3.1 Back Policy: sub-pages -> tab root -> Home -> native exit (no toast!)
-    BackHandler(enabled = backStack.isNotEmpty() || plusSheet.isOpen || miniPad != null || currentTab != NovaTab.HOME) {
+    // Exact Blueprint 3.1 Back Policy: stack drawer -> sub-pages -> tab root -> Home -> native exit (no toast!)
+    BackHandler(enabled = activeStackKey != null || backStack.isNotEmpty() || plusSheet.isOpen || miniPad != null || currentTab != NovaTab.HOME) {
         viewModel.handleBack()
     }
 
@@ -252,7 +267,9 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onDeleteItem = viewModel::deleteItemWithUndo,
                         onDismissReminder = viewModel::dismissReminderFor7Days,
                         onGoToTimelines = { viewModel.selectTab(NovaTab.TIMELINES) },
-                        onGoToProfile = { viewModel.selectTab(NovaTab.PROFILE) }
+                        onGoToProfile = { viewModel.selectTab(NovaTab.PROFILE) },
+                        onOpenStack = viewModel::openStackDrawer,
+                        onResolveMissingArtwork = viewModel::resolveMissingArtwork
                     )
 
                     NovaTab.UNIVERSE -> UniverseScreen(
@@ -386,9 +403,9 @@ fun NovaApp(viewModel: NovaViewModel) {
                 }
             }
 
-            // Floating Onyx Island Bottom Navigation (5 items, Blueprint 3.1, hides on keyboard & sub-screens)
+            // Floating Onyx Island Bottom Navigation (5 items, Blueprint 3.1, hides on keyboard, sub-screens & open stack drawer)
             AnimatedVisibility(
-                visible = backStack.isEmpty() && !imeVisible && !plusSheet.isOpen && miniPad == null,
+                visible = backStack.isEmpty() && !imeVisible && !plusSheet.isOpen && miniPad == null && activeStackKey == null,
                 enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
                 exit = slideOutVertically(animationSpec = tierConfig.sheetSpringSpec(), targetOffsetY = { it / 2 }) + fadeOut(tween(130)),
                 modifier = Modifier
@@ -405,7 +422,47 @@ fun NovaApp(viewModel: NovaViewModel) {
                 )
             }
 
-            // Toast Pill floating above Floating Onyx Island
+            // Franchise Stack Drawer rendered strictly ABOVE FloatingOnyxIsland so bottom cards are never clipped
+            val drawerMeta = lastActiveStackMeta
+            if (drawerMeta != null) {
+                val view = LocalView.current
+                val haptics = rememberNovaHaptics()
+                FranchiseStackDrawer(
+                    visible = activeStackKey != null && activeStackItems.isNotEmpty(),
+                    franchiseName = drawerMeta.franchiseName,
+                    emblem = drawerMeta.emblem,
+                    accentHex = drawerMeta.accentHex,
+                    monogram = drawerMeta.monogram,
+                    status = activeStackKey?.status ?: drawerMeta.status,
+                    items = activeStackItems,
+                    onDismiss = {
+                        haptics.tick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                        viewModel.closeStackDrawer()
+                    },
+                    onOpenDetails = { id ->
+                        haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                        viewModel.closeStackDrawer()
+                        viewModel.openDetailsForItem(id)
+                    },
+                    onLongPressItem = { item ->
+                        haptics.thud(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                        viewModel.closeStackDrawer()
+                        viewModel.openPlusSheet(editingItemId = item.id)
+                    },
+                    onIncrement = { item -> viewModel.stepItemProgress(item, 1) },
+                    onDecrement = { item ->
+                        haptics.decrementTick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                        viewModel.stepItemProgress(item, -1)
+                    },
+                    onOpenMiniPad = { item ->
+                        haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                        viewModel.openMiniPad(item)
+                    },
+                    onResolveMissingArtwork = viewModel::resolveMissingArtwork
+                )
+            }
+
+            // Toast Pill floating above Floating Onyx Island / Open Stack Drawer
             AnimatedVisibility(
                 visible = activeToast != null,
                 enter = fadeIn(tween(160)) + slideInVertically(animationSpec = tierConfig.motionSpec(), initialOffsetY = { it / 2 }),
@@ -413,7 +470,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = if (backStack.isEmpty()) 94.dp else 86.dp)
+                    .padding(horizontal = 20.dp, vertical = if (backStack.isEmpty() && activeStackKey == null) 94.dp else 28.dp)
             ) {
                 activeToast?.let { toast ->
                     NovaToastPill(

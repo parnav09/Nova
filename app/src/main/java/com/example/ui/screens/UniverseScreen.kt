@@ -141,8 +141,9 @@ fun UniverseScreen(
     val categories = listOf(
         "all" to "All",
         "movies" to "Movies",
-        "anime" to "Anime",
         "series" to "Series",
+        "kdrama" to "K-Dramas",
+        "anime" to "Anime",
         "manga" to "Manga"
     )
 
@@ -602,8 +603,8 @@ fun UniverseScreen(
                         }
                     }
 
-                    // Subtle non-blocking notice only if TMDB actively rejected an invalid key
-                    if (state.tmdbAuthNotice != null && (state.selectedCategory == "series" || state.selectedCategory == "movies")) {
+                    // Subtle non-blocking notice if TMDB is missing or returned an error on any TMDB-mixed tab
+                    if (state.tmdbAuthNotice != null && state.selectedCategory in setOf("all", "movies", "series", "kdrama")) {
                         item(key = "tmdb_notice") {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -614,7 +615,7 @@ fun UniverseScreen(
                                     .padding(horizontal = 16.dp)
                             ) {
                                 Text(
-                                    text = "Showing AniList catalog. Update TMDB_API_KEY in Secrets for live-action results.",
+                                    text = state.tmdbAuthNotice ?: "TMDB unavailable. Check TMDB_API_KEY in Secrets for live Movies, Series, and K-Dramas.",
                                     color = TextSecondary,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -682,7 +683,7 @@ fun UniverseScreen(
                             contentType = { "universe_grid_row" }
                         ) { rowIdx ->
                             val row = chunked[rowIdx]
-                            val allowRowLoad = isVerticalSettled || rowIdx < 3
+                            val allowRowLoad = isVerticalSettled || rowIdx < 5
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

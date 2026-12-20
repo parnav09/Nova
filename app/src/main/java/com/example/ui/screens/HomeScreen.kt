@@ -87,7 +87,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.MediaItemEntity
-import com.example.domain.ActiveStackKey
 import com.example.domain.FuzzySearchEngine
 import com.example.domain.HomeStackEngine
 import com.example.domain.HomeStackEntry
@@ -150,6 +149,8 @@ fun HomeScreen(
     onDismissReminder: (String) -> Unit,
     onGoToTimelines: () -> Unit,
     onGoToProfile: () -> Unit,
+    onOpenStack: (HomeStackEntry.Stacked) -> Unit,
+    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
@@ -158,8 +159,6 @@ fun HomeScreen(
     if (contextMenuItem != null) {
         lastContextMenuItem = contextMenuItem
     }
-    var activeStackKey by remember { mutableStateOf<ActiveStackKey?>(null) }
-    var lastActiveStackMeta by remember { mutableStateOf<HomeStackEntry.Stacked?>(null) }
 
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -233,17 +232,6 @@ fun HomeScreen(
                 sortMode = effectiveSortMode,
                 stackingEnabled = true
             )
-        }
-    }
-
-    // Live items for the open Bento Stack drawer (never stale when stepping +1/-1 or moving status)
-    val drawerSourceItems = if (filter.searchQuery.isNotBlank()) allItems else mediaFiltered
-    val activeStackItems = remember(drawerSourceItems, activeStackKey) {
-        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(drawerSourceItems, key) }.orEmpty()
-    }
-    LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
-        if (activeStackKey != null && activeStackItems.isEmpty()) {
-            activeStackKey = null
         }
     }
 
@@ -435,6 +423,7 @@ fun HomeScreen(
                                 CrownHeroCard(
                                     item = heroItem,
                                     onResume = { onOpenDetails(heroItem.id) },
+                                    onResolveMissingArtwork = { onResolveMissingArtwork(heroItem) },
                                     modifier = Modifier.padding(horizontal = 16.dp)
                                 )
                             }
@@ -736,6 +725,7 @@ fun HomeScreen(
                                                         haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                         onMoveOrder(item.id, 1)
                                                     },
+                                                    onResolveMissingArtwork = { onResolveMissingArtwork(item) },
                                                     modifier = Modifier.weight(1f)
                                                 )
                                             }
@@ -744,11 +734,7 @@ fun HomeScreen(
                                                     entry = entry,
                                                     onOpenStack = {
                                                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                        lastActiveStackMeta = entry
-                                                        activeStackKey = ActiveStackKey(
-                                                            status = entry.status,
-                                                            franchiseKey = entry.franchiseKey
-                                                        )
+                                                        onOpenStack(entry)
                                                     },
                                                     onLongPressCover = {
                                                         haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
@@ -768,42 +754,6 @@ fun HomeScreen(
                     }
                 }
             }
-        }
-
-        // Sleek Bento-style Franchise Stack Drawer (strictly scoped to one status section)
-        val drawerMeta = lastActiveStackMeta
-        if (drawerMeta != null) {
-            FranchiseStackDrawer(
-                visible = activeStackKey != null && activeStackItems.isNotEmpty(),
-                franchiseName = drawerMeta.franchiseName,
-                emblem = drawerMeta.emblem,
-                accentHex = drawerMeta.accentHex,
-                monogram = drawerMeta.monogram,
-                status = activeStackKey?.status ?: drawerMeta.status,
-                items = activeStackItems,
-                onDismiss = {
-                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                    activeStackKey = null
-                },
-                onOpenDetails = { id ->
-                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                    activeStackKey = null
-                    onOpenDetails(id)
-                },
-                onLongPressItem = { item ->
-                    haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
-                    contextMenuItem = item
-                },
-                onIncrement = { item -> onStepProgress(item, 1) },
-                onDecrement = { item ->
-                    haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
-                    onStepProgress(item, -1)
-                },
-                onOpenMiniPad = { item ->
-                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                    onOpenMiniPad(item)
-                }
-            )
         }
 
         // Long-press glass context menu overlay (Blueprint 3.3, replaces swipe-to-delete!)
@@ -932,6 +882,7 @@ private fun ContextActionRow(
 private fun CrownHeroCard(
     item: MediaItemEntity,
     onResume: () -> Unit,
+    onResolveMissingArtwork: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = ChameleonColor.parseHexOrNull(item.accentA) ?: FrostCyan
@@ -967,6 +918,7 @@ private fun CrownHeroCard(
             shape = RoundedCornerShape(24.dp),
             targetWidthPx = 1080,
             targetHeightPx = 608,
+            onPrimaryLoadFailed = onResolveMissingArtwork,
             modifier = Modifier.matchParentSize()
         )
         Box(
@@ -1040,6 +992,7 @@ private fun VaultBentoCard(
     onOpenMiniPad: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onResolveMissingArtwork: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val accent = statusAccentColor(item.status)
@@ -1102,6 +1055,7 @@ private fun VaultBentoCard(
                     shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
                     targetWidthPx = 520,
                     targetHeightPx = 780,
+                    onPrimaryLoadFailed = onResolveMissingArtwork,
                     modifier = Modifier.fillMaxSize()
                 )
                 if (item.pinned || newEps > 0) {
