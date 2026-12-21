@@ -33,12 +33,15 @@ import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FuzzySearchEngine
 import com.example.domain.HomeStackEntry
 import com.example.domain.NovaTextUtils
+import com.example.domain.SearchMemoryCache
 import com.example.domain.SearchRanker
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
 import com.example.domain.TrendingLoopBuffer
+import com.example.domain.UniversalSearchEngine
 import com.example.domain.UniverseMixer
+import java.util.concurrent.atomic.AtomicLong
 import com.example.domain.WatchTimeLogEntry
 import com.example.ui.design.ActionMutex
 import com.example.ui.splash.SplashColdStartGate
@@ -103,14 +106,26 @@ data class VaultStats(
 )
 
 data class UniverseState(
-    val selectedCategory: String = "all", // all, movies, anime, series, manga
+    val selectedCategory: String = "all", // all, movies, anime, series, manga, kdrama
     val searchQuery: String = "",
+    val isSearchFocused: Boolean = false,
+    val selectedGenre: String? = null,
+    val selectedYearFilter: String? = null,
+    val activeDiscoveryTag: String? = null, // top_rated, airing_now, upcoming
+    val recentSearches: List<String> = emptyList(),
     val trending: List<UnifiedMediaSummary> = emptyList(),
     val upcoming: List<UnifiedMediaSummary> = emptyList(),
     val sections: List<UnifiedSection> = emptyList(),
     val searchResults: List<UnifiedMediaSummary> = emptyList(),
+    val hiddenCategoryCounts: Map<String, Int> = emptyMap(),
+    val didYouMeanSuggestions: List<String> = emptyList(),
+    val matchedAltTitles: Map<String, String> = emptyMap(),
     val isLoading: Boolean = true,
     val isSearching: Boolean = false,
+    val isRefreshingSearch: Boolean = false,
+    val isShowingCachedSearch: Boolean = false,
+    val searchProviderWarnings: List<String> = emptyList(),
+    val searchError: String? = null,
     val isLoadingMore: Boolean = false,
     val isOffline: Boolean = false,
     val currentPage: Int = 1,
@@ -139,7 +154,8 @@ data class MiniPadTarget(
     val currentValue: Int,
     val maxValue: Int?,
     val isVolume: Boolean = false,
-    val isMinutes: Boolean = false
+    val isMinutes: Boolean = false,
+    val isAiredLimit: Boolean = false
 )
 
 class NovaViewModel(application: Application) : AndroidViewModel(application) {
@@ -335,6 +351,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private var universeSearchJob: Job? = null
     private var plusSearchJob: Job? = null
+    private val searchMemoryCache = SearchMemoryCache()
+    private val searchRequestSeq = AtomicLong(0L)
+    private var rawSearchPool: List<UnifiedMediaSummary> = emptyList()
+    private var rawSearchPoolQueryKey: String = ""
+    private var fetchedAnimeForQueryKey: String = ""
+    private var fetchedMangaForQueryKey: String = ""
+    private var fetchedTmdbForQueryKey: String = ""
     private val pendingProgressWrites = mutableMapOf<String, Job>()
     private val pendingOptimisticProgress = mutableMapOf<String, Int>()
     private data class BingeToastSession(
@@ -385,6 +408,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
             _lastBackupAt.value = repo.getSetting(NovaRepository.KEY_LAST_BACKUP_AT, "").toLongOrNull()
             _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
+            val savedRecents = repo.getRecentSearches()
+            _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
 
             // First launch lands on Universe; later launches land on Home (Blueprint 3.2)
             val completedFirst = repo.hasCompletedFirstLaunch()
@@ -453,7 +478,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         activeItems = activeItems.value,
                         summary = res.data.summary
                     )?.let { tracked ->
-                        repo.syncItemFromProviderSummary(tracked.id, res.data.summary)
+                        repo.syncItemFromProviderSummary(
+                            itemId = tracked.id,
+                            summary = res.data.summary,
+                            explicitAiredCount = res.data.airedCount
+                        )
                     }
                 }
                 is ProviderResult.Error -> _detailRemoteData.value = null
@@ -482,6 +511,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (_backStack.value.isNotEmpty()) {
             _backStack.value = _backStack.value.dropLast(1)
+            return true
+        }
+        val uState = _universeState.value
+        if (_currentTab.value == NovaTab.UNIVERSE && (uState.isSearchFocused || uState.searchQuery.isNotEmpty() || uState.activeDiscoveryTag != null || uState.selectedGenre != null || uState.selectedYearFilter != null)) {
+            exitUniverseSearch()
             return true
         }
         if (_currentTab.value != NovaTab.HOME) {
@@ -555,13 +589,35 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _homeFilter.value = _homeFilter.value.copy(reorderMode = !_homeFilter.value.reorderMode)
     }
 
+    private fun airedCapFor(item: MediaItemEntity): Int? {
+        if (item.isMovie || item.mediaType.equals("manga", ignoreCase = true)) return null
+        return TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+    }
+
+    fun showAiredLimitToast(aired: Int) {
+        showToast(
+            message = TrackingEngine.toastAiredLimit(aired),
+            accent = WatchlistGold,
+            coalescingKey = "aired_limit_manual_$aired"
+        )
+    }
+
     fun stepItemProgress(item: MediaItemEntity, delta: Int) {
         val baseCurrent = pendingOptimisticProgress[item.id] ?: item.primaryProgress
         val stepAmount = if (item.isMovie) delta * 15 else delta
+        val airedCap = airedCapFor(item)
+        if (delta > 0 && airedCap != null && baseCurrent >= airedCap) {
+            showToast(
+                message = TrackingEngine.TOAST_CAUGHT_UP,
+                accent = WatchlistGold,
+                coalescingKey = "aired_cap_${item.id}"
+            )
+            return
+        }
         val upper = if (item.isMovie) {
             item.runtimeMin.takeIf { it > 0 } ?: Int.MAX_VALUE
         } else {
-            TrackingEngine.maxAllowed(item.primaryTotal, item.isOngoing)
+            TrackingEngine.maxAllowed(item.primaryTotal, item.isOngoing, airedCount = airedCap)
         }
         val target = (baseCurrent + stepAmount).coerceIn(0, upper)
         if (target == baseCurrent) return
@@ -569,7 +625,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         applyItemProgress(item, target)
     }
 
-    fun applyItemProgress(item: MediaItemEntity, targetProgress: Int, unlockPlusOne: Boolean = false) {
+    fun applyItemProgress(
+        item: MediaItemEntity,
+        targetProgress: Int,
+        unlockPlusOne: Boolean = false,
+        fromManualInput: Boolean = false,
+        suppressProgressToast: Boolean = false
+    ) {
+        val airedCap = airedCapFor(item)
+        var effectiveTarget = targetProgress
+        var clampedByAired = false
+        if (airedCap != null && targetProgress > airedCap) {
+            effectiveTarget = airedCap
+            clampedByAired = true
+            val msg = if (fromManualInput) TrackingEngine.toastAiredLimit(airedCap) else TrackingEngine.TOAST_CAUGHT_UP
+            showToast(
+                message = msg,
+                accent = WatchlistGold,
+                coalescingKey = if (fromManualInput) "aired_limit_manual_$airedCap" else "aired_cap_${item.id}"
+            )
+            val currentKnown = pendingOptimisticProgress[item.id] ?: item.primaryProgress
+            if (currentKnown >= airedCap) {
+                return
+            }
+        }
+        val skipToast = suppressProgressToast || clampedByAired
+
         val nowMs = System.currentTimeMillis()
         val coalescingKey = "progress_${item.id}"
         val activeForSameItem = _activeToast.value?.coalescingKey == coalescingKey
@@ -584,15 +665,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         bingeSession = session
-        pendingOptimisticProgress[item.id] = targetProgress
+        pendingOptimisticProgress[item.id] = effectiveTarget
 
         pendingProgressWrites[item.id]?.cancel()
         pendingProgressWrites[item.id] = viewModelScope.launch {
-            val updated = repo.updateProgress(item.id, targetProgress, unlockPlusOne)
-            if (pendingOptimisticProgress[item.id] == targetProgress) {
+            val updated = repo.updateProgress(item.id, effectiveTarget, unlockPlusOne)
+            if (pendingOptimisticProgress[item.id] == effectiveTarget) {
                 pendingOptimisticProgress.remove(item.id)
             }
-            if (updated != null) {
+            if (updated != null && !skipToast) {
                 val netDelta = updated.primaryProgress - session.baseProgress
                 val undoTarget = session.baseProgress
                 val revertToWatchlist = updated.status == "watchlist" && session.baseStatus != "watchlist"
@@ -665,12 +746,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openMiniPad(item: MediaItemEntity) {
+        val airedCap = airedCapFor(item)
         _miniPad.value = MiniPadTarget(
             itemId = item.id,
             title = item.title,
             currentValue = item.primaryProgress,
-            maxValue = if (item.isMovie) item.runtimeMin.takeIf { it > 0 } else if (item.isOngoing) null else item.primaryTotal,
-            isMinutes = item.isMovie
+            maxValue = when {
+                item.isMovie -> item.runtimeMin.takeIf { it > 0 }
+                airedCap != null -> airedCap
+                item.isOngoing -> null
+                else -> item.primaryTotal
+            },
+            isMinutes = item.isMovie,
+            isAiredLimit = airedCap != null
         )
     }
 
@@ -682,7 +770,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val target = _miniPad.value ?: return
         _miniPad.value = null
         val item = activeItems.value.firstOrNull { it.id == target.itemId } ?: return
-        applyItemProgress(item, value)
+        applyItemProgress(item, value, fromManualInput = true)
     }
 
     fun setItemStatus(itemId: String, status: String, holdReason: String = "") {
@@ -756,12 +844,31 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Universe Discovery & Search (Blueprint 3.4, 10.6) ---
     fun setUniverseCategory(category: String) {
-        _universeState.value = _universeState.value.copy(
+        val current = _universeState.value
+        _universeState.value = current.copy(
             selectedCategory = category,
             currentPage = 1,
             tmdbAuthNotice = null
         )
-        loadUniverseDiscovery(category, resetPage = true)
+        val hasFacetMode = current.searchQuery.trim().isNotEmpty() ||
+            current.selectedGenre != null ||
+            current.selectedYearFilter != null ||
+            current.activeDiscoveryTag != null
+        if (hasFacetMode) {
+            reapplyUniverseSearchFilters()
+            val trimmed = current.searchQuery.trim()
+            if (trimmed.length >= 2) {
+                val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
+                val missingProvider = (UniversalSearchEngine.needsAniListAnime(category) && fetchedAnimeForQueryKey != qKey) ||
+                    (UniversalSearchEngine.needsAniListManga(category) && fetchedMangaForQueryKey != qKey) ||
+                    (UniversalSearchEngine.needsTmdb(category) && repo.tmdb.isConfigured && fetchedTmdbForQueryKey != qKey)
+                if (missingProvider) {
+                    launchUniverseSearchFetch(trimmed, category, forceRefresh = false)
+                }
+            }
+        } else {
+            loadUniverseDiscovery(category, resetPage = true)
+        }
     }
 
     private fun interleaveLists(lists: List<List<UnifiedMediaSummary>>): List<UnifiedMediaSummary> {
@@ -1184,6 +1291,484 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun collectLocalUniversePool(): List<UnifiedMediaSummary> = buildList {
+        val u = _universeState.value
+        addAll(u.trending)
+        addAll(u.upcoming)
+        u.sections.forEach { addAll(it.items) }
+        universeSessionCache.values.forEach { cached ->
+            addAll(cached.trending)
+            addAll(cached.upcoming)
+            cached.sections.forEach { addAll(it.items) }
+        }
+        for (v in activeItems.value) {
+            if (v.providerId.isBlank()) continue
+            add(
+                UnifiedMediaSummary(
+                    source = v.source,
+                    providerId = v.providerId,
+                    mediaType = v.mediaType,
+                    title = v.title,
+                    posterUrl = v.posterUrl,
+                    backdropUrl = v.backdropUrl,
+                    accentHex = v.accentA,
+                    publicRating = v.publicRating,
+                    totalEpisodes = v.totalEpisodes,
+                    totalChapters = v.totalChapters,
+                    runtimeMin = v.runtimeMin.takeIf { it > 0 },
+                    originCountry = v.originCountry.takeIf { it.isNotBlank() },
+                    genres = runCatching {
+                        val arr = org.json.JSONArray(v.genresJson)
+                        List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                    }.getOrDefault(emptyList()),
+                    airingStatus = v.airingStatus,
+                    isOngoing = v.isOngoing,
+                    releaseDate = v.releaseDate,
+                    synopsis = v.synopsis,
+                    studio = v.studio
+                )
+            )
+        }
+    }.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+
+    private fun reapplyUniverseSearchFilters(
+        poolOverride: List<UnifiedMediaSummary>? = null,
+        queryOverride: String? = null,
+        isSearchingFlag: Boolean? = null,
+        isRefreshingFlag: Boolean? = null,
+        isCachedFlag: Boolean? = null,
+        warningsOverride: List<String>? = null,
+        errorOverride: String? = null
+    ) {
+        val u = _universeState.value
+        val activeQuery = (queryOverride ?: u.searchQuery).trim()
+        val corpus = collectLocalUniversePool()
+        val sourcePool = when {
+            poolOverride != null -> poolOverride
+            activeQuery.length >= 2 && rawSearchPoolQueryKey == UniversalSearchEngine.cacheKeyFor(activeQuery) && rawSearchPool.isNotEmpty() ->
+                (rawSearchPool + corpus)
+            activeQuery.isEmpty() -> corpus
+            else -> corpus
+        }
+        val processed = UniversalSearchEngine.processAndFilter(
+            rawPool = sourcePool,
+            query = activeQuery,
+            selectedCategory = u.selectedCategory,
+            selectedGenre = u.selectedGenre,
+            selectedYear = u.selectedYearFilter,
+            discoveryTag = u.activeDiscoveryTag,
+            vaultItems = activeItems.value,
+            didYouMeanCorpus = corpus
+        )
+        _universeState.value = u.copy(
+            searchResults = processed.items,
+            hiddenCategoryCounts = processed.hiddenCategoryCounts,
+            didYouMeanSuggestions = processed.didYouMeanSuggestions,
+            matchedAltTitles = processed.matchedAltTitles,
+            isSearching = isSearchingFlag ?: u.isSearching,
+            isRefreshingSearch = isRefreshingFlag ?: u.isRefreshingSearch,
+            isShowingCachedSearch = isCachedFlag ?: u.isShowingCachedSearch,
+            searchProviderWarnings = warningsOverride ?: u.searchProviderWarnings,
+            searchError = errorOverride
+        )
+    }
+
+    fun setUniverseSearchFocused(focused: Boolean) {
+        _universeState.value = _universeState.value.copy(isSearchFocused = focused)
+    }
+
+    fun exitUniverseSearch() {
+        universeSearchJob?.cancel()
+        searchRequestSeq.incrementAndGet()
+        _universeState.value = _universeState.value.copy(
+            searchQuery = "",
+            isSearchFocused = false,
+            selectedGenre = null,
+            selectedYearFilter = null,
+            activeDiscoveryTag = null,
+            searchResults = emptyList(),
+            hiddenCategoryCounts = emptyMap(),
+            didYouMeanSuggestions = emptyList(),
+            matchedAltTitles = emptyMap(),
+            isSearching = false,
+            isRefreshingSearch = false,
+            isShowingCachedSearch = false,
+            searchProviderWarnings = emptyList(),
+            searchError = null
+        )
+    }
+
+    fun setUniverseGenre(genre: String?) {
+        val next = if (_universeState.value.selectedGenre.equals(genre, ignoreCase = true)) null else genre
+        _universeState.value = _universeState.value.copy(selectedGenre = next)
+        reapplyUniverseSearchFilters()
+    }
+
+    fun setUniverseYearFilter(year: String?) {
+        val next = if (_universeState.value.selectedYearFilter == year) null else year
+        _universeState.value = _universeState.value.copy(selectedYearFilter = next)
+        reapplyUniverseSearchFilters()
+    }
+
+    fun setUniverseDiscoveryTag(tag: String?) {
+        val next = if (_universeState.value.activeDiscoveryTag == tag) null else tag
+        _universeState.value = _universeState.value.copy(activeDiscoveryTag = next)
+        reapplyUniverseSearchFilters()
+    }
+
+    fun clearUniverseSearchFilters() {
+        _universeState.value = _universeState.value.copy(
+            selectedGenre = null,
+            selectedYearFilter = null,
+            activeDiscoveryTag = null
+        )
+        reapplyUniverseSearchFilters()
+    }
+
+    fun submitUniverseSearch(query: String) {
+        val clean = query.trim()
+        if (clean.length < 2) return
+        val updated = (listOf(clean) + _universeState.value.recentSearches)
+            .distinctBy { it.lowercase() }
+            .take(NovaRepository.MAX_RECENT_SEARCHES)
+        _universeState.value = _universeState.value.copy(
+            searchQuery = clean,
+            recentSearches = updated
+        )
+        viewModelScope.launch { repo.saveRecentSearches(updated) }
+        val qKey = UniversalSearchEngine.cacheKeyFor(clean)
+        if (rawSearchPoolQueryKey != qKey || _universeState.value.searchResults.isEmpty()) {
+            launchUniverseSearchFetch(clean, _universeState.value.selectedCategory, forceRefresh = false)
+        }
+    }
+
+    fun removeRecentSearch(query: String) {
+        val updated = _universeState.value.recentSearches.filterNot { it.equals(query, ignoreCase = true) }
+        _universeState.value = _universeState.value.copy(recentSearches = updated)
+        viewModelScope.launch { repo.saveRecentSearches(updated) }
+    }
+
+    fun clearRecentSearches() {
+        _universeState.value = _universeState.value.copy(recentSearches = emptyList())
+        viewModelScope.launch { repo.saveRecentSearches(emptyList()) }
+    }
+
+    fun retryUniverseSearch() {
+        repo.aniList.clearCooldown()
+        repo.tmdb.clearCooldown()
+        val trimmed = _universeState.value.searchQuery.trim()
+        if (trimmed.length >= 2) {
+            launchUniverseSearchFetch(trimmed, _universeState.value.selectedCategory, forceRefresh = true)
+        } else {
+            loadUniverseDiscovery(_universeState.value.selectedCategory, resetPage = true, forceRefresh = true)
+        }
+    }
+
+    fun onUniverseSearchQueryChange(query: String) {
+        val prev = _universeState.value
+        _universeState.value = prev.copy(
+            searchQuery = query,
+            isSearchFocused = if (query.isNotEmpty()) true else prev.isSearchFocused,
+            searchError = null
+        )
+        universeSearchJob?.cancel()
+        val trimmed = query.trim()
+
+        if (trimmed.isEmpty()) {
+            searchRequestSeq.incrementAndGet()
+            val hasFacet = prev.selectedGenre != null || prev.selectedYearFilter != null || prev.activeDiscoveryTag != null
+            if (hasFacet) {
+                reapplyUniverseSearchFilters(
+                    queryOverride = "",
+                    isSearchingFlag = false,
+                    isRefreshingFlag = false,
+                    isCachedFlag = false,
+                    warningsOverride = emptyList()
+                )
+            } else {
+                _universeState.value = _universeState.value.copy(
+                    searchResults = emptyList(),
+                    hiddenCategoryCounts = emptyMap(),
+                    didYouMeanSuggestions = emptyList(),
+                    matchedAltTitles = emptyMap(),
+                    isSearching = false,
+                    isRefreshingSearch = false,
+                    isShowingCachedSearch = false,
+                    searchProviderWarnings = emptyList(),
+                    searchError = null
+                )
+            }
+            return
+        }
+
+        // Instant 0ms local match for 1-char typing (zero network spam!)
+        if (trimmed.length == 1) {
+            searchRequestSeq.incrementAndGet()
+            reapplyUniverseSearchFilters(
+                queryOverride = trimmed,
+                isSearchingFlag = false,
+                isRefreshingFlag = false,
+                isCachedFlag = false,
+                warningsOverride = emptyList()
+            )
+            return
+        }
+
+        val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
+        val memFresh = searchMemoryCache.getFresh(qKey)
+        if (memFresh != null) {
+            rawSearchPool = memFresh.items
+            rawSearchPoolQueryKey = qKey
+            reapplyUniverseSearchFilters(
+                poolOverride = memFresh.items + collectLocalUniversePool(),
+                queryOverride = trimmed,
+                isSearchingFlag = false,
+                isRefreshingFlag = false,
+                isCachedFlag = true,
+                warningsOverride = emptyList()
+            )
+            // If active category needs a provider not yet in mem cache, supplement quietly
+            val missingProvider = (UniversalSearchEngine.needsAniListAnime(_universeState.value.selectedCategory) && fetchedAnimeForQueryKey != qKey) ||
+                (UniversalSearchEngine.needsAniListManga(_universeState.value.selectedCategory) && fetchedMangaForQueryKey != qKey) ||
+                (UniversalSearchEngine.needsTmdb(_universeState.value.selectedCategory) && repo.tmdb.isConfigured && fetchedTmdbForQueryKey != qKey)
+            if (!missingProvider) return
+        } else {
+            // Stale-while-revalidate: keep previous visible items softly dimmed instead of wiping blank!
+            val keepExisting = _universeState.value.searchResults.isNotEmpty()
+            if (!keepExisting) {
+                reapplyUniverseSearchFilters(
+                    queryOverride = trimmed,
+                    isSearchingFlag = true,
+                    isRefreshingFlag = true,
+                    isCachedFlag = false,
+                    warningsOverride = emptyList()
+                )
+            } else {
+                _universeState.value = _universeState.value.copy(
+                    isRefreshingSearch = true,
+                    isSearching = false,
+                    searchProviderWarnings = emptyList()
+                )
+            }
+        }
+
+        launchUniverseSearchFetch(trimmed, _universeState.value.selectedCategory, forceRefresh = false)
+    }
+
+    private fun launchUniverseSearchFetch(query: String, categoryContext: String, forceRefresh: Boolean) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return
+        val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
+        val requestId = searchRequestSeq.incrementAndGet()
+        val posterWidth = maxOf(tierConfig.value.posterCardWidth, 342)
+        val debounceMs = if (forceRefresh) 0L else if (trimmed.length <= 3) 180L else 260L
+
+        universeSearchJob?.cancel()
+        universeSearchJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            if (searchRequestSeq.get() != requestId) return@launch
+
+            val localCorpus = collectLocalUniversePool()
+            if (!forceRefresh) {
+                // Check L2 persistent Room cache before touching the network
+                val roomHit = repo.loadCachedSearchPool(qKey, allowStale = false)
+                if (roomHit != null && searchRequestSeq.get() == requestId) {
+                    val (cachedItems, _) = roomHit
+                    val mergedCache = (rawSearchPool.takeIf { rawSearchPoolQueryKey == qKey }.orEmpty() + cachedItems)
+                        .distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                    searchMemoryCache.put(qKey, mergedCache, "all")
+                    rawSearchPool = mergedCache
+                    rawSearchPoolQueryKey = qKey
+                    fetchedAnimeForQueryKey = qKey
+                    fetchedMangaForQueryKey = qKey
+                    fetchedTmdbForQueryKey = qKey
+                    reapplyUniverseSearchFilters(
+                        poolOverride = mergedCache + localCorpus,
+                        queryOverride = trimmed,
+                        isSearchingFlag = false,
+                        isRefreshingFlag = false,
+                        isCachedFlag = true,
+                        warningsOverride = emptyList()
+                    )
+                    return@launch
+                }
+            }
+
+            _universeState.value = _universeState.value.copy(
+                isRefreshingSearch = true,
+                isSearching = _universeState.value.searchResults.isEmpty(),
+                searchError = null
+            )
+
+            val variants = UniversalSearchEngine.expandQueries(trimmed)
+            val primaryQuery = variants.firstOrNull() ?: trimmed
+            val secondaryQuery = variants.firstOrNull { !it.equals(primaryQuery, ignoreCase = true) }
+
+            val wantAnime = UniversalSearchEngine.needsAniListAnime(categoryContext)
+            val wantManga = UniversalSearchEngine.needsAniListManga(categoryContext)
+            val wantTmdb = UniversalSearchEngine.needsTmdb(categoryContext) && repo.tmdb.isConfigured
+
+            val accumulated = if (rawSearchPoolQueryKey == qKey && !forceRefresh) {
+                rawSearchPool.toMutableList()
+            } else {
+                mutableListOf()
+            }
+            val warnings = mutableListOf<String>()
+            var anyNetworkSuccess = false
+            var anyNetworkError = false
+
+            fun snapshotAccumulated(): List<UnifiedMediaSummary> = synchronized(accumulated) { accumulated.toList() }
+            fun snapshotWarnings(): List<String> = synchronized(warnings) { warnings.distinct() }
+            fun recordWarning(msg: String) { synchronized(warnings) { warnings.add(msg) } }
+
+            fun publishPartial(done: Boolean, cachedFlag: Boolean = false, errorMsg: String? = null) {
+                if (searchRequestSeq.get() != requestId) return
+                val dedupedPool = AniListClient.annotateMultiSeason(
+                    snapshotAccumulated().distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                )
+                rawSearchPool = dedupedPool
+                rawSearchPoolQueryKey = qKey
+                reapplyUniverseSearchFilters(
+                    poolOverride = dedupedPool + localCorpus,
+                    queryOverride = trimmed,
+                    isSearchingFlag = !done && dedupedPool.isEmpty() && _universeState.value.searchResults.isEmpty(),
+                    isRefreshingFlag = !done,
+                    isCachedFlag = cachedFlag,
+                    warningsOverride = snapshotWarnings(),
+                    errorOverride = errorMsg
+                )
+            }
+
+            coroutineScope {
+                val jobs = mutableListOf<Job>()
+
+                if (wantAnime) {
+                    jobs += launch {
+                        val res = repo.aniList.search(primaryQuery, "ANIME", perPage = 16)
+                        if (searchRequestSeq.get() != requestId) return@launch
+                        when (res) {
+                            is ProviderResult.Success -> {
+                                fetchedAnimeForQueryKey = qKey
+                                anyNetworkSuccess = true
+                                synchronized(accumulated) { accumulated.addAll(res.data) }
+                                // Only fire secondary variant when query actually expanded and primary results are thin
+                                if (secondaryQuery != null && res.data.size < 6) {
+                                    val sec = repo.aniList.search(secondaryQuery, "ANIME", perPage = 12)
+                                    if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
+                                        synchronized(accumulated) { accumulated.addAll(sec.data) }
+                                    }
+                                }
+                                publishPartial(done = false)
+                            }
+                            is ProviderResult.Error -> {
+                                anyNetworkError = true
+                                recordWarning(
+                                    if (res.code == 429) "AniList is resting — showing available results"
+                                    else "AniList unavailable — showing available results"
+                                )
+                                Log.w("NOVA_SEARCH", "AniList anime search error for '$trimmed': ${res.message}")
+                            }
+                        }
+                    }
+                }
+
+                if (wantManga) {
+                    jobs += launch {
+                        val res = repo.aniList.search(primaryQuery, "MANGA", perPage = 16)
+                        if (searchRequestSeq.get() != requestId) return@launch
+                        when (res) {
+                            is ProviderResult.Success -> {
+                                fetchedMangaForQueryKey = qKey
+                                anyNetworkSuccess = true
+                                synchronized(accumulated) { accumulated.addAll(res.data) }
+                                publishPartial(done = false)
+                            }
+                            is ProviderResult.Error -> {
+                                anyNetworkError = true
+                                recordWarning(
+                                    if (res.code == 429) "AniList is resting — showing available results"
+                                    else "AniList unavailable — showing available results"
+                                )
+                                Log.w("NOVA_SEARCH", "AniList manga search error for '$trimmed': ${res.message}")
+                            }
+                        }
+                    }
+                }
+
+                if (wantTmdb) {
+                    jobs += launch {
+                        val res = repo.tmdb.search(primaryQuery, maxOf(posterWidth, 780))
+                        if (searchRequestSeq.get() != requestId) return@launch
+                        when (res) {
+                            is ProviderResult.Success -> {
+                                fetchedTmdbForQueryKey = qKey
+                                anyNetworkSuccess = true
+                                synchronized(accumulated) { accumulated.addAll(res.data) }
+                                if (secondaryQuery != null && res.data.size < 6) {
+                                    val sec = repo.tmdb.search(secondaryQuery, maxOf(posterWidth, 780))
+                                    if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
+                                        synchronized(accumulated) { accumulated.addAll(sec.data) }
+                                    }
+                                }
+                                publishPartial(done = false)
+                            }
+                            is ProviderResult.Error -> {
+                                anyNetworkError = true
+                                recordWarning(
+                                    if (res.code == 429) "TMDB is resting — showing available results"
+                                    else "TMDB unreachable — showing AniList & cached results"
+                                )
+                                Log.w("NOVA_TMDB", "TMDB search error for '$trimmed' [${res.category}/${res.code}]: ${res.message}")
+                            }
+                        }
+                    }
+                }
+
+                jobs.forEach { it.join() }
+            }
+
+            if (searchRequestSeq.get() != requestId) return@launch
+
+            val finalAccumulated = snapshotAccumulated()
+            if (anyNetworkSuccess && finalAccumulated.isNotEmpty()) {
+                val finalPool = AniListClient.annotateMultiSeason(
+                    finalAccumulated.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                )
+                searchMemoryCache.put(qKey, finalPool, UniversalSearchEngine.normalizeScope(categoryContext))
+                viewModelScope.launch {
+                    repo.saveCachedSummaries(qKey, finalPool.take(48), NovaRepository.SEARCH_CACHE_FRESH_MS)
+                }
+                publishPartial(done = true, cachedFlag = false, errorMsg = null)
+            } else if (!anyNetworkSuccess && anyNetworkError) {
+                // Fallback to stale memory or persistent Room cache — NEVER a dead blank screen!
+                val staleMem = searchMemoryCache.getStale(qKey)?.items
+                val staleRoom = if (staleMem.isNullOrEmpty()) repo.loadCachedSearchPool(qKey, allowStale = true)?.first else null
+                val fallback = staleMem ?: staleRoom
+                if (!fallback.isNullOrEmpty()) {
+                    rawSearchPool = fallback
+                    rawSearchPoolQueryKey = qKey
+                    reapplyUniverseSearchFilters(
+                        poolOverride = fallback + localCorpus,
+                        queryOverride = trimmed,
+                        isSearchingFlag = false,
+                        isRefreshingFlag = false,
+                        isCachedFlag = true,
+                        warningsOverride = (snapshotWarnings() + "Showing offline cache").distinct(),
+                        errorOverride = null
+                    )
+                } else {
+                    publishPartial(
+                        done = true,
+                        cachedFlag = false,
+                        errorMsg = "Couldn't reach providers right now. Check connection and retry."
+                    )
+                }
+            } else {
+                publishPartial(done = true, cachedFlag = false, errorMsg = null)
+            }
+        }
+    }
+
     private suspend fun executeSmartSearch(
         query: String,
         categoryContext: String,
@@ -1191,7 +1776,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         includeTmdb: Boolean = true
     ): List<UnifiedMediaSummary> = coroutineScope {
         val trimmed = query.trim()
-        val variants = FuzzySearchEngine.expandSearchQueries(trimmed)
+        val variants = UniversalSearchEngine.expandQueries(trimmed)
         val primaryQuery = variants.firstOrNull() ?: trimmed
         val secondaryQuery = variants.firstOrNull { !it.equals(primaryQuery, ignoreCase = true) }
 
@@ -1201,14 +1786,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             async { repo.tmdb.search(primaryQuery, maxOf(posterWidth, 780)) }
         } else null
 
-        val animeSecondaryDef = secondaryQuery?.let { q -> async { repo.aniList.search(q, "ANIME", perPage = 16) } }
-        val mangaSecondaryDef = secondaryQuery?.let { q -> async { repo.aniList.search(q, "MANGA", perPage = 16) } }
-        val tmdbSecondaryDef = if (secondaryQuery != null && includeTmdb && repo.tmdb.isConfigured) {
-            async { repo.tmdb.search(secondaryQuery, maxOf(posterWidth, 780)) }
-        } else null
-
         val pool = mutableListOf<UnifiedMediaSummary>()
-        listOfNotNull(animePrimaryDef, mangaPrimaryDef, tmdbPrimaryDef, animeSecondaryDef, mangaSecondaryDef, tmdbSecondaryDef).forEach { def ->
+        listOfNotNull(animePrimaryDef, mangaPrimaryDef, tmdbPrimaryDef).forEach { def ->
             when (val res = def.await()) {
                 is ProviderResult.Success -> pool.addAll(res.data)
                 is ProviderResult.Error -> {
@@ -1216,97 +1795,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-
-        // Typo-resilience local pool from loaded Universe rails + Vault items
-        val localUniversePool = buildList {
-            addAll(_universeState.value.trending)
-            addAll(_universeState.value.upcoming)
-            _universeState.value.sections.forEach { addAll(it.items) }
-        }
-        for (candidate in localUniversePool) {
-            if (FuzzySearchEngine.matches(trimmed, candidate.title, candidate.altTitles)) {
-                pool.add(candidate)
-            }
-        }
-        for (v in activeItems.value) {
-            if (v.providerId.isBlank()) continue
-            val vSummary = UnifiedMediaSummary(
-                source = v.source,
-                providerId = v.providerId,
-                mediaType = v.mediaType,
-                title = v.title,
-                posterUrl = v.posterUrl,
-                backdropUrl = v.backdropUrl,
-                accentHex = v.accentA,
-                publicRating = v.publicRating,
-                totalEpisodes = v.totalEpisodes,
-                totalChapters = v.totalChapters,
-                runtimeMin = v.runtimeMin.takeIf { it > 0 },
-                originCountry = v.originCountry.takeIf { it.isNotBlank() },
-                airingStatus = v.airingStatus,
-                isOngoing = v.isOngoing,
-                releaseDate = v.releaseDate,
-                synopsis = v.synopsis,
-                studio = v.studio
-            )
-            if (FuzzySearchEngine.matches(trimmed, vSummary.title, vSummary.altTitles)) {
-                pool.add(vSummary)
+        if (secondaryQuery != null && pool.size < 8) {
+            val secAnime = async { repo.aniList.search(secondaryQuery, "ANIME", perPage = 12) }
+            val secTmdb = if (includeTmdb && repo.tmdb.isConfigured) async { repo.tmdb.search(secondaryQuery, maxOf(posterWidth, 780)) } else null
+            listOfNotNull(secAnime, secTmdb).forEach { def ->
+                val res = def.await()
+                if (res is ProviderResult.Success) pool.addAll(res.data)
             }
         }
 
         val deduped = AniListClient.annotateMultiSeason(
-            pool.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+            (pool + collectLocalUniversePool()).distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
         )
-        val scored = deduped.map { item ->
-            val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
-                source = item.source,
-                rawType = item.mediaType,
-                rawFormat = item.providerFormat,
-                durationMin = item.runtimeMin,
-                fallbackMediaType = item.mediaType
-            )
-            val bestScore = variants.maxOf { v -> FuzzySearchEngine.score(v, item.title, item.altTitles) }
-            Triple(item.copy(mediaType = resolvedType), bestScore, resolvedType)
-        }
-
-        val hasStrong = scored.any { it.second >= 68 }
-        val filtered = scored.filter { if (hasStrong) it.second >= 46 else it.second >= 38 }
-        val hasAnimeMatch = filtered.any { it.third == "anime" }
-        val hasMovieMatch = filtered.any { it.third == "movie" }
-        val prioritizeMovies = SearchRanker.shouldPrioritizeMovies(trimmed, categoryContext, hasAnimeMatch, hasMovieMatch)
-
-        filtered
-            .sortedWith(
-                compareBy<Triple<UnifiedMediaSummary, Int, String>>(
-                    { SearchRanker.bucketFor(it.third, prioritizeMovies) },
-                    { -it.second },
-                    { -(it.first.publicRating ?: 0f) }
-                )
-            )
-            .map { it.first }
-    }
-
-    fun onUniverseSearchQueryChange(query: String) {
-        _universeState.value = _universeState.value.copy(searchQuery = query)
-        universeSearchJob?.cancel()
-        if (query.trim().length < 2) {
-            _universeState.value = _universeState.value.copy(searchResults = emptyList(), isSearching = false)
-            return
-        }
-        universeSearchJob = viewModelScope.launch {
-            delay(280L) // Snappy debounce
-            _universeState.value = _universeState.value.copy(isSearching = true)
-            val ranked = executeSmartSearch(
-                query = query,
-                categoryContext = _universeState.value.selectedCategory,
-                posterWidth = tierConfig.value.posterCardWidth,
-                includeTmdb = true
-            )
-            _universeState.value = _universeState.value.copy(
-                searchResults = ranked,
-                isSearching = false
-            )
-        }
+        UniversalSearchEngine.processAndFilter(
+            rawPool = deduped,
+            query = trimmed,
+            selectedCategory = categoryContext,
+            vaultItems = activeItems.value
+        ).items
     }
 
     fun quickAddFromUniverse(summary: UnifiedMediaSummary) {
@@ -1424,6 +1930,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         genres: List<String>,
         watchedMinutes: Int,
         saveAndAddAnother: Boolean,
+        airedCount: Int? = null,
         onSaved: (MediaItemEntity?) -> Unit
     ) {
         if (!actionMutex.tryAcquire()) return
@@ -1478,10 +1985,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         resolved.runtimeMin
                     } else clampedMovieMinutes
 
+                    val airedCap = if (normalizedType in setOf("anime", "series")) {
+                        TrackingEngine.effectiveAiredCount(airedCount ?: existing.airedCount, existing.nextAiringEp, isOngoing)
+                    } else null
                     val completingNonMovieNow = normalizedType != "movie" &&
                         existing.status != "completed" &&
                         status == "completed"
-                    val finalEpisode = when (normalizedType) {
+                    val rawEpisode = when (normalizedType) {
                         "movie" -> finalMovieMinutes
                         "anime", "series" -> if (completingNonMovieNow && totalEpisodes != null && totalEpisodes > 0 && episode < totalEpisodes) {
                             totalEpisodes
@@ -1490,6 +2000,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         else -> 0
                     }
+                    val exceededAired = airedCap != null && rawEpisode > airedCap
+                    val finalEpisode = if (airedCap != null) rawEpisode.coerceIn(0, airedCap) else rawEpisode
                     val finalChapter = if (normalizedType == "manga") {
                         if (completingNonMovieNow && totalChapters != null && totalChapters > 0 && chapter < totalChapters) {
                             totalChapters
@@ -1507,6 +2019,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         titleNorm = NovaTextUtils.normalizeTitle(cleanTitle),
                         status = finalStatus,
                         isOngoing = if (normalizedType == "movie") false else isOngoing,
+                        airedCount = if (normalizedType in setOf("anime", "series")) (airedCap ?: existing.airedCount) else null,
                         season = if (normalizedType == "series" || normalizedType == "anime") season else 1,
                         episode = finalEpisode,
                         totalEpisodes = when (normalizedType) {
@@ -1532,7 +2045,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         lastProgressAt = now
                     )
                     repo.updateItemAndTags(updated, parsedTags)
-                    showToast("Updated $cleanTitle", accent = CompletedMint)
+                    if (exceededAired && airedCap != null) {
+                        showAiredLimitToast(airedCap)
+                    } else {
+                        showToast("Updated $cleanTitle", accent = CompletedMint)
+                    }
                     onSaved(updated)
                     if (!saveAndAddAnother) closePlusSheet()
                     return@launch
@@ -1579,6 +2096,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
             }
 
+            val newAiredCap = if (normalizedType in setOf("anime", "series")) {
+                TrackingEngine.effectiveAiredCount(airedCount, null, isOngoing)
+            } else null
+            val exceededNewAired = newAiredCap != null && episode > newAiredCap
+            val safeNewEpisode = when (normalizedType) {
+                "movie" -> finalMovieMinutes
+                "anime", "series" -> if (newAiredCap != null) episode.coerceIn(0, newAiredCap) else episode
+                else -> 0
+            }
+
             val newItem = MediaItemEntity(
                 id = UUID.randomUUID().toString(),
                 source = source,
@@ -1588,12 +2115,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 titleNorm = NovaTextUtils.normalizeTitle(cleanTitle),
                 status = finalStatus,
                 isOngoing = if (normalizedType == "movie") false else isOngoing,
+                airedCount = newAiredCap,
                 season = season,
-                episode = when (normalizedType) {
-                    "movie" -> finalMovieMinutes
-                    "anime", "series" -> episode
-                    else -> 0
-                },
+                episode = safeNewEpisode,
                 totalEpisodes = when (normalizedType) {
                     "movie" -> 1
                     "anime", "series" -> totalEpisodes
@@ -1633,7 +2157,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             when (val outcome = repo.addItem(newItem, parsedTags)) {
                 is AddItemOutcome.Added -> {
                     repo.clearDraft()
-                    showToast("Added $cleanTitle to Vault", accent = CompletedMint)
+                    if (exceededNewAired && newAiredCap != null) {
+                        showAiredLimitToast(newAiredCap)
+                    } else {
+                        showToast("Added $cleanTitle to Vault", accent = CompletedMint)
+                    }
                     onSaved(outcome.item)
                     if (!saveAndAddAnother) closePlusSheet()
                 }
@@ -1791,6 +2319,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun clearEphemeralCache() {
         viewModelScope.launch(Dispatchers.IO) {
             repo.clearMetaCache()
+            searchMemoryCache.clear()
+            rawSearchPool = emptyList()
+            rawSearchPoolQueryKey = ""
+            fetchedAnimeForQueryKey = ""
+            fetchedMangaForQueryKey = ""
+            fetchedTmdbForQueryKey = ""
             com.example.ui.design.NovaImageCache.clear()
             checkedArtworkIds.clear()
             getApplication<Application>().cacheDir.deleteRecursively()

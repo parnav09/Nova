@@ -139,15 +139,20 @@ class NovaRepository(
                     )
                 else -> item.mediaType.lowercase()
             }
-            val safeEpisode = if (normalizedType == "movie" && item.runtimeMin > 0) {
-                ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(item.episode, item.runtimeMin)
-            } else {
-                item.episode.coerceAtLeast(0)
+            val derivedAired = if (normalizedType == "anime" || normalizedType == "series") {
+                TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+            } else null
+            val safeEpisode = when {
+                normalizedType == "movie" && item.runtimeMin > 0 ->
+                    ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(item.episode, item.runtimeMin)
+                derivedAired != null -> item.episode.coerceIn(0, derivedAired)
+                else -> item.episode.coerceAtLeast(0)
             }
             val fixedStatus = if (normalizedType == "movie" && item.runtimeMin > 0 && safeEpisode >= item.runtimeMin) {
                 "completed"
             } else item.status
-            if (normalizedType != item.mediaType || safeEpisode != item.episode || fixedStatus != item.status) {
+            val airedChanged = derivedAired != null && derivedAired != item.airedCount
+            if (normalizedType != item.mediaType || safeEpisode != item.episode || fixedStatus != item.status || airedChanged) {
                 val fixed = if (normalizedType == "movie") {
                     item.copy(
                         mediaType = "movie",
@@ -164,6 +169,7 @@ class NovaRepository(
                     item.copy(
                         mediaType = normalizedType,
                         episode = safeEpisode,
+                        airedCount = derivedAired ?: item.airedCount,
                         updatedAt = now
                     )
                 }
@@ -176,7 +182,11 @@ class NovaRepository(
      * Authoritative sync when remote details refresh for a tracked Vault item.
      * Repairs misclassified media types & refreshes non-overridden provider runtimes without losing progress.
      */
-    suspend fun syncItemFromProviderSummary(itemId: String, summary: UnifiedMediaSummary): MediaItemEntity? {
+    suspend fun syncItemFromProviderSummary(
+        itemId: String,
+        summary: UnifiedMediaSummary,
+        explicitAiredCount: Int? = null
+    ): MediaItemEntity? {
         val existing = dao.getItemById(itemId) ?: return null
         val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
             source = summary.source,
@@ -196,6 +206,23 @@ class NovaRepository(
             userOverrideMin = existing.runtimeUserOverride,
             source = summary.source
         )
+        val nextAiredCount = when (authoritativeType) {
+            "movie", "manga" -> existing.airedCount
+            else -> explicitAiredCount?.takeIf { it > 0 }
+                ?: summary.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+                ?: if (summary.isOngoing) existing.airedCount?.takeIf { it > 0 } else existing.airedCount
+        }
+        val clampedNonMovieEpisode = if (
+            authoritativeType in setOf("anime", "series") &&
+            summary.isOngoing &&
+            nextAiredCount != null &&
+            nextAiredCount > 0
+        ) {
+            existing.episode.coerceIn(0, nextAiredCount)
+        } else {
+            existing.episode
+        }
+
         val typeChanged = !existing.mediaType.equals(authoritativeType, ignoreCase = true)
         val runtimeChanged = existing.runtimeMin != resolved.runtimeMin || existing.runtimeSource != resolved.runtimeSource
         val subtypeChanged = existing.subtype != resolved.subtype
@@ -203,7 +230,9 @@ class NovaRepository(
             (authoritativeType != "manga" && summary.totalEpisodes != null && summary.totalEpisodes != existing.totalEpisodes)
         val airingChanged = (summary.airingStatus != "unknown" && summary.airingStatus != existing.airingStatus) ||
             summary.nextAiringAtUtcMs != existing.nextAiringAt ||
-            summary.nextAiringEp != existing.nextAiringEp
+            summary.nextAiringEp != existing.nextAiringEp ||
+            nextAiredCount != existing.airedCount ||
+            clampedNonMovieEpisode != existing.episode
 
         if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged) {
             return existing
@@ -245,10 +274,12 @@ class NovaRepository(
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
                 runtimeSource = resolved.runtimeSource,
+                episode = clampedNonMovieEpisode,
                 totalEpisodes = if (authoritativeType == "manga") null else (summary.totalEpisodes ?: existing.totalEpisodes),
                 totalChapters = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else null,
                 airingStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus,
                 isOngoing = summary.isOngoing,
+                airedCount = nextAiredCount,
                 nextAiringAt = summary.nextAiringAtUtcMs,
                 nextAiringEp = summary.nextAiringEp,
                 originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
@@ -448,7 +479,10 @@ class NovaRepository(
             episode = when (authoritativeType) {
                 "manga" -> 0
                 "movie" -> movieWatched
-                else -> initialProgress
+                else -> {
+                    val cap = TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
+                    if (cap != null) initialProgress.coerceIn(0, cap) else initialProgress
+                }
             },
             totalEpisodes = if (authoritativeType == "movie") 1 else if (authoritativeType == "manga") null else summary.totalEpisodes,
             chapter = if (authoritativeType == "manga") initialProgress else 0,
@@ -470,6 +504,9 @@ class NovaRepository(
             posterKind = if (!summary.posterUrl.isNullOrBlank()) "provider" else "generated",
             accentA = accentA,
             accentB = accentB,
+            airedCount = if (authoritativeType in setOf("anime", "series")) {
+                TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
+            } else null,
             nextAiringAt = summary.nextAiringAtUtcMs,
             nextAiringEp = summary.nextAiringEp,
             createdAt = now,
@@ -483,7 +520,11 @@ class NovaRepository(
         val now = NovaTextUtils.utcNowMs()
         db.withTransaction {
             val previous = dao.getItemById(item.id)
-            val updatedItem = item.copy(updatedAt = now)
+            val airedCap = if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true)) {
+                TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+            } else null
+            val safeEpisode = if (airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
+            val updatedItem = item.copy(episode = safeEpisode, updatedAt = now)
             dao.upsertItem(updatedItem)
             if (previous != null) {
                 val sameUnitFamily = previous.isMovie == updatedItem.isMovie &&
@@ -570,13 +611,17 @@ class NovaRepository(
             return updated
         }
 
+        val airedCap = if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true)) {
+            TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+        } else null
         val result = TrackingEngine.step(
             currentStatus = item.status,
             currentProgress = item.primaryProgress,
             targetProgress = targetProgress,
             total = item.primaryTotal,
             isOngoing = item.isOngoing,
-            unlockPlusOne = unlockPlusOne
+            unlockPlusOne = unlockPlusOne,
+            airedCount = airedCap
         )
 
         val nextStatus = when {
@@ -855,6 +900,30 @@ class NovaRepository(
         }
     }
 
+    suspend fun getRecentSearches(): List<String> = runCatching {
+        val raw = dao.getSetting(KEY_RECENT_SEARCHES) ?: return emptyList()
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(this::add)
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    suspend fun saveRecentSearches(items: List<String>) {
+        val cleaned = items.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }.take(MAX_RECENT_SEARCHES)
+        dao.upsertSetting(SettingEntity(KEY_RECENT_SEARCHES, JSONArray(cleaned).toString()))
+    }
+
+    suspend fun loadCachedSearchPool(key: String, allowStale: Boolean = true): Pair<List<UnifiedMediaSummary>, Boolean>? {
+        val entry = dao.getMetaCache(key) ?: return null
+        val isFresh = NovaTextUtils.utcNowMs() <= entry.expiresAt
+        if (!isFresh && !allowStale) return null
+        val items = loadCachedSummaries(key)
+        if (items.isEmpty()) return null
+        return items to isFresh
+    }
+
     suspend fun loadCachedSummaries(key: String): List<UnifiedMediaSummary> = runCatching {
         val entry = dao.getMetaCache(key) ?: return emptyList()
         val arr = JSONArray(entry.json)
@@ -1063,5 +1132,8 @@ class NovaRepository(
         const val KEY_LAST_BACKUP_AT = "last_backup_at"
         const val KEY_PRE_RESTORE_SNAPSHOT = "pre_restore_snapshot"
         const val KEY_REMINDER_DISMISSALS = "reminder_dismissals"
+        const val KEY_RECENT_SEARCHES = "universe_recent_searches_json"
+        const val MAX_RECENT_SEARCHES = 12
+        const val SEARCH_CACHE_FRESH_MS = 24L * 60L * 60_000L
     }
 }

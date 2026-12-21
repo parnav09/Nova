@@ -41,7 +41,10 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
@@ -74,6 +77,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -81,6 +87,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,6 +100,7 @@ import com.example.data.remote.UnifiedSection
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.TrendingLoopBuffer
+import com.example.domain.UniversalSearchEngine
 import com.example.ui.UniverseState
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.MediaFilterChipRow
@@ -117,6 +125,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.WatchlistGold
 import kotlin.math.absoluteValue
 
@@ -126,6 +135,16 @@ fun UniverseScreen(
     vaultItems: List<MediaItemEntity>,
     onSelectCategory: (String) -> Unit,
     onSearchChange: (String) -> Unit,
+    onSearchFocusChange: (Boolean) -> Unit = {},
+    onSubmitSearch: (String) -> Unit = {},
+    onExitSearch: () -> Unit = { onSearchChange("") },
+    onRemoveRecentSearch: (String) -> Unit = {},
+    onClearRecentSearches: () -> Unit = {},
+    onSelectGenre: (String?) -> Unit = {},
+    onSelectYear: (String?) -> Unit = {},
+    onSelectDiscoveryTag: (String?) -> Unit = {},
+    onClearSearchFilters: () -> Unit = {},
+    onRetrySearch: () -> Unit = {},
     onOpenSummary: (UnifiedMediaSummary) -> Unit,
     onQuickAdd: (UnifiedMediaSummary) -> Unit,
     onCreateCustom: () -> Unit,
@@ -137,15 +156,12 @@ fun UniverseScreen(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
     val vaultMap = remember(vaultItems) { CanonicalMediaMatcher.buildVaultMap(vaultItems) }
-    val categories = listOf(
-        "all" to "All",
-        "movies" to "Movies",
-        "series" to "Series",
-        "anime" to "Anime",
-        "manga" to "Manga"
-    )
+    val categories = UniversalSearchEngine.CATEGORY_CHIPS
+    val hasActiveFacets = state.selectedGenre != null || state.selectedYearFilter != null || state.activeDiscoveryTag != null
 
     // Scroll Fast, Load on Settle for vertical carousel rows (~135ms debounce)
     var isVerticalSettled by remember { mutableStateOf(true) }
@@ -187,70 +203,125 @@ fun UniverseScreen(
             )
         }
 
-        // Glass Search Field
-        SpatialGlassSurface(
+        // Glass Search Field + Cancel affordance + hairline refresh shimmer
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .heightIn(min = 50.dp),
-            shape = RoundedCornerShape(999.dp),
-            bright = state.searchQuery.isNotEmpty()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
+            SpatialGlassSurface(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .weight(1f)
+                    .heightIn(min = 50.dp),
+                shape = RoundedCornerShape(999.dp),
+                bright = state.searchQuery.isNotEmpty() || state.isSearchFocused
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = TextSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (state.searchQuery.isEmpty()) {
-                        Text(
-                            text = "Search anime, manga, movies, series…",
-                            color = TextTertiary,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = if (state.isSearchFocused || state.searchQuery.isNotEmpty()) ChampagneGold else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (state.searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search anime, K-dramas, movies, manga…",
+                                color = TextTertiary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = state.searchQuery,
+                            onValueChange = onSearchChange,
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = TextPrimary,
+                                fontFamily = InterFontFamily,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            cursorBrush = SolidColor(FrostCyan),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    onSubmitSearch(state.searchQuery)
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focus ->
+                                    if (focus.isFocused) onSearchFocusChange(true)
+                                }
+                                .testTag("universe_search_input")
                         )
                     }
-                    BasicTextField(
-                        value = state.searchQuery,
-                        onValueChange = onSearchChange,
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontFamily = InterFontFamily,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        cursorBrush = SolidColor(FrostCyan),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("universe_search_input")
-                    )
+                    if (state.searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                onSearchChange("")
+                            },
+                            modifier = Modifier.testTag("universe_search_clear")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_clear),
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
-                if (state.searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchChange("") }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = stringResource(R.string.cd_clear),
-                            tint = TextSecondary,
-                            modifier = Modifier.size(18.dp)
+            }
+            if (state.isSearchFocused || state.searchQuery.isNotEmpty() || hasActiveFacets) {
+                Surface(
+                    onClick = {
+                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                        onExitSearch()
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("universe_search_cancel")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                        Text(
+                            text = "Cancel",
+                            color = ChampagneGold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
                         )
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        // Hairline shimmer bar directly beneath the search field (keeps existing results visible!)
+        SearchHairlineShimmer(
+            visible = state.isRefreshingSearch,
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+        )
 
-        // Category filter chips
+        Spacer(Modifier.height(if (state.isRefreshingSearch) 2.dp else 10.dp))
+
+        // Category filter chips (now includes K-Drama!)
         MediaFilterChipRow(
             options = categories,
             selectedKey = state.selectedCategory,
@@ -260,7 +331,8 @@ fun UniverseScreen(
         Spacer(Modifier.height(10.dp))
 
         val contentMode = when {
-            state.searchQuery.trim().length >= 2 -> "search"
+            state.searchQuery.trim().isNotEmpty() || hasActiveFacets -> "search"
+            state.isSearchFocused -> "zero_state"
             state.isOffline -> "offline"
             state.isLoading -> "loading"
             else -> "discover"
@@ -293,142 +365,137 @@ fun UniverseScreen(
             label = "universe_tab_content"
         ) { (mode, _) ->
             when (mode) {
-            // Live text-only search results (Blueprint 3.4: zero image lag while typing!)
+            // Zero-State Discovery Panel (on tap before typing)
+            "zero_state" -> {
+                SearchZeroStatePanel(
+                    recentSearches = state.recentSearches,
+                    trendingTitles = state.trending,
+                    selectedGenre = state.selectedGenre,
+                    selectedYear = state.selectedYearFilter,
+                    activeDiscoveryTag = state.activeDiscoveryTag,
+                    onSelectQuery = { chosen ->
+                        onSubmitSearch(chosen)
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                    },
+                    onRemoveRecent = onRemoveRecentSearch,
+                    onClearRecents = onClearRecentSearches,
+                    onSelectGenre = onSelectGenre,
+                    onSelectYear = onSelectYear,
+                    onSelectDiscoveryTag = onSelectDiscoveryTag,
+                    onOpenSummary = onOpenSummary
+                )
+            }
+
+            // Flagship rich glass poster search results (stale-while-revalidate: never flashes blank!)
             "search" -> {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (state.isSearching) {
-                        items(5) {
-                            SkeletonGloss(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(64.dp),
-                                shape = RoundedCornerShape(16.dp)
-                            )
-                        }
-                    } else if (state.searchResults.isEmpty()) {
-                        item {
-                            EmptyUniverseState(
-                                title = stringResource(R.string.search_empty_title),
-                                actionText = stringResource(R.string.search_empty_action),
-                                onAction = onCreateCustom
-                            )
-                        }
-                    } else {
-                        items(state.searchResults, key = { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }) { item ->
-                            val inVault = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
-                                ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
-                            SpatialGlassSurface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenSummary(item) }
-                                    .testTag("universe_search_result_${item.providerId}"),
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = item.title,
-                                            color = TextPrimary,
-                                            fontFamily = OutfitFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 15.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(Modifier.height(3.dp))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
-                                                source = item.source,
-                                                rawType = item.mediaType,
-                                                rawFormat = item.providerFormat,
-                                                durationMin = item.runtimeMin,
-                                                fallbackMediaType = item.mediaType
-                                            )
-                                            val typeBadge = buildString {
-                                                append(ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, item.providerFormat))
-                                                if (resolvedType == "movie" && item.runtimeMin != null && item.runtimeMin > 0) {
-                                                    append(" · ${item.runtimeMin} min")
-                                                }
-                                            }
-                                            Text(
-                                                text = typeBadge,
-                                                color = FrostCyan,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            if ((item.seasonCount ?: 1) > 1 || item.seasonNumber != null) {
-                                                val sLabel = when {
-                                                    (item.seasonCount ?: 1) > 1 -> "${item.seasonCount} Seasons"
-                                                    else -> "S${item.seasonNumber}"
-                                                }
-                                                Text(
-                                                    text = sLabel,
-                                                    color = TextSecondary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            }
-                                            if (item.publicRating != null && item.publicRating > 0f) {
-                                                Text(
-                                                    text = "★ ${String.format("%.1f", item.publicRating)}",
-                                                    color = WatchlistGold,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                            if (inVault != null) {
-                                                Text(
-                                                    text = "In Vault",
-                                                    color = CompletedMint,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                            }
-                                        }
-                                    }
-                                    IconButton(onClick = {
-                                        if (inVault == null && item.mediaType == "movie") {
-                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                                        } else {
-                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        }
-                                        onQuickAdd(item)
-                                    }) {
-                                        Icon(
-                                            imageVector = if (inVault != null) Icons.Rounded.Check else Icons.Rounded.Add,
-                                            contentDescription = if (inVault != null) "In Vault" else "Quick add ${item.title}",
-                                            tint = if (inVault != null) CompletedMint else FrostCyan
-                                        )
-                                    }
-                                }
+                val resultsAlpha by animateFloatAsState(
+                    targetValue = if (state.isRefreshingSearch && state.searchResults.isNotEmpty()) 0.78f else 1f,
+                    animationSpec = tween(180),
+                    label = "search_results_alpha"
+                )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Quick Genre & Year facet chips stay accessible during search for instant 0ms refinement
+                    SearchFacetChipBar(
+                        selectedGenre = state.selectedGenre,
+                        selectedYear = state.selectedYearFilter,
+                        activeDiscoveryTag = state.activeDiscoveryTag,
+                        onSelectGenre = onSelectGenre,
+                        onSelectYear = onSelectYear,
+                        onSelectDiscoveryTag = onSelectDiscoveryTag,
+                        onClearFilters = onClearSearchFilters,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .graphicsLayer { alpha = resultsAlpha },
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 124.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (state.searchProviderWarnings.isNotEmpty() || state.isShowingCachedSearch) {
+                            item(key = "search_status_strip") {
+                                SearchStatusStrip(
+                                    warnings = state.searchProviderWarnings,
+                                    isCached = state.isShowingCachedSearch,
+                                    onRetry = onRetrySearch
+                                )
                             }
                         }
-                        item {
-                            Surface(
-                                onClick = onCreateCustom,
-                                shape = RoundedCornerShape(16.dp),
-                                color = GlassFillBright,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 50.dp)
-                                    .padding(top = 6.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = stringResource(R.string.search_empty_action),
-                                        color = FrostCyan,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+
+                        if (state.isSearching && state.searchResults.isEmpty()) {
+                            items(5, key = { "search_skel_$it" }) {
+                                SkeletonGloss(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(98.dp),
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                            }
+                        } else if (state.searchResults.isEmpty() && !state.isRefreshingSearch) {
+                            item(key = "search_smart_empty") {
+                                SearchSmartEmptyState(
+                                    query = state.searchQuery.trim(),
+                                    selectedCategory = state.selectedCategory,
+                                    hasActiveFacets = hasActiveFacets,
+                                    hiddenCategoryCounts = state.hiddenCategoryCounts,
+                                    didYouMeanSuggestions = state.didYouMeanSuggestions,
+                                    errorMessage = state.searchError,
+                                    onSwitchCategory = onSelectCategory,
+                                    onClearFacets = onClearSearchFilters,
+                                    onSelectSuggestion = { sug -> onSubmitSearch(sug) },
+                                    onRetry = onRetrySearch,
+                                    onCreateCustom = onCreateCustom
+                                )
+                            }
+                        } else {
+                            items(
+                                items = state.searchResults,
+                                key = { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                            ) { item ->
+                                val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                                val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                SearchRichPosterRow(
+                                    item = item,
+                                    query = state.searchQuery,
+                                    matchedAltTitle = state.matchedAltTitles[cKey],
+                                    inVault = inVault,
+                                    onOpen = {
+                                        if (state.searchQuery.trim().length >= 2) {
+                                            onSubmitSearch(state.searchQuery.trim())
+                                        }
+                                        keyboardController?.hide()
+                                        onOpenSummary(item)
+                                    },
+                                    onQuickAdd = {
+                                        if (state.searchQuery.trim().length >= 2) {
+                                            onSubmitSearch(state.searchQuery.trim())
+                                        }
+                                        onQuickAdd(item)
+                                    }
+                                )
+                            }
+                            item(key = "search_create_custom_footer") {
+                                Surface(
+                                    onClick = onCreateCustom,
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = GlassFillBright,
+                                    border = BorderStroke(1.dp, GlassBorder),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 50.dp)
+                                        .padding(top = 6.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(14.dp)) {
+                                        Text(
+                                            text = stringResource(R.string.search_empty_action),
+                                            color = FrostCyan,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
                         }

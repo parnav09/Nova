@@ -750,11 +750,16 @@ private fun StackDrawerItemRow(
         watchedMinutes = item.watchedMinutes,
         runtimeMin = item.runtimeMin
     )
+    val effectiveAiredCount = if (item.isMovie || item.mediaType.equals("manga", ignoreCase = true)) {
+        null
+    } else {
+        TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+    }
     val timeLeftText = TrackingEngine.formatTimeLeftLine(
         mediaType = item.mediaType,
         progress = item.primaryProgress,
         total = item.primaryTotal,
-        airedCount = item.airedCount,
+        airedCount = effectiveAiredCount ?: item.airedCount,
         isOngoing = item.isOngoing,
         runtimeMin = item.runtimeMin,
         runtimeSource = item.runtimeSource,
@@ -777,6 +782,9 @@ private fun StackDrawerItemRow(
     } else {
         TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
     }
+    val atAiredLimit = !item.isMovie &&
+        !item.mediaType.equals("manga", ignoreCase = true) &&
+        TrackingEngine.isAtAiredLimit(item.primaryProgress, item.airedCount, item.nextAiringEp, item.isOngoing)
     val isFinalStep = if (item.isMovie) {
         item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
     } else {
@@ -941,9 +949,14 @@ private fun StackDrawerItemRow(
                                 label = if (item.isMovie) "+15m" else "+1",
                                 accent = accent,
                                 testTag = "stack_increment_${item.id}",
-                                contentDescriptionText = if (item.isMovie) "Add 15 minutes to ${item.title}" else "Add one to ${item.title}",
-                                enabled = true,
-                                isFinalStep = isFinalStep
+                                contentDescriptionText = when {
+                                    atAiredLimit -> "All caught up on ${item.title}"
+                                    item.isMovie -> "Add 15 minutes to ${item.title}"
+                                    else -> "Add one to ${item.title}"
+                                },
+                                enabled = !atAiredLimit,
+                                isFinalStep = isFinalStep,
+                                onBlockedClick = if (atAiredLimit) onIncrement else null
                             )
                         }
                     }

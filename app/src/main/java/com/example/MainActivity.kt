@@ -128,6 +128,7 @@ import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.PerformanceTier
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
 
 class MainActivity : ComponentActivity() {
     private val viewModel: NovaViewModel by viewModels()
@@ -278,6 +279,16 @@ fun NovaApp(viewModel: NovaViewModel) {
                         vaultItems = activeItems,
                         onSelectCategory = viewModel::setUniverseCategory,
                         onSearchChange = viewModel::onUniverseSearchQueryChange,
+                        onSearchFocusChange = viewModel::setUniverseSearchFocused,
+                        onSubmitSearch = viewModel::submitUniverseSearch,
+                        onExitSearch = viewModel::exitUniverseSearch,
+                        onRemoveRecentSearch = viewModel::removeRecentSearch,
+                        onClearRecentSearches = viewModel::clearRecentSearches,
+                        onSelectGenre = viewModel::setUniverseGenre,
+                        onSelectYear = viewModel::setUniverseYearFilter,
+                        onSelectDiscoveryTag = viewModel::setUniverseDiscoveryTag,
+                        onClearSearchFilters = viewModel::clearUniverseSearchFilters,
+                        onRetrySearch = viewModel::retryUniverseSearch,
                         onOpenSummary = viewModel::openDetailsForSummary,
                         onQuickAdd = viewModel::quickAddFromUniverse,
                         onCreateCustom = { viewModel.openPlusSheet() },
@@ -513,14 +524,15 @@ fun NovaApp(viewModel: NovaViewModel) {
                     onImportGallery = viewModel::importGalleryPoster,
                     onSaveDraft = viewModel::saveDraft,
                     onDiscardDraft = viewModel::discardDraft,
-                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore ->
+                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt ->
                         viewModel.savePlusItem(
                             editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
                             rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
-                            provFmt, origCountry, genres, watchedMin, addMore
+                            provFmt, origCountry, genres, watchedMin, addMore, airedCnt
                         ) {}
                     },
                     onDismiss = viewModel::closePlusSheet,
+                    onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
                     sheetModifier = Modifier.animateEnterExit(
                         enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
                         exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })
@@ -546,6 +558,8 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onConfirm = viewModel::confirmMiniPad,
                         onDismiss = viewModel::dismissMiniPad,
                         unitLabel = if (target.isMinutes) "min" else "",
+                        isAiredLimit = target.isAiredLimit,
+                        onExceedMax = { max -> viewModel.showAiredLimitToast(max) },
                         cardModifier = Modifier.animateEnterExit(
                             enter = scaleIn(initialScale = 0.90f, animationSpec = tierConfig.sheetSpringSpec()) +
                                 slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { 28 }) +

@@ -1009,17 +1009,22 @@ private fun VaultBentoCard(
         watchedMinutes = item.watchedMinutes,
         runtimeMin = item.runtimeMin
     )
+    val effectiveAiredCount = if (item.isMovie || item.mediaType.equals("manga", ignoreCase = true)) {
+        null
+    } else {
+        TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+    }
     val timeLeftText = TrackingEngine.formatTimeLeftLine(
         mediaType = item.mediaType,
         progress = item.primaryProgress,
         total = item.primaryTotal,
-        airedCount = item.airedCount,
+        airedCount = effectiveAiredCount ?: item.airedCount,
         isOngoing = item.isOngoing,
         runtimeMin = item.runtimeMin,
         runtimeSource = item.runtimeSource,
         status = item.status
     )
-    val newEps = if (item.isMovie) 0 else TrackingEngine.newAiredEpisodes(item.primaryProgress, item.airedCount, item.isOngoing)
+    val newEps = if (item.isMovie) 0 else TrackingEngine.newAiredEpisodes(item.primaryProgress, effectiveAiredCount ?: item.airedCount, item.isOngoing)
     val total = item.primaryTotal
     val progressFraction = if (total != null && total > 0) (item.primaryProgress.toFloat() / total).coerceIn(0f, 1f) else null
     val isCompletedOrCap = if (item.isMovie) {
@@ -1028,6 +1033,9 @@ private fun VaultBentoCard(
     } else {
         TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
     }
+    val atAiredLimit = !item.isMovie &&
+        !item.mediaType.equals("manga", ignoreCase = true) &&
+        TrackingEngine.isAtAiredLimit(item.primaryProgress, item.airedCount, item.nextAiringEp, item.isOngoing)
     val isFinalStep = if (item.isMovie) {
         item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
     } else {
@@ -1226,9 +1234,14 @@ private fun VaultBentoCard(
                                 label = if (item.isMovie) "+15m" else "+1",
                                 accent = accent,
                                 testTag = "increment_${item.id}",
-                                contentDescriptionText = if (item.isMovie) "Add 15 minutes to ${item.title}" else "Add one to ${item.title}",
-                                enabled = true,
-                                isFinalStep = isFinalStep
+                                contentDescriptionText = when {
+                                    atAiredLimit -> "All caught up on ${item.title}"
+                                    item.isMovie -> "Add 15 minutes to ${item.title}"
+                                    else -> "Add one to ${item.title}"
+                                },
+                                enabled = !atAiredLimit,
+                                isFinalStep = isFinalStep,
+                                onBlockedClick = if (atAiredLimit) onIncrement else null
                             )
                         }
                     }

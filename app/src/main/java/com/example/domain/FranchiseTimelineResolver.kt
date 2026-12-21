@@ -72,10 +72,68 @@ object FranchiseTimelineResolver {
         { if (isUpcoming(it)) 1 else 0 },
         { sortableDate(it.releaseDate) },
         { if (isMainSeason(it)) 0 else 1 },
-        { FranchiseSeasonEngine.extractSeasonNumber(it.title) ?: it.seasonNumber ?: 99 },
-        { FranchiseSeasonEngine.extractPartNumber(it.title) ?: 0 },
+        { FranchiseSeasonEngine.extractSeasonNumberFromAny(it.title, it.altTitles) ?: it.seasonNumber ?: 99 },
+        { FranchiseSeasonEngine.extractPartNumberFromAny(it.title, it.altTitles) ?: 0 },
         { it.providerId.toIntOrNull() ?: Int.MAX_VALUE }
     )
+
+    private fun parseYearMonthDay(raw: String): Triple<Int, Int, Int>? {
+        val clean = raw.trim()
+        val full = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").matchEntire(clean)
+        if (full != null) {
+            return Triple(
+                full.groupValues[1].toInt(),
+                full.groupValues[2].toInt(),
+                full.groupValues[3].toInt()
+            )
+        }
+        val ym = Regex("^(\\d{4})-(\\d{2})$").matchEntire(clean)
+        if (ym != null) {
+            return Triple(ym.groupValues[1].toInt(), ym.groupValues[2].toInt(), 1)
+        }
+        val y = Regex("^(\\d{4})$").matchEntire(clean)
+        if (y != null) {
+            return Triple(y.groupValues[1].toInt(), 6, 1)
+        }
+        return null
+    }
+
+    private fun approxMonthsBetween(earlierRaw: String, laterRaw: String): Int? {
+        val a = parseYearMonthDay(earlierRaw) ?: return null
+        val b = parseYearMonthDay(laterRaw) ?: return null
+        return (b.first - a.first) * 12 + (b.second - a.second)
+    }
+
+    private fun normalizedArcWords(title: String): Set<String> {
+        val subtitle = when {
+            title.contains(':') -> title.substringAfter(':')
+            title.contains(" - ") -> title.substringAfter(" - ")
+            else -> return emptySet()
+        }
+        val stop = setOf("the", "of", "and", "in", "to", "a", "an", "part", "cour", "half", "season", "pt", "arc", "final")
+        return subtitle.lowercase()
+            .replace(Regex("[^a-z0-9\\s]+"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.length >= 3 && it !in stop && !it.all(Char::isDigit) }
+            .toSet()
+    }
+
+    private fun isImplicitSplitCourContinuation(prev: UnifiedMediaSummary, next: UnifiedMediaSummary): Boolean {
+        val prevArc = normalizedArcWords(prev.title)
+        val nextArc = normalizedArcWords(next.title)
+        if (prevArc.isNotEmpty() && nextArc.isNotEmpty()) {
+            val shared = prevArc.intersect(nextArc).size
+            val minSize = minOf(prevArc.size, nextArc.size)
+            if (shared > 0 && shared.toFloat() / minSize >= 0.5f) return true
+        }
+        // Short gap (<= 9 months) immediately following a single-cour (<= 13 ep) season
+        val prevIsSingleCour = prev.totalEpisodes != null && prev.totalEpisodes in 1..13
+        val gapMonths = approxMonthsBetween(prev.releaseDate, next.releaseDate)
+        if (prevIsSingleCour && gapMonths != null && gapMonths in 0..9) return true
+        // Explicit "continuation" / "second half" keyword in title or alt titles
+        val allText = (listOf(next.title) + next.altTitles).joinToString(" ").lowercase()
+        return allText.contains("second half") || allText.contains("2nd half") || allText.contains("cour 2")
+    }
 
     fun resolve(
         currentSummary: UnifiedMediaSummary,
@@ -126,10 +184,12 @@ object FranchiseTimelineResolver {
             val usedLabels = mutableSetOf<String>()
             var currentSeason = 0
             var currentPart = 1
+            var prevEntry: UnifiedMediaSummary? = null
 
             val labeledEntries = mainEntries.mapIndexed { idx, s ->
-                val explicitSeason = FranchiseSeasonEngine.extractSeasonNumber(s.title)
-                val explicitPart = FranchiseSeasonEngine.extractPartNumber(s.title)
+                val explicitSeason = FranchiseSeasonEngine.extractSeasonNumberFromAny(s.title, s.altTitles)
+                val explicitPart = FranchiseSeasonEngine.extractPartNumberFromAny(s.title, s.altTitles)
+                val prev = prevEntry
 
                 val (assignedSeason, assignedPart) = when {
                     idx == 0 -> {
@@ -139,10 +199,11 @@ object FranchiseTimelineResolver {
                         currentPart = pt
                         base to pt
                     }
-                    // Explicit split-cour continuation of the previous season (e.g. "Part 2", "Cour 2")
+                    // Explicit split-cour continuation of the previous season (e.g. "Part 2", "Cour 2", "2nd Half")
                     explicitPart != null && explicitPart >= 2 && (explicitSeason == null || explicitSeason == currentSeason) -> {
-                        currentPart = explicitPart
-                        currentSeason to explicitPart
+                        val resolvedPart = if (explicitPart > currentPart) explicitPart else currentPart + 1
+                        currentPart = resolvedPart
+                        currentSeason to resolvedPart
                     }
                     // Two entries explicitly share the same season number (e.g. two "Season 3" entries) -> next part!
                     explicitSeason != null && explicitSeason == currentSeason -> {
@@ -150,13 +211,19 @@ object FranchiseTimelineResolver {
                         currentPart = nextPt
                         currentSeason to nextPt
                     }
-                    // True new season with explicit higher season number
+                    // True new season with explicit higher season number (e.g. "Season 4")
                     explicitSeason != null && explicitSeason > currentSeason -> {
                         currentSeason = explicitSeason
                         currentPart = explicitPart ?: 1
                         currentSeason to currentPart
                     }
-                    // True new season without explicit number (e.g. titled by arc name or "Final Season")
+                    // Implicit split-cour continuation (shared arc subtitle or sequel airing shortly after a 1-cour season)
+                    explicitSeason == null && prev != null && isImplicitSplitCourContinuation(prev, s) -> {
+                        val nextPt = currentPart + 1
+                        currentPart = nextPt
+                        currentSeason to nextPt
+                    }
+                    // True new season without explicit number -> strictly increment (e.g. S3 -> S4)
                     else -> {
                         currentSeason += 1
                         currentPart = explicitPart ?: 1
@@ -173,12 +240,13 @@ object FranchiseTimelineResolver {
                 }
                 usedLabels.add(label)
                 distinctSeasonTotal.add(assignedSeason)
+                prevEntry = s
                 Triple(s, Pair(assignedSeason, finalPart), label)
             }
 
             val seasonCount = distinctSeasonTotal.size
             labeledEntries.map { (s, seasonAndPart, label) ->
-                val (assignedSeason, assignedPart) = seasonAndPart
+                val (assignedSeason, finalPart) = seasonAndPart
                 val isCurrent = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId) == currentKey
                 val upcoming = isUpcoming(s)
                 UnifiedSeasonInfo(
@@ -197,7 +265,7 @@ object FranchiseTimelineResolver {
                         seasonCount = seasonCount,
                         isMultiSeason = true
                     ),
-                    partNumber = assignedPart.takeIf { it >= 2 },
+                    partNumber = finalPart.takeIf { it >= 2 },
                     label = label
                 )
             }

@@ -30,6 +30,8 @@ val LogoMagenta = Color(0xFFFF3D9A)      // brand art & special gradients only
 val CompletedMint = Color(0xFF5FE3A1)
 val CompletedMintGlow = Color(0xFF3DFF9E)
 val WatchlistGold = Color(0xFFF5C451)
+val ChampagneGold = Color(0xFFE6C88A)      // luxury highlight, search match emphasis, trending accents
+val ChampagneGoldSoft = Color(0x2EE6C88A)  // subtle 18% champagne tint for active facet chips
 val OnHoldAmber = Color(0xFFFFB04D)
 val DroppedSoftRed = Color(0xFFFF5C6C)
 

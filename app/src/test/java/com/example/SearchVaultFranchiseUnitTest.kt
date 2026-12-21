@@ -337,5 +337,62 @@ class SearchVaultFranchiseUnitTest {
             "anilist:31" to FranchiseGraphNode(dup3b, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", dup3a)))
         )
         assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(dup3a, dupGraph).seasons.map { it.label })
+        assertEquals(
+            listOf("SEASON 1", "SEASON 2", "SEASON 3", "SEASON 3 P2"),
+            FranchiseTimelineResolver.resolve(dup3a, dupGraph).timeline.map { it.relationType }
+        )
+    }
+
+    @Test
+    fun franchiseTimelineResolver_detectsAltTitleShortGapAndBrandNewSeason4() {
+        val s1 = UnifiedMediaSummary("anilist", "10", "anime", "Hero Show", providerFormat = "TV", totalEpisodes = 24, releaseDate = "2020-10-01")
+        val s2 = UnifiedMediaSummary("anilist", "20", "anime", "Hero Show Season 2", providerFormat = "TV", totalEpisodes = 23, releaseDate = "2023-07-01")
+        val s3 = UnifiedMediaSummary("anilist", "30", "anime", "Hero Show Season 3: Culling Arc", providerFormat = "TV", totalEpisodes = 12, releaseDate = "2026-01-08")
+
+        // Case 1: Sequel omits "Part 2" in English title, but altTitles contains "2nd Cour"
+        val s3AltPart2 = UnifiedMediaSummary(
+            "anilist", "40", "anime", "Hero Show: Culling Arc",
+            altTitles = listOf("Hero Show 3rd Season 2nd Cour"),
+            providerFormat = "TV", airingStatus = "upcoming", releaseDate = ""
+        )
+        val altGraph = mapOf(
+            "anilist:10" to FranchiseGraphNode(s1, listOf(FranchiseGraphEdge("SEQUEL", "anilist:20", s2))),
+            "anilist:20" to FranchiseGraphNode(s2, listOf(FranchiseGraphEdge("PREQUEL", "anilist:10", s1), FranchiseGraphEdge("SEQUEL", "anilist:30", s3))),
+            "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:40", s3AltPart2))),
+            "anilist:40" to FranchiseGraphNode(s3AltPart2, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
+        )
+        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(s3, altGraph).seasons.map { it.label })
+
+        // Case 2: Sequel airing 6 months after a 12-ep S3 cour (no Part 2 wording at all)
+        val s3ShortGap = UnifiedMediaSummary(
+            "anilist", "41", "anime", "Hero Show Continuation",
+            providerFormat = "TV", airingStatus = "upcoming", releaseDate = "2026-07-02"
+        )
+        val shortGapGraph = mapOf(
+            "anilist:10" to FranchiseGraphNode(s1, listOf(FranchiseGraphEdge("SEQUEL", "anilist:20", s2))),
+            "anilist:20" to FranchiseGraphNode(s2, listOf(FranchiseGraphEdge("PREQUEL", "anilist:10", s1), FranchiseGraphEdge("SEQUEL", "anilist:30", s3))),
+            "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:41", s3ShortGap))),
+            "anilist:41" to FranchiseGraphNode(s3ShortGap, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
+        )
+        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(s3, shortGapGraph).seasons.map { it.label })
+
+        // Case 3: Brand-new upcoming season ("Season 4") strictly increments to S4
+        val s4 = UnifiedMediaSummary(
+            "anilist", "42", "anime", "Hero Show Season 4",
+            providerFormat = "TV", airingStatus = "upcoming", releaseDate = "2027-04-01"
+        )
+        val s4Graph = mapOf(
+            "anilist:10" to FranchiseGraphNode(s1, listOf(FranchiseGraphEdge("SEQUEL", "anilist:20", s2))),
+            "anilist:20" to FranchiseGraphNode(s2, listOf(FranchiseGraphEdge("PREQUEL", "anilist:10", s1), FranchiseGraphEdge("SEQUEL", "anilist:30", s3))),
+            "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:42", s4))),
+            "anilist:42" to FranchiseGraphNode(s4, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
+        )
+        assertEquals(listOf("S1", "S2", "S3", "S4"), FranchiseTimelineResolver.resolve(s3, s4Graph).seasons.map { it.label })
+
+        // Verify word/hyphen part forms
+        assertEquals(2, com.example.domain.FranchiseSeasonEngine.extractPartNumber("Show Part Two"))
+        assertEquals(2, com.example.domain.FranchiseSeasonEngine.extractPartNumber("Show 2nd Half"))
+        assertEquals(2, com.example.domain.FranchiseSeasonEngine.extractPartNumber("Show Second Cour"))
+        assertEquals(2, com.example.domain.FranchiseSeasonEngine.extractPartNumber("Show Part-2"))
     }
 }

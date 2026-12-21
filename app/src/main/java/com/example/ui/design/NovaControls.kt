@@ -630,13 +630,15 @@ fun CounterHoldButton(
     testTag: String = "increment_button",
     contentDescriptionText: String = "Add one episode",
     enabled: Boolean = true,
-    isFinalStep: Boolean = false
+    isFinalStep: Boolean = false,
+    onBlockedClick: (() -> Unit)? = null
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val context = LocalContext.current
     val haptics = remember(context) { NovaHaptics(context) }
     val latestOnIncrement by rememberUpdatedState(onIncrement)
+    val latestOnBlockedClick by rememberUpdatedState(onBlockedClick)
     val latestIsFinalStep by rememberUpdatedState(isFinalStep)
     val latestEnabled by rememberUpdatedState(enabled)
     val scope = rememberCoroutineScope()
@@ -675,6 +677,10 @@ fun CounterHoldButton(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume() // Prevent tap leakage to parent card/row clickables
                     if (!latestEnabled) {
+                        latestOnBlockedClick?.let { blocked ->
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                            blocked()
+                        }
                         do {
                             val event = awaitPointerEvent()
                             event.changes.forEach { it.consume() }
@@ -957,7 +963,9 @@ fun MiniPadDialog(
     onConfirm: (Int) -> Unit,
     onDismiss: () -> Unit,
     cardModifier: Modifier = Modifier,
-    unitLabel: String = ""
+    unitLabel: String = "",
+    isAiredLimit: Boolean = false,
+    onExceedMax: ((Int) -> Unit)? = null
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -965,7 +973,11 @@ fun MiniPadDialog(
     var buffer by remember(currentValue) { mutableStateOf("") }
     val displayText = if (buffer.isEmpty()) currentValue.toString() else buffer
     val unitSuffix = if (unitLabel.isNotBlank()) " $unitLabel" else ""
-    val limitLabel = maxValue?.let { "Max $it$unitSuffix" } ?: "Ongoing (max 9999)"
+    val limitLabel = when {
+        isAiredLimit && maxValue != null -> "Aired so far: $maxValue$unitSuffix"
+        maxValue != null -> "Max $maxValue$unitSuffix"
+        else -> "Ongoing (max 9999)"
+    }
 
     Box(
         modifier = Modifier
@@ -1067,6 +1079,10 @@ fun MiniPadDialog(
                                             if (parsed == null) {
                                                 haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                 onDismiss() // Empty/invalid reverts cleanly
+                                            } else if (isAiredLimit && maxValue != null && parsed > maxValue) {
+                                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                buffer = maxValue.toString()
+                                                onConfirm(parsed)
                                             } else {
                                                 haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                                 val upper = maxValue ?: 9999
@@ -1074,8 +1090,18 @@ fun MiniPadDialog(
                                             }
                                         }
                                         else -> {
-                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                            if (buffer.length < 4) buffer += key
+                                            if (buffer.length < 4) {
+                                                val nextBuffer = buffer + key
+                                                val candidate = nextBuffer.toIntOrNull()
+                                                if (isAiredLimit && maxValue != null && candidate != null && candidate > maxValue) {
+                                                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                    buffer = maxValue.toString()
+                                                    onExceedMax?.invoke(maxValue)
+                                                } else {
+                                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                    buffer = nextBuffer
+                                                }
+                                            }
                                         }
                                     }
                                 },

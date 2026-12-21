@@ -10,21 +10,51 @@ import com.example.domain.FranchiseSeasonEngine
 import com.example.domain.FranchiseTimelineResolver
 import com.example.domain.NovaTextUtils
 import com.example.domain.TmdbEndpoints
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Suspends until an OkHttp call completes, immediately cancelling the underlying socket
+ * when the coroutine is cancelled (essential for continuous search typing).
+ */
+private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation {
+        runCatching { cancel() }
+    }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (!cont.isCancelled) cont.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            if (cont.isCancelled) {
+                response.close()
+            } else {
+                cont.resume(response)
+            }
+        }
+    })
+}
 
 /**
  * Gentle client-side rate limiter (Blueprint 4.7, D-13).
@@ -54,6 +84,16 @@ class AniListClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
     private val franchiseNodeCache = ConcurrentHashMap<Int, FranchiseGraphNode>()
+    @Volatile private var cooldownUntilMs: Long = 0L
+
+    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < cooldownUntilMs
+
+    fun cooldownRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        ((cooldownUntilMs - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+
+    fun clearCooldown() {
+        cooldownUntilMs = 0L
+    }
 
     suspend fun fetchDiscovery(
         mediaType: String, // "ANIME" or "MANGA"
@@ -458,6 +498,14 @@ class AniListClient(
             put("variables", variables)
         }.toString()
 
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error(
+                "api_limit",
+                "AniList resting (${cooldownRemainingSeconds()}s)",
+                429
+            )
+        }
+
         val backoff = longArrayOf(0L, 900L, 2000L)
         var lastError: ProviderResult.Error? = null
 
@@ -471,13 +519,13 @@ class AniListClient(
                     .header("Accept", "application/json")
                     .header("Content-Type", "application/json")
                     .build()
-                httpClient.newCall(request).execute().use { response ->
+                httpClient.newCall(request).awaitResponse().use { response ->
                     val code = response.code
                     if (code == 429) {
-                        val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 2L
-                        lastError = ProviderResult.Error("api_limit", "AniList rate limit reached", code)
-                        delay((retryAfter * 1000L).coerceAtMost(5000L))
-                        return@use
+                        val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 4L
+                        val cooldownMs = (retryAfter * 1000L).coerceIn(3000L, 30000L)
+                        cooldownUntilMs = System.currentTimeMillis() + cooldownMs
+                        return@withContext ProviderResult.Error("api_limit", "AniList rate limit reached", code)
                     }
                     if (!response.isSuccessful) {
                         lastError = ProviderResult.Error("sync", "AniList HTTP $code", code)
@@ -489,6 +537,8 @@ class AniListClient(
                         ?: return@withContext ProviderResult.Error("anomaly", "Empty AniList response", code)
                     return@withContext ProviderResult.Success(parser(data))
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (io: IOException) {
                 lastError = ProviderResult.Error("network", "Offline or timeout reaching AniList")
                 if (attempt >= 1) break // Fast fail on real offline for 3s first-paint rule
@@ -660,6 +710,17 @@ class AniListClient(
 class TmdbClient(
     private val httpClient: OkHttpClient = AniListClient.defaultHttpClient()
 ) {
+    @Volatile private var cooldownUntilMs: Long = 0L
+
+    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < cooldownUntilMs
+
+    fun cooldownRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        ((cooldownUntilMs - nowMs).coerceAtLeast(0L) + 999L) / 1000L
+
+    fun clearCooldown() {
+        cooldownUntilMs = 0L
+    }
+
     private val rawCredential: String
         get() = runCatching {
             BuildConfig.TMDB_API_KEY
@@ -956,6 +1017,9 @@ class TmdbClient(
     suspend fun fetchDetails(providerId: String, mediaType: String, posterWidth: Int = 500): ProviderResult<UnifiedMediaDetails> =
         withContext(Dispatchers.IO) {
             if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB key not configured")
+            if (isCoolingDown()) {
+                return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+            }
             val pathType = if (mediaType == "movie") "movie" else "tv"
             val backoff = longArrayOf(0L, 650L, 1600L)
             var lastError: ProviderResult.Error? = null
@@ -965,15 +1029,14 @@ class TmdbClient(
                 rateLimiter.awaitSlot()
                 try {
                     val request = buildRequest("/$pathType/$providerId?language=en-US&append_to_response=credits")
-                    httpClient.newCall(request).execute().use { res ->
+                    httpClient.newCall(request).awaitResponse().use { res ->
                         if (res.code == 401 || res.code == 403) {
                             return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
                         }
                         if (res.code == 429) {
-                            val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 2L
-                            lastError = ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
-                            delay((retryAfter * 1000L).coerceAtMost(4000L))
-                            return@use
+                            val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 3L
+                            cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L).coerceIn(2500L, 20000L)
+                            return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
                         }
                         if (!res.isSuccessful) {
                             lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
@@ -1102,6 +1165,8 @@ class TmdbClient(
                             )
                         )
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (io: IOException) {
                     lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")
                     if (attempt >= 1) break
@@ -1119,6 +1184,9 @@ class TmdbClient(
         excludeJpAnimatedTv: Boolean = true,
         excludeJpAnimatedMovies: Boolean = false
     ): ProviderResult<List<UnifiedMediaSummary>> = withContext(Dispatchers.IO) {
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+        }
         val backoff = longArrayOf(0L, 650L, 1600L)
         var lastError: ProviderResult.Error? = null
 
@@ -1127,18 +1195,17 @@ class TmdbClient(
             rateLimiter.awaitSlot()
             try {
                 val request = buildRequest(pathWithQuery)
-                httpClient.newCall(request).execute().use { res ->
+                httpClient.newCall(request).awaitResponse().use { res ->
                     if (res.code == 401 || res.code == 403) {
                         val msg = "TMDB rejected API key (HTTP ${res.code}) on $pathWithQuery"
                         Log.e(logTag, msg)
                         return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
                     }
                     if (res.code == 429) {
-                        val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 2L
-                        Log.w(logTag, "TMDB 429 rate limited on $pathWithQuery (attempt=${attempt + 1})")
-                        lastError = ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
-                        delay((retryAfter * 1000L).coerceAtMost(4000L))
-                        return@use
+                        val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 3L
+                        cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L).coerceIn(2500L, 20000L)
+                        Log.w(logTag, "TMDB 429 rate limited on $pathWithQuery")
+                        return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
                     }
                     if (!res.isSuccessful) {
                         Log.e(logTag, "TMDB HTTP ${res.code} on $pathWithQuery")
@@ -1195,6 +1262,8 @@ class TmdbClient(
                     Log.d(logTag, "TMDB OK ${list.size} items from $pathWithQuery")
                     return@withContext ProviderResult.Success(list)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (io: IOException) {
                 Log.e(logTag, "TMDB IO failure on $pathWithQuery (attempt=${attempt + 1}): ${io.message}")
                 lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")

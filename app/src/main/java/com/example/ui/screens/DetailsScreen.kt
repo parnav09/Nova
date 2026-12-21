@@ -93,6 +93,7 @@ import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.Onyx
+import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SpoilerGlassRed
@@ -561,6 +562,7 @@ fun DetailsScreen(
                                             season.isUpcoming -> "Upcoming"
                                             season.episodeCount != null && season.episodeCount > 0 -> "${season.episodeCount} ep"
                                             season.year.isNotBlank() -> season.year
+                                            season.partNumber != null && season.partNumber >= 2 -> "Part ${season.partNumber}"
                                             else -> "Season ${season.seasonNumber}"
                                         }
                                         Surface(
@@ -812,6 +814,15 @@ fun DetailsScreen(
             if (localItem != null) {
                 val pillInteraction = remember { MutableInteractionSource() }
                 val pillPressed by pillInteraction.collectIsPressedAsState()
+                val effectiveAiredCount = if (localItem.isMovie || localItem.mediaType.equals("manga", ignoreCase = true)) {
+                    null
+                } else {
+                    com.example.domain.TrackingEngine.effectiveAiredCount(
+                        airedCount = airedCount ?: localItem.airedCount,
+                        nextAiringEp = localItem.nextAiringEp,
+                        isOngoing = localItem.isOngoing
+                    )
+                }
                 val isCompletedOrCap = if (localItem.isMovie) {
                     localItem.status.equals("completed", ignoreCase = true) ||
                         (localItem.runtimeMin > 0 && localItem.watchedMinutes >= localItem.runtimeMin)
@@ -823,6 +834,10 @@ fun DetailsScreen(
                         localItem.isOngoing
                     )
                 }
+                val atAiredLimit = !localItem.isMovie &&
+                    !localItem.mediaType.equals("manga", ignoreCase = true) &&
+                    effectiveAiredCount != null &&
+                    localItem.primaryProgress >= effectiveAiredCount
                 val isFinalStep = if (localItem.isMovie) {
                     localItem.runtimeMin > 0 && !isCompletedOrCap && (localItem.watchedMinutes + 15) >= localItem.runtimeMin
                 } else {
@@ -830,15 +845,26 @@ fun DetailsScreen(
                     !localItem.isOngoing && tot != null && tot > 0 && !isCompletedOrCap && (localItem.primaryProgress + 1) >= tot
                 }
                 val pillColor by animateColorAsState(
-                    targetValue = if (actionLocked || isCompletedOrCap) CompletedMint else FrostCyan,
+                    targetValue = when {
+                        atAiredLimit -> OnyxRaised
+                        actionLocked || isCompletedOrCap -> CompletedMint
+                        else -> FrostCyan
+                    },
                     animationSpec = tier.motionSpec(),
                     label = "details_pill_bg"
                 )
+                val pillContentColor = if (atAiredLimit) CompletedMint else VoidBlack
+                val pillBorder = if (atAiredLimit) BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)) else null
                 Surface(
                     onClick = {
                         if (isCompletedOrCap) {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             onEditItem(localItem.id)
+                            return@Surface
+                        }
+                        if (atAiredLimit) {
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                            onStepProgress(localItem.copy(airedCount = effectiveAiredCount), 1)
                             return@Surface
                         }
                         if (actionLocked) return@Surface
@@ -857,10 +883,11 @@ fun DetailsScreen(
                     interactionSource = pillInteraction,
                     shape = RoundedCornerShape(999.dp),
                     color = pillColor,
+                    border = pillBorder,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
-                        .tactilePressScale(pillPressed, pressedScale = 0.95f)
+                        .tactilePressScale(pillPressed && !atAiredLimit, pressedScale = 0.95f)
                         .testTag("details_action_pill")
                 ) {
                     Row(
@@ -869,9 +896,9 @@ fun DetailsScreen(
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(
-                            if (actionLocked || isCompletedOrCap) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
+                            if (actionLocked || isCompletedOrCap || atAiredLimit) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
                             contentDescription = null,
-                            tint = VoidBlack,
+                            tint = pillContentColor,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(Modifier.width(8.dp))
@@ -886,13 +913,14 @@ fun DetailsScreen(
                             val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
                             when {
                                 isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
+                                atAiredLimit -> "Caught up · $unit ${localItem.primaryProgress} ($effectiveAiredCount aired)"
                                 actionLocked -> "Added!"
                                 else -> "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1"
                             }
                         }
                         Text(
                             text = pillText,
-                            color = VoidBlack,
+                            color = pillContentColor,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )

@@ -551,12 +551,19 @@ object FranchiseSeasonEngine {
     )
 
     private val partRegexes = listOf(
-        Regex("(?i)\\b(?:part|pt\\.?)\\s*(\\d{1,2})\\b"),
-        Regex("(?i)\\bcour\\s*(\\d{1,2})\\b"),
-        Regex("(?i)\\b(\\d{1,2})(?:st|nd|rd|th)\\s+(?:part|cour)\\b")
+        Regex("(?i)\\b(?:part|pt\\.?)\\s*[\\-:]?\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\bcour\\s*[\\-:]?\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\b(\\d{1,2})(?:st|nd|rd|th)\\s+(?:part|cour|half)\\b")
     )
 
-    private val romanPartRegex = Regex("(?i)\\b(?:part|pt\\.?)\\s*(II|III|IV|V|VI)\\b")
+    private val wordPartRegexes: List<Pair<Regex, Int>> = listOf(
+        Regex("(?i)\\b(?:part|pt\\.?|cour|half)\\s+(?:two|second)\\b|\\bsecond\\s+(?:part|cour|half)\\b") to 2,
+        Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:three|third)\\b|\\bthird\\s+(?:part|cour)\\b") to 3,
+        Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:four|fourth)\\b|\\bfourth\\s+(?:part|cour)\\b") to 4,
+        Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:one|first)\\b|\\bfirst\\s+(?:part|cour|half)\\b") to 1
+    )
+
+    private val romanPartRegex = Regex("(?i)\\b(?:part|pt\\.?)\\s*[\\-:]?\\s*(II|III|IV|V|VI)\\b")
     private val romanSeasonRegex = Regex("(?i)(?:^|[\\s:\\-])(II|III|IV|V|VI|VII|VIII|IX|X)(?:$|\\s|:|\\-)")
 
     private val stripSeasonSuffixRegex = Regex(
@@ -590,12 +597,15 @@ object FranchiseSeasonEngine {
         }
     }
 
-    /** Extracts split-cour / part number (e.g., "Part 2", "Pt.2", "Cour 2", "2nd Cour", "Part II"). */
+    /** Extracts split-cour / part number (e.g., "Part 2", "Pt.2", "Cour 2", "2nd Cour", "2nd Half", "Part Two", "Part II"). */
     fun extractPartNumber(title: String): Int? {
         for (regex in partRegexes) {
             val match = regex.find(title)
             val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (num != null && num in 1..12) return num
+        }
+        for ((regex, num) in wordPartRegexes) {
+            if (regex.containsMatchIn(title)) return num
         }
         val roman = romanPartRegex.find(title)?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
         return when (roman) {
@@ -606,6 +616,24 @@ object FranchiseSeasonEngine {
             "VI" -> 6
             else -> null
         }
+    }
+
+    /** Checks primary title first, then altTitles/synonyms for explicit season numbers. */
+    fun extractSeasonNumberFromAny(title: String, altTitles: List<String> = emptyList()): Int? {
+        extractSeasonNumber(title)?.let { return it }
+        for (alt in altTitles) {
+            extractSeasonNumber(alt)?.let { return it }
+        }
+        return null
+    }
+
+    /** Checks primary title first, then altTitles/synonyms for split-cour/part numbers. */
+    fun extractPartNumberFromAny(title: String, altTitles: List<String> = emptyList()): Int? {
+        extractPartNumber(title)?.let { return it }
+        for (alt in altTitles) {
+            extractPartNumber(alt)?.let { return it }
+        }
+        return null
     }
 
     fun isUpcomingSeasonTitle(title: String, airingStatus: String): Boolean {
@@ -910,8 +938,44 @@ object TrackingEngine {
     const val ONGOING_MAX = 9999
     const val SEASON_MAX = 99
     const val CATCHUP_THRESHOLD = 3
+    const val TOAST_CAUGHT_UP = "All caught up. Next episode hasn't aired yet."
 
-    fun maxAllowed(total: Int?, isOngoing: Boolean, unlockPlusOne: Boolean = false): Int {
+    fun toastAiredLimit(aired: Int): String = "Only $aired episodes have aired so far."
+
+    /**
+     * Resolves the authoritative aired-episode ceiling for an ongoing TV/anime title.
+     * Falls back to `nextAiringEp - 1` when explicit `airedCount` has not been synced yet.
+     */
+    fun effectiveAiredCount(
+        airedCount: Int?,
+        nextAiringEp: Int?,
+        isOngoing: Boolean
+    ): Int? {
+        if (!isOngoing) return null
+        airedCount?.takeIf { it > 0 }?.let { return it }
+        return nextAiringEp?.takeIf { it > 1 }?.minus(1)
+    }
+
+    /** True when an ongoing show has a known aired count and progress has reached or exceeded it. */
+    fun isAtAiredLimit(
+        progress: Int,
+        airedCount: Int?,
+        nextAiringEp: Int?,
+        isOngoing: Boolean
+    ): Boolean {
+        val cap = effectiveAiredCount(airedCount, nextAiringEp, isOngoing) ?: return false
+        return progress >= cap
+    }
+
+    fun maxAllowed(
+        total: Int?,
+        isOngoing: Boolean,
+        unlockPlusOne: Boolean = false,
+        airedCount: Int? = null
+    ): Int {
+        if (isOngoing && airedCount != null && airedCount > 0) {
+            return airedCount
+        }
         return when {
             total != null && total > 0 && isOngoing && unlockPlusOne -> (total + 1).coerceAtMost(ONGOING_MAX)
             total != null && total > 0 -> total
@@ -937,13 +1001,15 @@ object TrackingEngine {
         targetProgress: Int,
         total: Int?,
         isOngoing: Boolean,
-        unlockPlusOne: Boolean = false
+        unlockPlusOne: Boolean = false,
+        airedCount: Int? = null
     ): ProgressStepResult {
         val statusLower = currentStatus.lowercase(Locale.ROOT)
         val safeCurrent = currentProgress.coerceAtLeast(0)
-        val upper = maxAllowed(total, isOngoing, unlockPlusOne)
+        val upper = maxAllowed(total, isOngoing, unlockPlusOne, airedCount)
         val clamped = targetProgress.coerceIn(0, upper)
-        val rubberBanded = targetProgress > upper && !isOngoing
+        val cappedByAired = isOngoing && airedCount != null && airedCount > 0
+        val rubberBanded = targetProgress > upper && (!isOngoing || cappedByAired)
         val delta = clamped - safeCurrent
         val ledgerKind = when {
             delta < 0 -> "correction"

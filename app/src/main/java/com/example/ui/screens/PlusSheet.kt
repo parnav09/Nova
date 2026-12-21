@@ -84,6 +84,7 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.TrackingEngine
 import com.example.ui.PlusSheetState
 import com.example.ui.design.HapticPickerWheel
 import com.example.ui.design.MagneticStatusTrack
@@ -146,10 +147,12 @@ fun PlusBottomSheet(
         originCountry: String,
         genres: List<String>,
         watchedMinutes: Int,
-        saveAndAddAnother: Boolean
+        saveAndAddAnother: Boolean,
+        airedCount: Int?
     ) -> Unit,
     onDismiss: () -> Unit,
-    sheetModifier: Modifier = Modifier
+    sheetModifier: Modifier = Modifier,
+    onShowToast: (String) -> Unit = {}
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -200,6 +203,13 @@ fun PlusBottomSheet(
     var title by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
     var status by remember(state, existingItem) { mutableStateOf(existingItem?.status ?: "watchlist") }
     var isOngoing by remember(state, existingItem) { mutableStateOf(existingItem?.isOngoing ?: prefill?.isOngoing ?: false) }
+    var airedCount by remember(state, existingItem) {
+        mutableStateOf(
+            existingItem?.airedCount?.takeIf { it > 0 }
+                ?: existingItem?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+                ?: prefill?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+        )
+    }
     var season by remember(state, existingItem) { mutableIntStateOf(existingItem?.season ?: 1) }
     var episode by remember(state, existingItem) { mutableIntStateOf(existingItem?.episode ?: 0) }
     var totalEpisodes by remember(state, existingItem) { mutableStateOf(existingItem?.totalEpisodes ?: prefill?.totalEpisodes) }
@@ -236,6 +246,16 @@ fun PlusBottomSheet(
                     source = if (providerId.isBlank()) "custom" else source
                 }
             }
+        }
+    }
+
+    val effectiveAiredCap = if (mediaType in setOf("anime", "series")) {
+        TrackingEngine.effectiveAiredCount(airedCount, existingItem?.nextAiringEp, isOngoing)
+    } else null
+
+    LaunchedEffect(effectiveAiredCap) {
+        if (effectiveAiredCap != null && episode > effectiveAiredCap) {
+            episode = effectiveAiredCap
         }
     }
 
@@ -484,6 +504,9 @@ fun PlusBottomSheet(
                                         mediaType = resolvedType
                                         title = result.title
                                         isOngoing = if (resolvedType == "movie") false else result.isOngoing
+                                        airedCount = if (resolvedType in setOf("anime", "series")) {
+                                            TrackingEngine.effectiveAiredCount(null, result.nextAiringEp, result.isOngoing)
+                                        } else null
                                         totalEpisodes = if (resolvedType == "movie") 1 else result.totalEpisodes
                                         totalChapters = if (resolvedType == "manga") result.totalChapters else null
                                         totalInputText = if (resolvedType == "movie") "" else (result.totalEpisodes ?: result.totalChapters)?.toString().orEmpty()
@@ -806,25 +829,49 @@ fun PlusBottomSheet(
                                     }
                                 }
                                 "series" -> {
-                                    Row(
+                                    Column(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceEvenly
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        HapticPickerWheel(
-                                            label = "Season",
-                                            value = season,
-                                            minValue = 1,
-                                            maxValue = 99,
-                                            onValueChange = { season = it }
-                                        )
-                                        HapticPickerWheel(
-                                            label = "Episode",
-                                            value = episode,
-                                            minValue = 0,
-                                            maxValue = (totalEpisodes ?: 9999).let { if (isOngoing) it + 1 else it },
-                                            isOngoingUnlockActive = isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
-                                            onValueChange = { episode = it }
-                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceEvenly
+                                        ) {
+                                            HapticPickerWheel(
+                                                label = "Season",
+                                                value = season,
+                                                minValue = 1,
+                                                maxValue = 99,
+                                                onValueChange = { season = it }
+                                            )
+                                            HapticPickerWheel(
+                                                label = "Episode",
+                                                value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
+                                                minValue = 0,
+                                                maxValue = when {
+                                                    effectiveAiredCap != null -> effectiveAiredCap
+                                                    isOngoing -> (totalEpisodes ?: 9999) + 1
+                                                    else -> totalEpisodes ?: 9999
+                                                },
+                                                isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
+                                                onValueChange = { picked ->
+                                                    if (effectiveAiredCap != null && picked > effectiveAiredCap) {
+                                                        episode = effectiveAiredCap
+                                                        onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
+                                                    } else {
+                                                        episode = picked
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        if (effectiveAiredCap != null) {
+                                            Text(
+                                                text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
+                                                color = TextTertiary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
                                     }
                                 }
                                 else -> {
@@ -844,15 +891,37 @@ fun PlusBottomSheet(
                                             )
                                         }
                                     } else {
-                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
                                             HapticPickerWheel(
                                                 label = "Episode",
-                                                value = episode,
+                                                value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
                                                 minValue = 0,
-                                                maxValue = (totalEpisodes ?: 9999).let { if (isOngoing) it + 1 else it },
-                                                isOngoingUnlockActive = isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
-                                                onValueChange = { episode = it }
+                                                maxValue = when {
+                                                    effectiveAiredCap != null -> effectiveAiredCap
+                                                    isOngoing -> (totalEpisodes ?: 9999) + 1
+                                                    else -> totalEpisodes ?: 9999
+                                                },
+                                                isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
+                                                onValueChange = { picked ->
+                                                    if (effectiveAiredCap != null && picked > effectiveAiredCap) {
+                                                        episode = effectiveAiredCap
+                                                        onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
+                                                    } else {
+                                                        episode = picked
+                                                    }
+                                                }
                                             )
+                                            if (effectiveAiredCap != null) {
+                                                Text(
+                                                    text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
+                                                    color = TextTertiary,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1057,6 +1126,12 @@ fun PlusBottomSheet(
                     Button(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
+                            val safeEp = if (effectiveAiredCap != null && episode > effectiveAiredCap) {
+                                onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
+                                effectiveAiredCap
+                            } else {
+                                episode
+                            }
                             savedLock = true
                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                             onSave(
@@ -1068,7 +1143,7 @@ fun PlusBottomSheet(
                                 status,
                                 isOngoing,
                                 season,
-                                episode,
+                                safeEp,
                                 totalEpisodes,
                                 chapter,
                                 volume,
@@ -1088,7 +1163,8 @@ fun PlusBottomSheet(
                                 originCountry,
                                 genres,
                                 watchedMinutes,
-                                saveAndAddAnother
+                                saveAndAddAnother,
+                                airedCount
                             )
                             if (saveAndAddAnother) {
                                 title = ""
@@ -1097,6 +1173,7 @@ fun PlusBottomSheet(
                                 providerFormat = null
                                 originCountry = ""
                                 genres = emptyList()
+                                airedCount = null
                                 episode = 0
                                 chapter = 0
                                 watchedMinutes = 0
