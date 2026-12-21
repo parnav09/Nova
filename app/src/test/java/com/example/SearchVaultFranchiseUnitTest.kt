@@ -363,7 +363,8 @@ class SearchVaultFranchiseUnitTest {
         )
         assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(s3, altGraph).seasons.map { it.label })
 
-        // Case 2: Sequel airing 6 months after a 12-ep S3 cour (no Part 2 wording at all)
+        // Case 2: Sequel airing 6 months after a 12-ep S3 cour without explicit Part/Cour/arc markers
+        // must NOT invent a fake P2 label from release-date proximity alone.
         val s3ShortGap = UnifiedMediaSummary(
             "anilist", "41", "anime", "Hero Show Continuation",
             providerFormat = "TV", airingStatus = "upcoming", releaseDate = "2026-07-02"
@@ -374,7 +375,7 @@ class SearchVaultFranchiseUnitTest {
             "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:41", s3ShortGap))),
             "anilist:41" to FranchiseGraphNode(s3ShortGap, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
         )
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(s3, shortGapGraph).seasons.map { it.label })
+        assertEquals(listOf("S1", "S2", "S3", "S4"), FranchiseTimelineResolver.resolve(s3, shortGapGraph).seasons.map { it.label })
 
         // Case 3: Brand-new upcoming season ("Season 4") strictly increments to S4
         val s4 = UnifiedMediaSummary(

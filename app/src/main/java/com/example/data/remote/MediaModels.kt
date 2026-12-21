@@ -31,7 +31,9 @@ data class UnifiedMediaSummary(
     val seasonNumber: Int? = null,
     val seasonCount: Int? = null,
     val isMultiSeason: Boolean = false,
-    val franchiseKey: String? = null
+    val franchiseKey: String? = null,
+    val englishTitle: String? = null,
+    val romajiTitle: String? = null
 )
 
 data class UnifiedSeasonInfo(
@@ -64,7 +66,7 @@ data class UnifiedCastMember(
 )
 
 data class UnifiedRelation(
-    val relationType: String, // "SEQUEL", "PREQUEL", "ADAPTATION", "SIDE_STORY", "PARENT", etc.
+    val relationType: String, // "SEQUEL", "PREQUEL", "ADAPTATION", "SIDE_STORY", "PARENT", "OVA", "ONA", "SPECIAL", "RECAP", "MOVIE", etc.
     val summary: UnifiedMediaSummary
 )
 
@@ -77,7 +79,8 @@ data class UnifiedMediaDetails(
     val airedCount: Int? = null,
     val cast: List<UnifiedCastMember> = emptyList(),
     val relations: List<UnifiedRelation> = emptyList(),
-    val seasons: List<UnifiedSeasonInfo> = emptyList()
+    val seasons: List<UnifiedSeasonInfo> = emptyList(),
+    val extras: List<UnifiedRelation> = emptyList()
 )
 
 sealed class ProviderResult<out T> {

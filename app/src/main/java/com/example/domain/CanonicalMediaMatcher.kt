@@ -87,6 +87,13 @@ object CanonicalMediaMatcher {
         val targetFamily = mediaType?.takeIf { it.isNotBlank() }?.let(::mediaFamily)
 
         return activeItems.firstOrNull { item ->
+            // Distinct provider IDs from the same provider are NEVER the same entry (e.g., S1 vs S3 vs ONA short)
+            val sameProviderBothHaveIds = normSource.isNotBlank() &&
+                normId.isNotBlank() &&
+                item.providerId.isNotBlank() &&
+                item.source.equals(normSource, ignoreCase = true)
+            if (sameProviderBothHaveIds) return@firstOrNull false
+
             val familyOk = targetFamily == null || mediaFamily(item.mediaType) == targetFamily
             if (!familyOk) return@firstOrNull false
             val itemTitleKey = titleKey(item.title)

@@ -382,13 +382,14 @@ class AniListClient(
             directOtherRelations = payload.nonFranchiseRelations
         )
         val seasons = resolvedTimeline.seasons
+        val harmonizedBase = resolvedTimeline.harmonizedCurrentSummary ?: payload.summary
         val enrichedSummary = if (seasons.size > 1) {
-            payload.summary.copy(
+            harmonizedBase.copy(
                 seasonCount = seasons.size,
                 isMultiSeason = true,
-                seasonNumber = seasons.firstOrNull { it.isCurrent }?.seasonNumber ?: payload.summary.seasonNumber
+                seasonNumber = seasons.firstOrNull { it.isCurrent }?.seasonNumber ?: harmonizedBase.seasonNumber
             )
-        } else payload.summary
+        } else harmonizedBase
 
         return ProviderResult.Success(
             UnifiedMediaDetails(
@@ -399,7 +400,8 @@ class AniListClient(
                 airedCount = payload.airedCount,
                 cast = payload.cast,
                 relations = if (resolvedTimeline.timeline.size > 1) resolvedTimeline.timeline else payload.nonFranchiseRelations,
-                seasons = seasons
+                seasons = seasons,
+                extras = resolvedTimeline.extras
             )
         )
     }
@@ -662,7 +664,9 @@ class AniListClient(
             seasonNumber = seasonNum,
             seasonCount = null,
             isMultiSeason = seasonNum != null && seasonNum > 1,
-            franchiseKey = franchiseKey
+            franchiseKey = franchiseKey,
+            englishTitle = english?.let(NovaTextUtils::sanitizePlainText),
+            romajiTitle = romaji?.let(NovaTextUtils::sanitizePlainText)
         )
     }
 
@@ -1126,6 +1130,25 @@ class TmdbClient(
                                 usedLabels.add(label)
                                 s.copy(partNumber = assignedPart.takeIf { it >= 2 }, label = label)
                             }
+                        val specialSeasonsExtras = if (!isMovie) {
+                            seasons.filter { it.seasonNumber == 0 }.map { sp ->
+                                UnifiedRelation(
+                                    relationType = "SPECIAL",
+                                    summary = UnifiedMediaSummary(
+                                        source = "tmdb",
+                                        providerId = sp.providerId,
+                                        mediaType = "series",
+                                        title = sp.title,
+                                        posterUrl = sp.posterUrl,
+                                        totalEpisodes = sp.episodeCount,
+                                        providerFormat = "SPECIAL",
+                                        airingStatus = sp.airingStatus,
+                                        isOngoing = false,
+                                        releaseDate = sp.year
+                                    )
+                                )
+                            }
+                        } else emptyList()
                         val resolvedMediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
                             source = "tmdb",
                             rawType = pathType,
@@ -1151,7 +1174,8 @@ class TmdbClient(
                             releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
                             synopsis = fullSynopsis,
                             seasonCount = totalSeasons,
-                            isMultiSeason = (totalSeasons ?: 1) > 1
+                            isMultiSeason = (totalSeasons ?: 1) > 1,
+                            englishTitle = NovaTextUtils.sanitizePlainText(title).takeIf { it.isNotBlank() }
                         )
                         return@withContext ProviderResult.Success(
                             UnifiedMediaDetails(
@@ -1161,7 +1185,8 @@ class TmdbClient(
                                 network = network,
                                 totalSeasons = totalSeasons,
                                 cast = cast,
-                                seasons = regularSeasons
+                                seasons = regularSeasons,
+                                extras = specialSeasonsExtras
                             )
                         )
                     }

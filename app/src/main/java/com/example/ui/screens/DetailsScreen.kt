@@ -2,6 +2,13 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +41,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -55,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -75,6 +84,7 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseTimelineResolver
+import com.example.domain.FuzzySearchEngine
 import com.example.domain.MediaTerminology
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
@@ -129,14 +139,29 @@ fun DetailsScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var spoilerShattered by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(false) }
+    var extrasExpanded by remember(localItem?.id, fallbackSummary?.providerId, remoteDetails?.summary?.providerId) { mutableStateOf(false) }
     var actionLocked by remember { mutableStateOf(false) }
 
-    val title = localItem?.title ?: remoteDetails?.summary?.title ?: fallbackSummary?.title ?: "Details"
-    val posterUrl = localItem?.posterUrl ?: remoteDetails?.summary?.posterUrl ?: fallbackSummary?.posterUrl
-    val backdropUrl = localItem?.backdropUrl ?: remoteDetails?.summary?.backdropUrl ?: fallbackSummary?.backdropUrl ?: posterUrl
-    val accentA = localItem?.accentA ?: remoteDetails?.summary?.accentHex ?: fallbackSummary?.accentHex
-    val publicRating = localItem?.publicRating ?: remoteDetails?.summary?.publicRating ?: fallbackSummary?.publicRating
-    val authoritativeRemoteType = remoteDetails?.summary?.let { s ->
+    val remoteMatchesCurrent = remember(localItem?.source, localItem?.providerId, fallbackSummary?.source, fallbackSummary?.providerId, remoteDetails?.summary?.source, remoteDetails?.summary?.providerId) {
+        val remote = remoteDetails?.summary ?: return@remember false
+        val remoteKey = CanonicalMediaMatcher.canonicalKey(remote.source, remote.providerId)
+        val localKey = localItem?.takeIf { it.source != "custom" && it.providerId.isNotBlank() }
+            ?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        val fallbackKey = fallbackSummary?.takeIf { it.providerId.isNotBlank() }
+            ?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        when {
+            localKey != null -> remoteKey == localKey
+            fallbackKey != null -> remoteKey == fallbackKey
+            else -> true
+        }
+    }
+    val activeRemote = if (remoteMatchesCurrent) remoteDetails else null
+
+    val posterUrl = localItem?.posterUrl ?: activeRemote?.summary?.posterUrl ?: fallbackSummary?.posterUrl
+    val backdropUrl = localItem?.backdropUrl ?: activeRemote?.summary?.backdropUrl ?: fallbackSummary?.backdropUrl ?: posterUrl
+    val accentA = localItem?.accentA ?: activeRemote?.summary?.accentHex ?: fallbackSummary?.accentHex
+    val publicRating = localItem?.publicRating ?: activeRemote?.summary?.publicRating ?: fallbackSummary?.publicRating
+    val authoritativeRemoteType = activeRemote?.summary?.let { s ->
         ContentClassifierAndRuntimeResolver.resolveMediaType(
             source = s.source,
             rawType = s.mediaType,
@@ -165,46 +190,67 @@ fun DetailsScreen(
         else -> "anime"
     }
     val isMovie = mediaType == "movie"
-    val fullSynopsis = remoteDetails?.fullSynopsis?.takeIf { it.isNotBlank() }
+    val title = when {
+        mediaType == "anime" && activeRemote?.summary?.title?.isNotBlank() == true -> activeRemote.summary.title
+        else -> localItem?.title ?: activeRemote?.summary?.title ?: fallbackSummary?.title ?: "Details"
+    }
+    val romajiSubtitle = remember(mediaType, title, activeRemote?.summary?.romajiTitle, fallbackSummary?.romajiTitle) {
+        if (mediaType != "anime") return@remember null
+        val candidate = (activeRemote?.summary?.romajiTitle ?: fallbackSummary?.romajiTitle)?.trim()
+        if (candidate.isNullOrBlank()) return@remember null
+        val titleKey = FuzzySearchEngine.compactKey(title)
+        val romajiKey = FuzzySearchEngine.compactKey(candidate)
+        if (romajiKey.isNotEmpty() && romajiKey != titleKey) candidate else null
+    }
+    val fullSynopsis = activeRemote?.fullSynopsis?.takeIf { it.isNotBlank() }
         ?: localItem?.synopsis?.takeIf { it.isNotBlank() }
         ?: fallbackSummary?.synopsis.orEmpty()
-    val hook = remoteDetails?.hook?.takeIf { it.isNotBlank() }
+    val hook = activeRemote?.hook?.takeIf { it.isNotBlank() }
         ?: localItem?.hook?.takeIf { it.isNotBlank() }
         ?: NovaTextUtils.buildHook(fullSynopsis)
-    val genres = remoteDetails?.summary?.genres?.takeIf { it.isNotEmpty() }
+    val genres = activeRemote?.summary?.genres?.takeIf { it.isNotEmpty() }
         ?: localItem?.genresJson?.let { json ->
             runCatching {
                 val arr = JSONArray(json)
                 List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
             }.getOrDefault(emptyList())
         } ?: fallbackSummary?.genres ?: emptyList()
-    val badgeSource = remoteDetails?.summary?.source ?: localItem?.source ?: fallbackSummary?.source
-    val badgeOrigin = remoteDetails?.summary?.originCountry ?: localItem?.originCountry ?: fallbackSummary?.originCountry
+    val badgeSource = activeRemote?.summary?.source ?: localItem?.source ?: fallbackSummary?.source
+    val badgeOrigin = activeRemote?.summary?.originCountry ?: localItem?.originCountry ?: fallbackSummary?.originCountry
     val resolvedBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
         mediaType = mediaType,
-        providerFormat = remoteDetails?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
+        providerFormat = activeRemote?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
         subtype = localItem?.subtype?.takeUnless { badgeSource.equals("tmdb", ignoreCase = true) && it == "anime_movie" },
         source = badgeSource,
         originCountry = badgeOrigin,
         genres = genres
     )
-    val airingStatus = remoteDetails?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
-    val studio = remoteDetails?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
-    val totalEpisodes = remoteDetails?.summary?.totalEpisodes ?: localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes
-    val totalChapters = remoteDetails?.summary?.totalChapters ?: localItem?.totalChapters ?: fallbackSummary?.totalChapters
-    val totalVolumes = remoteDetails?.summary?.totalVolumes ?: fallbackSummary?.totalVolumes
-    val airedCount = remoteDetails?.airedCount ?: localItem?.airedCount
-    val runtimeMin = localItem?.runtimeMin ?: remoteDetails?.summary?.runtimeMin ?: 24
-    val runtimeSource = localItem?.runtimeSource ?: if (remoteDetails?.summary?.runtimeMin != null) "provider" else "estimated"
+    val airingStatus = activeRemote?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
+    val studio = activeRemote?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
+    // Strictly bind INFO -> Count to the selected entry; when live remote matches, never leak stale local/other counts
+    val totalEpisodes = if (activeRemote != null) {
+        activeRemote.summary.totalEpisodes?.takeIf { it > 0 }
+    } else {
+        (localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes)?.takeIf { it > 0 }
+    }
+    val totalChapters = if (activeRemote != null) {
+        activeRemote.summary.totalChapters?.takeIf { it > 0 }
+    } else {
+        (localItem?.totalChapters ?: fallbackSummary?.totalChapters)?.takeIf { it > 0 }
+    }
+    val totalVolumes = activeRemote?.summary?.totalVolumes ?: fallbackSummary?.totalVolumes
+    val airedCount = if (activeRemote != null) activeRemote.airedCount else localItem?.airedCount
+    val runtimeMin = localItem?.runtimeMin ?: activeRemote?.summary?.runtimeMin ?: 24
+    val runtimeSource = localItem?.runtimeSource ?: if (activeRemote?.summary?.runtimeMin != null) "provider" else "estimated"
 
     val isUnreleased = TrackingEngine.isUnreleased(
         airingStatus = airingStatus,
         isOngoing = localItem?.isOngoing ?: false,
         airedCount = airedCount,
-        total = localItem?.primaryTotal ?: (totalEpisodes ?: totalChapters)
+        total = totalEpisodes ?: totalChapters
     )
     val isSeasonContext = !isMovie && !MediaTerminology.isReading(mediaType) && (
-        (remoteDetails?.seasons?.size ?: 0) > 1 ||
+        (activeRemote?.seasons?.size ?: 0) > 1 ||
             (localItem?.season ?: 1) > 1
     )
 
@@ -307,6 +353,17 @@ fun DetailsScreen(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (romajiSubtitle != null) {
+                            Text(
+                                text = romajiSubtitle,
+                                color = TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("details_romaji_subtitle")
+                            )
+                        }
                     }
                 }
             }
@@ -560,7 +617,8 @@ fun DetailsScreen(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 StatMini("Runtime", NovaTextUtils.formatMinutes(runtimeMin, runtimeSource == "estimated"))
                                 if (!isMovie) {
-                                    StatMini("Count", (totalEpisodes ?: totalChapters)?.toString() ?: "TBA")
+                                    val countText = (totalEpisodes ?: totalChapters)?.takeIf { it > 0 }?.toString() ?: "TBA"
+                                    StatMini("Count", if (isUnreleased && (totalEpisodes ?: totalChapters ?: 0) <= 0) "TBA" else countText)
                                 }
                                 StatMini("Studio", studio.ifBlank { "—" })
                             }
@@ -612,16 +670,16 @@ fun DetailsScreen(
                     }
 
                     // Skeleton while remote Cast & Relations load (ZERO spinners!)
-                    if (isLoadingRemote && remoteDetails == null) {
+                    if (isLoadingRemote && activeRemote == null) {
                         SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
                     }
 
                     // Multi-Season Selector (shows full unified chain from S1 with unique split-cour labels)
-                    if (remoteDetails != null && remoteDetails.seasons.size > 1) {
-                        val distinctSeasonCount = remember(remoteDetails.seasons) {
-                            remoteDetails.seasons.map { it.seasonNumber }.toSet().size
+                    if (activeRemote != null && activeRemote.seasons.size > 1) {
+                        val distinctSeasonCount = remember(activeRemote.seasons) {
+                            activeRemote.seasons.map { it.seasonNumber }.toSet().size
                         }
-                        val totalParts = remoteDetails.seasons.size
+                        val totalParts = activeRemote.seasons.size
                         val seasonCountLabel = if (distinctSeasonCount < totalParts) {
                             "$distinctSeasonCount seasons · $totalParts parts"
                         } else {
@@ -638,7 +696,7 @@ fun DetailsScreen(
                                     Text(seasonCountLabel, color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(remoteDetails.seasons, key = { "${it.source}_${it.providerId}_${it.label}" }) { season ->
+                                    items(activeRemote.seasons, key = { "${it.source}_${it.providerId}_${it.label}" }) { season ->
                                         val isActive = season.isCurrent
                                         val bg = when {
                                             isActive -> FrostCyan.copy(alpha = 0.2f)
@@ -695,8 +753,189 @@ fun DetailsScreen(
                         }
                     }
 
+                    // Collapsible Extras Card (OVAs, mini-anime ONAs, Specials, Recaps, Movies)
+                    if (activeRemote != null && activeRemote.extras.isNotEmpty()) {
+                        val extrasList = activeRemote.extras
+                        val summaryLabel = remember(extrasList) {
+                            val grouped = extrasList
+                                .groupingBy { FranchiseTimelineResolver.formatBadgeLabel(it.summary, it.relationType) }
+                                .eachCount()
+                            val order = listOf("Movie", "OVA", "ONA", "Special", "Recap", "Spin-off", "Source", "Parent", "Extra")
+                            grouped.entries
+                                .sortedBy { order.indexOf(it.key).let { idx -> if (idx >= 0) idx else 99 } }
+                                .joinToString(" · ") { "${it.value} ${it.key}" }
+                        }
+                        val chevronRotation by animateFloatAsState(
+                            targetValue = if (extrasExpanded) 180f else 0f,
+                            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            label = "extras_chevron"
+                        )
+                        SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 56.dp)
+                                        .clickable {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            extrasExpanded = !extrasExpanded
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                                        .testTag("extras_toggle_row"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                "EXTRAS",
+                                                color = TextTertiary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 1.4.sp
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = GlassFillBright,
+                                                border = BorderStroke(1.dp, GlassBorder)
+                                            ) {
+                                                Text(
+                                                    "${extrasList.size}",
+                                                    color = FrostCyan,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = summaryLabel,
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier.size(32.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = if (extrasExpanded) "Collapse extras" else "Expand extras",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(22.dp).rotate(chevronRotation)
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = extrasExpanded,
+                                    enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                                    exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
+                                ) {
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 16.dp),
+                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        items(
+                                            items = extrasList,
+                                            key = { "extra_${it.relationType}_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
+                                        ) { rel ->
+                                            val formatBadge = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
+                                            val extraIsUpcoming = rel.summary.airingStatus.equals("upcoming", ignoreCase = true)
+                                            val extraMeta = when {
+                                                extraIsUpcoming -> "Upcoming"
+                                                rel.summary.totalEpisodes != null && rel.summary.totalEpisodes > 0 && formatBadge != "Movie" ->
+                                                    "${rel.summary.totalEpisodes} ep"
+                                                rel.summary.releaseDate.isNotBlank() -> rel.summary.releaseDate.take(4)
+                                                else -> formatBadge
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .width(110.dp)
+                                                    .clickable {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onOpenRelation(rel.summary)
+                                                    }
+                                                    .testTag("extra_item_${rel.summary.providerId}"),
+                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                ) {
+                                                    NovaPosterImage(
+                                                        title = rel.summary.title,
+                                                        posterUrlOrPath = rel.summary.posterUrl,
+                                                        accentHexA = rel.summary.accentHex,
+                                                        accentHexB = null,
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = Color(0xCC0A0C12),
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            when (formatBadge) {
+                                                                "Recap" -> WatchlistGold.copy(alpha = 0.55f)
+                                                                "Movie" -> FrostCyan.copy(alpha = 0.55f)
+                                                                else -> GlassBorder
+                                                            }
+                                                        ),
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopStart)
+                                                            .padding(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = formatBadge.uppercase(),
+                                                            color = when (formatBadge) {
+                                                                "Recap" -> WatchlistGold
+                                                                "Movie" -> FrostCyan
+                                                                else -> PureWhite
+                                                            },
+                                                            fontSize = 8.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            letterSpacing = 0.6.sp,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = rel.summary.title,
+                                                    color = TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 2,
+                                                    lineHeight = 14.sp,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = extraMeta,
+                                                    color = if (extraIsUpcoming) WatchlistGold else TextSecondary,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Cast Carousel
-                    if (remoteDetails != null && remoteDetails.cast.isNotEmpty()) {
+                    if (activeRemote != null && activeRemote.cast.isNotEmpty()) {
                         Text(
                             "Cast & Characters",
                             fontFamily = OutfitFontFamily,
@@ -706,7 +945,7 @@ fun DetailsScreen(
                             modifier = Modifier.padding(top = 6.dp)
                         )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(remoteDetails.cast) { member ->
+                            items(activeRemote.cast) { member ->
                                 Column(
                                     modifier = Modifier.width(78.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -739,15 +978,30 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Unified Franchise Timeline / Suggested Path (identical across every season in the franchise)
-                    if (remoteDetails != null && remoteDetails.relations.isNotEmpty()) {
-                        val currentKey = (remoteDetails.summary.takeIf { it.providerId.isNotBlank() } ?: fallbackSummary)
+                    // Unified Franchise Timeline / Suggested Path (aligned strictly with mainline SEASONS & badged Extras)
+                    if (activeRemote != null && activeRemote.relations.isNotEmpty()) {
+                        val currentKey = (activeRemote.summary.takeIf { it.providerId.isNotBlank() } ?: fallbackSummary)
                             ?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-                        val mainTimelineItems = remember(remoteDetails.relations) {
-                            remoteDetails.relations.filter { FranchiseTimelineResolver.isMainSeason(it.summary) }
+                        val seasonKeys = remember(activeRemote.seasons) {
+                            activeRemote.seasons.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
                         }
-                        val extraTimelineItems = remember(remoteDetails.relations) {
-                            remoteDetails.relations.filter { !FranchiseTimelineResolver.isMainSeason(it.summary) }
+                        val mainTimelineItems = remember(activeRemote.relations, seasonKeys) {
+                            if (seasonKeys.isNotEmpty()) {
+                                activeRemote.relations.filter {
+                                    CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) in seasonKeys
+                                }
+                            } else {
+                                activeRemote.relations.filter {
+                                    it.relationType.startsWith("SEASON", ignoreCase = true) ||
+                                        it.relationType.equals("MAIN SERIES", ignoreCase = true)
+                                }
+                            }
+                        }
+                        val extraTimelineItems = remember(activeRemote.relations, mainTimelineItems) {
+                            val mainSet = mainTimelineItems.map { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }.toSet()
+                            activeRemote.relations.filter {
+                                CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) !in mainSet
+                            }
                         }
                         val hasSplitGroups = mainTimelineItems.isNotEmpty() && extraTimelineItems.isNotEmpty()
 
@@ -763,7 +1017,7 @@ fun DetailsScreen(
                                         Column {
                                             Text("Franchise Timeline", color = PureWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                                             Text(
-                                                "${remoteDetails.relations.size} entries in watch order",
+                                                "${activeRemote.relations.size} entries in watch order",
                                                 color = TextTertiary,
                                                 fontSize = 11.sp
                                             )
@@ -774,7 +1028,7 @@ fun DetailsScreen(
                                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                             onAddSuggestedPath(
                                                 localItem?.id,
-                                                remoteDetails.relations.map { it.summary }
+                                                activeRemote.relations.map { it.summary }
                                             )
                                         },
                                         shape = RoundedCornerShape(999.dp),
@@ -797,6 +1051,7 @@ fun DetailsScreen(
                                         ) { rel ->
                                             val relKey = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
                                             val isCurrent = currentKey != null && relKey == currentKey
+                                            val badgeLabel = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
                                             Column(
                                                 modifier = Modifier
                                                     .width(106.dp)
@@ -839,8 +1094,8 @@ fun DetailsScreen(
                                                     }
                                                 }
                                                 Text(
-                                                    rel.relationType.replace("_", " "),
-                                                    color = if (isCurrent) FrostCyan else TextSecondary,
+                                                    badgeLabel.uppercase(),
+                                                    color = if (isCurrent) FrostCyan else if (badgeLabel == "Recap") WatchlistGold else TextSecondary,
                                                     fontSize = 9.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1
@@ -868,7 +1123,7 @@ fun DetailsScreen(
                                     )
                                     TimelineCardRow(mainTimelineItems)
                                     Text(
-                                        "MOVIES, OVAS & SPECIALS (${extraTimelineItems.size})",
+                                        "EXTRAS & SIDE ENTRIES (${extraTimelineItems.size})",
                                         color = TextTertiary,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -877,7 +1132,7 @@ fun DetailsScreen(
                                     )
                                     TimelineCardRow(extraTimelineItems)
                                 } else {
-                                    TimelineCardRow(remoteDetails.relations)
+                                    TimelineCardRow(activeRemote.relations)
                                 }
                             }
                         }
@@ -1038,7 +1293,7 @@ fun DetailsScreen(
                     }
                 }
             } else {
-                val targetSummary = remoteDetails?.summary ?: fallbackSummary
+                val targetSummary = activeRemote?.summary ?: fallbackSummary
                 if (targetSummary != null) {
                     Button(
                         onClick = {

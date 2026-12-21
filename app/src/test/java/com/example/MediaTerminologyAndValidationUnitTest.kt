@@ -353,4 +353,192 @@ class MediaTerminologyAndValidationUnitTest {
         assertFalse("Must never emit orphan S4 P2", resolvedBogus.seasons.any { it.label == "S4 P2" })
         assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolvedBogus.seasons.map { it.label })
     }
+
+    @Test
+    fun frierenRegression_mainlineTvSpineOnlyExtrasBadgedAndEnglishInherited() {
+        val s1 = UnifiedMediaSummary(
+            source = "anilist", providerId = "154587", mediaType = "anime",
+            title = "Frieren: Beyond Journey's End",
+            englishTitle = "Frieren: Beyond Journey's End",
+            romajiTitle = "Sousou no Frieren",
+            altTitles = listOf("Sousou no Frieren"),
+            providerFormat = "TV", totalEpisodes = 28,
+            releaseDate = "2023-09-29", airingStatus = "finished"
+        )
+        val s2 = UnifiedMediaSummary(
+            source = "anilist", providerId = "182255", mediaType = "anime",
+            title = "Sousou no Frieren 2nd Season",
+            englishTitle = null,
+            romajiTitle = "Sousou no Frieren 2nd Season",
+            providerFormat = "TV", totalEpisodes = 10,
+            releaseDate = "2026-01-16", airingStatus = "finished"
+        )
+        val s3 = UnifiedMediaSummary(
+            source = "anilist", providerId = "195182", mediaType = "anime",
+            title = "Sousou no Frieren 3rd Season",
+            englishTitle = null,
+            romajiTitle = "Sousou no Frieren 3rd Season",
+            providerFormat = "TV", totalEpisodes = null,
+            releaseDate = "2027-10-01", airingStatus = "upcoming"
+        )
+        val onaPart2 = UnifiedMediaSummary(
+            source = "anilist", providerId = "200001", mediaType = "anime",
+            title = "Sousou no Frieren: Marumaru no Mahou Part 2",
+            providerFormat = "ONA", totalEpisodes = 6,
+            releaseDate = "2026-02-01", airingStatus = "finished"
+        )
+        val onaPart3 = UnifiedMediaSummary(
+            source = "anilist", providerId = "200002", mediaType = "anime",
+            title = "Sousou no Frieren: Marumaru no Mahou Part 3",
+            providerFormat = "ONA", totalEpisodes = 5,
+            releaseDate = "2026-03-15", airingStatus = "finished"
+        )
+        val recap = UnifiedMediaSummary(
+            source = "anilist", providerId = "200003", mediaType = "anime",
+            title = "Sousou no Frieren: Soushuuhen",
+            providerFormat = "SPECIAL", totalEpisodes = 1,
+            releaseDate = "2025-12-01", airingStatus = "finished"
+        )
+        val mangaAdaptation = com.example.data.remote.UnifiedRelation(
+            relationType = "ADAPTATION",
+            summary = UnifiedMediaSummary(
+                source = "anilist", providerId = "118586", mediaType = "manga",
+                title = "Sousou no Frieren", romajiTitle = "Sousou no Frieren",
+                providerFormat = "MANGA", totalChapters = null, airingStatus = "airing"
+            )
+        )
+
+        val graph = mapOf(
+            "anilist:154587" to com.example.domain.FranchiseGraphNode(
+                s1, listOf(
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:182255", s2),
+                    com.example.domain.FranchiseGraphEdge("SIDE_STORY", "anilist:200001", onaPart2),
+                    com.example.domain.FranchiseGraphEdge("SUMMARY", "anilist:200003", recap)
+                )
+            ),
+            "anilist:182255" to com.example.domain.FranchiseGraphNode(
+                s2, listOf(
+                    com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:154587", s1),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:195182", s3),
+                    com.example.domain.FranchiseGraphEdge("SIDE_STORY", "anilist:200001", onaPart2)
+                )
+            ),
+            "anilist:195182" to com.example.domain.FranchiseGraphNode(
+                s3, listOf(com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:182255", s2))
+            ),
+            "anilist:200001" to com.example.domain.FranchiseGraphNode(
+                onaPart2, listOf(
+                    com.example.domain.FranchiseGraphEdge("SIDE_STORY", "anilist:182255", s2),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:200002", onaPart3)
+                )
+            ),
+            "anilist:200002" to com.example.domain.FranchiseGraphNode(
+                onaPart3, listOf(com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:200001", onaPart2))
+            ),
+            "anilist:200003" to com.example.domain.FranchiseGraphNode(
+                recap, listOf(com.example.domain.FranchiseGraphEdge("PARENT", "anilist:154587", s1))
+            )
+        )
+
+        val resolved = FranchiseTimelineResolver.resolve(
+            currentSummary = s3,
+            graph = graph,
+            directOtherRelations = listOf(mangaAdaptation)
+        )
+
+        // 1. Clean mainline SEASONS row: S1 (28), S2 (10), S3 (null/TBA)
+        assertEquals(listOf("S1", "S2", "S3"), resolved.seasons.map { it.label })
+        assertEquals(listOf(28, 10, null), resolved.seasons.map { it.episodeCount })
+        assertTrue(resolved.seasons.last().isUpcoming)
+
+        // 2. Mini-anime ONAs & Recap separated into Extras with accurate badges
+        val extraBadges = resolved.extras.associate {
+            it.summary.providerId to FranchiseTimelineResolver.formatBadgeLabel(it.summary, it.relationType)
+        }
+        assertEquals("ONA", extraBadges["200001"])
+        assertEquals("ONA", extraBadges["200002"])
+        assertEquals("Recap", extraBadges["200003"])
+        assertFalse(resolved.seasons.any { it.providerId in setOf("200001", "200002", "200003") })
+
+        // 3. Official English title inherited onto anime sequels while keeping Romaji
+        assertEquals("Frieren: Beyond Journey's End Season 2", resolved.seasons[1].title)
+        assertEquals("Frieren: Beyond Journey's End Season 3", resolved.harmonizedCurrentSummary?.title)
+        assertEquals("Sousou no Frieren 3rd Season", resolved.harmonizedCurrentSummary?.romajiTitle)
+        assertTrue(resolved.harmonizedCurrentSummary?.altTitles.orEmpty().contains("Sousou no Frieren 3rd Season"))
+
+        // 4. Manga adaptation title is NEVER overridden by anime English title
+        val mangaExtra = resolved.extras.firstOrNull { it.summary.providerId == "118586" }
+        assertNotNull(mangaExtra)
+        assertEquals("Sousou no Frieren", mangaExtra?.summary?.title)
+    }
+
+    @Test
+    fun standaloneOnaFranchise_remainsInMainlineSeasonsWhenNoTvExists() {
+        val onaS1 = UnifiedMediaSummary(
+            source = "anilist", providerId = "300001", mediaType = "anime",
+            title = "Cyber Stream", englishTitle = "Cyber Stream",
+            providerFormat = "ONA", totalEpisodes = 10,
+            releaseDate = "2024-05-01", airingStatus = "finished"
+        )
+        val onaS2 = UnifiedMediaSummary(
+            source = "anilist", providerId = "300002", mediaType = "anime",
+            title = "Cyber Stream Season 2", englishTitle = "Cyber Stream Season 2",
+            providerFormat = "ONA", totalEpisodes = 10,
+            releaseDate = "2025-11-01", airingStatus = "finished"
+        )
+        val graph = mapOf(
+            "anilist:300001" to com.example.domain.FranchiseGraphNode(
+                onaS1, listOf(com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:300002", onaS2))
+            ),
+            "anilist:300002" to com.example.domain.FranchiseGraphNode(
+                onaS2, listOf(com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:300001", onaS1))
+            )
+        )
+        val resolved = FranchiseTimelineResolver.resolve(currentSummary = onaS1, graph = graph)
+        assertEquals(listOf("S1", "S2"), resolved.seasons.map { it.label })
+        assertTrue(resolved.extras.isEmpty())
+    }
+
+    @Test
+    fun canonicalMediaMatcher_neverCrossMatchesDistinctSameProviderIds() {
+        val s1Entity = com.example.data.local.MediaItemEntity(
+            id = "local-frieren-s1",
+            source = "anilist",
+            providerId = "154587",
+            mediaType = "anime",
+            title = "Frieren: Beyond Journey's End",
+            titleNorm = "frieren: beyond journey's end",
+            status = "completed",
+            lastProgressAt = 1L,
+            createdAt = 1L,
+            updatedAt = 1L
+        )
+        val distinctShort = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "200001",
+            mediaType = "anime",
+            title = "Sousou no Frieren",
+            altTitles = listOf("Frieren: Beyond Journey's End")
+        )
+        // Must NOT cross-match distinct AniList IDs
+        assertNull(com.example.domain.CanonicalMediaMatcher.findMatch(listOf(s1Entity), distinctShort))
+
+        // Exact ID match still succeeds
+        val exactS1 = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "154587",
+            mediaType = "anime",
+            title = "Sousou no Frieren"
+        )
+        assertEquals(s1Entity.id, com.example.domain.CanonicalMediaMatcher.findMatch(listOf(s1Entity), exactS1)?.id)
+
+        // Cross-provider title fallback (TMDB -> AniList) still succeeds
+        val tmdbMatch = UnifiedMediaSummary(
+            source = "tmdb",
+            providerId = "209867",
+            mediaType = "series",
+            title = "Frieren: Beyond Journey's End"
+        )
+        assertEquals(s1Entity.id, com.example.domain.CanonicalMediaMatcher.findMatch(listOf(s1Entity), tmdbMatch)?.id)
+    }
 }

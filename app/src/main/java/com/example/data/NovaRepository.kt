@@ -301,7 +301,36 @@ class NovaRepository(
             safeClampedChapter != existing.chapter ||
             statusMustReset
 
-        if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged) {
+        // Safe anime-only title upgrade: promote official or harmonized English title & preserve Romaji in altTitles
+        val hasAuthoritativeEnglish = authoritativeType == "anime" &&
+            existing.source != "custom" &&
+            summary.title.isNotBlank() &&
+            (
+                !summary.englishTitle.isNullOrBlank() ||
+                    (!summary.romajiTitle.isNullOrBlank() && !summary.title.equals(summary.romajiTitle, ignoreCase = true))
+            )
+        val nextTitle = if (hasAuthoritativeEnglish && !summary.title.equals(existing.title, ignoreCase = false)) {
+            summary.title
+        } else {
+            existing.title
+        }
+        val titleChanged = nextTitle != existing.title
+        val existingAlts = parseJsonStringList(existing.altTitlesJson)
+        val mergedAlts = if (titleChanged || (authoritativeType == "anime" && !summary.romajiTitle.isNullOrBlank())) {
+            (existingAlts + listOfNotNull(
+                existing.title.takeIf { titleChanged },
+                summary.romajiTitle
+            ) + summary.altTitles)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && !it.equals(nextTitle, ignoreCase = true) }
+                .distinct()
+        } else {
+            existingAlts
+        }
+        val nextAltTitlesJson = JSONArray(mergedAlts).toString()
+        val altsChanged = nextAltTitlesJson != existing.altTitlesJson
+
+        if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged && !titleChanged && !altsChanged) {
             return existing
         }
 
@@ -338,6 +367,9 @@ class NovaRepository(
             )
         } else {
             existing.copy(
+                title = nextTitle,
+                titleNorm = if (titleChanged) NovaTextUtils.normalizeTitle(nextTitle) else existing.titleNorm,
+                altTitlesJson = nextAltTitlesJson,
                 mediaType = authoritativeType,
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,

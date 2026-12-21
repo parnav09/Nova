@@ -18,40 +18,90 @@ data class FranchiseGraphNode(
 data class ResolvedFranchiseTimeline(
     val seasons: List<UnifiedSeasonInfo>,
     val timeline: List<UnifiedRelation>,
-    val extras: List<UnifiedRelation>
+    val extras: List<UnifiedRelation>,
+    val harmonizedCurrentSummary: UnifiedMediaSummary? = null
 )
 
 /**
  * Pure multi-hop franchise resolver:
- * Given ANY starting node in a connected anime franchise graph, traverses PREQUEL, SEQUEL,
- * and SIDE_STORY links across all hops, deduplicates by canonical ID, separates main TV seasons
- * from movies/OVAs/specials, and outputs the EXACT same chronological season count and timeline
- * regardless of which season is opened.
+ * - Builds the mainline SEASONS chain strictly along PREQUEL/SEQUEL TV links
+ *   (or standalone ONA links only when a franchise has zero TV series).
+ * - Routes mini-anime ONAs, TV_SHORTs, OVAs, Specials, Recaps/Summaries, and Movies
+ *   cleanly into Extras with explicit format badges.
+ * - Uses strict split-cour detection (never inventing fake P2/P3/P4 pills from release-date proximity).
+ * - Harmonizes official English titles onto anime sequels lacking one (never touching reading formats).
  */
 object FranchiseTimelineResolver {
-    val TRAVERSED_RELATIONS = setOf("PREQUEL", "SEQUEL", "SIDE_STORY")
-    private val MAIN_SEASON_FORMATS = setOf("TV", "TV_SHORT", "ONA")
-    private val EXTRA_FORMATS = setOf("MOVIE", "OVA", "SPECIAL")
+    val SPINE_RELATIONS = setOf("PREQUEL", "SEQUEL")
+    val TRAVERSED_RELATIONS = setOf("PREQUEL", "SEQUEL", "SIDE_STORY", "SUMMARY")
+    private val EXTRA_FORMATS = setOf("MOVIE", "OVA", "SPECIAL", "TV_SHORT")
+    private val RECAP_REGEX = Regex("(?i)\\b(recap|summary|digest|soushuuhen|sōshūhen)\\b|総集編")
+    private val TRAILING_SEASON_PART_REGEX = Regex(
+        "(?i)\\s*(?:[:\\-–—]\\s*)?(?:the\\s+)?(?:final\\s+season|season\\s*\\d+|\\d+(?:st|nd|rd|th)\\s+season|part\\s*\\d+|cour\\s*\\d+|pt\\.?\\s*\\d+|s\\d+)\\s*$"
+    )
 
-    fun isMainSeason(summary: UnifiedMediaSummary): Boolean {
-        val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
-        if (format in EXTRA_FORMATS) return false
-        if (summary.mediaType.equals("movie", ignoreCase = true)) return false
-        if (summary.mediaType.equals("manga", ignoreCase = true)) return false
-        return format.isBlank() || format in MAIN_SEASON_FORMATS
+    fun isRecapEntry(summary: UnifiedMediaSummary, recapKeys: Set<String> = emptySet()): Boolean {
+        val key = CanonicalMediaMatcher.canonicalKey(summary.source, summary.providerId)
+        if (key in recapKeys) return true
+        val candidates = listOfNotNull(summary.title, summary.romajiTitle, summary.englishTitle) + summary.altTitles
+        return candidates.any { RECAP_REGEX.containsMatchIn(it) }
     }
 
-    fun isExtraEntry(summary: UnifiedMediaSummary): Boolean {
+    /** True if the entry can act as a mainline season in a graph (optionally allowing standalone ONAs). */
+    fun isMainSeason(
+        summary: UnifiedMediaSummary,
+        allowStandaloneOna: Boolean = false,
+        isRecap: Boolean = false
+    ): Boolean {
+        if (isRecap) return false
         val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
+        if (format in EXTRA_FORMATS || format == "MUSIC") return false
+        if (summary.mediaType.equals("movie", ignoreCase = true)) return false
         if (summary.mediaType.equals("manga", ignoreCase = true)) return false
-        return format in EXTRA_FORMATS || summary.mediaType.equals("movie", ignoreCase = true)
+        return when (format) {
+            "TV", "" -> true
+            "ONA" -> allowStandaloneOna
+            else -> false
+        }
+    }
+
+    fun isExtraEntry(
+        summary: UnifiedMediaSummary,
+        allowStandaloneOna: Boolean = false,
+        isRecap: Boolean = false
+    ): Boolean {
+        if (summary.mediaType.equals("manga", ignoreCase = true)) return false
+        if (isRecap) return true
+        val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
+        if (format == "MUSIC") return false
+        if (format in EXTRA_FORMATS || summary.mediaType.equals("movie", ignoreCase = true)) return true
+        if (format == "ONA" && !allowStandaloneOna) return true
+        return false
     }
 
     fun isValidTimelineEntry(summary: UnifiedMediaSummary): Boolean {
         if (summary.mediaType.equals("manga", ignoreCase = true)) return false
         val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
         if (format in setOf("MUSIC", "MANGA", "NOVEL", "ONE_SHOT")) return false
-        return isMainSeason(summary) || isExtraEntry(summary)
+        return true
+    }
+
+    /** Human-readable format badge label for Extras cards and chips. */
+    fun formatBadgeLabel(summary: UnifiedMediaSummary, relationType: String = ""): String {
+        val relUpper = relationType.uppercase().trim()
+        if (relUpper == "RECAP" || relUpper == "SUMMARY" || isRecapEntry(summary)) return "Recap"
+        val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
+        return when {
+            relUpper == "MOVIE" || format == "MOVIE" || summary.mediaType.equals("movie", ignoreCase = true) -> "Movie"
+            relUpper == "OVA" || format == "OVA" -> "OVA"
+            relUpper == "ONA" || format == "ONA" -> "ONA"
+            relUpper == "SPECIAL" || format == "SPECIAL" || format == "TV_SHORT" -> "Special"
+            relUpper == "ADAPTATION" -> "Source"
+            relUpper == "SPIN_OFF" -> "Spin-off"
+            relUpper == "PARENT" -> "Parent"
+            relUpper.startsWith("SEASON") -> relUpper
+            else -> "Extra"
+        }
     }
 
     private fun sortableDate(raw: String): String {
@@ -66,43 +116,17 @@ object FranchiseTimelineResolver {
     }
 
     private fun isUpcoming(summary: UnifiedMediaSummary): Boolean =
-        summary.airingStatus.equals("upcoming", ignoreCase = true)
+        summary.airingStatus.equals("upcoming", ignoreCase = true) ||
+            summary.airingStatus.equals("not_yet_released", ignoreCase = true)
 
     private val chronologicalComparator = compareBy<UnifiedMediaSummary>(
         { if (isUpcoming(it)) 1 else 0 },
         { sortableDate(it.releaseDate) },
-        { if (isMainSeason(it)) 0 else 1 },
+        { if (it.providerFormat.equals("TV", ignoreCase = true)) 0 else 1 },
         { FranchiseSeasonEngine.extractSeasonNumberFromAny(it.title, it.altTitles) ?: it.seasonNumber ?: 99 },
         { FranchiseSeasonEngine.extractPartNumberFromAny(it.title, it.altTitles) ?: 0 },
         { it.providerId.toIntOrNull() ?: Int.MAX_VALUE }
     )
-
-    private fun parseYearMonthDay(raw: String): Triple<Int, Int, Int>? {
-        val clean = raw.trim()
-        val full = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$").matchEntire(clean)
-        if (full != null) {
-            return Triple(
-                full.groupValues[1].toInt(),
-                full.groupValues[2].toInt(),
-                full.groupValues[3].toInt()
-            )
-        }
-        val ym = Regex("^(\\d{4})-(\\d{2})$").matchEntire(clean)
-        if (ym != null) {
-            return Triple(ym.groupValues[1].toInt(), ym.groupValues[2].toInt(), 1)
-        }
-        val y = Regex("^(\\d{4})$").matchEntire(clean)
-        if (y != null) {
-            return Triple(y.groupValues[1].toInt(), 6, 1)
-        }
-        return null
-    }
-
-    private fun approxMonthsBetween(earlierRaw: String, laterRaw: String): Int? {
-        val a = parseYearMonthDay(earlierRaw) ?: return null
-        val b = parseYearMonthDay(laterRaw) ?: return null
-        return (b.first - a.first) * 12 + (b.second - a.second)
-    }
 
     private fun normalizedArcWords(title: String): Set<String> {
         val subtitle = when {
@@ -118,6 +142,11 @@ object FranchiseTimelineResolver {
             .toSet()
     }
 
+    /**
+     * Strict split-cour detection between two consecutive mainline spine entries:
+     * Only triggers on strong arc-subtitle overlap or explicit part/half/cour/kouhen markers.
+     * Deliberately avoids grouping unrelated sequels just because they aired within 9 months.
+     */
     private fun isImplicitSplitCourContinuation(prev: UnifiedMediaSummary, next: UnifiedMediaSummary): Boolean {
         val prevArc = normalizedArcWords(prev.title)
         val nextArc = normalizedArcWords(next.title)
@@ -126,12 +155,9 @@ object FranchiseTimelineResolver {
             val minSize = minOf(prevArc.size, nextArc.size)
             if (shared > 0 && shared.toFloat() / minSize >= 0.5f) return true
         }
-        // Short gap (<= 9 months) immediately following a single-cour (<= 13 ep) season
-        val prevIsSingleCour = prev.totalEpisodes != null && prev.totalEpisodes in 1..13
-        val gapMonths = approxMonthsBetween(prev.releaseDate, next.releaseDate)
-        if (prevIsSingleCour && gapMonths != null && gapMonths in 0..9) return true
-        // Explicit "continuation" / "second half" / Japanese "kouhen" keyword in title or alt titles
-        val allText = (listOf(next.title) + next.altTitles).joinToString(" ").lowercase()
+        val allText = (listOfNotNull(next.title, next.romajiTitle, next.englishTitle) + next.altTitles)
+            .joinToString(" ")
+            .lowercase()
         return allText.contains("second half") ||
             allText.contains("2nd half") ||
             allText.contains("cour 2") ||
@@ -141,6 +167,59 @@ object FranchiseTimelineResolver {
             allText.contains("後編")
     }
 
+    private fun stripSeasonPartSuffix(rawEnglish: String): String {
+        var result = rawEnglish.trim()
+        repeat(2) {
+            val next = result.replace(TRAILING_SEASON_PART_REGEX, "").trim().trimEnd(':', '-', '–', '—').trim()
+            if (next.length >= 2) result = next
+        }
+        return result.ifBlank { rawEnglish.trim() }
+    }
+
+    private fun deriveEnglishRootTitle(mainEntries: List<UnifiedMediaSummary>): String? {
+        for (entry in mainEntries) {
+            if (!entry.mediaType.equals("anime", ignoreCase = true)) continue
+            val candidate = entry.englishTitle?.takeIf { it.isNotBlank() } ?: continue
+            return stripSeasonPartSuffix(candidate)
+        }
+        return null
+    }
+
+    private fun harmonizeAnimeTitle(
+        entry: UnifiedMediaSummary,
+        englishBase: String?,
+        assignedSeason: Int?,
+        assignedPart: Int?
+    ): UnifiedMediaSummary {
+        if (englishBase.isNullOrBlank()) return entry
+        if (!entry.mediaType.equals("anime", ignoreCase = true)) return entry
+        if (!entry.englishTitle.isNullOrBlank()) return entry
+        if (assignedSeason == null) return entry
+
+        val synthesized = buildString {
+            append(englishBase)
+            if (assignedSeason >= 2) {
+                append(" Season ")
+                append(assignedSeason)
+            }
+            if (assignedPart != null && assignedPart >= 2) {
+                append(" Part ")
+                append(assignedPart)
+            }
+        }.trim()
+        if (synthesized.equals(entry.title, ignoreCase = true)) return entry
+
+        val preservedRomaji = entry.romajiTitle?.takeIf { it.isNotBlank() } ?: entry.title
+        val updatedAlts = (listOf(entry.title, preservedRomaji) + entry.altTitles)
+            .filter { it.isNotBlank() && !it.equals(synthesized, ignoreCase = true) }
+            .distinct()
+        return entry.copy(
+            title = synthesized,
+            romajiTitle = preservedRomaji,
+            altTitles = updatedAlts
+        )
+    }
+
     fun resolve(
         currentSummary: UnifiedMediaSummary,
         graph: Map<String, FranchiseGraphNode>,
@@ -148,8 +227,10 @@ object FranchiseTimelineResolver {
     ): ResolvedFranchiseTimeline {
         val currentKey = CanonicalMediaMatcher.canonicalKey(currentSummary.source, currentSummary.providerId)
 
-        // Collect all reachable nodes inside the connected component (deduplicated by canonical key)
+        // 1. Collect all reachable entries (mainline + extras) and identify SUMMARY/RECAP targets
         val collected = LinkedHashMap<String, UnifiedMediaSummary>()
+        val recapKeys = HashSet<String>()
+        val spineAdj = HashMap<String, MutableSet<String>>()
         val visited = HashSet<String>()
         val queue = ArrayDeque<String>()
 
@@ -168,10 +249,17 @@ object FranchiseTimelineResolver {
                 val targetSummary = edge.targetSummary ?: graph[edge.targetCanonicalKey]?.summary ?: continue
                 if (!isValidTimelineEntry(targetSummary)) continue
 
-                val key = CanonicalMediaMatcher.canonicalKey(targetSummary.source, targetSummary.providerId)
-                collected.putIfAbsent(key, targetSummary)
-                if (visited.add(key)) {
-                    queue.add(key)
+                val targetKey = CanonicalMediaMatcher.canonicalKey(targetSummary.source, targetSummary.providerId)
+                collected.putIfAbsent(targetKey, targetSummary)
+                if (rel == "SUMMARY" || rel == "RECAP") {
+                    recapKeys.add(targetKey)
+                }
+                if (rel in SPINE_RELATIONS) {
+                    spineAdj.getOrPut(nodeKey) { mutableSetOf() }.add(targetKey)
+                    spineAdj.getOrPut(targetKey) { mutableSetOf() }.add(nodeKey)
+                }
+                if (visited.add(targetKey)) {
+                    queue.add(targetKey)
                 }
             }
         }
@@ -181,10 +269,63 @@ object FranchiseTimelineResolver {
             .distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
             .sortedWith(chronologicalComparator)
 
-        val mainEntries = validEntries.filter(::isMainSeason)
-        val extraEntries = validEntries.filter(::isExtraEntry)
+        // 2. Determine whether this franchise has mainline TV entries (controls standalone ONA rule)
+        val hasMainTvSeries = validEntries.any {
+            val fmt = it.providerFormat?.uppercase()?.trim().orEmpty()
+            !isRecapEntry(it, recapKeys) &&
+                !it.mediaType.equals("movie", ignoreCase = true) &&
+                !it.mediaType.equals("manga", ignoreCase = true) &&
+                fmt == "TV"
+        }
+        val allowStandaloneOna = !hasMainTvSeries
 
-        // Build unified main TV seasons list starting from S1 with unique split-cour labels (e.g. S3, S3 P2)
+        // 3. Build candidate mainline entries and select the connected PREQUEL/SEQUEL spine component
+        val mainCandidatesByKey = validEntries
+            .filter { isMainSeason(it, allowStandaloneOna = allowStandaloneOna, isRecap = isRecapEntry(it, recapKeys)) }
+            .associateBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+
+        val mainEntries: List<UnifiedMediaSummary> = if (mainCandidatesByKey.size <= 1) {
+            mainCandidatesByKey.values.toList()
+        } else {
+            val compVisited = HashSet<String>()
+            val components = mutableListOf<List<UnifiedMediaSummary>>()
+            for (seedKey in mainCandidatesByKey.keys) {
+                if (!compVisited.add(seedKey)) continue
+                val comp = mutableListOf<UnifiedMediaSummary>()
+                val cq = ArrayDeque<String>()
+                cq.add(seedKey)
+                while (cq.isNotEmpty()) {
+                    val k = cq.removeFirst()
+                    mainCandidatesByKey[k]?.let { comp.add(it) }
+                    for (neighbor in spineAdj[k].orEmpty()) {
+                        if (neighbor in mainCandidatesByKey && compVisited.add(neighbor)) {
+                            cq.add(neighbor)
+                        }
+                    }
+                }
+                components.add(comp.sortedWith(chronologicalComparator))
+            }
+            val currentComponent = components.firstOrNull { comp ->
+                comp.any { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) == currentKey }
+            }
+            currentComponent ?: components.maxWithOrNull(
+                compareBy<List<UnifiedMediaSummary>>({ it.size }, {
+                    -(sortableDate(it.firstOrNull()?.releaseDate.orEmpty()).replace("-", "").toLongOrNull() ?: 99999999L)
+                })
+            ).orEmpty()
+        }
+
+        val mainKeys = mainEntries.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
+        val extraEntries = validEntries.filter {
+            val k = CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)
+            k !in mainKeys && (isExtraEntry(it, allowStandaloneOna = allowStandaloneOna, isRecap = isRecapEntry(it, recapKeys)) || k in mainCandidatesByKey)
+        }
+
+        // 4. Derive official English franchise root title (anime-only) for sequels lacking English titles
+        val englishRootBase = deriveEnglishRootTitle(mainEntries)
+
+        // 5. Build unified main seasons list with unique split-cour labels (e.g. S3, S3 P2) and orphan guard
+        val harmonizedByKey = HashMap<String, UnifiedMediaSummary>()
         val seasons = if (mainEntries.size > 1) {
             val distinctSeasonTotal = mutableSetOf<Int>()
             val usedLabels = mutableSetOf<String>()
@@ -205,21 +346,17 @@ object FranchiseTimelineResolver {
                         currentPart = pt
                         base to pt
                     }
-                    // Explicit split-cour continuation of the previous season (e.g. "Part 2", "Cour 2", "2nd Half")
                     explicitPart != null && explicitPart >= 2 && (explicitSeason == null || explicitSeason == currentSeason) -> {
                         val resolvedPart = if (explicitPart > currentPart) explicitPart else currentPart + 1
                         currentPart = resolvedPart
                         currentSeason to resolvedPart
                     }
-                    // Two entries explicitly share the same season number (e.g. two "Season 3" entries) -> next part!
                     explicitSeason != null && explicitSeason == currentSeason -> {
                         val nextPt = currentPart + 1
                         currentPart = nextPt
                         currentSeason to nextPt
                     }
-                    // True new season with explicit higher season number (e.g. "Season 4")
                     explicitSeason != null && explicitSeason > currentSeason -> {
-                        // Never jump straight to e.g. "S4 P2" when no S4 P1 exists!
                         if (explicitPart != null && explicitPart >= 2 && currentSeason > 0) {
                             val resolvedPart = if (explicitPart > currentPart) explicitPart else currentPart + 1
                             currentPart = resolvedPart
@@ -230,13 +367,11 @@ object FranchiseTimelineResolver {
                             currentSeason to 1
                         }
                     }
-                    // Implicit split-cour continuation (shared arc subtitle, Kouhen, or sequel airing shortly after a 1-cour season)
                     explicitSeason == null && prev != null && isImplicitSplitCourContinuation(prev, s) -> {
                         val nextPt = currentPart + 1
                         currentPart = nextPt
                         currentSeason to nextPt
                     }
-                    // True new season without explicit number -> strictly increment (e.g. S3 -> S4)
                     else -> {
                         currentSeason += 1
                         currentPart = 1
@@ -283,24 +418,32 @@ object FranchiseTimelineResolver {
             val seasonCount = distinctSeasonTotal.size
             normalizedEntries.map { (s, seasonAndPart, label) ->
                 val (assignedSeason, finalPart) = seasonAndPart
-                val isCurrent = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId) == currentKey
+                val key = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId)
+                val isCurrent = key == currentKey
                 val upcoming = isUpcoming(s)
+                val harmonized = harmonizeAnimeTitle(
+                    entry = s,
+                    englishBase = englishRootBase,
+                    assignedSeason = assignedSeason,
+                    assignedPart = finalPart.takeIf { it >= 2 }
+                ).copy(
+                    seasonNumber = assignedSeason,
+                    seasonCount = seasonCount,
+                    isMultiSeason = true
+                )
+                harmonizedByKey[key] = harmonized
                 UnifiedSeasonInfo(
                     seasonNumber = assignedSeason,
-                    title = s.title,
-                    episodeCount = s.totalEpisodes,
-                    providerId = s.providerId,
-                    source = s.source,
-                    airingStatus = s.airingStatus,
-                    posterUrl = s.posterUrl,
-                    year = s.releaseDate.take(4),
+                    title = harmonized.title,
+                    episodeCount = harmonized.totalEpisodes,
+                    providerId = harmonized.providerId,
+                    source = harmonized.source,
+                    airingStatus = harmonized.airingStatus,
+                    posterUrl = harmonized.posterUrl,
+                    year = harmonized.releaseDate.take(4),
                     isUpcoming = upcoming,
                     isCurrent = isCurrent,
-                    summary = s.copy(
-                        seasonNumber = assignedSeason,
-                        seasonCount = seasonCount,
-                        isMultiSeason = true
-                    ),
+                    summary = harmonized,
                     partNumber = finalPart.takeIf { it >= 2 },
                     label = label
                 )
@@ -314,49 +457,51 @@ object FranchiseTimelineResolver {
         }
         val distinctSeasonCount = seasons.map { it.seasonNumber }.toSet().size
 
-        // Build unified chronological timeline with consistent role labels (never flips between PREQUEL/SEQUEL!)
+        // 6. Build unified chronological timeline with clean format badges
         val timeline = validEntries.map { entry ->
             val key = CanonicalMediaMatcher.canonicalKey(entry.source, entry.providerId)
-            val format = entry.providerFormat?.uppercase()?.trim().orEmpty()
+            val isMain = key in mainKeys
+            val isRecap = isRecapEntry(entry, recapKeys)
             val seasonInfo = seasonInfoByKey[key]
             val label = when {
-                isMainSeason(entry) && seasonInfo != null -> {
+                isMain && seasonInfo != null -> {
                     if (seasonInfo.partNumber != null && seasonInfo.partNumber >= 2) {
                         "SEASON ${seasonInfo.seasonNumber} P${seasonInfo.partNumber}"
                     } else {
                         "SEASON ${seasonInfo.seasonNumber}"
                     }
                 }
-                isMainSeason(entry) -> "MAIN SERIES"
-                format == "MOVIE" || entry.mediaType.equals("movie", ignoreCase = true) -> "MOVIE"
-                format == "OVA" -> "OVA"
-                format == "SPECIAL" -> "SPECIAL"
-                else -> "SIDE STORY"
+                isMain -> "MAIN SERIES"
+                isRecap -> "RECAP"
+                else -> formatBadgeLabel(entry).uppercase()
             }
-            val enrichedSummary = if (seasonInfo != null && seasons.size > 1) {
+            val harmonized = harmonizedByKey[key] ?: if (isMain && seasons.size > 1 && seasonInfo != null) {
                 entry.copy(seasonNumber = seasonInfo.seasonNumber, seasonCount = distinctSeasonCount, isMultiSeason = true)
             } else {
                 entry
             }
-            UnifiedRelation(relationType = label, summary = enrichedSummary)
+            UnifiedRelation(relationType = label, summary = harmonized)
         }
 
         val extraKeys = extraEntries.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
-        val extras = timeline.filter {
+        val resolvedExtras = timeline.filter {
             CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) in extraKeys
         }
 
-        // Preserve non-franchise direct relations (e.g. ADAPTATION manga) appended only if not already in timeline
+        // Preserve non-franchise direct relations (e.g. ADAPTATION manga, SPIN_OFF) appended cleanly without mixing into SEASONS
         val timelineKeys = timeline.map { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }.toSet()
-        val mergedExtras = directOtherRelations.filter { rel ->
+        val mergedOtherExtras = directOtherRelations.filter { rel ->
             val k = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
-            k !in timelineKeys && rel.relationType.uppercase() in setOf("ADAPTATION", "PARENT", "SPIN_OFF")
+            k !in timelineKeys && rel.relationType.uppercase() in setOf("ADAPTATION", "PARENT", "SPIN_OFF", "SUMMARY")
         }.distinctBy { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }
+
+        val harmonizedCurrent = harmonizedByKey[currentKey]
 
         return ResolvedFranchiseTimeline(
             seasons = seasons,
             timeline = timeline,
-            extras = extras + mergedExtras
+            extras = resolvedExtras + mergedOtherExtras,
+            harmonizedCurrentSummary = harmonizedCurrent
         )
     }
 }
