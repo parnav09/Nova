@@ -24,14 +24,17 @@ import com.example.data.remote.ProviderResult
 import com.example.data.remote.TmdbClient
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.BlueprintCatalogParser
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
 import com.example.domain.SmartIdentityEngine
 import com.example.domain.StatusAutomationEngine
+import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
+import com.example.data.remote.UnifiedRelation
 import com.example.ui.design.ChameleonColor
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
@@ -76,6 +79,7 @@ class NovaRepository(
     val progressLogs: Flow<List<ProgressLogEntity>> = dao.observeProgressLogs()
     val systemLogs: Flow<List<SystemLogEntity>> = dao.observeSystemLogs()
     val settings: Flow<List<SettingEntity>> = dao.observeSettings()
+    private val singleFlight = SingleFlightCoordinator()
 
     fun observeItem(id: String): Flow<MediaItemEntity?> = dao.observeItemById(id)
     fun observeNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeNotesForItem(itemId)
@@ -1335,11 +1339,114 @@ class NovaRepository(
         return RestoreOutcome.Restored(merged, added)
     }
 
+    suspend fun loadBlueprintCatalog(loader: TimelineBlueprintLoader, allowRemoteSync: Boolean = true): StoryBlueprintCatalog {
+        val now = NovaTextUtils.utcNowMs()
+        val cachedRow = dao.getMetaCache(TimelineBlueprintLoader.CACHE_KEY_MANIFEST)
+        if (cachedRow != null && cachedRow.json.isNotBlank()) {
+            val cachedCatalog = BlueprintCatalogParser.parseCatalog(cachedRow.json)
+            if (cachedCatalog.blueprints.isNotEmpty()) {
+                loader.updateMemoryCache(cachedCatalog)
+                if (!allowRemoteSync || cachedRow.expiresAt > now) return cachedCatalog
+            }
+        }
+        val bundled = loader.loadBundled()
+        if (allowRemoteSync) {
+            singleFlight.run("blueprint_manifest_sync") {
+                val cachedEtag = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_ETAG)
+                val synced = loader.fetchRemoteManifestIfProxyConfigured(cachedEtag)
+                if (synced != null) {
+                    val (json, etag) = synced
+                    dao.upsertMetaCache(
+                        MetaCacheEntity(
+                            key = TimelineBlueprintLoader.CACHE_KEY_MANIFEST,
+                            json = json,
+                            fetchedAt = now,
+                            expiresAt = now + TimelineBlueprintLoader.MANIFEST_TTL_MS
+                        )
+                    )
+                    if (!etag.isNullOrBlank()) {
+                        dao.upsertSetting(SettingEntity(TimelineBlueprintLoader.CACHE_KEY_ETAG, etag))
+                    }
+                    return@run BlueprintCatalogParser.parseCatalog(json)
+                }
+                bundled
+            }.let { return it }
+        }
+        return bundled
+    }
+
+    suspend fun loadTmdbCollectionCached(collectionId: String, posterWidth: Int = 780): List<UnifiedMediaSummary> {
+        if (collectionId.isBlank()) return emptyList()
+        val now = NovaTextUtils.utcNowMs()
+        val cacheKey = "tmdb_collection:$collectionId"
+        val cached = dao.getMetaCache(cacheKey)
+        if (cached != null && cached.expiresAt > now && cached.json.isNotBlank()) {
+            val parsed = loadCachedSummaries(cacheKey)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return singleFlight.run(cacheKey) {
+            when (val res = tmdb.fetchCollection(collectionId, posterWidth)) {
+                is ProviderResult.Success -> {
+                    val list = res.data.second
+                    if (list.isNotEmpty()) {
+                        saveCachedSummaries(cacheKey, list, TimelineBlueprintLoader.TMDB_COLLECTION_TTL_MS)
+                    }
+                    list
+                }
+                is ProviderResult.Error -> {
+                    // Graceful stale-while-revalidate fallback
+                    if (cached != null) loadCachedSummaries(cacheKey) else emptyList()
+                }
+            }
+        }
+    }
+
+    suspend fun getTimelineSkipFiller(): Boolean {
+        val raw = dao.getSetting(KEY_TIMELINE_SKIP_FILLER)
+        return raw?.toBooleanStrictOrNull() ?: true
+    }
+
+    suspend fun setTimelineSkipFiller(skipFiller: Boolean) {
+        dao.upsertSetting(SettingEntity(KEY_TIMELINE_SKIP_FILLER, skipFiller.toString()))
+    }
+
+    suspend fun getTimelineFillerOverrides(): Map<String, Boolean> = runCatching {
+        val raw = dao.getSetting(KEY_TIMELINE_FILLER_OVERRIDES) ?: return emptyMap()
+        val obj = org.json.JSONObject(raw)
+        buildMap {
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                put(k, obj.optBoolean(k, true))
+            }
+        }
+    }.getOrDefault(emptyMap())
+
+    suspend fun saveTimelineFillerOverrides(overrides: Map<String, Boolean>) {
+        val obj = org.json.JSONObject()
+        overrides.forEach { (k, v) -> obj.put(k, v) }
+        dao.upsertSetting(SettingEntity(KEY_TIMELINE_FILLER_OVERRIDES, obj.toString()))
+    }
+
     suspend fun loadDetailsWithCache(source: String, providerId: String, mediaType: String, width: Int): ProviderResult<UnifiedMediaDetails> {
         val cacheKey = "details:$source:$providerId"
-        return when (source) {
-            "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width)
-            else -> aniList.fetchDetails(providerId)
+        return singleFlight.run(cacheKey) {
+            val rawResult = when (source) {
+                "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width)
+                else -> aniList.fetchDetails(providerId)
+            }
+            if (rawResult is ProviderResult.Success &&
+                source == "tmdb" &&
+                !rawResult.data.belongsToCollectionId.isNullOrBlank() &&
+                rawResult.data.relations.isEmpty()
+            ) {
+                val colParts = loadTmdbCollectionCached(rawResult.data.belongsToCollectionId, width)
+                if (colParts.size > 1) {
+                    val rels = colParts.map { UnifiedRelation(relationType = "MOVIE", summary = it) }
+                    return@run ProviderResult.Success(rawResult.data.copy(relations = rels))
+                }
+            }
+            rawResult
         }.also { result ->
             if (result is ProviderResult.Error && result.category != "network") {
                 logSystemHealth(
@@ -1398,6 +1505,8 @@ class NovaRepository(
         const val KEY_PRE_RESTORE_SNAPSHOT = "pre_restore_snapshot"
         const val KEY_REMINDER_DISMISSALS = "reminder_dismissals"
         const val KEY_RECENT_SEARCHES = "universe_recent_searches_json"
+        const val KEY_TIMELINE_SKIP_FILLER = "timeline_skip_filler"
+        const val KEY_TIMELINE_FILLER_OVERRIDES = "timeline_filler_overrides_json"
         const val MAX_RECENT_SEARCHES = 12
         const val SEARCH_CACHE_FRESH_MS = 24L * 60L * 60_000L
         const val MANGADEX_CACHE_TTL_MS = 12L * 60L * 60_000L

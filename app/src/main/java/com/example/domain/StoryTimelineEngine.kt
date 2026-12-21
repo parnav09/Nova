@@ -1,0 +1,551 @@
+package com.example.domain
+
+import com.example.data.local.MediaItemEntity
+import com.example.data.remote.UnifiedMediaDetails
+import com.example.data.remote.UnifiedMediaSummary
+import java.util.Locale
+
+data class EnrichedTimelineHub(
+    val franchiseKey: String,
+    val franchiseName: String,
+    val emblem: EmblemKind,
+    val accentHex: String,
+    val monogram: String,
+    val timeline: ResolvedStoryTimeline,
+    val vaultItems: List<MediaItemEntity>,
+    val nextAiringAt: Long? = null,
+    val hasDropToday: Boolean = false,
+    val watchingCount: Int = 0,
+    val completedCount: Int = 0,
+    val plannedCount: Int = 0
+)
+
+/**
+ * Single source of truth for resolving BOTH:
+ * - My Order (in-universe story sequence, episode-to-movie breakpoints, canon/filler filtering)
+ * - Release Order (strict oldest-to-newest real-world air/release date)
+ * across BOTH AniList (Anime) and TMDB (Movies, Series, K-Dramas & Cinematic Universes).
+ */
+object StoryTimelineEngine {
+
+    private fun sortableReleaseDate(raw: String): String {
+        val cleaned = raw.trim()
+        if (cleaned.isBlank()) return "9999-99-99"
+        return when {
+            cleaned.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) -> cleaned
+            cleaned.matches(Regex("^\\d{4}-\\d{2}$")) -> "$cleaned-28"
+            cleaned.matches(Regex("^\\d{4}$")) -> "$cleaned-12-31"
+            else -> cleaned.take(10).ifBlank { "9999-99-99" }
+        }
+    }
+
+    private fun isUpcomingStatus(status: String?): Boolean =
+        status.equals("upcoming", ignoreCase = true) ||
+            status.equals("not_yet_released", ignoreCase = true)
+
+    private fun formatBadgeFor(format: String, mediaType: String): String {
+        val fmt = format.uppercase(Locale.ROOT).trim()
+        return when {
+            fmt == "MOVIE" || mediaType.equals("movie", ignoreCase = true) -> "Movie"
+            fmt == "OVA" -> "OVA"
+            fmt == "ONA" -> "ONA"
+            fmt == "SPECIAL" || fmt == "TV_SHORT" -> "Special"
+            mediaType.equals("series", ignoreCase = true) -> "Series"
+            else -> "Anime"
+        }
+    }
+
+    /**
+     * Resolves a full timeline for the Details Page (mixing curated blueprints, live remote graph, and Vault progress).
+     */
+    fun resolveForDetails(
+        details: UnifiedMediaDetails,
+        vaultItems: List<MediaItemEntity>,
+        catalog: StoryBlueprintCatalog,
+        orderMode: TimelineOrderMode,
+        canonMode: CanonMode,
+        collectionId: String? = null
+    ): ResolvedStoryTimeline {
+        val currentSummary = details.summary
+        val currentKey = CanonicalMediaMatcher.canonicalKey(currentSummary.source, currentSummary.providerId)
+
+        val liveMap = LinkedHashMap<String, UnifiedMediaSummary>()
+        liveMap[currentKey] = currentSummary
+        details.relations.forEach { rel ->
+            liveMap.putIfAbsent(CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId), rel.summary)
+        }
+        details.extras.forEach { ex ->
+            liveMap.putIfAbsent(CanonicalMediaMatcher.canonicalKey(ex.summary.source, ex.summary.providerId), ex.summary)
+        }
+        details.seasons.forEach { s ->
+            s.summary?.let { sum ->
+                liveMap.putIfAbsent(CanonicalMediaMatcher.canonicalKey(sum.source, sum.providerId), sum)
+            }
+        }
+
+        val blueprint = catalog.findForProvider(
+            source = currentSummary.source,
+            providerId = currentSummary.providerId,
+            collectionId = collectionId,
+            franchiseKey = currentSummary.franchiseKey,
+            title = currentSummary.title
+        )
+
+        if (blueprint != null) {
+            return resolveFromBlueprint(
+                blueprint = blueprint,
+                liveByKey = liveMap,
+                vaultItems = vaultItems,
+                orderMode = orderMode,
+                canonMode = canonMode,
+                currentDetailKey = currentKey
+            )
+        }
+
+        // Tier 2 / Tier 3 fallback: build cleanly from live AniList graph or TMDB collection/relations
+        val combined = LinkedHashMap<String, Pair<UnifiedMediaSummary, String>>()
+        details.relations.forEach { rel ->
+            val k = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
+            combined.putIfAbsent(k, rel.summary to rel.relationType)
+        }
+        details.extras.forEach { ex ->
+            val k = CanonicalMediaMatcher.canonicalKey(ex.summary.source, ex.summary.providerId)
+            combined.putIfAbsent(k, ex.summary to ex.relationType)
+        }
+        if (combined.isEmpty() && details.seasons.size > 1) {
+            details.seasons.forEach { s ->
+                val sum = s.summary ?: return@forEach
+                val k = CanonicalMediaMatcher.canonicalKey(sum.source, sum.providerId)
+                combined.putIfAbsent(k, sum to s.label)
+            }
+        }
+        combined.putIfAbsent(currentKey, currentSummary to formatBadgeFor(currentSummary.providerFormat.orEmpty(), currentSummary.mediaType))
+
+        val sourceLabel = if (currentSummary.source == "tmdb" && !collectionId.isNullOrBlank()) {
+            "TMDB Collection"
+        } else {
+            "Live Graph"
+        }
+        return resolveFromLiveSummaries(
+            universeKey = currentSummary.franchiseKey ?: currentKey,
+            universeName = currentSummary.title.substringBefore(":").substringBefore(" - ").trim().ifBlank { currentSummary.title },
+            entries = combined.values.toList(),
+            vaultItems = vaultItems,
+            orderMode = orderMode,
+            currentDetailKey = currentKey,
+            sourceLabel = sourceLabel
+        )
+    }
+
+    /**
+     * Groups ALL active Vault entries (watching, watchlist, completed, onhold) into rich Franchise Hubs
+     * for the Timelines & Tags tab, anchoring completed prequels & movies inside the story rail.
+     */
+    fun groupVaultItemsForTimelines(
+        allItems: List<MediaItemEntity>,
+        catalog: StoryBlueprintCatalog,
+        orderMode: TimelineOrderMode,
+        globalSkipFiller: Boolean,
+        perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+        nowUtcMs: Long = NovaTextUtils.utcNowMs()
+    ): List<EnrichedTimelineHub> {
+        val eligible = allItems.filter { it.status != "dropped" }
+        if (eligible.isEmpty()) return emptyList()
+
+        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey
+        val grouped = eligible.groupBy { item ->
+            val bp = catalog.findForProvider(
+                source = item.source,
+                providerId = item.providerId,
+                franchiseKey = SmartIdentityEngine.resolveForItem(item).franchiseKey,
+                title = item.title
+            )
+            bp?.key ?: SmartIdentityEngine.resolveForItem(item).franchiseKey
+        }
+
+        val hubs = grouped.map { (groupKey, items) ->
+            val lead = items.first()
+            val identity = SmartIdentityEngine.resolveForItem(lead)
+            val blueprint = catalog.blueprints.firstOrNull { it.key == groupKey }
+            val skipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
+            val canonMode = CanonMode.fromSkipFiller(skipFiller)
+
+            val timeline = if (blueprint != null) {
+                resolveFromBlueprint(
+                    blueprint = blueprint,
+                    liveByKey = emptyMap(),
+                    vaultItems = items,
+                    orderMode = orderMode,
+                    canonMode = canonMode,
+                    currentDetailKey = null
+                )
+            } else {
+                val entries = items.map { item ->
+                    val sum = UnifiedMediaSummary(
+                        source = item.source,
+                        providerId = item.providerId.ifBlank { item.id },
+                        mediaType = item.mediaType,
+                        title = item.title,
+                        posterUrl = item.posterUrl,
+                        accentHex = item.accentA,
+                        totalEpisodes = item.totalEpisodes,
+                        runtimeMin = item.runtimeMin,
+                        providerFormat = if (item.isMovie) "MOVIE" else if (item.mediaType == "series") "TV" else "TV",
+                        airingStatus = item.airingStatus,
+                        releaseDate = item.releaseDate,
+                        nextAiringAtUtcMs = item.nextAiringAt,
+                        nextAiringEp = item.nextAiringEp,
+                        seasonNumber = item.season
+                    )
+                    sum to formatBadgeFor(sum.providerFormat.orEmpty(), sum.mediaType)
+                }
+                resolveFromLiveSummaries(
+                    universeKey = groupKey,
+                    universeName = identity.franchiseName,
+                    entries = entries,
+                    vaultItems = items,
+                    orderMode = orderMode,
+                    currentDetailKey = null,
+                    sourceLabel = "Release Date"
+                )
+            }
+
+            val nextDrop = items.mapNotNull { it.nextAiringAt }.filter { it >= nowUtcMs - 3_600_000L }.minOrNull()
+                ?: items.mapNotNull { it.nextAiringAt }.minOrNull()
+            val hasToday = items.any { item ->
+                item.nextAiringAt?.let { NovaTextUtils.isSameLocalDay(it, nowUtcMs) } == true
+            }
+
+            EnrichedTimelineHub(
+                franchiseKey = groupKey,
+                franchiseName = blueprint?.name ?: identity.franchiseName,
+                emblem = identity.emblem,
+                accentHex = identity.accentHex,
+                monogram = identity.monogram,
+                timeline = timeline,
+                vaultItems = items,
+                nextAiringAt = nextDrop,
+                hasDropToday = hasToday,
+                watchingCount = items.count { it.status == "watching" },
+                completedCount = items.count { it.status == "completed" },
+                plannedCount = items.count { it.status == "watchlist" }
+            )
+        }
+
+        return if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
+            hubs.sortedWith(
+                compareByDescending<EnrichedTimelineHub> { it.hasDropToday }
+                    .thenBy { it.timeline.nodes.firstOrNull { n -> n.releaseDate.isNotBlank() }?.releaseDate ?: "9999" }
+                    .thenBy { it.franchiseName.lowercase(Locale.ROOT) }
+            )
+        } else {
+            hubs.sortedWith(
+                compareByDescending<EnrichedTimelineHub> { it.watchingCount > 0 }
+                    .thenByDescending { it.hasDropToday }
+                    .thenByDescending { it.timeline.isCuratedBlueprint }
+                    .thenByDescending { it.vaultItems.size }
+                    .thenBy { it.franchiseName.lowercase(Locale.ROOT) }
+            )
+        }
+    }
+
+    internal fun resolveFromBlueprint(
+        blueprint: StoryOrderBlueprint,
+        liveByKey: Map<String, UnifiedMediaSummary>,
+        vaultItems: List<MediaItemEntity>,
+        orderMode: TimelineOrderMode,
+        canonMode: CanonMode,
+        currentDetailKey: String?
+    ): ResolvedStoryTimeline {
+        val vaultByKey = CanonicalMediaMatcher.buildVaultMap(vaultItems)
+        var hiddenFillerCount = 0
+        var totalCanonEps = 0
+        var totalSkippedFillers = 0
+
+        val rawBuilt: List<StoryTimelineNode> = if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
+            // Strictly one card per unique canonical entry, sorted oldest -> newest by real-world release date
+            val distinctNodes = blueprint.nodes
+                .distinctBy { it.canonicalKey }
+                .sortedWith(
+                    compareBy<BlueprintNode>(
+                        {
+                            val live = liveByKey[it.canonicalKey]
+                            if (isUpcomingStatus(live?.airingStatus)) 1 else 0
+                        },
+                        {
+                            val live = liveByKey[it.canonicalKey]
+                            sortableReleaseDate(live?.releaseDate?.takeIf { d -> d.isNotBlank() } ?: it.releaseDate)
+                        },
+                        { it.title.lowercase(Locale.ROOT) }
+                    )
+                )
+            distinctNodes.mapIndexed { idx, bn ->
+                buildNode(
+                    nodeId = "rel_${idx}_${bn.canonicalKey}",
+                    bn = bn,
+                    live = liveByKey[bn.canonicalKey],
+                    local = vaultByKey[bn.canonicalKey] ?: findFallbackVaultItem(vaultItems, bn),
+                    fillerRanges = blueprint.fillerRangesByKey[bn.canonicalKey].orEmpty(),
+                    canonMode = CanonMode.INCLUDE_FILLER,
+                    useFullSeriesBounds = true,
+                    currentDetailKey = currentDetailKey
+                )
+            }
+        } else {
+            val filtered = mutableListOf<StoryTimelineNode>()
+            blueprint.nodes.forEachIndexed { idx, bn ->
+                val isPureFillerNode = bn.canonClass.isPureFiller
+                if (canonMode == CanonMode.CANON_ONLY && isPureFillerNode) {
+                    hiddenFillerCount++
+                    if (bn.episodeStart != null && bn.episodeEnd != null) {
+                        totalSkippedFillers += (bn.episodeEnd - bn.episodeStart + 1).coerceAtLeast(0)
+                    }
+                    return@forEachIndexed
+                }
+                val ranges = blueprint.fillerRangesByKey[bn.canonicalKey].orEmpty()
+                val node = buildNode(
+                    nodeId = "my_${idx}_${bn.canonicalKey}_${bn.episodeStart ?: 0}",
+                    bn = bn,
+                    live = liveByKey[bn.canonicalKey],
+                    local = vaultByKey[bn.canonicalKey] ?: findFallbackVaultItem(vaultItems, bn),
+                    fillerRanges = ranges,
+                    canonMode = canonMode,
+                    useFullSeriesBounds = false,
+                    currentDetailKey = currentDetailKey
+                )
+                node.canonEpisodesInSegment?.let { totalCanonEps += it }
+                if (canonMode == CanonMode.CANON_ONLY) {
+                    totalSkippedFillers += node.skippedFillerCount
+                }
+                filtered.add(node)
+            }
+            filtered
+        }
+
+        val withUpNext = annotateUpNextAndProgress(rawBuilt)
+        val completedCount = withUpNext.count { it.segmentCompleted }
+        val upNextIdx = withUpNext.indexOfFirst { it.isUpNext }.takeIf { it >= 0 }
+        val nextBp = findNextBreakpointCallout(withUpNext, upNextIdx)
+        val frac = if (withUpNext.isNotEmpty()) completedCount.toFloat() / withUpNext.size.toFloat() else 0f
+
+        return ResolvedStoryTimeline(
+            universeKey = blueprint.key,
+            universeName = blueprint.name,
+            orderMode = orderMode,
+            canonMode = canonMode,
+            isCuratedBlueprint = true,
+            hasFillerOption = blueprint.hasFillerContent && orderMode == TimelineOrderMode.MY_ORDER,
+            nodes = withUpNext,
+            hiddenFillerNodeCount = hiddenFillerCount,
+            totalCanonEpisodes = totalCanonEps,
+            totalSkippedFillerEpisodes = totalSkippedFillers,
+            completedNodeCount = completedCount,
+            upNextNodeIndex = upNextIdx,
+            nextBreakpointCallout = nextBp,
+            progressFraction = frac.coerceIn(0f, 1f),
+            sourceLabel = "Curated Order"
+        )
+    }
+
+    private fun buildNode(
+        nodeId: String,
+        bn: BlueprintNode,
+        live: UnifiedMediaSummary?,
+        local: MediaItemEntity?,
+        fillerRanges: List<EpisodeRange>,
+        canonMode: CanonMode,
+        useFullSeriesBounds: Boolean,
+        currentDetailKey: String?
+    ): StoryTimelineNode {
+        val resolvedTitle = live?.title?.takeIf { it.isNotBlank() } ?: local?.title?.takeIf { it.isNotBlank() } ?: bn.title
+        val resolvedRelease = live?.releaseDate?.takeIf { it.isNotBlank() }
+            ?: local?.releaseDate?.takeIf { it.isNotBlank() }
+            ?: bn.releaseDate
+        val resolvedStatus = live?.airingStatus?.takeIf { it != "unknown" }
+            ?: local?.airingStatus?.takeIf { it != "unknown" }
+            ?: "finished"
+        val upcoming = isUpcomingStatus(resolvedStatus)
+        val totalEp = live?.totalEpisodes ?: local?.totalEpisodes ?: bn.totalEpisodes
+        val epStart = if (useFullSeriesBounds) null else bn.episodeStart
+        val epEnd = if (useFullSeriesBounds) null else bn.episodeEnd
+
+        val isMovieLike = bn.mediaType.equals("movie", ignoreCase = true) ||
+            bn.format.equals("MOVIE", ignoreCase = true)
+        val effectiveStart = epStart ?: 1
+        val effectiveEnd = epEnd ?: totalEp
+        val (canonCount, skippedCount) = if (!isMovieLike && effectiveEnd != null && effectiveEnd >= effectiveStart) {
+            val fillers = FillerRangeMath.countFillersInRange(effectiveStart, effectiveEnd, fillerRanges)
+            val canon = (effectiveEnd - effectiveStart + 1 - fillers).coerceAtLeast(0)
+            if (canonMode == CanonMode.CANON_ONLY) canon to fillers else (effectiveEnd - effectiveStart + 1) to fillers
+        } else {
+            null to 0
+        }
+
+        val currentProgress = local?.primaryProgress ?: 0
+        val segCompleted = when {
+            upcoming || local == null -> false
+            isMovieLike -> local.status.equals("completed", ignoreCase = true) ||
+                local.watchCount >= 1 ||
+                (local.runtimeMin > 0 && local.watchedMinutes >= local.runtimeMin)
+            epEnd != null -> local.status.equals("completed", ignoreCase = true) || local.episode >= epEnd
+            else -> local.status.equals("completed", ignoreCase = true) ||
+                (totalEp != null && totalEp > 0 && local.episode >= totalEp)
+        }
+
+        val fmtBadge = if (bn.format.isNotBlank()) {
+            formatBadgeFor(bn.format, bn.mediaType)
+        } else {
+            formatBadgeFor(live?.providerFormat.orEmpty(), bn.mediaType)
+        }
+
+        return StoryTimelineNode(
+            nodeId = nodeId,
+            source = bn.source,
+            providerId = bn.providerId,
+            mediaType = bn.mediaType,
+            title = resolvedTitle,
+            formatBadge = fmtBadge,
+            phase = bn.phase,
+            releaseDate = resolvedRelease,
+            posterUrl = live?.posterUrl ?: local?.posterUrl,
+            accentHex = live?.accentHex ?: local?.accentA,
+            episodeStart = epStart,
+            episodeEnd = epEnd,
+            totalEpisodes = totalEp,
+            runtimeMin = live?.runtimeMin ?: local?.runtimeMin ?: bn.runtimeMin,
+            canonClass = bn.canonClass,
+            isBreakpoint = if (useFullSeriesBounds) false else bn.isBreakpoint,
+            breakpointNote = if (useFullSeriesBounds) null else bn.breakpointNote,
+            isUpcoming = upcoming,
+            isInVault = local != null,
+            localItemId = local?.id,
+            localStatus = local?.status,
+            currentProgress = currentProgress,
+            segmentCompleted = segCompleted,
+            canonEpisodesInSegment = canonCount,
+            skippedFillerCount = skippedCount,
+            nextAiringAt = live?.nextAiringAtUtcMs ?: local?.nextAiringAt,
+            nextAiringEp = live?.nextAiringEp ?: local?.nextAiringEp,
+            isCurrentDetail = currentDetailKey != null && bn.canonicalKey == currentDetailKey
+        )
+    }
+
+    private fun resolveFromLiveSummaries(
+        universeKey: String,
+        universeName: String,
+        entries: List<Pair<UnifiedMediaSummary, String>>,
+        vaultItems: List<MediaItemEntity>,
+        orderMode: TimelineOrderMode,
+        currentDetailKey: String?,
+        sourceLabel: String
+    ): ResolvedStoryTimeline {
+        val vaultByKey = CanonicalMediaMatcher.buildVaultMap(vaultItems)
+        val distinct = entries.distinctBy { CanonicalMediaMatcher.canonicalKey(it.first.source, it.first.providerId) }
+
+        val sorted = if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
+            distinct.sortedWith(
+                compareBy<Pair<UnifiedMediaSummary, String>>(
+                    { if (isUpcomingStatus(it.first.airingStatus)) 1 else 0 },
+                    { sortableReleaseDate(it.first.releaseDate) },
+                    { it.first.title.lowercase(Locale.ROOT) }
+                )
+            )
+        } else {
+            // My Order fallback for uncurated titles: mainline spine first chronologically, side entries placed chronologically alongside
+            distinct.sortedWith(
+                compareBy<Pair<UnifiedMediaSummary, String>>(
+                    { if (isUpcomingStatus(it.first.airingStatus)) 1 else 0 },
+                    { sortableReleaseDate(it.first.releaseDate) },
+                    { it.first.seasonNumber ?: 99 },
+                    { it.first.title.lowercase(Locale.ROOT) }
+                )
+            )
+        }
+
+        val nodes = sorted.mapIndexed { idx, (s, relHint) ->
+            val key = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId)
+            val local = vaultByKey[key]
+            val upcoming = isUpcomingStatus(s.airingStatus)
+            val isMovie = s.mediaType.equals("movie", ignoreCase = true) || s.providerFormat.equals("MOVIE", ignoreCase = true)
+            val completed = when {
+                upcoming || local == null -> false
+                isMovie -> local.status.equals("completed", ignoreCase = true) || local.watchCount >= 1
+                else -> local.status.equals("completed", ignoreCase = true)
+            }
+            val badge = FranchiseTimelineResolver.formatBadgeLabel(s, relHint)
+                .takeUnless { it == "Extra" || it.startsWith("SEASON") }
+                ?: formatBadgeFor(s.providerFormat.orEmpty(), s.mediaType)
+            StoryTimelineNode(
+                nodeId = "${orderMode.key}_${idx}_$key",
+                source = s.source,
+                providerId = s.providerId,
+                mediaType = s.mediaType,
+                title = s.title,
+                formatBadge = badge,
+                phase = null,
+                releaseDate = s.releaseDate,
+                posterUrl = s.posterUrl ?: local?.posterUrl,
+                accentHex = s.accentHex ?: local?.accentA,
+                totalEpisodes = s.totalEpisodes ?: local?.totalEpisodes,
+                runtimeMin = s.runtimeMin ?: local?.runtimeMin,
+                canonClass = StoryCanonClass.CANON,
+                isBreakpoint = false,
+                isUpcoming = upcoming,
+                isInVault = local != null,
+                localItemId = local?.id,
+                localStatus = local?.status,
+                currentProgress = local?.primaryProgress ?: 0,
+                segmentCompleted = completed,
+                nextAiringAt = s.nextAiringAtUtcMs ?: local?.nextAiringAt,
+                nextAiringEp = s.nextAiringEp ?: local?.nextAiringEp,
+                isCurrentDetail = currentDetailKey != null && key == currentDetailKey
+            )
+        }
+
+        val withUpNext = annotateUpNextAndProgress(nodes)
+        val completedCount = withUpNext.count { it.segmentCompleted }
+        val upNextIdx = withUpNext.indexOfFirst { it.isUpNext }.takeIf { it >= 0 }
+        val frac = if (withUpNext.isNotEmpty()) completedCount.toFloat() / withUpNext.size.toFloat() else 0f
+
+        return ResolvedStoryTimeline(
+            universeKey = universeKey,
+            universeName = universeName,
+            orderMode = orderMode,
+            canonMode = CanonMode.CANON_ONLY,
+            isCuratedBlueprint = false,
+            hasFillerOption = false,
+            nodes = withUpNext,
+            completedNodeCount = completedCount,
+            upNextNodeIndex = upNextIdx,
+            nextBreakpointCallout = null,
+            progressFraction = frac.coerceIn(0f, 1f),
+            sourceLabel = if (orderMode == TimelineOrderMode.RELEASE_ORDER) "Release Date" else sourceLabel
+        )
+    }
+
+    private fun annotateUpNextAndProgress(nodes: List<StoryTimelineNode>): List<StoryTimelineNode> {
+        if (nodes.isEmpty()) return emptyList()
+        val upNextIdx = nodes.indexOfFirst { !it.segmentCompleted && !it.isUpcoming }
+        return nodes.mapIndexed { idx, node ->
+            node.copy(isUpNext = idx == upNextIdx)
+        }
+    }
+
+    private fun findNextBreakpointCallout(nodes: List<StoryTimelineNode>, upNextIdx: Int?): String? {
+        if (nodes.isEmpty()) return null
+        val start = (upNextIdx ?: 0).coerceAtLeast(0)
+        val bp = nodes.drop(start).firstOrNull { it.isBreakpoint && !it.segmentCompleted } ?: return null
+        val note = bp.breakpointNote?.takeIf { it.isNotBlank() }
+        return if (note != null) "$note · ${bp.title}" else bp.title
+    }
+
+    private fun findFallbackVaultItem(items: List<MediaItemEntity>, bn: BlueprintNode): MediaItemEntity? {
+        return CanonicalMediaMatcher.findMatch(
+            activeItems = items,
+            source = bn.source,
+            providerId = bn.providerId,
+            title = bn.title,
+            mediaType = bn.mediaType
+        )
+    }
+}

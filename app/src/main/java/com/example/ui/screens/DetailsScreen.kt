@@ -48,11 +48,16 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material.icons.rounded.PauseCircleOutline
+import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +86,7 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.CanonMode
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseTimelineResolver
@@ -88,8 +94,14 @@ import com.example.domain.FuzzySearchEngine
 import com.example.domain.MediaTerminology
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
+import com.example.domain.StoryBlueprintCatalog
+import com.example.domain.StoryTimelineEngine
+import com.example.domain.StoryTimelineNode
+import com.example.domain.TimelineOrderMode
 import com.example.domain.TrackingEngine
 import com.example.ui.VaultStats
+import com.example.ui.components.StoryTimelineRail
+import com.example.ui.components.TimelineControlHeader
 import com.example.ui.design.BackChevronButton
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.PulsingLiveDot
@@ -118,6 +130,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailsScreen(
     localItem: MediaItemEntity?,
@@ -125,6 +138,14 @@ fun DetailsScreen(
     remoteDetails: UnifiedMediaDetails?,
     isLoadingRemote: Boolean,
     stats: VaultStats,
+    allItems: List<MediaItemEntity> = emptyList(),
+    blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
+    globalSkipFiller: Boolean = true,
+    perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+    onToggleFranchiseFiller: (String) -> Unit = {},
+    onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
+    onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
+    onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onAddOrOpenPlus: (UnifiedMediaSummary) -> Unit,
     onEditItem: (String) -> Unit,
@@ -140,6 +161,8 @@ fun DetailsScreen(
     val scope = rememberCoroutineScope()
     var spoilerShattered by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(false) }
     var extrasExpanded by remember(localItem?.id, fallbackSummary?.providerId, remoteDetails?.summary?.providerId) { mutableStateOf(false) }
+    var storyOrderMode by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(TimelineOrderMode.MY_ORDER) }
+    var showFullStorySheet by remember { mutableStateOf(false) }
     var actionLocked by remember { mutableStateOf(false) }
 
     val remoteMatchesCurrent = remember(localItem?.source, localItem?.providerId, fallbackSummary?.source, fallbackSummary?.providerId, remoteDetails?.summary?.source, remoteDetails?.summary?.providerId) {
@@ -978,48 +1001,63 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Unified Franchise Timeline / Suggested Path (aligned strictly with mainline SEASONS & badged Extras)
-                    if (activeRemote != null && activeRemote.relations.isNotEmpty()) {
-                        val currentKey = (activeRemote.summary.takeIf { it.providerId.isNotBlank() } ?: fallbackSummary)
-                            ?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-                        val seasonKeys = remember(activeRemote.seasons) {
-                            activeRemote.seasons.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
+                    // Unified Franchise Story Timeline (My Order default | Release Order + contextual Canon/Filler + Breakpoints)
+                    val matchedBlueprint = remember(activeRemote?.summary?.providerId, activeRemote?.belongsToCollectionId, blueprintCatalog) {
+                        val s = activeRemote?.summary ?: return@remember null
+                        blueprintCatalog.findForProvider(
+                            source = s.source,
+                            providerId = s.providerId,
+                            collectionId = activeRemote.belongsToCollectionId,
+                            franchiseKey = s.franchiseKey,
+                            title = s.title
+                        )
+                    }
+                    val skipFillerForDetail = matchedBlueprint?.let { bp ->
+                        perFranchiseSkipFiller[bp.key] ?: globalSkipFiller
+                    } ?: globalSkipFiller
+                    val resolvedTimeline = remember(activeRemote, allItems, blueprintCatalog, storyOrderMode, skipFillerForDetail) {
+                        activeRemote?.let { rd ->
+                            StoryTimelineEngine.resolveForDetails(
+                                details = rd,
+                                vaultItems = allItems,
+                                catalog = blueprintCatalog,
+                                orderMode = storyOrderMode,
+                                canonMode = CanonMode.fromSkipFiller(skipFillerForDetail),
+                                collectionId = rd.belongsToCollectionId
+                            )
                         }
-                        val mainTimelineItems = remember(activeRemote.relations, seasonKeys) {
-                            if (seasonKeys.isNotEmpty()) {
-                                activeRemote.relations.filter {
-                                    CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) in seasonKeys
-                                }
-                            } else {
-                                activeRemote.relations.filter {
-                                    it.relationType.startsWith("SEASON", ignoreCase = true) ||
-                                        it.relationType.equals("MAIN SERIES", ignoreCase = true)
-                                }
-                            }
-                        }
-                        val extraTimelineItems = remember(activeRemote.relations, mainTimelineItems) {
-                            val mainSet = mainTimelineItems.map { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }.toSet()
-                            activeRemote.relations.filter {
-                                CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) !in mainSet
-                            }
-                        }
-                        val hasSplitGroups = mainTimelineItems.isNotEmpty() && extraTimelineItems.isNotEmpty()
+                    }
 
+                    if (activeRemote != null && resolvedTimeline != null && (resolvedTimeline.nodes.size > 1 || activeRemote.relations.isNotEmpty())) {
+                        val timelineAccent = com.example.ui.design.ChameleonColor.parseHexOrNull(accentA) ?: FrostCyan
                         SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
                                         Icon(Icons.Rounded.Link, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(18.dp))
                                         Column {
-                                            Text("Franchise Timeline", color = PureWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                                             Text(
-                                                "${activeRemote.relations.size} entries in watch order",
+                                                text = if (resolvedTimeline.isCuratedBlueprint) "Story Timeline" else "Franchise Timeline",
+                                                color = PureWhite,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${resolvedTimeline.nodes.size} steps · ${resolvedTimeline.sourceLabel}",
                                                 color = TextTertiary,
-                                                fontSize = 11.sp
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
@@ -1037,102 +1075,234 @@ fun DetailsScreen(
                                         modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                            Text("Add all in order", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            Text("Add all", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
 
-                                @Composable
-                                fun TimelineCardRow(itemsList: List<com.example.data.remote.UnifiedRelation>) {
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        items(
-                                            items = itemsList,
-                                            key = { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }
-                                        ) { rel ->
-                                            val relKey = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
-                                            val isCurrent = currentKey != null && relKey == currentKey
-                                            val badgeLabel = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
-                                            Column(
+                                TimelineControlHeader(
+                                    orderMode = storyOrderMode,
+                                    onOrderModeChange = { storyOrderMode = it },
+                                    hasFillerOption = resolvedTimeline.hasFillerOption,
+                                    canonMode = resolvedTimeline.canonMode,
+                                    onToggleFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
+                                    sourceLabel = null,
+                                    totalCanonEpisodes = resolvedTimeline.totalCanonEpisodes,
+                                    totalSkippedFillerEpisodes = resolvedTimeline.totalSkippedFillerEpisodes,
+                                    compact = true,
+                                    tagPrefix = "details_timeline"
+                                )
+
+                                // Inline Next Breakpoint callout when in My Order
+                                if (storyOrderMode == TimelineOrderMode.MY_ORDER && !resolvedTimeline.nextBreakpointCallout.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = FrostCyan.copy(alpha = 0.1f),
+                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.35f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PauseCircleOutline,
+                                                contentDescription = null,
+                                                tint = FrostCyan,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "Next Breakpoint: ${resolvedTimeline.nextBreakpointCallout}",
+                                                color = TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Compact horizontal watch-order strip preview
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items(
+                                        items = resolvedTimeline.nodes,
+                                        key = { it.nodeId }
+                                    ) { node ->
+                                        Column(
+                                            modifier = Modifier
+                                                .width(108.dp)
+                                                .clickable(enabled = !node.isCurrentDetail) { onOpenTimelineNode(node) },
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
                                                 modifier = Modifier
-                                                    .width(106.dp)
-                                                    .clickable(enabled = !isCurrent) { onOpenRelation(rel.summary) },
-                                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(12.dp))
-                                                        .then(
-                                                            if (isCurrent) Modifier.border(2.dp, FrostCyan, RoundedCornerShape(12.dp))
-                                                            else Modifier
-                                                        )
-                                                ) {
-                                                    NovaPosterImage(
-                                                        title = rel.summary.title,
-                                                        posterUrlOrPath = rel.summary.posterUrl,
-                                                        accentHexA = rel.summary.accentHex,
-                                                        accentHexB = null,
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    )
-                                                    if (isCurrent) {
-                                                        Surface(
-                                                            shape = RoundedCornerShape(6.dp),
-                                                            color = FrostCyan,
-                                                            modifier = Modifier
-                                                                .align(Alignment.TopStart)
-                                                                .padding(6.dp)
-                                                        ) {
-                                                            Text(
-                                                                "NOW",
-                                                                color = VoidBlack,
-                                                                fontSize = 8.sp,
-                                                                fontWeight = FontWeight.ExtraBold,
-                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                                            )
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .then(
+                                                        when {
+                                                            node.isCurrentDetail -> Modifier.border(2.dp, FrostCyan, RoundedCornerShape(12.dp))
+                                                            node.isUpNext -> Modifier.border(1.5.dp, FrostCyan.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                                            node.segmentCompleted -> Modifier.border(1.dp, CompletedMint.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                                            else -> Modifier
                                                         }
+                                                    )
+                                            ) {
+                                                NovaPosterImage(
+                                                    title = node.title,
+                                                    posterUrlOrPath = node.posterUrl,
+                                                    accentHexA = node.accentHex,
+                                                    accentHexB = null,
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                                val overlayLabel = when {
+                                                    node.isCurrentDetail -> "NOW"
+                                                    node.segmentCompleted -> "DONE"
+                                                    node.isUpNext -> "NEXT"
+                                                    node.isUpcoming -> "SOON"
+                                                    else -> null
+                                                }
+                                                if (overlayLabel != null) {
+                                                    val chipColor = when (overlayLabel) {
+                                                        "DONE" -> CompletedMint
+                                                        "SOON" -> WatchlistGold
+                                                        else -> FrostCyan
+                                                    }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = chipColor,
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopStart)
+                                                            .padding(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            overlayLabel,
+                                                            color = VoidBlack,
+                                                            fontSize = 8.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                        )
                                                     }
                                                 }
-                                                Text(
-                                                    badgeLabel.uppercase(),
-                                                    color = if (isCurrent) FrostCyan else if (badgeLabel == "Recap") WatchlistGold else TextSecondary,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1
-                                                )
-                                                Text(
-                                                    rel.summary.title,
-                                                    color = if (isCurrent) PureWhite else TextPrimary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
                                             }
+                                            val tagLabel = node.rangeLabel ?: node.formatBadge
+                                            Text(
+                                                tagLabel.uppercase(),
+                                                color = if (node.isCurrentDetail) FrostCyan else if (node.isUpcoming) WatchlistGold else TextSecondary,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                node.title,
+                                                color = if (node.isCurrentDetail) PureWhite else TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (node.isCurrentDetail) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
                                 }
 
-                                if (hasSplitGroups) {
-                                    Text(
-                                        "MAIN SEASONS (${mainTimelineItems.size})",
-                                        color = TextTertiary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.2.sp
+                                // Full interactive Story Order vertical rail button
+                                Surface(
+                                    onClick = {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        showFullStorySheet = true
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = OnyxRaised,
+                                    border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.42f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("details_view_full_story_order")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.UnfoldMore,
+                                            contentDescription = null,
+                                            tint = FrostCyan,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "View Full Story Order (${resolvedTimeline.nodes.size})",
+                                            color = FrostCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showFullStorySheet) {
+                            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                            ModalBottomSheet(
+                                onDismissRequest = { showFullStorySheet = false },
+                                sheetState = sheetState,
+                                containerColor = Onyx,
+                                contentColor = PureWhite
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = resolvedTimeline.universeName,
+                                            color = PureWhite,
+                                            fontFamily = OutfitFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 20.sp
+                                        )
+                                        Text(
+                                            text = "${resolvedTimeline.completedNodeCount}/${resolvedTimeline.nodes.size} complete · ${resolvedTimeline.sourceLabel}",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    TimelineControlHeader(
+                                        orderMode = storyOrderMode,
+                                        onOrderModeChange = { storyOrderMode = it },
+                                        hasFillerOption = resolvedTimeline.hasFillerOption,
+                                        canonMode = resolvedTimeline.canonMode,
+                                        onToggleFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
+                                        totalCanonEpisodes = resolvedTimeline.totalCanonEpisodes,
+                                        totalSkippedFillerEpisodes = resolvedTimeline.totalSkippedFillerEpisodes,
+                                        compact = true,
+                                        tagPrefix = "details_sheet_timeline"
                                     )
-                                    TimelineCardRow(mainTimelineItems)
-                                    Text(
-                                        "EXTRAS & SIDE ENTRIES (${extraTimelineItems.size})",
-                                        color = TextTertiary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.2.sp,
-                                        modifier = Modifier.padding(top = 4.dp)
-                                    )
-                                    TimelineCardRow(extraTimelineItems)
-                                } else {
-                                    TimelineCardRow(activeRemote.relations)
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 520.dp),
+                                        contentPadding = PaddingValues(bottom = 32.dp)
+                                    ) {
+                                        item(key = "story_rail_full") {
+                                            StoryTimelineRail(
+                                                timeline = resolvedTimeline,
+                                                accentColor = timelineAccent,
+                                                onOpenNodeDetails = { node ->
+                                                    showFullStorySheet = false
+                                                    if (!node.isCurrentDetail) onOpenTimelineNode(node)
+                                                },
+                                                onMarkNodeWatched = onMarkTimelineNodeWatched,
+                                                onJumpToEpisode = onJumpToTimelineEpisode,
+                                                onShowFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

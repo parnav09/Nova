@@ -193,6 +193,10 @@ fun NovaApp(viewModel: NovaViewModel) {
     val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
     val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
     val lastActiveStackMeta by viewModel.lastActiveStackMeta.collectAsStateWithLifecycle()
+    val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+    val timelineOrderMode by viewModel.timelineOrderMode.collectAsStateWithLifecycle()
+    val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
+    val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
 
     val unreadHealthCount = systemLogs.count { it.readAt == null }
     val imeVisible = WindowInsets.isImeVisible
@@ -321,7 +325,16 @@ fun NovaApp(viewModel: NovaViewModel) {
                         allItems = activeItems,
                         tags = tags,
                         itemTags = itemTags,
+                        blueprintCatalog = blueprintCatalog,
+                        orderMode = timelineOrderMode,
+                        onOrderModeChange = viewModel::setTimelineOrderMode,
+                        globalSkipFiller = timelineSkipFiller,
+                        perFranchiseSkipFiller = timelineFillerOverrides,
+                        onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
                         onOpenDetails = viewModel::openDetailsForItem,
+                        onOpenTimelineNode = viewModel::openTimelineNodeDetails,
+                        onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+                        onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
                         onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) }
                     )
 
@@ -402,6 +415,14 @@ fun NovaApp(viewModel: NovaViewModel) {
                             remoteDetails = detailRemote,
                             isLoadingRemote = detailLoading,
                             stats = vaultStats,
+                            allItems = activeItems,
+                            blueprintCatalog = blueprintCatalog,
+                            globalSkipFiller = timelineSkipFiller,
+                            perFranchiseSkipFiller = timelineFillerOverrides,
+                            onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
+                            onOpenTimelineNode = viewModel::openTimelineNodeDetails,
+                            onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+                            onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
                             onBack = { viewModel.handleBack() },
                             onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
                             onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },

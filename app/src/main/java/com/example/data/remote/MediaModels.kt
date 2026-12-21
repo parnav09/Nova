@@ -80,7 +80,8 @@ data class UnifiedMediaDetails(
     val cast: List<UnifiedCastMember> = emptyList(),
     val relations: List<UnifiedRelation> = emptyList(),
     val seasons: List<UnifiedSeasonInfo> = emptyList(),
-    val extras: List<UnifiedRelation> = emptyList()
+    val extras: List<UnifiedRelation> = emptyList(),
+    val belongsToCollectionId: String? = null
 )
 
 sealed class ProviderResult<out T> {

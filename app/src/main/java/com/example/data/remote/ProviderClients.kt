@@ -350,26 +350,40 @@ class AniListClient(
             }
 
             while (pendingBfsNodes.isNotEmpty() && graph.size < maxNodes) {
-                val (nodeId, depth) = pendingBfsNodes.removeFirst()
-                val cachedNode = franchiseNodeCache[nodeId] ?: fetchFranchiseGraphNode(nodeId) ?: continue
-                franchiseNodeCache[nodeId] = cachedNode
-                val nodeKey = CanonicalMediaMatcher.canonicalKey(cachedNode.summary.source, cachedNode.summary.providerId)
-                graph[nodeKey] = cachedNode
+                val batch = mutableListOf<Pair<Int, Int>>()
+                val uncachedIds = mutableListOf<Int>()
+                while (pendingBfsNodes.isNotEmpty() && batch.size < 6 && (graph.size + batch.size) <= maxNodes) {
+                    val item = pendingBfsNodes.removeFirst()
+                    batch.add(item)
+                    if (!franchiseNodeCache.containsKey(item.first)) {
+                        uncachedIds.add(item.first)
+                    }
+                }
+                if (uncachedIds.isNotEmpty()) {
+                    val fetched = fetchFranchiseGraphNodesBatch(uncachedIds)
+                    fetched.forEach { (id, node) -> franchiseNodeCache[id] = node }
+                }
 
-                if (depth >= maxDepth) continue
-                for (edge in cachedNode.edges) {
-                    val target = edge.targetSummary ?: continue
-                    val nextId = target.providerId.toIntOrNull() ?: continue
-                    if (edge.relationType in FranchiseTimelineResolver.TRAVERSED_RELATIONS &&
-                        FranchiseTimelineResolver.isValidTimelineEntry(target) &&
-                        discoveredIds.add(nextId) &&
-                        discoveredIds.size <= maxNodes
-                    ) {
-                        // Always traverse PREQUEL/SEQUEL spine first so S1 is never starved by side stories
-                        if (edge.relationType == "PREQUEL" || edge.relationType == "SEQUEL") {
-                            pendingBfsNodes.addFirst(nextId to (depth + 1))
-                        } else {
-                            pendingBfsNodes.addLast(nextId to (depth + 1))
+                for ((nodeId, depth) in batch) {
+                    val cachedNode = franchiseNodeCache[nodeId] ?: continue
+                    val nodeKey = CanonicalMediaMatcher.canonicalKey(cachedNode.summary.source, cachedNode.summary.providerId)
+                    graph[nodeKey] = cachedNode
+
+                    if (depth >= maxDepth) continue
+                    for (edge in cachedNode.edges) {
+                        val target = edge.targetSummary ?: continue
+                        val nextId = target.providerId.toIntOrNull() ?: continue
+                        if (edge.relationType in FranchiseTimelineResolver.TRAVERSED_RELATIONS &&
+                            FranchiseTimelineResolver.isValidTimelineEntry(target) &&
+                            discoveredIds.add(nextId) &&
+                            discoveredIds.size <= maxNodes
+                        ) {
+                            // Always traverse PREQUEL/SEQUEL spine first so S1 is never starved by side stories
+                            if (edge.relationType == "PREQUEL" || edge.relationType == "SEQUEL") {
+                                pendingBfsNodes.addFirst(nextId to (depth + 1))
+                            } else {
+                                pendingBfsNodes.addLast(nextId to (depth + 1))
+                            }
                         }
                     }
                 }
@@ -416,7 +430,95 @@ class AniListClient(
         val nonFranchiseRelations: List<UnifiedRelation>
     )
 
-    /** Lightweight GraphQL query for multi-hop franchise BFS traversal (cached in memory per session). */
+    /** Batched GraphQL query using aliases (m0, m1, ...) to fetch up to 6 franchise nodes per request. */
+    private suspend fun fetchFranchiseGraphNodesBatch(ids: List<Int>): Map<Int, FranchiseGraphNode> {
+        val uniqueIds = ids.distinct().take(6)
+        if (uniqueIds.isEmpty()) return emptyMap()
+        if (uniqueIds.size == 1) {
+            val single = fetchFranchiseGraphNode(uniqueIds[0])
+            return if (single != null) mapOf(uniqueIds[0] to single) else emptyMap()
+        }
+        val fields = uniqueIds.mapIndexed { idx, id ->
+            """
+            m$idx: Media(id: $id) {
+              id
+              type
+              format
+              title { romaji english native }
+              synonyms
+              coverImage { large extraLarge color }
+              bannerImage
+              averageScore
+              episodes
+              chapters
+              duration
+              status
+              countryOfOrigin
+              genres
+              startDate { year month day }
+              relations {
+                edges {
+                  relationType(version: 2)
+                  node {
+                    id
+                    type
+                    format
+                    title { romaji english native }
+                    synonyms
+                    coverImage { large extraLarge color }
+                    bannerImage
+                    averageScore
+                    episodes
+                    chapters
+                    duration
+                    status
+                    countryOfOrigin
+                    genres
+                    startDate { year month day }
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        }.joinToString("\n")
+        val query = "query {\n$fields\n}"
+        return when (val res = executeGraphQl(query, JSONObject()) { data ->
+            val out = LinkedHashMap<Int, FranchiseGraphNode>()
+            uniqueIds.forEachIndexed { idx, id ->
+                val m = data.optJSONObject("m$idx") ?: return@forEachIndexed
+                parseFranchiseGraphNode(m)?.let { out[id] = it }
+            }
+            out
+        }) {
+            is ProviderResult.Success -> res.data
+            is ProviderResult.Error -> emptyMap()
+        }
+    }
+
+    private fun parseFranchiseGraphNode(m: JSONObject): FranchiseGraphNode? {
+        val nodeSummary = parseMediaItem(m)
+        val edges = mutableListOf<FranchiseGraphEdge>()
+        m.optJSONObject("relations")?.optJSONArray("edges")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val edge = arr.optJSONObject(i) ?: continue
+                val relType = edge.optString("relationType", "OTHER").uppercase().trim()
+                if (relType !in FranchiseTimelineResolver.TRAVERSED_RELATIONS) continue
+                val relNode = edge.optJSONObject("node") ?: continue
+                val relSummary = parseMediaItem(relNode)
+                if (!FranchiseTimelineResolver.isValidTimelineEntry(relSummary)) continue
+                edges.add(
+                    FranchiseGraphEdge(
+                        relationType = relType,
+                        targetCanonicalKey = CanonicalMediaMatcher.canonicalKey(relSummary.source, relSummary.providerId),
+                        targetSummary = relSummary
+                    )
+                )
+            }
+        }
+        return FranchiseGraphNode(summary = nodeSummary, edges = edges)
+    }
+
+    /** Lightweight GraphQL query for single-node fallback franchise traversal (cached in memory per session). */
     private suspend fun fetchFranchiseGraphNode(idInt: Int): FranchiseGraphNode? {
         val query = """
             query (${"$"}id: Int) {
@@ -464,26 +566,7 @@ class AniListClient(
         val variables = JSONObject().apply { put("id", idInt) }
         return when (val res = executeGraphQl(query, variables) { data ->
             val m = data.optJSONObject("Media") ?: return@executeGraphQl null
-            val nodeSummary = parseMediaItem(m)
-            val edges = mutableListOf<FranchiseGraphEdge>()
-            m.optJSONObject("relations")?.optJSONArray("edges")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val edge = arr.optJSONObject(i) ?: continue
-                    val relType = edge.optString("relationType", "OTHER").uppercase().trim()
-                    if (relType !in FranchiseTimelineResolver.TRAVERSED_RELATIONS) continue
-                    val relNode = edge.optJSONObject("node") ?: continue
-                    val relSummary = parseMediaItem(relNode)
-                    if (!FranchiseTimelineResolver.isValidTimelineEntry(relSummary)) continue
-                    edges.add(
-                        FranchiseGraphEdge(
-                            relationType = relType,
-                            targetCanonicalKey = CanonicalMediaMatcher.canonicalKey(relSummary.source, relSummary.providerId),
-                            targetSummary = relSummary
-                        )
-                    )
-                }
-            }
-            FranchiseGraphNode(summary = nodeSummary, edges = edges)
+            parseFranchiseGraphNode(m)
         }) {
             is ProviderResult.Success -> res.data
             is ProviderResult.Error -> null
@@ -1177,6 +1260,12 @@ class TmdbClient(
                             isMultiSeason = (totalSeasons ?: 1) > 1,
                             englishTitle = NovaTextUtils.sanitizePlainText(title).takeIf { it.isNotBlank() }
                         )
+                        val belongsToCollectionId = if (isMovie) {
+                            o.optJSONObject("belongs_to_collection")
+                                ?.optInt("id", 0)
+                                ?.takeIf { it > 0 }
+                                ?.toString()
+                        } else null
                         return@withContext ProviderResult.Success(
                             UnifiedMediaDetails(
                                 summary = summary,
@@ -1186,7 +1275,8 @@ class TmdbClient(
                                 totalSeasons = totalSeasons,
                                 cast = cast,
                                 seasons = regularSeasons,
-                                extras = specialSeasonsExtras
+                                extras = specialSeasonsExtras,
+                                belongsToCollectionId = belongsToCollectionId
                             )
                         )
                     }
@@ -1201,6 +1291,89 @@ class TmdbClient(
             }
             lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
         }
+
+    /**
+     * Fetches a TMDB movie collection (`/collection/{id}`) so uncurated film franchises
+     * automatically assemble a real chronological order via the Cloudflare Worker proxy.
+     */
+    suspend fun fetchCollection(
+        collectionId: String,
+        posterWidth: Int = 780
+    ): ProviderResult<Pair<String, List<UnifiedMediaSummary>>> = withContext(Dispatchers.IO) {
+        if (collectionId.isBlank()) return@withContext ProviderResult.Error("anomaly", "Missing collection id")
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+        }
+        val backoff = longArrayOf(0L, 650L)
+        var lastError: ProviderResult.Error? = null
+        for (attempt in backoff.indices) {
+            if (backoff[attempt] > 0) delay(backoff[attempt])
+            rateLimiter.awaitSlot()
+            try {
+                val request = buildRequest("/collection/$collectionId?language=en-US")
+                httpClient.newCall(request).awaitResponse().use { res ->
+                    if (res.code == 401 || res.code == 403) {
+                        return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
+                    }
+                    if (res.code == 429) {
+                        val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 3L
+                        cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L).coerceIn(2500L, 20000L)
+                        return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
+                    }
+                    if (!res.isSuccessful) {
+                        lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                        return@use
+                    }
+                    val root = JSONObject(res.body?.string().orEmpty())
+                    val collectionName = NovaTextUtils.sanitizePlainText(root.optString("name", ""))
+                    val parts = root.optJSONArray("parts") ?: JSONArray()
+                    val summaries = buildList {
+                        for (i in 0 until parts.length()) {
+                            val p = parts.optJSONObject(i) ?: continue
+                            val id = p.optInt("id", 0).takeIf { it > 0 }?.toString() ?: continue
+                            val title = NovaTextUtils.sanitizePlainText(
+                                p.optString("title").ifBlank { p.optString("original_title") }
+                            )
+                            if (title.isBlank()) continue
+                            val releaseDate = p.optString("release_date", "").takeIf { !it.equals("null", true) }.orEmpty()
+                            val airingStatus = if (releaseDate.isBlank() || releaseDate > java.time.LocalDate.now().toString()) {
+                                "upcoming"
+                            } else {
+                                "finished"
+                            }
+                            add(
+                                UnifiedMediaSummary(
+                                    source = "tmdb",
+                                    providerId = id,
+                                    mediaType = "movie",
+                                    title = title,
+                                    englishTitle = title,
+                                    posterUrl = imageUrl(p.optString("poster_path"), maxOf(posterWidth, 780)),
+                                    backdropUrl = imageUrl(p.optString("backdrop_path"), 1280, isBackdrop = true),
+                                    publicRating = p.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
+                                    totalEpisodes = 1,
+                                    providerFormat = "MOVIE",
+                                    airingStatus = airingStatus,
+                                    isOngoing = false,
+                                    releaseDate = releaseDate,
+                                    synopsis = NovaTextUtils.sanitizePlainText(p.optString("overview", ""))
+                                )
+                            )
+                        }
+                    }.sortedBy { it.releaseDate.ifBlank { "9999-99-99" } }
+                    return@withContext ProviderResult.Success(collectionName to summaries)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (io: IOException) {
+                lastError = ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+                if (attempt >= 1) break
+            } catch (t: Throwable) {
+                return@withContext ProviderResult.Error("anomaly", t.message ?: "TMDB collection error")
+            }
+        }
+        lastError ?: ProviderResult.Error("network", "Unable to reach TMDB collection")
+    }
 
     private suspend fun fetchList(
         pathWithQuery: String,

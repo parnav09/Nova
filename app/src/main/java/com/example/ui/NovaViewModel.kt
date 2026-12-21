@@ -39,6 +39,10 @@ import com.example.domain.SearchMemoryCache
 import com.example.domain.SearchRanker
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.TodayWatchTimeEngine
+import com.example.data.TimelineBlueprintLoader
+import com.example.domain.StoryBlueprintCatalog
+import com.example.domain.StoryTimelineNode
+import com.example.domain.TimelineOrderMode
 import com.example.domain.TrackingEngine
 import com.example.domain.TrendingLoopBuffer
 import com.example.domain.UniversalSearchEngine
@@ -221,6 +225,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _dismissedReminders = MutableStateFlow<Map<String, Long>>(emptyMap())
     val dismissedReminders: StateFlow<Map<String, Long>> = _dismissedReminders.asStateFlow()
+
+    // --- Unified Story Timeline State (defaults: My Order + Canon Only) ---
+    private val blueprintLoader = TimelineBlueprintLoader(application)
+    private val _blueprintCatalog = MutableStateFlow(StoryBlueprintCatalog())
+    val blueprintCatalog: StateFlow<StoryBlueprintCatalog> = _blueprintCatalog.asStateFlow()
+
+    private val _timelineOrderMode = MutableStateFlow(TimelineOrderMode.MY_ORDER)
+    val timelineOrderMode: StateFlow<TimelineOrderMode> = _timelineOrderMode.asStateFlow()
+
+    private val _timelineSkipFiller = MutableStateFlow(true)
+    val timelineSkipFiller: StateFlow<Boolean> = _timelineSkipFiller.asStateFlow()
+
+    private val _timelineFillerOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val timelineFillerOverrides: StateFlow<Map<String, Boolean>> = _timelineFillerOverrides.asStateFlow()
 
     // --- Reactive Room Data ---
     val activeItems: StateFlow<List<MediaItemEntity>> = repo.activeItems
@@ -423,8 +441,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
             _lastBackupAt.value = repo.getSetting(NovaRepository.KEY_LAST_BACKUP_AT, "").toLongOrNull()
             _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
+            _timelineSkipFiller.value = repo.getTimelineSkipFiller()
+            _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
             val savedRecents = repo.getRecentSearches()
             _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
+
+            // Immediately load bundled watch-order blueprints (0ms network wait), then silently sync edge updates
+            launch(Dispatchers.IO) {
+                val bundled = blueprintLoader.loadBundled()
+                if (bundled.blueprints.isNotEmpty()) {
+                    _blueprintCatalog.value = bundled
+                }
+                val synced = repo.loadBlueprintCatalog(blueprintLoader, allowRemoteSync = true)
+                if (synced.blueprints.isNotEmpty()) {
+                    _blueprintCatalog.value = synced
+                }
+            }
 
             // First launch lands on Universe; later launches land on Home (Blueprint 3.2)
             val completedFirst = repo.hasCompletedFirstLaunch()
@@ -2672,6 +2704,94 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveNotePage(itemId: String, pageIndex: Int, text: String) {
         viewModelScope.launch { repo.saveNotePage(itemId, pageIndex, text) }
+    }
+
+    fun setTimelineOrderMode(mode: TimelineOrderMode) {
+        _timelineOrderMode.value = mode
+    }
+
+    fun setTimelineSkipFiller(skipFiller: Boolean) {
+        _timelineSkipFiller.value = skipFiller
+        viewModelScope.launch { repo.setTimelineSkipFiller(skipFiller) }
+    }
+
+    fun toggleFranchiseFiller(franchiseKey: String) {
+        val current = _timelineFillerOverrides.value[franchiseKey] ?: _timelineSkipFiller.value
+        val updated = _timelineFillerOverrides.value.toMutableMap().apply {
+            put(franchiseKey, !current)
+        }
+        _timelineFillerOverrides.value = updated
+        viewModelScope.launch { repo.saveTimelineFillerOverrides(updated) }
+        val msg = if (!current) "Showing canon episodes only" else "Showing filler episodes too"
+        showToast(msg, accent = FrostCyan, coalescingKey = "filler_toggle_$franchiseKey")
+    }
+
+    fun openTimelineNodeDetails(node: StoryTimelineNode) {
+        val localId = node.localItemId
+        if (!localId.isNullOrBlank() && activeItems.value.any { it.id == localId }) {
+            openDetailsForItem(localId)
+            return
+        }
+        if (node.providerId.isNotBlank()) {
+            val summary = UnifiedMediaSummary(
+                source = node.source,
+                providerId = node.providerId,
+                mediaType = node.mediaType,
+                title = node.title,
+                posterUrl = node.posterUrl,
+                accentHex = node.accentHex,
+                totalEpisodes = node.totalEpisodes,
+                runtimeMin = node.runtimeMin,
+                providerFormat = node.formatBadge.uppercase(),
+                airingStatus = if (node.isUpcoming) "upcoming" else "finished",
+                isOngoing = false,
+                releaseDate = node.releaseDate
+            )
+            openDetailsForSummary(summary)
+        }
+    }
+
+    fun markTimelineNodeWatched(node: StoryTimelineNode) {
+        if (node.isUpcoming) {
+            showToast(
+                MediaTerminology.toastNotReleased(node.mediaType, isSeason = false),
+                accent = WatchlistGold,
+                coalescingKey = "unreleased_${node.nodeId}"
+            )
+            return
+        }
+        val local = node.localItemId?.let { id -> activeItems.value.firstOrNull { it.id == id } }
+        if (local != null) {
+            when {
+                node.isMovieOrSpecial -> setItemStatus(local.id, "completed")
+                node.episodeEnd != null && (local.totalEpisodes == null || node.episodeEnd < local.totalEpisodes) -> {
+                    applyItemProgress(local, node.episodeEnd, fromManualInput = false)
+                }
+                else -> setItemStatus(local.id, "completed")
+            }
+            return
+        }
+        // Not yet in Vault: add silently as Plan/Watching or open summary if movie isn't tracked
+        val summary = UnifiedMediaSummary(
+            source = node.source,
+            providerId = node.providerId,
+            mediaType = node.mediaType,
+            title = node.title,
+            posterUrl = node.posterUrl,
+            accentHex = node.accentHex,
+            totalEpisodes = node.totalEpisodes,
+            runtimeMin = node.runtimeMin,
+            providerFormat = node.formatBadge.uppercase(),
+            airingStatus = "finished",
+            isOngoing = false,
+            releaseDate = node.releaseDate
+        )
+        quickAddFromUniverse(summary)
+    }
+
+    fun jumpToTimelineEpisode(localItemId: String, targetEp: Int) {
+        val local = activeItems.value.firstOrNull { it.id == localItemId } ?: return
+        applyItemProgress(local, targetEp.coerceAtLeast(0), fromManualInput = false)
     }
 
     private fun parseDismissals(json: String): Map<String, Long> = runCatching {

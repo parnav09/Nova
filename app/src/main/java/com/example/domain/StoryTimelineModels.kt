@@ -1,0 +1,317 @@
+package com.example.domain
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+enum class TimelineOrderMode(val key: String, val label: String) {
+    MY_ORDER("my", "My Order"),
+    RELEASE_ORDER("release", "Release Order");
+
+    companion object {
+        fun fromKey(key: String?): TimelineOrderMode =
+            if (key.equals("release", ignoreCase = true)) RELEASE_ORDER else MY_ORDER
+    }
+}
+
+enum class CanonMode(val key: String, val label: String) {
+    CANON_ONLY("canon", "Canon Only"),
+    INCLUDE_FILLER("all", "Include Filler");
+
+    companion object {
+        fun fromSkipFiller(skipFiller: Boolean): CanonMode = if (skipFiller) CANON_ONLY else INCLUDE_FILLER
+    }
+}
+
+enum class StoryCanonClass(val key: String, val badgeLabel: String) {
+    CANON("canon", "CANON"),
+    MIXED_CANON("mixed_canon", "MIXED CANON"),
+    ANIME_CANON("anime_canon", "ANIME CANON"),
+    FILLER("filler", "FILLER");
+
+    val isPureFiller: Boolean get() = this == FILLER
+
+    companion object {
+        fun fromKey(raw: String?): StoryCanonClass = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "filler" -> FILLER
+            "mixed_canon", "mixed" -> MIXED_CANON
+            "anime_canon" -> ANIME_CANON
+            else -> CANON
+        }
+    }
+}
+
+data class EpisodeRange(val start: Int, val end: Int) {
+    val count: Int get() = if (end >= start) (end - start + 1) else 0
+    fun contains(ep: Int): Boolean = ep in start..end
+}
+
+data class BlueprintNode(
+    val source: String, // "anilist" or "tmdb"
+    val providerId: String,
+    val mediaType: String, // "anime", "movie", "series"
+    val title: String,
+    val format: String = "", // "TV", "MOVIE", "OVA", "SPECIAL", "ONA"
+    val phase: String? = null,
+    val releaseDate: String = "",
+    val episodeStart: Int? = null,
+    val episodeEnd: Int? = null,
+    val totalEpisodes: Int? = null,
+    val runtimeMin: Int? = null,
+    val canonClass: StoryCanonClass = StoryCanonClass.CANON,
+    val isBreakpoint: Boolean = false,
+    val breakpointNote: String? = null
+) {
+    val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
+}
+
+data class StoryOrderBlueprint(
+    val key: String,
+    val name: String,
+    val providerScope: String, // "anilist", "tmdb", "hybrid"
+    val version: Int = 1,
+    val matchProviderKeys: Set<String> = emptySet(),
+    val matchCollectionIds: Set<String> = emptySet(),
+    val matchTitleKeywords: List<String> = emptyList(),
+    val nodes: List<BlueprintNode> = emptyList(),
+    /** Map of canonical key ("anilist:20") -> compact filler episode ranges. */
+    val fillerRangesByKey: Map<String, List<EpisodeRange>> = emptyMap(),
+    val fillerSummaryNote: String? = null
+) {
+    val hasFillerContent: Boolean
+        get() = fillerRangesByKey.values.any { it.isNotEmpty() } || nodes.any { it.canonClass.isPureFiller }
+
+    fun matchesProviderKey(source: String, providerId: String): Boolean {
+        val normKey = CanonicalMediaMatcher.canonicalKey(source, providerId)
+        return normKey in matchProviderKeys || nodes.any { it.canonicalKey == normKey }
+    }
+
+    fun matchesCollectionId(collectionId: String?): Boolean {
+        if (collectionId.isNullOrBlank()) return false
+        return collectionId.trim() in matchCollectionIds
+    }
+
+    fun matchesFranchiseKeyOrTitle(franchiseKey: String?, title: String): Boolean {
+        val normF = franchiseKey?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        if (normF.isNotEmpty() && normF == key.lowercase(Locale.ROOT)) return true
+        val normTitle = FuzzySearchEngine.compactKey(title)
+        if (normTitle.length < 3) return false
+        return matchTitleKeywords.any { kw ->
+            val compactKw = FuzzySearchEngine.compactKey(kw)
+            compactKw.length >= 3 && (normTitle == compactKw || normTitle.startsWith(compactKw) || normTitle.contains(compactKw))
+        }
+    }
+}
+
+data class StoryBlueprintCatalog(
+    val version: Int = 1,
+    val blueprints: List<StoryOrderBlueprint> = emptyList()
+) {
+    fun findForProvider(
+        source: String,
+        providerId: String,
+        collectionId: String? = null,
+        franchiseKey: String? = null,
+        title: String = ""
+    ): StoryOrderBlueprint? {
+        if (providerId.isNotBlank()) {
+            blueprints.firstOrNull { it.matchesProviderKey(source, providerId) }?.let { return it }
+        }
+        if (!collectionId.isNullOrBlank()) {
+            blueprints.firstOrNull { it.matchesCollectionId(collectionId) }?.let { return it }
+        }
+        if (title.isNotBlank() || !franchiseKey.isNullOrBlank()) {
+            blueprints.firstOrNull { it.matchesFranchiseKeyOrTitle(franchiseKey, title) }?.let { return it }
+        }
+        return null
+    }
+}
+
+data class StoryTimelineNode(
+    val nodeId: String,
+    val source: String,
+    val providerId: String,
+    val mediaType: String,
+    val title: String,
+    val formatBadge: String,
+    val phase: String? = null,
+    val releaseDate: String = "",
+    val posterUrl: String? = null,
+    val accentHex: String? = null,
+    val episodeStart: Int? = null,
+    val episodeEnd: Int? = null,
+    val totalEpisodes: Int? = null,
+    val runtimeMin: Int? = null,
+    val canonClass: StoryCanonClass = StoryCanonClass.CANON,
+    val isBreakpoint: Boolean = false,
+    val breakpointNote: String? = null,
+    val isUpcoming: Boolean = false,
+    val isInVault: Boolean = false,
+    val localItemId: String? = null,
+    val localStatus: String? = null,
+    val currentProgress: Int = 0,
+    val segmentCompleted: Boolean = false,
+    val isUpNext: Boolean = false,
+    val canonEpisodesInSegment: Int? = null,
+    val skippedFillerCount: Int = 0,
+    val nextAiringAt: Long? = null,
+    val nextAiringEp: Int? = null,
+    val isCurrentDetail: Boolean = false
+) {
+    val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
+    val isMovieOrSpecial: Boolean
+        get() = mediaType.equals("movie", ignoreCase = true) ||
+            formatBadge.equals("Movie", ignoreCase = true) ||
+            formatBadge.equals("OVA", ignoreCase = true) ||
+            formatBadge.equals("Special", ignoreCase = true)
+
+    val rangeLabel: String?
+        get() = when {
+            episodeStart != null && episodeEnd != null -> if (episodeStart == episodeEnd) "Ep $episodeStart" else "Ep $episodeStart–$episodeEnd"
+            episodeStart != null -> "From Ep $episodeStart"
+            episodeEnd != null -> "Up to Ep $episodeEnd"
+            else -> null
+        }
+}
+
+data class ResolvedStoryTimeline(
+    val universeKey: String,
+    val universeName: String,
+    val orderMode: TimelineOrderMode,
+    val canonMode: CanonMode,
+    val isCuratedBlueprint: Boolean,
+    val hasFillerOption: Boolean,
+    val nodes: List<StoryTimelineNode>,
+    val hiddenFillerNodeCount: Int = 0,
+    val totalCanonEpisodes: Int = 0,
+    val totalSkippedFillerEpisodes: Int = 0,
+    val completedNodeCount: Int = 0,
+    val upNextNodeIndex: Int? = null,
+    val nextBreakpointCallout: String? = null,
+    val progressFraction: Float = 0f,
+    val sourceLabel: String = "Live Graph" // "Curated Order", "TMDB Collection", "Live Graph", "Release Date"
+)
+
+/**
+ * Pure filler-episode range math helpers.
+ */
+object FillerRangeMath {
+    fun isFiller(ep: Int, ranges: List<EpisodeRange>): Boolean =
+        ranges.any { it.contains(ep) }
+
+    fun countFillersInRange(start: Int, end: Int, ranges: List<EpisodeRange>): Int {
+        if (end < start || ranges.isEmpty()) return 0
+        var count = 0
+        for (ep in start..end) {
+            if (isFiller(ep, ranges)) count++
+        }
+        return count
+    }
+
+    fun countCanonInRange(start: Int, end: Int, ranges: List<EpisodeRange>): Int {
+        if (end < start) return 0
+        return (end - start + 1 - countFillersInRange(start, end, ranges)).coerceAtLeast(0)
+    }
+
+    fun nextCanonEpisodeAfter(currentEp: Int, maxEp: Int, ranges: List<EpisodeRange>): Int? {
+        if (currentEp >= maxEp) return null
+        var candidate = (currentEp + 1).coerceAtLeast(1)
+        while (candidate <= maxEp && isFiller(candidate, ranges)) {
+            candidate++
+        }
+        return candidate.takeIf { it <= maxEp }
+    }
+
+    fun parseRangeList(rawArray: JSONArray?): List<EpisodeRange> {
+        if (rawArray == null) return emptyList()
+        val result = mutableListOf<EpisodeRange>()
+        for (i in 0 until rawArray.length()) {
+            val pair = rawArray.optJSONArray(i) ?: continue
+            val s = pair.optInt(0, -1)
+            val e = pair.optInt(1, s)
+            if (s > 0 && e >= s) result.add(EpisodeRange(s, e))
+        }
+        return result
+    }
+}
+
+object BlueprintCatalogParser {
+    fun parseCatalog(rawJson: String): StoryBlueprintCatalog {
+        if (rawJson.isBlank()) return StoryBlueprintCatalog()
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val version = root.optInt("version", 1)
+            val arr = root.optJSONArray("blueprints") ?: JSONArray()
+            val list = mutableListOf<StoryOrderBlueprint>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val key = obj.optString("key").trim()
+                val name = obj.optString("name").trim()
+                if (key.isEmpty() || name.isEmpty()) continue
+
+                val matchKeys = obj.optJSONArray("matchKeys")?.toStringSet().orEmpty()
+                val matchCols = obj.optJSONArray("matchCollections")?.toStringSet().orEmpty()
+                val matchTitles = obj.optJSONArray("matchTitles")?.toStringList().orEmpty()
+
+                val nodesArr = obj.optJSONArray("nodes") ?: JSONArray()
+                val nodes = mutableListOf<BlueprintNode>()
+                for (n in 0 until nodesArr.length()) {
+                    val no = nodesArr.optJSONObject(n) ?: continue
+                    val src = no.optString("source", "anilist").trim().lowercase(Locale.ROOT)
+                    val pid = no.optString("id").trim()
+                    val title = no.optString("title").trim()
+                    if (pid.isEmpty() || title.isEmpty()) continue
+                    nodes.add(
+                        BlueprintNode(
+                            source = src,
+                            providerId = pid,
+                            mediaType = no.optString("mediaType", if (src == "tmdb") "movie" else "anime").lowercase(Locale.ROOT),
+                            title = title,
+                            format = no.optString("format", "").uppercase(Locale.ROOT),
+                            phase = no.optString("phase", "").takeIf { it.isNotBlank() && it != "null" },
+                            releaseDate = no.optString("releaseDate", "").takeIf { it != "null" }.orEmpty(),
+                            episodeStart = no.optInt("epStart", -1).takeIf { it > 0 },
+                            episodeEnd = no.optInt("epEnd", -1).takeIf { it > 0 },
+                            totalEpisodes = no.optInt("totalEp", -1).takeIf { it > 0 },
+                            runtimeMin = no.optInt("runtimeMin", -1).takeIf { it > 0 },
+                            canonClass = StoryCanonClass.fromKey(no.optString("canon", "canon")),
+                            isBreakpoint = no.optBoolean("breakpoint", false),
+                            breakpointNote = no.optString("note", "").takeIf { it.isNotBlank() && it != "null" }
+                        )
+                    )
+                }
+
+                val fillerMap = LinkedHashMap<String, List<EpisodeRange>>()
+                obj.optJSONObject("fillerRanges")?.let { fo ->
+                    val keys = fo.keys()
+                    while (keys.hasNext()) {
+                        val fk = keys.next()
+                        val ranges = FillerRangeMath.parseRangeList(fo.optJSONArray(fk))
+                        if (ranges.isNotEmpty()) fillerMap[fk.lowercase(Locale.ROOT)] = ranges
+                    }
+                }
+
+                list.add(
+                    StoryOrderBlueprint(
+                        key = key,
+                        name = name,
+                        providerScope = obj.optString("scope", "anilist"),
+                        version = obj.optInt("version", 1),
+                        matchProviderKeys = matchKeys.map { it.lowercase(Locale.ROOT) }.toSet(),
+                        matchCollectionIds = matchCols,
+                        matchTitleKeywords = matchTitles,
+                        nodes = nodes,
+                        fillerRangesByKey = fillerMap,
+                        fillerSummaryNote = obj.optString("fillerNote", "").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                )
+            }
+            StoryBlueprintCatalog(version = version, blueprints = list)
+        }.getOrDefault(StoryBlueprintCatalog())
+    }
+
+    private fun JSONArray.toStringList(): List<String> =
+        List(length()) { optString(it).trim() }.filter { it.isNotBlank() && it != "null" }
+
+    private fun JSONArray.toStringSet(): Set<String> = toStringList().toSet()
+}

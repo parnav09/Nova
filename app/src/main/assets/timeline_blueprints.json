@@ -1,0 +1,288 @@
+{
+  "version": 1,
+  "blueprints": [
+    {
+      "key": "naruto",
+      "name": "Naruto",
+      "scope": "anilist",
+      "matchKeys": ["anilist:20", "anilist:1735", "anilist:97938", "anilist:16870"],
+      "matchTitles": ["Naruto", "Boruto"],
+      "fillerNote": "Canon path skips filler arcs and optional movies automatically.",
+      "fillerRanges": {
+        "anilist:20": [[26, 26], [97, 97], [101, 106], [136, 140], [143, 219]],
+        "anilist:1735": [[57, 71], [91, 112], [144, 151], [170, 171], [176, 196], [223, 242], [257, 260], [271, 271], [279, 281], [284, 289], [290, 295], [303, 320], [347, 361], [376, 377], [388, 390], [394, 413], [416, 417], [422, 423], [427, 450], [464, 468], [480, 483]]
+      },
+      "nodes": [
+        { "source": "anilist", "id": "20", "mediaType": "anime", "title": "Naruto", "format": "TV", "phase": "Original Series", "releaseDate": "2002-10-03", "epStart": 1, "epEnd": 101, "totalEp": 220, "canon": "canon" },
+        { "source": "anilist", "id": "442", "mediaType": "movie", "title": "Naruto the Movie: Ninja Clash in the Land of Snow", "format": "MOVIE", "phase": "Original Series", "releaseDate": "2004-08-21", "runtimeMin": 82, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 101 · Resume at Ep 102" },
+        { "source": "anilist", "id": "20", "mediaType": "anime", "title": "Naruto", "format": "TV", "phase": "Original Series", "releaseDate": "2002-10-03", "epStart": 102, "epEnd": 160, "totalEp": 220, "canon": "canon" },
+        { "source": "anilist", "id": "936", "mediaType": "movie", "title": "Naruto the Movie 2: Legend of the Stone of Gelel", "format": "MOVIE", "phase": "Original Series", "releaseDate": "2005-08-06", "runtimeMin": 97, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 160 · Resume at Ep 161" },
+        { "source": "anilist", "id": "20", "mediaType": "anime", "title": "Naruto", "format": "TV", "phase": "Original Series", "releaseDate": "2002-10-03", "epStart": 161, "epEnd": 196, "totalEp": 220, "canon": "filler" },
+        { "source": "anilist", "id": "2144", "mediaType": "movie", "title": "Naruto the Movie 3: Guardians of the Crescent Moon Kingdom", "format": "MOVIE", "phase": "Original Series", "releaseDate": "2006-08-05", "runtimeMin": 95, "canon": "filler", "breakpoint": true, "note": "Optional before Ep 197–220" },
+        { "source": "anilist", "id": "20", "mediaType": "anime", "title": "Naruto", "format": "TV", "phase": "Original Series", "releaseDate": "2002-10-03", "epStart": 197, "epEnd": 220, "totalEp": 220, "canon": "mixed_canon", "note": "Ep 220 closes Part I into Shippuden" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 1, "epEnd": 32, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "2472", "mediaType": "movie", "title": "Naruto Shippuden the Movie", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2007-08-04", "runtimeMin": 94, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 32 · Resume at Ep 33" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 33, "epEnd": 53, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "4437", "mediaType": "movie", "title": "Naruto Shippuden the Movie: Bonds", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2008-08-02", "runtimeMin": 93, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 53 · Resume at Ep 54" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 54, "epEnd": 89, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "6325", "mediaType": "movie", "title": "Naruto Shippuden the Movie: The Will of Fire", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2009-08-01", "runtimeMin": 95, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 89 · Resume at Ep 90" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 90, "epEnd": 169, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "8246", "mediaType": "movie", "title": "Naruto Shippuden the Movie: The Lost Tower", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2010-07-31", "runtimeMin": 85, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 169 · Resume at Ep 170" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 170, "epEnd": 221, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "10589", "mediaType": "movie", "title": "Naruto the Movie: Blood Prison", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2011-07-30", "runtimeMin": 102, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 221 · Resume at Ep 222" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 222, "epEnd": 275, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "13667", "mediaType": "movie", "title": "Road to Ninja: Naruto the Movie", "format": "MOVIE", "phase": "Shippuden", "releaseDate": "2012-07-28", "runtimeMin": 109, "canon": "filler", "breakpoint": true, "note": "Pause after Ep 275 · Resume at Ep 276" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Shippuden", "releaseDate": "2007-02-15", "epStart": 276, "epEnd": 493, "totalEp": 500, "canon": "canon" },
+        { "source": "anilist", "id": "16870", "mediaType": "movie", "title": "The Last: Naruto the Movie", "format": "MOVIE", "phase": "Blank Period", "releaseDate": "2014-12-06", "runtimeMin": 112, "canon": "canon", "breakpoint": true, "note": "Canonical bridge · Watch after Ep 493 before Ep 494" },
+        { "source": "anilist", "id": "1735", "mediaType": "anime", "title": "Naruto: Shippuden", "format": "TV", "phase": "Blank Period", "releaseDate": "2007-02-15", "epStart": 494, "epEnd": 500, "totalEp": 500, "canon": "canon", "note": "Final wedding arc" },
+        { "source": "anilist", "id": "21220", "mediaType": "movie", "title": "Boruto: Naruto the Movie", "format": "MOVIE", "phase": "New Era", "releaseDate": "2015-08-07", "runtimeMin": 96, "canon": "canon", "breakpoint": true, "note": "Optional recap of Boruto's Chuunin Exams arc" },
+        { "source": "anilist", "id": "97938", "mediaType": "anime", "title": "Boruto: Naruto Next Generations", "format": "TV", "phase": "New Era", "releaseDate": "2017-04-05", "epStart": 1, "epEnd": 293, "totalEp": 293, "canon": "mixed_canon" }
+      ]
+    },
+    {
+      "key": "bleach",
+      "name": "Bleach",
+      "scope": "anilist",
+      "matchKeys": ["anilist:269", "anilist:116674", "anilist:159322", "anilist:169755"],
+      "matchTitles": ["Bleach"],
+      "fillerRanges": {
+        "anilist:269": [[33, 33], [50, 50], [64, 108], [128, 137], [147, 149], [168, 189], [204, 205], [213, 214], [228, 266], [287, 287], [298, 299], [303, 305], [311, 341], [355, 355]]
+      },
+      "nodes": [
+        { "source": "anilist", "id": "269", "mediaType": "anime", "title": "Bleach", "format": "TV", "phase": "Soul Society & Arrancar", "releaseDate": "2004-10-05", "epStart": 1, "epEnd": 109, "totalEp": 366, "canon": "canon" },
+        { "source": "anilist", "id": "1686", "mediaType": "movie", "title": "Bleach: Memories of Nobody", "format": "MOVIE", "phase": "Soul Society & Arrancar", "releaseDate": "2006-12-16", "runtimeMin": 93, "canon": "mixed_canon", "breakpoint": true, "note": "Watch after Ep 109 · Resume at Ep 110" },
+        { "source": "anilist", "id": "269", "mediaType": "anime", "title": "Bleach", "format": "TV", "phase": "Soul Society & Arrancar", "releaseDate": "2004-10-05", "epStart": 110, "epEnd": 167, "totalEp": 366, "canon": "canon" },
+        { "source": "anilist", "id": "2889", "mediaType": "movie", "title": "Bleach: The DiamondDust Rebellion", "format": "MOVIE", "phase": "Soul Society & Arrancar", "releaseDate": "2007-12-22", "runtimeMin": 92, "canon": "filler", "breakpoint": true, "note": "Optional after Ep 167 · Resume at Ep 168" },
+        { "source": "anilist", "id": "269", "mediaType": "anime", "title": "Bleach", "format": "TV", "phase": "Soul Society & Arrancar", "releaseDate": "2004-10-05", "epStart": 168, "epEnd": 205, "totalEp": 366, "canon": "canon" },
+        { "source": "anilist", "id": "4835", "mediaType": "movie", "title": "Bleach: Fade to Black", "format": "MOVIE", "phase": "Soul Society & Arrancar", "releaseDate": "2008-12-13", "runtimeMin": 94, "canon": "filler", "breakpoint": true, "note": "Optional after Ep 205 · Resume at Ep 206" },
+        { "source": "anilist", "id": "269", "mediaType": "anime", "title": "Bleach", "format": "TV", "phase": "Soul Society & Arrancar", "releaseDate": "2004-10-05", "epStart": 206, "epEnd": 299, "totalEp": 366, "canon": "canon" },
+        { "source": "anilist", "id": "8247", "mediaType": "movie", "title": "Bleach: Hell Verse", "format": "MOVIE", "phase": "Soul Society & Arrancar", "releaseDate": "2010-12-04", "runtimeMin": 94, "canon": "filler", "breakpoint": true, "note": "Optional after Ep 299 · Resume at Ep 300" },
+        { "source": "anilist", "id": "269", "mediaType": "anime", "title": "Bleach", "format": "TV", "phase": "Fullbring Arc", "releaseDate": "2004-10-05", "epStart": 300, "epEnd": 366, "totalEp": 366, "canon": "canon" },
+        { "source": "anilist", "id": "116674", "mediaType": "anime", "title": "Bleach: Thousand-Year Blood War", "format": "TV", "phase": "Thousand-Year Blood War", "releaseDate": "2022-10-11", "totalEp": 13, "canon": "canon" },
+        { "source": "anilist", "id": "159322", "mediaType": "anime", "title": "Bleach: Thousand-Year Blood War - The Separation", "format": "TV", "phase": "Thousand-Year Blood War", "releaseDate": "2023-07-08", "totalEp": 13, "canon": "canon" },
+        { "source": "anilist", "id": "169755", "mediaType": "anime", "title": "Bleach: Thousand-Year Blood War - The Conflict", "format": "TV", "phase": "Thousand-Year Blood War", "releaseDate": "2024-10-05", "totalEp": 14, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "onepiece",
+      "name": "One Piece",
+      "scope": "anilist",
+      "matchKeys": ["anilist:21", "anilist:141902"],
+      "matchTitles": ["One Piece"],
+      "fillerRanges": {
+        "anilist:21": [[54, 60], [98, 99], [102, 102], [131, 143], [196, 206], [220, 225], [279, 283], [291, 292], [303, 303], [317, 319], [326, 336], [382, 384], [406, 407], [426, 429], [457, 458], [492, 492], [542, 542], [575, 578], [590, 590], [626, 628], [747, 750], [780, 782], [895, 896], [1029, 1030]]
+      },
+      "nodes": [
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "Grand Line (First Half)", "releaseDate": "1999-10-20", "epStart": 1, "epEnd": 425, "canon": "canon" },
+        { "source": "anilist", "id": "4155", "mediaType": "movie", "title": "One Piece Film: Strong World", "format": "MOVIE", "phase": "Grand Line (First Half)", "releaseDate": "2009-12-12", "runtimeMin": 113, "canon": "mixed_canon", "breakpoint": true, "note": "Watch after Thriller Bark / Ep 425 · Resume at Ep 426" },
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "New World", "releaseDate": "1999-10-20", "epStart": 426, "epEnd": 574, "canon": "canon" },
+        { "source": "anilist", "id": "12859", "mediaType": "movie", "title": "One Piece Film: Z", "format": "MOVIE", "phase": "New World", "releaseDate": "2012-12-15", "runtimeMin": 108, "canon": "filler", "breakpoint": true, "note": "Optional after Fish-Man Island / Ep 574" },
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "New World", "releaseDate": "1999-10-20", "epStart": 575, "epEnd": 746, "canon": "canon" },
+        { "source": "anilist", "id": "21335", "mediaType": "movie", "title": "One Piece Film: Gold", "format": "MOVIE", "phase": "New World", "releaseDate": "2016-07-23", "runtimeMin": 120, "canon": "filler", "breakpoint": true, "note": "Optional after Dressrosa / Ep 746" },
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "New World", "releaseDate": "1999-10-20", "epStart": 747, "epEnd": 891, "canon": "canon" },
+        { "source": "anilist", "id": "105143", "mediaType": "movie", "title": "One Piece: Stampede", "format": "MOVIE", "phase": "New World", "releaseDate": "2019-08-09", "runtimeMin": 101, "canon": "filler", "breakpoint": true, "note": "Optional before Wano / Ep 892" },
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "Wano & Final Saga", "releaseDate": "1999-10-20", "epStart": 892, "epEnd": 1030, "canon": "canon" },
+        { "source": "anilist", "id": "141902", "mediaType": "movie", "title": "One Piece Film: Red", "format": "MOVIE", "phase": "Wano & Final Saga", "releaseDate": "2022-08-06", "runtimeMin": 115, "canon": "mixed_canon", "breakpoint": true, "note": "Best after Ep 1030 · Resume Ep 1031+" },
+        { "source": "anilist", "id": "21", "mediaType": "anime", "title": "One Piece", "format": "TV", "phase": "Wano & Final Saga", "releaseDate": "1999-10-20", "epStart": 1031, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "dragonball",
+      "name": "Dragon Ball",
+      "scope": "anilist",
+      "matchKeys": ["anilist:223", "anilist:813", "anilist:21175", "anilist:101302", "anilist:140958"],
+      "matchTitles": ["Dragon Ball"],
+      "fillerRanges": {
+        "anilist:813": [[9, 17], [39, 44], [108, 117], [125, 125], [170, 174], [195, 199], [274, 274], [288, 288]]
+      },
+      "nodes": [
+        { "source": "anilist", "id": "223", "mediaType": "anime", "title": "Dragon Ball", "format": "TV", "phase": "Original Era", "releaseDate": "1986-02-26", "totalEp": 153, "canon": "canon" },
+        { "source": "anilist", "id": "813", "mediaType": "anime", "title": "Dragon Ball Z", "format": "TV", "phase": "Z Era", "releaseDate": "1989-04-26", "totalEp": 291, "canon": "canon" },
+        { "source": "anilist", "id": "14837", "mediaType": "movie", "title": "Dragon Ball Z: Battle of Gods", "format": "MOVIE", "phase": "God Era", "releaseDate": "2013-03-30", "runtimeMin": 85, "canon": "canon", "breakpoint": true, "note": "Covers Super Ep 1–14 in film quality" },
+        { "source": "anilist", "id": "20778", "mediaType": "movie", "title": "Dragon Ball Z: Resurrection 'F'", "format": "MOVIE", "phase": "God Era", "releaseDate": "2015-04-18", "runtimeMin": 93, "canon": "canon", "breakpoint": true, "note": "Covers Super Ep 15–27" },
+        { "source": "anilist", "id": "21175", "mediaType": "anime", "title": "Dragon Ball Super", "format": "TV", "phase": "Super Era", "releaseDate": "2015-07-05", "epStart": 28, "epEnd": 131, "totalEp": 131, "canon": "canon", "note": "Resume at Ep 28 after Resurrection 'F'" },
+        { "source": "anilist", "id": "101302", "mediaType": "movie", "title": "Dragon Ball Super: Broly", "format": "MOVIE", "phase": "Super Era", "releaseDate": "2018-12-14", "runtimeMin": 100, "canon": "canon", "breakpoint": true, "note": "Direct canon sequel after Super Ep 131" },
+        { "source": "anilist", "id": "140958", "mediaType": "movie", "title": "Dragon Ball Super: Super Hero", "format": "MOVIE", "phase": "Super Era", "releaseDate": "2022-06-11", "runtimeMin": 100, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "fate",
+      "name": "Fate",
+      "scope": "anilist",
+      "matchKeys": ["anilist:10087", "anilist:19603", "anilist:20792", "anilist:20791"],
+      "matchTitles": ["Fate/"],
+      "nodes": [
+        { "source": "anilist", "id": "10087", "mediaType": "anime", "title": "Fate/Zero", "format": "TV", "phase": "Fourth Holy Grail War", "releaseDate": "2011-10-02", "totalEp": 13, "canon": "canon" },
+        { "source": "anilist", "id": "11741", "mediaType": "anime", "title": "Fate/Zero Season 2", "format": "TV", "phase": "Fourth Holy Grail War", "releaseDate": "2012-04-08", "totalEp": 12, "canon": "canon" },
+        { "source": "anilist", "id": "19603", "mediaType": "anime", "title": "Fate/stay night: Unlimited Blade Works", "format": "TV", "phase": "Fifth Holy Grail War", "releaseDate": "2014-10-12", "totalEp": 12, "canon": "canon" },
+        { "source": "anilist", "id": "20792", "mediaType": "anime", "title": "Fate/stay night: Unlimited Blade Works Season 2", "format": "TV", "phase": "Fifth Holy Grail War", "releaseDate": "2015-04-05", "totalEp": 13, "canon": "canon" },
+        { "source": "anilist", "id": "20791", "mediaType": "movie", "title": "Fate/stay night: Heaven's Feel I. presage flower", "format": "MOVIE", "phase": "Heaven's Feel Route", "releaseDate": "2017-10-14", "runtimeMin": 120, "canon": "canon" },
+        { "source": "anilist", "id": "21718", "mediaType": "movie", "title": "Fate/stay night: Heaven's Feel II. lost butterfly", "format": "MOVIE", "phase": "Heaven's Feel Route", "releaseDate": "2019-01-12", "runtimeMin": 117, "canon": "canon" },
+        { "source": "anilist", "id": "21719", "mediaType": "movie", "title": "Fate/stay night: Heaven's Feel III. spring song", "format": "MOVIE", "phase": "Heaven's Feel Route", "releaseDate": "2020-08-15", "runtimeMin": 122, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "jjk",
+      "name": "Jujutsu Kaisen",
+      "scope": "anilist",
+      "matchKeys": ["anilist:113415", "anilist:131573", "anilist:145064"],
+      "matchTitles": ["Jujutsu Kaisen"],
+      "nodes": [
+        { "source": "anilist", "id": "131573", "mediaType": "movie", "title": "Jujutsu Kaisen 0", "format": "MOVIE", "phase": "Prequel", "releaseDate": "2021-12-24", "runtimeMin": 105, "canon": "canon", "breakpoint": true, "note": "Chronological prequel set 1 year before S1" },
+        { "source": "anilist", "id": "113415", "mediaType": "anime", "title": "Jujutsu Kaisen", "format": "TV", "phase": "Main Series", "releaseDate": "2020-10-03", "totalEp": 24, "canon": "canon" },
+        { "source": "anilist", "id": "145064", "mediaType": "anime", "title": "Jujutsu Kaisen Season 2", "format": "TV", "phase": "Main Series", "releaseDate": "2023-07-06", "totalEp": 23, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "mha",
+      "name": "My Hero Academia",
+      "scope": "anilist",
+      "matchKeys": ["anilist:21459", "anilist:21856", "anilist:100166", "anilist:104276", "anilist:117193", "anilist:139630", "anilist:163139"],
+      "matchTitles": ["My Hero Academia", "Boku no Hero Academia"],
+      "nodes": [
+        { "source": "anilist", "id": "21459", "mediaType": "anime", "title": "My Hero Academia", "format": "TV", "phase": "U.A. Beginnings", "releaseDate": "2016-04-03", "totalEp": 13, "canon": "canon" },
+        { "source": "anilist", "id": "21856", "mediaType": "anime", "title": "My Hero Academia Season 2", "format": "TV", "phase": "U.A. Beginnings", "releaseDate": "2017-03-25", "totalEp": 25, "canon": "canon" },
+        { "source": "anilist", "id": "100723", "mediaType": "movie", "title": "My Hero Academia: Two Heroes", "format": "MOVIE", "phase": "U.A. Beginnings", "releaseDate": "2018-08-03", "runtimeMin": 96, "canon": "canon", "breakpoint": true, "note": "Watch between Season 2 and Season 3" },
+        { "source": "anilist", "id": "100166", "mediaType": "anime", "title": "My Hero Academia Season 3", "format": "TV", "phase": "Pro Hero Arc", "releaseDate": "2018-04-07", "totalEp": 25, "canon": "canon" },
+        { "source": "anilist", "id": "104276", "mediaType": "anime", "title": "My Hero Academia Season 4", "format": "TV", "phase": "Pro Hero Arc", "releaseDate": "2019-10-12", "totalEp": 25, "canon": "canon" },
+        { "source": "anilist", "id": "108553", "mediaType": "movie", "title": "My Hero Academia: Heroes Rising", "format": "MOVIE", "phase": "Pro Hero Arc", "releaseDate": "2019-12-20", "runtimeMin": 104, "canon": "canon", "breakpoint": true, "note": "Watch after Season 4 / mid Season 5" },
+        { "source": "anilist", "id": "117193", "mediaType": "anime", "title": "My Hero Academia Season 5", "format": "TV", "phase": "War Saga", "releaseDate": "2021-03-27", "totalEp": 25, "canon": "canon" },
+        { "source": "anilist", "id": "126659", "mediaType": "movie", "title": "My Hero Academia: World Heroes' Mission", "format": "MOVIE", "phase": "War Saga", "releaseDate": "2021-08-06", "runtimeMin": 104, "canon": "canon", "breakpoint": true, "note": "Watch after Season 5 before Season 6" },
+        { "source": "anilist", "id": "139630", "mediaType": "anime", "title": "My Hero Academia Season 6", "format": "TV", "phase": "War Saga", "releaseDate": "2022-10-01", "totalEp": 25, "canon": "canon" },
+        { "source": "anilist", "id": "163139", "mediaType": "anime", "title": "My Hero Academia Season 7", "format": "TV", "phase": "Final Act", "releaseDate": "2024-05-04", "totalEp": 21, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "demonslayer",
+      "name": "Demon Slayer",
+      "scope": "anilist",
+      "matchKeys": ["anilist:101922", "anilist:112151", "anilist:142329", "anilist:145139", "anilist:166240"],
+      "matchTitles": ["Demon Slayer", "Kimetsu no Yaiba"],
+      "nodes": [
+        { "source": "anilist", "id": "101922", "mediaType": "anime", "title": "Demon Slayer: Kimetsu no Yaiba", "format": "TV", "phase": "Main Series", "releaseDate": "2019-04-06", "totalEp": 26, "canon": "canon" },
+        { "source": "anilist", "id": "112151", "mediaType": "movie", "title": "Demon Slayer -Kimetsu no Yaiba- The Movie: Mugen Train", "format": "MOVIE", "phase": "Main Series", "releaseDate": "2020-10-16", "runtimeMin": 117, "canon": "canon", "breakpoint": true, "note": "Direct canon bridge between S1 & Entertainment District" },
+        { "source": "anilist", "id": "142329", "mediaType": "anime", "title": "Demon Slayer: Entertainment District Arc", "format": "TV", "phase": "Main Series", "releaseDate": "2021-12-05", "totalEp": 11, "canon": "canon" },
+        { "source": "anilist", "id": "145139", "mediaType": "anime", "title": "Demon Slayer: Swordsmith Village Arc", "format": "TV", "phase": "Main Series", "releaseDate": "2023-04-09", "totalEp": 11, "canon": "canon" },
+        { "source": "anilist", "id": "166240", "mediaType": "anime", "title": "Demon Slayer: Hashira Training Arc", "format": "TV", "phase": "Main Series", "releaseDate": "2024-05-12", "totalEp": 8, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "mcu",
+      "name": "Marvel Cinematic Universe",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:1726", "tmdb:24428", "tmdb:299536", "tmdb:299534", "tmdb:84958", "tmdb:85271", "tmdb:634649", "tmdb:533535"],
+      "matchCollections": ["86311", "131295", "131292", "131296", "284433", "422834", "531241", "529892"],
+      "matchTitles": ["Avengers", "Iron Man", "Captain America", "Thor:", "Guardians of the Galaxy", "WandaVision", "Loki", "Spider-Man: Homecoming", "Spider-Man: Far From Home", "Spider-Man: No Way Home", "Doctor Strange", "Black Panther", "Ant-Man", "Deadpool & Wolverine"],
+      "nodes": [
+        { "source": "tmdb", "id": "1771", "mediaType": "movie", "title": "Captain America: The First Avenger", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2011-07-22", "runtimeMin": 124, "canon": "canon" },
+        { "source": "tmdb", "id": "299537", "mediaType": "movie", "title": "Captain Marvel", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2019-03-06", "runtimeMin": 124, "canon": "canon", "note": "Set in 1995 — introduces Carol Danvers & SHIELD" },
+        { "source": "tmdb", "id": "1726", "mediaType": "movie", "title": "Iron Man", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2008-05-02", "runtimeMin": 126, "canon": "canon" },
+        { "source": "tmdb", "id": "10138", "mediaType": "movie", "title": "Iron Man 2", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2010-05-07", "runtimeMin": 124, "canon": "canon" },
+        { "source": "tmdb", "id": "1724", "mediaType": "movie", "title": "The Incredible Hulk", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2008-06-13", "runtimeMin": 112, "canon": "canon" },
+        { "source": "tmdb", "id": "10195", "mediaType": "movie", "title": "Thor", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2011-05-06", "runtimeMin": 115, "canon": "canon" },
+        { "source": "tmdb", "id": "24428", "mediaType": "movie", "title": "The Avengers", "format": "MOVIE", "phase": "Infinity Saga · Phase 1", "releaseDate": "2012-05-04", "runtimeMin": 143, "canon": "canon", "breakpoint": true, "note": "Phase 1 climax · Battle of New York" },
+        { "source": "tmdb", "id": "68721", "mediaType": "movie", "title": "Iron Man 3", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2013-05-03", "runtimeMin": 130, "canon": "canon" },
+        { "source": "tmdb", "id": "76338", "mediaType": "movie", "title": "Thor: The Dark World", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2013-11-08", "runtimeMin": 112, "canon": "canon" },
+        { "source": "tmdb", "id": "100402", "mediaType": "movie", "title": "Captain America: The Winter Soldier", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2014-04-04", "runtimeMin": 136, "canon": "canon" },
+        { "source": "tmdb", "id": "118340", "mediaType": "movie", "title": "Guardians of the Galaxy", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2014-08-01", "runtimeMin": 121, "canon": "canon" },
+        { "source": "tmdb", "id": "283995", "mediaType": "movie", "title": "Guardians of the Galaxy Vol. 2", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2017-05-05", "runtimeMin": 137, "canon": "canon", "note": "Set months after Vol. 1" },
+        { "source": "tmdb", "id": "99861", "mediaType": "movie", "title": "Avengers: Age of Ultron", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2015-05-01", "runtimeMin": 141, "canon": "canon" },
+        { "source": "tmdb", "id": "102899", "mediaType": "movie", "title": "Ant-Man", "format": "MOVIE", "phase": "Infinity Saga · Phase 2", "releaseDate": "2015-07-17", "runtimeMin": 117, "canon": "canon" },
+        { "source": "tmdb", "id": "271110", "mediaType": "movie", "title": "Captain America: Civil War", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2016-05-06", "runtimeMin": 147, "canon": "canon" },
+        { "source": "tmdb", "id": "497698", "mediaType": "movie", "title": "Black Widow", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2021-07-09", "runtimeMin": 134, "canon": "canon", "note": "Set immediately after Civil War" },
+        { "source": "tmdb", "id": "284054", "mediaType": "movie", "title": "Black Panther", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2018-02-16", "runtimeMin": 134, "canon": "canon" },
+        { "source": "tmdb", "id": "315635", "mediaType": "movie", "title": "Spider-Man: Homecoming", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2017-07-07", "runtimeMin": 133, "canon": "canon" },
+        { "source": "tmdb", "id": "284052", "mediaType": "movie", "title": "Doctor Strange", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2016-11-04", "runtimeMin": 115, "canon": "canon" },
+        { "source": "tmdb", "id": "284053", "mediaType": "movie", "title": "Thor: Ragnarok", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2017-11-03", "runtimeMin": 130, "canon": "canon" },
+        { "source": "tmdb", "id": "363088", "mediaType": "movie", "title": "Ant-Man and the Wasp", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2018-07-06", "runtimeMin": 118, "canon": "canon" },
+        { "source": "tmdb", "id": "299536", "mediaType": "movie", "title": "Avengers: Infinity War", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2018-04-27", "runtimeMin": 149, "canon": "canon" },
+        { "source": "tmdb", "id": "299534", "mediaType": "movie", "title": "Avengers: Endgame", "format": "MOVIE", "phase": "Infinity Saga · Phase 3", "releaseDate": "2019-04-26", "runtimeMin": 181, "canon": "canon", "breakpoint": true, "note": "Infinity Saga finale" },
+        { "source": "tmdb", "id": "84958", "mediaType": "series", "title": "Loki", "format": "TV", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2021-06-09", "totalEp": 12, "canon": "canon", "note": "Follows 2012 variant straight from Endgame" },
+        { "source": "tmdb", "id": "85271", "mediaType": "series", "title": "WandaVision", "format": "TV", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2021-01-15", "totalEp": 9, "canon": "canon" },
+        { "source": "tmdb", "id": "88396", "mediaType": "series", "title": "The Falcon and the Winter Soldier", "format": "TV", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2021-03-19", "totalEp": 6, "canon": "canon" },
+        { "source": "tmdb", "id": "429617", "mediaType": "movie", "title": "Spider-Man: Far From Home", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2019-07-02", "runtimeMin": 129, "canon": "canon" },
+        { "source": "tmdb", "id": "566525", "mediaType": "movie", "title": "Shang-Chi and the Legend of the Ten Rings", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2021-09-03", "runtimeMin": 132, "canon": "canon" },
+        { "source": "tmdb", "id": "634649", "mediaType": "movie", "title": "Spider-Man: No Way Home", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2021-12-17", "runtimeMin": 148, "canon": "canon" },
+        { "source": "tmdb", "id": "453395", "mediaType": "movie", "title": "Doctor Strange in the Multiverse of Madness", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-05-06", "runtimeMin": 126, "canon": "canon" },
+        { "source": "tmdb", "id": "616037", "mediaType": "movie", "title": "Thor: Love and Thunder", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-07-08", "runtimeMin": 119, "canon": "canon" },
+        { "source": "tmdb", "id": "505642", "mediaType": "movie", "title": "Black Panther: Wakanda Forever", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-11-11", "runtimeMin": 161, "canon": "canon" },
+        { "source": "tmdb", "id": "447365", "mediaType": "movie", "title": "Guardians of the Galaxy Vol. 3", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2023-05-05", "runtimeMin": 150, "canon": "canon" },
+        { "source": "tmdb", "id": "533535", "mediaType": "movie", "title": "Deadpool & Wolverine", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2024-07-26", "runtimeMin": 128, "canon": "canon" },
+        { "source": "tmdb", "id": "202555", "mediaType": "series", "title": "Daredevil: Born Again", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-03-04", "totalEp": 9, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "starwars",
+      "name": "Star Wars",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:11", "tmdb:1891", "tmdb:1892", "tmdb:1893", "tmdb:82856", "tmdb:83867"],
+      "matchCollections": ["10"],
+      "matchTitles": ["Star Wars", "The Mandalorian", "Andor", "Ahsoka", "Rogue One", "Obi-Wan Kenobi"],
+      "nodes": [
+        { "source": "tmdb", "id": "1893", "mediaType": "movie", "title": "Star Wars: Episode I - The Phantom Menace", "format": "MOVIE", "phase": "Fall of the Jedi", "releaseDate": "1999-05-19", "runtimeMin": 136, "canon": "canon" },
+        { "source": "tmdb", "id": "1894", "mediaType": "movie", "title": "Star Wars: Episode II - Attack of the Clones", "format": "MOVIE", "phase": "Fall of the Jedi", "releaseDate": "2002-05-16", "runtimeMin": 142, "canon": "canon" },
+        { "source": "tmdb", "id": "4194", "mediaType": "series", "title": "Star Wars: The Clone Wars", "format": "TV", "phase": "Fall of the Jedi", "releaseDate": "2008-10-03", "totalEp": 133, "canon": "canon" },
+        { "source": "tmdb", "id": "1895", "mediaType": "movie", "title": "Star Wars: Episode III - Revenge of the Sith", "format": "MOVIE", "phase": "Fall of the Jedi", "releaseDate": "2005-05-19", "runtimeMin": 140, "canon": "canon" },
+        { "source": "tmdb", "id": "92830", "mediaType": "series", "title": "Obi-Wan Kenobi", "format": "TV", "phase": "Reign of the Empire", "releaseDate": "2022-05-27", "totalEp": 6, "canon": "canon" },
+        { "source": "tmdb", "id": "83867", "mediaType": "series", "title": "Andor", "format": "TV", "phase": "Age of Rebellion", "releaseDate": "2022-09-21", "totalEp": 12, "canon": "canon" },
+        { "source": "tmdb", "id": "330459", "mediaType": "movie", "title": "Rogue One: A Star Wars Story", "format": "MOVIE", "phase": "Age of Rebellion", "releaseDate": "2016-12-16", "runtimeMin": 133, "canon": "canon", "breakpoint": true, "note": "Leads directly into Episode IV" },
+        { "source": "tmdb", "id": "11", "mediaType": "movie", "title": "Star Wars: Episode IV - A New Hope", "format": "MOVIE", "phase": "Age of Rebellion", "releaseDate": "1977-05-25", "runtimeMin": 121, "canon": "canon" },
+        { "source": "tmdb", "id": "1891", "mediaType": "movie", "title": "Star Wars: Episode V - The Empire Strikes Back", "format": "MOVIE", "phase": "Age of Rebellion", "releaseDate": "1980-05-21", "runtimeMin": 124, "canon": "canon" },
+        { "source": "tmdb", "id": "1892", "mediaType": "movie", "title": "Star Wars: Episode VI - Return of the Jedi", "format": "MOVIE", "phase": "Age of Rebellion", "releaseDate": "1983-05-25", "runtimeMin": 131, "canon": "canon" },
+        { "source": "tmdb", "id": "82856", "mediaType": "series", "title": "The Mandalorian", "format": "TV", "phase": "The New Republic", "releaseDate": "2019-11-12", "totalEp": 24, "canon": "canon" },
+        { "source": "tmdb", "id": "114461", "mediaType": "series", "title": "Ahsoka", "format": "TV", "phase": "The New Republic", "releaseDate": "2023-08-22", "totalEp": 8, "canon": "canon" },
+        { "source": "tmdb", "id": "140607", "mediaType": "movie", "title": "Star Wars: The Force Awakens", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2015-12-18", "runtimeMin": 138, "canon": "canon" },
+        { "source": "tmdb", "id": "181808", "mediaType": "movie", "title": "Star Wars: The Last Jedi", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2017-12-15", "runtimeMin": 152, "canon": "canon" },
+        { "source": "tmdb", "id": "181812", "mediaType": "movie", "title": "Star Wars: The Rise of Skywalker", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2019-12-20", "runtimeMin": 142, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "lotr",
+      "name": "Middle-earth",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:120", "tmdb:121", "tmdb:122", "tmdb:49051"],
+      "matchCollections": ["119", "121938"],
+      "matchTitles": ["Lord of the Rings", "The Hobbit"],
+      "nodes": [
+        { "source": "tmdb", "id": "49051", "mediaType": "movie", "title": "The Hobbit: An Unexpected Journey", "format": "MOVIE", "phase": "The Hobbit Trilogy", "releaseDate": "2012-12-14", "runtimeMin": 169, "canon": "canon" },
+        { "source": "tmdb", "id": "57158", "mediaType": "movie", "title": "The Hobbit: The Desolation of Smaug", "format": "MOVIE", "phase": "The Hobbit Trilogy", "releaseDate": "2013-12-13", "runtimeMin": 161, "canon": "canon" },
+        { "source": "tmdb", "id": "122917", "mediaType": "movie", "title": "The Hobbit: The Battle of the Five Armies", "format": "MOVIE", "phase": "The Hobbit Trilogy", "releaseDate": "2014-12-17", "runtimeMin": 144, "canon": "canon" },
+        { "source": "tmdb", "id": "120", "mediaType": "movie", "title": "The Lord of the Rings: The Fellowship of the Ring", "format": "MOVIE", "phase": "Lord of the Rings Trilogy", "releaseDate": "2001-12-19", "runtimeMin": 178, "canon": "canon" },
+        { "source": "tmdb", "id": "121", "mediaType": "movie", "title": "The Lord of the Rings: The Two Towers", "format": "MOVIE", "phase": "Lord of the Rings Trilogy", "releaseDate": "2002-12-18", "runtimeMin": 179, "canon": "canon" },
+        { "source": "tmdb", "id": "122", "mediaType": "movie", "title": "The Lord of the Rings: The Return of the King", "format": "MOVIE", "phase": "Lord of the Rings Trilogy", "releaseDate": "2003-12-17", "runtimeMin": 201, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "johnwick",
+      "name": "John Wick",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:245891", "tmdb:324552", "tmdb:458156", "tmdb:603692"],
+      "matchCollections": ["404609"],
+      "matchTitles": ["John Wick"],
+      "nodes": [
+        { "source": "tmdb", "id": "245891", "mediaType": "movie", "title": "John Wick", "format": "MOVIE", "phase": "High Table Saga", "releaseDate": "2014-10-24", "runtimeMin": 101, "canon": "canon" },
+        { "source": "tmdb", "id": "324552", "mediaType": "movie", "title": "John Wick: Chapter 2", "format": "MOVIE", "phase": "High Table Saga", "releaseDate": "2017-02-10", "runtimeMin": 122, "canon": "canon" },
+        { "source": "tmdb", "id": "458156", "mediaType": "movie", "title": "John Wick: Chapter 3 - Parabellum", "format": "MOVIE", "phase": "High Table Saga", "releaseDate": "2019-05-17", "runtimeMin": 131, "canon": "canon" },
+        { "source": "tmdb", "id": "603692", "mediaType": "movie", "title": "John Wick: Chapter 4", "format": "MOVIE", "phase": "High Table Saga", "releaseDate": "2023-03-24", "runtimeMin": 169, "canon": "canon" }
+      ]
+    },
+    {
+      "key": "harrypotter",
+      "name": "Wizarding World",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:671", "tmdb:672", "tmdb:673", "tmdb:674", "tmdb:675", "tmdb:767", "tmdb:12444", "tmdb:12445"],
+      "matchCollections": ["1241"],
+      "matchTitles": ["Harry Potter"],
+      "nodes": [
+        { "source": "tmdb", "id": "671", "mediaType": "movie", "title": "Harry Potter and the Philosopher's Stone", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2001-11-16", "runtimeMin": 152, "canon": "canon" },
+        { "source": "tmdb", "id": "672", "mediaType": "movie", "title": "Harry Potter and the Chamber of Secrets", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2002-11-15", "runtimeMin": 161, "canon": "canon" },
+        { "source": "tmdb", "id": "673", "mediaType": "movie", "title": "Harry Potter and the Prisoner of Azkaban", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2004-06-04", "runtimeMin": 141, "canon": "canon" },
+        { "source": "tmdb", "id": "674", "mediaType": "movie", "title": "Harry Potter and the Goblet of Fire", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2005-11-18", "runtimeMin": 157, "canon": "canon" },
+        { "source": "tmdb", "id": "675", "mediaType": "movie", "title": "Harry Potter and the Order of the Phoenix", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2007-07-11", "runtimeMin": 138, "canon": "canon" },
+        { "source": "tmdb", "id": "767", "mediaType": "movie", "title": "Harry Potter and the Half-Blood Prince", "format": "MOVIE", "phase": "Hogwarts Years", "releaseDate": "2009-07-15", "runtimeMin": 153, "canon": "canon" },
+        { "source": "tmdb", "id": "12444", "mediaType": "movie", "title": "Harry Potter and the Deathly Hallows: Part 1", "format": "MOVIE", "phase": "Final Battle", "releaseDate": "2010-11-19", "runtimeMin": 146, "canon": "canon" },
+        { "source": "tmdb", "id": "12445", "mediaType": "movie", "title": "Harry Potter and the Deathly Hallows: Part 2", "format": "MOVIE", "phase": "Final Battle", "releaseDate": "2011-07-15", "runtimeMin": 130, "canon": "canon" }
+      ]
+    }
+  ]
+}

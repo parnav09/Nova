@@ -74,17 +74,22 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.ItemTagEntity
 import com.example.data.local.MediaItemEntity
 import com.example.data.local.TagEntity
+import com.example.domain.CanonMode
+import com.example.domain.EnrichedTimelineHub
 import com.example.domain.NovaTextUtils
 import com.example.domain.SmartIdentityEngine
-import com.example.domain.TimelineGroup
-import com.example.domain.TimelineGroupEngine
+import com.example.domain.StoryBlueprintCatalog
+import com.example.domain.StoryTimelineEngine
+import com.example.domain.StoryTimelineNode
+import com.example.domain.TimelineOrderMode
+import com.example.ui.components.StoryTimelineRail
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
-import com.example.ui.design.statusAccentColor
 import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
@@ -96,6 +101,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -103,7 +109,16 @@ fun TimelinesTagsScreen(
     allItems: List<MediaItemEntity>,
     tags: List<TagEntity>,
     itemTags: List<ItemTagEntity>,
+    blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
+    orderMode: TimelineOrderMode = TimelineOrderMode.MY_ORDER,
+    onOrderModeChange: (TimelineOrderMode) -> Unit = {},
+    globalSkipFiller: Boolean = true,
+    perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+    onToggleFranchiseFiller: (String) -> Unit = {},
     onOpenDetails: (String) -> Unit,
+    onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
+    onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
+    onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
     onOpenSuperTag: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -111,25 +126,30 @@ fun TimelinesTagsScreen(
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
     var mode by remember { mutableStateOf("timeline") } // "timeline" or "tags"
-    var matrixOrder by remember { mutableStateOf("release") } // "release" or "my"
     var selectedFranchiseKey by remember { mutableStateOf<String?>(null) } // null = All hubs
     var activeTagId by remember { mutableStateOf<String?>(null) }
 
-    // Grouped Franchise Timeline Hubs so Naruto, One Piece, etc., are never jumbled together
-    val timelineGroups = remember(allItems, matrixOrder) {
-        TimelineGroupEngine.group(allItems, matrixOrder)
+    // Unified Story Timeline hubs (includes completed/on-hold so prequels & watched movies stay anchored)
+    val timelineHubs = remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
+        StoryTimelineEngine.groupVaultItemsForTimelines(
+            allItems = allItems,
+            catalog = blueprintCatalog,
+            orderMode = orderMode,
+            globalSkipFiller = globalSkipFiller,
+            perFranchiseSkipFiller = perFranchiseSkipFiller
+        )
     }
 
     // Per-hub expand/collapse state; smart default opens up to first 3 hubs + any airing today
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
-    fun isGroupExpanded(group: TimelineGroup, index: Int): Boolean {
+    fun isGroupExpanded(hub: EnrichedTimelineHub, index: Int): Boolean {
         if (selectedFranchiseKey != null) return true
-        return expandedOverrides[group.franchiseKey] ?: (group.hasDropToday || index < 3 || timelineGroups.size <= 3)
+        return expandedOverrides[hub.franchiseKey] ?: (hub.hasDropToday || index < 2 || timelineHubs.size <= 2)
     }
 
-    val visibleGroups = remember(timelineGroups, selectedFranchiseKey) {
-        if (selectedFranchiseKey == null) timelineGroups
-        else timelineGroups.filter { it.franchiseKey == selectedFranchiseKey }
+    val visibleHubs = remember(timelineHubs, selectedFranchiseKey) {
+        if (selectedFranchiseKey == null) timelineHubs
+        else timelineHubs.filter { it.franchiseKey == selectedFranchiseKey }
     }
 
     val tagCounts = remember(itemTags, allItems) {
@@ -172,7 +192,7 @@ fun TimelinesTagsScreen(
 
         val filterAlpha = remember { Animatable(1f) }
         val filterLiftPx = remember { Animatable(0f) }
-        LaunchedEffect(matrixOrder, selectedFranchiseKey) {
+        LaunchedEffect(orderMode, selectedFranchiseKey) {
             filterAlpha.snapTo(0.28f)
             filterLiftPx.snapTo(14f)
             launch { filterAlpha.animateTo(1f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
@@ -193,28 +213,31 @@ fun TimelinesTagsScreen(
         ) { currentMode ->
         Column(modifier = Modifier.fillMaxSize()) {
         if (currentMode == "timeline") {
-            // Order toggle (GPU gliding pill) + Expand/Collapse All control when multiple franchise hubs exist
+            // Order toggle (default My Order | Release Order) + Expand/Collapse All control
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 SlidingSegmentedControl(
-                    options = listOf("release" to "Release Order", "my" to "My Order"),
-                    selected = matrixOrder,
-                    onSelect = { matrixOrder = it },
+                    options = listOf(
+                        TimelineOrderMode.MY_ORDER.key to TimelineOrderMode.MY_ORDER.label,
+                        TimelineOrderMode.RELEASE_ORDER.key to TimelineOrderMode.RELEASE_ORDER.label
+                    ),
+                    selected = orderMode.key,
+                    onSelect = { onOrderModeChange(TimelineOrderMode.fromKey(it)) },
                     compact = true,
                     tagPrefix = "timeline_order",
                     modifier = Modifier.weight(1f)
                 )
 
-                if (timelineGroups.size >= 2 && selectedFranchiseKey == null) {
-                    val allExpanded = timelineGroups.indices.all { idx -> isGroupExpanded(timelineGroups[idx], idx) }
+                if (timelineHubs.size >= 2 && selectedFranchiseKey == null) {
+                    val allExpanded = timelineHubs.indices.all { idx -> isGroupExpanded(timelineHubs[idx], idx) }
                     Surface(
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             val target = !allExpanded
-                            timelineGroups.forEach { expandedOverrides[it.franchiseKey] = target }
+                            timelineHubs.forEach { expandedOverrides[it.franchiseKey] = target }
                         },
                         shape = CircleShape,
                         color = GlassFillBright,
@@ -235,7 +258,7 @@ fun TimelinesTagsScreen(
                 }
             }
 
-            if (timelineGroups.size >= 2) {
+            if (timelineHubs.size >= 2) {
                 Spacer(Modifier.height(10.dp))
                 // Crisp Franchise Quick-Switcher strip with iconic vector emblem badges
                 LazyRow(
@@ -245,7 +268,7 @@ fun TimelinesTagsScreen(
                 ) {
                     item(key = "all_hubs") {
                         val active = selectedFranchiseKey == null
-                        val totalCount = timelineGroups.sumOf { it.items.size }
+                        val totalCount = timelineHubs.sumOf { it.vaultItems.size }
                         Surface(
                             onClick = {
                                 if (selectedFranchiseKey != null) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
@@ -272,20 +295,20 @@ fun TimelinesTagsScreen(
                             }
                         }
                     }
-                    items(timelineGroups, key = { "pill_${it.franchiseKey}" }) { group ->
-                        val active = selectedFranchiseKey == group.franchiseKey
-                        val accent = ChameleonColor.parseHexOrNull(group.accentHex) ?: FrostCyan
+                    items(timelineHubs, key = { "pill_${it.franchiseKey}" }) { hub ->
+                        val active = selectedFranchiseKey == hub.franchiseKey
+                        val accent = ChameleonColor.parseHexOrNull(hub.accentHex) ?: FrostCyan
                         Surface(
                             onClick = {
                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                selectedFranchiseKey = if (active) null else group.franchiseKey
+                                selectedFranchiseKey = if (active) null else hub.franchiseKey
                             },
                             shape = RoundedCornerShape(999.dp),
                             color = if (active) accent.copy(alpha = 0.22f) else OnyxRaised,
                             border = BorderStroke(1.dp, if (active) accent else accent.copy(alpha = 0.35f)),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
-                                .testTag("timeline_filter_${group.franchiseKey}")
+                                .testTag("timeline_filter_${hub.franchiseKey}")
                         ) {
                             Row(
                                 modifier = Modifier.padding(start = 8.dp, end = 12.dp),
@@ -293,14 +316,14 @@ fun TimelinesTagsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
                                 NovaEmblemBadge(
-                                    emblem = group.emblem,
-                                    monogram = group.monogram,
+                                    emblem = hub.emblem,
+                                    monogram = hub.monogram,
                                     accentColor = accent,
                                     size = 24.dp,
                                     circular = true
                                 )
                                 Text(
-                                    text = "${group.franchiseName} · ${group.items.size}",
+                                    text = "${hub.franchiseName} · ${hub.vaultItems.size}",
                                     color = if (active) PureWhite else TextPrimary,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -315,7 +338,7 @@ fun TimelinesTagsScreen(
 
             Spacer(Modifier.height(14.dp))
 
-            if (visibleGroups.isEmpty()) {
+            if (visibleHubs.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
@@ -323,9 +346,9 @@ fun TimelinesTagsScreen(
                 ) {
                     Icon(Icons.Rounded.Schedule, contentDescription = null, tint = FrostCyan.copy(alpha = 0.6f), modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(12.dp))
-                    Text("No active drops yet", fontFamily = OutfitFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PureWhite)
+                    Text("No active timelines yet", fontFamily = OutfitFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PureWhite)
                     Spacer(Modifier.height(6.dp))
-                    Text("Items in Watching and Watchlist group automatically by franchise with live UTC countdowns.", color = TextSecondary, fontSize = 13.sp)
+                    Text("Add any anime, movie, or series to build its in-universe watch order with breakpoints.", color = TextSecondary, fontSize = 13.sp)
                 }
             } else {
                 LazyColumn(
@@ -336,15 +359,20 @@ fun TimelinesTagsScreen(
                     contentPadding = PaddingValues(bottom = 124.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(visibleGroups.size, key = { visibleGroups[it].franchiseKey }) { idx ->
-                        val group = visibleGroups[idx]
-                        val expanded = isGroupExpanded(group, idx)
-                        val accent = ChameleonColor.parseHexOrNull(group.accentHex) ?: FrostCyan
-                        val nextLabel = when {
-                            group.hasDropToday -> "Airing today"
-                            group.nextAiringAt != null -> NovaTextUtils.formatRelativeCountdown(group.nextAiringAt)
-                            group.watchingCount > 0 -> "${group.watchingCount} watching"
-                            else -> "${group.watchlistCount} planned"
+                    items(visibleHubs.size, key = { visibleHubs[it].franchiseKey }) { idx ->
+                        val hub = visibleHubs[idx]
+                        val expanded = isGroupExpanded(hub, idx)
+                        val accent = ChameleonColor.parseHexOrNull(hub.accentHex) ?: FrostCyan
+                        val upNextTitle = hub.timeline.upNextNodeIndex?.let { i -> hub.timeline.nodes.getOrNull(i)?.title }
+                        val pct = (hub.timeline.progressFraction * 100f).toInt()
+                        val subtitleLabel = when {
+                            hub.hasDropToday -> "Airing today"
+                            hub.nextAiringAt != null -> NovaTextUtils.formatRelativeCountdown(hub.nextAiringAt)
+                            !upNextTitle.isNullOrBlank() && pct > 0 -> "$pct% · Next: $upNextTitle"
+                            !upNextTitle.isNullOrBlank() -> "Next: $upNextTitle"
+                            pct >= 100 -> "Completed"
+                            hub.watchingCount > 0 -> "${hub.watchingCount} watching"
+                            else -> "${hub.plannedCount} planned"
                         }
 
                         Column(modifier = Modifier.fillMaxWidth()) {
@@ -355,71 +383,120 @@ fun TimelinesTagsScreen(
                                     .clickable {
                                         if (selectedFranchiseKey == null) {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            expandedOverrides[group.franchiseKey] = !expanded
+                                            expandedOverrides[hub.franchiseKey] = !expanded
                                         }
                                     }
-                                    .testTag("timeline_hub_${group.franchiseKey}"),
+                                    .testTag("timeline_hub_${hub.franchiseKey}"),
                                 shape = RoundedCornerShape(18.dp),
-                                auroraAccent = if (group.hasDropToday) AlertDotRed else accent
+                                auroraAccent = if (hub.hasDropToday) AlertDotRed else accent
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    NovaEmblemBadge(
-                                        emblem = group.emblem,
-                                        monogram = group.monogram,
-                                        accentColor = accent,
-                                        size = 38.dp
-                                    )
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Text(
-                                            text = group.franchiseName,
-                                            color = PureWhite,
-                                            fontFamily = OutfitFontFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 16.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                        NovaEmblemBadge(
+                                            emblem = hub.emblem,
+                                            monogram = hub.monogram,
+                                            accentColor = accent,
+                                            size = 38.dp
                                         )
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Text(
-                                                text = "${group.items.size} ${if (group.items.size == 1) "entry" else "entries"}",
-                                                color = TextSecondary,
-                                                fontSize = 12.sp
-                                            )
-                                            Text("·", color = TextTertiary, fontSize = 12.sp)
-                                            Text(
-                                                text = nextLabel,
-                                                color = if (group.hasDropToday) AlertDotRed else accent,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = hub.franchiseName,
+                                                    color = PureWhite,
+                                                    fontFamily = OutfitFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 16.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                if (hub.timeline.isCuratedBlueprint && orderMode == TimelineOrderMode.MY_ORDER) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = FrostCyan.copy(alpha = 0.14f),
+                                                        border = BorderStroke(0.5.dp, FrostCyan.copy(alpha = 0.45f))
+                                                    ) {
+                                                        Text(
+                                                            text = "STORY",
+                                                            color = FrostCyan,
+                                                            fontSize = 8.sp,
+                                                            fontWeight = FontWeight.ExtraBold,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${hub.timeline.nodes.size} ${if (hub.timeline.nodes.size == 1) "step" else "steps"}",
+                                                    color = TextSecondary,
+                                                    fontSize = 12.sp
+                                                )
+                                                Text("·", color = TextTertiary, fontSize = 12.sp)
+                                                Text(
+                                                    text = subtitleLabel,
+                                                    color = when {
+                                                        hub.hasDropToday -> AlertDotRed
+                                                        pct >= 100 -> CompletedMint
+                                                        else -> accent
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (selectedFranchiseKey == null) {
+                                            Icon(
+                                                imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = if (expanded) "Collapse ${hub.franchiseName}" else "Expand ${hub.franchiseName}",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(22.dp)
                                             )
                                         }
                                     }
-                                    if (selectedFranchiseKey == null) {
-                                        Icon(
-                                            imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = if (expanded) "Collapse ${group.franchiseName}" else "Expand ${group.franchiseName}",
-                                            tint = TextSecondary,
-                                            modifier = Modifier.size(22.dp)
-                                        )
+
+                                    // Slim universe completion progress bar
+                                    if (hub.timeline.nodes.size > 1) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(3.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(GlassFillBright)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(hub.timeline.progressFraction.coerceIn(0f, 1f))
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(if (pct >= 100) CompletedMint else accent)
+                                            )
+                                        }
                                     }
                                 }
                             }
 
-                            // Nested franchise-scoped timeline rail — never mixed with other titles
+                            // Nested unified Story Timeline rail (with contextual Canon Only <-> Include Filler pill)
                             AnimatedVisibility(
                                 visible = expanded,
                                 enter = expandVertically(animationSpec = tier.motionSpec()) + fadeIn(),
@@ -428,89 +505,65 @@ fun TimelinesTagsScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(top = 8.dp, start = 10.dp),
+                                        .padding(top = 8.dp, start = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    group.items.forEach { item ->
-                                        val isToday = item.nextAiringAt?.let { NovaTextUtils.isSameLocalDay(it, NovaTextUtils.utcNowMs()) } == true
-                                        val dotColor = if (isToday) AlertDotRed else statusAccentColor(item.status)
-                                        val countdown = item.nextAiringAt?.let {
-                                            val epLabel = item.nextAiringEp?.let { ep -> "Ep $ep · " }.orEmpty()
-                                            epLabel + NovaTextUtils.formatRelativeCountdown(it)
-                                        } ?: if (item.releaseDate.isNotBlank()) "Release ${item.releaseDate}" else "Schedule pending"
-
+                                    if (hub.timeline.hasFillerOption) {
+                                        val isCanon = hub.timeline.canonMode == CanonMode.CANON_ONLY
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(IntrinsicSize.Min),
+                                                .padding(start = 22.dp, bottom = 2.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Box(
+                                            Surface(
+                                                onClick = {
+                                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                    onToggleFranchiseFiller(hub.franchiseKey)
+                                                },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = if (isCanon) FrostCyan.copy(alpha = 0.14f) else WatchlistGold.copy(alpha = 0.14f),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isCanon) FrostCyan.copy(alpha = 0.48f) else WatchlistGold.copy(alpha = 0.48f)
+                                                ),
                                                 modifier = Modifier
-                                                    .width(20.dp)
-                                                    .fillMaxHeight(),
-                                                contentAlignment = Alignment.Center
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("timeline_hub_filler_${hub.franchiseKey}")
                                             ) {
                                                 Box(
-                                                    modifier = Modifier
-                                                        .width(2.dp)
-                                                        .fillMaxSize()
-                                                        .background(accent.copy(alpha = 0.34f))
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(9.dp)
-                                                        .clip(CircleShape)
-                                                        .background(dotColor)
-                                                )
-                                            }
-                                            Spacer(Modifier.width(8.dp))
-                                            SpatialGlassSurface(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clickable { onOpenDetails(item.id) },
-                                                shape = RoundedCornerShape(16.dp),
-                                                auroraAccent = if (isToday) AlertDotRed else null
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                                    contentAlignment = Alignment.Center
                                                 ) {
-                                                    NovaPosterImage(
-                                                        title = item.title,
-                                                        posterUrlOrPath = item.posterUrl,
-                                                        accentHexA = item.accentA,
-                                                        accentHexB = item.accentB,
-                                                        shape = RoundedCornerShape(10.dp),
-                                                        modifier = Modifier.width(46.dp)
+                                                    Text(
+                                                        text = if (isCanon) "Canon Only · Tap for Filler" else "Include Filler · Tap to Skip",
+                                                        color = if (isCanon) FrostCyan else WatchlistGold,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1
                                                     )
-                                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                        Text(
-                                                            item.title,
-                                                            color = PureWhite,
-                                                            fontFamily = OutfitFontFamily,
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 14.sp,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                        Text(
-                                                            countdown,
-                                                            color = if (isToday) AlertDotRed else accent,
-                                                            fontSize = 12.sp,
-                                                            fontWeight = FontWeight.Medium
-                                                        )
-                                                        Text(
-                                                            "${item.mediaType.replaceFirstChar { it.uppercase() }} · ${item.status.replaceFirstChar { it.uppercase() }}",
-                                                            color = TextTertiary,
-                                                            fontSize = 11.sp
-                                                        )
-                                                    }
                                                 }
+                                            }
+                                            if (isCanon && hub.timeline.totalSkippedFillerEpisodes > 0) {
+                                                Text(
+                                                    text = "${hub.timeline.totalSkippedFillerEpisodes} ep skipped",
+                                                    color = TextTertiary,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1
+                                                )
                                             }
                                         }
                                     }
+
+                                    StoryTimelineRail(
+                                        timeline = hub.timeline,
+                                        accentColor = accent,
+                                        onOpenNodeDetails = onOpenTimelineNode,
+                                        onMarkNodeWatched = onMarkTimelineNodeWatched,
+                                        onJumpToEpisode = onJumpToTimelineEpisode,
+                                        onShowFiller = { onToggleFranchiseFiller(hub.franchiseKey) }
+                                    )
                                 }
                             }
                         }
