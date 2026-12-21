@@ -99,10 +99,12 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.FranchisePlaylistPreview
 import com.example.domain.TrendingLoopBuffer
 import com.example.domain.UniversalSearchEngine
 import com.example.ui.UniverseState
 import com.example.ui.design.ChameleonColor
+import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.MediaFilterChipRow
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.NovaWordmark
@@ -146,6 +148,7 @@ fun UniverseScreen(
     onClearSearchFilters: () -> Unit = {},
     onRetrySearch: () -> Unit = {},
     onOpenSummary: (UnifiedMediaSummary) -> Unit,
+    onAddFranchiseToTimeline: (FranchisePlaylistPreview) -> Unit = {},
     onQuickAdd: (UnifiedMediaSummary) -> Unit,
     onCreateCustom: () -> Unit,
     onLoadMore: () -> Unit,
@@ -424,6 +427,10 @@ fun UniverseScreen(
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
 
+                    val grouped = state.groupedSearch
+                    val hasAnyHits = grouped.hasAnyResults || state.searchResults.isNotEmpty()
+                    var extrasExpanded by remember(state.searchQuery, state.selectedCategory) { mutableStateOf(false) }
+
                     LazyColumn(
                         modifier = Modifier
                             .weight(1f)
@@ -442,7 +449,7 @@ fun UniverseScreen(
                             }
                         }
 
-                        if (state.isSearching && state.searchResults.isEmpty()) {
+                        if (state.isSearching && !hasAnyHits) {
                             items(5, key = { "search_skel_$it" }) {
                                 SkeletonGloss(
                                     modifier = Modifier
@@ -451,7 +458,7 @@ fun UniverseScreen(
                                     shape = RoundedCornerShape(16.dp)
                                 )
                             }
-                        } else if (state.searchResults.isEmpty() && !state.isRefreshingSearch) {
+                        } else if (!hasAnyHits && !state.isRefreshingSearch) {
                             item(key = "search_smart_empty") {
                                 SearchSmartEmptyState(
                                     query = state.searchQuery.trim(),
@@ -468,32 +475,160 @@ fun UniverseScreen(
                                 )
                             }
                         } else {
-                            items(
-                                items = state.searchResults,
-                                key = { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-                            ) { item ->
-                                val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                                val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
-                                SearchRichPosterRow(
-                                    item = item,
-                                    query = state.searchQuery,
-                                    matchedAltTitle = state.matchedAltTitles[cKey],
-                                    inVault = inVault,
-                                    onOpen = {
-                                        if (state.searchQuery.trim().length >= 2) {
-                                            onSubmitSearch(state.searchQuery.trim())
+                            // Tier 1: Pinned Franchise / Universe Playlist Card(s)
+                            if (grouped.playlistCards.isNotEmpty()) {
+                                items(
+                                    items = grouped.playlistCards,
+                                    key = { "playlist_${it.universeKey}" }
+                                ) { card ->
+                                    FranchisePlaylistCard(
+                                        preview = card,
+                                        onAddToTimeline = {
+                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                            keyboardController?.hide()
+                                            focusManager.clearFocus()
+                                            onAddFranchiseToTimeline(card)
                                         }
-                                        keyboardController?.hide()
-                                        onOpenSummary(item)
-                                    },
-                                    onQuickAdd = {
-                                        if (state.searchQuery.trim().length >= 2) {
-                                            onSubmitSearch(state.searchQuery.trim())
-                                        }
-                                        onQuickAdd(item)
-                                    }
-                                )
+                                    )
+                                }
                             }
+
+                            val mainlineItems = if (grouped.hasAnyResults) grouped.mainline else state.searchResults
+                            val showSectionHeaders = grouped.playlistCards.isNotEmpty() || grouped.keyMovies.isNotEmpty() || grouped.extras.isNotEmpty()
+
+                            // Tier 2: Mainline Series (logical sequence)
+                            if (mainlineItems.isNotEmpty()) {
+                                if (showSectionHeaders) {
+                                    item(key = "tier_header_mainline") {
+                                        SearchTierSectionLabel(
+                                            text = if (grouped.isCuratedGrouping) "MAINLINE · WATCH ORDER" else "MAINLINE",
+                                            accent = FrostCyan
+                                        )
+                                    }
+                                }
+                                items(
+                                    items = mainlineItems,
+                                    key = { "main_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
+                                ) { item ->
+                                    val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                                    val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                    SearchRichPosterRow(
+                                        item = item,
+                                        query = state.searchQuery,
+                                        matchedAltTitle = state.matchedAltTitles[cKey],
+                                        inVault = inVault,
+                                        onOpen = {
+                                            keyboardController?.hide()
+                                            focusManager.clearFocus()
+                                            onOpenSummary(item)
+                                        },
+                                        onQuickAdd = {
+                                            if (state.searchQuery.trim().length >= 2) {
+                                                onSubmitSearch(state.searchQuery.trim())
+                                            }
+                                            onQuickAdd(item)
+                                        }
+                                    )
+                                }
+                            }
+
+                            // Tier 3: Key Movies
+                            if (grouped.keyMovies.isNotEmpty()) {
+                                if (showSectionHeaders) {
+                                    item(key = "tier_header_movies") {
+                                        SearchTierSectionLabel(
+                                            text = "KEY MOVIES · ${grouped.keyMovies.size}",
+                                            accent = ChampagneGold
+                                        )
+                                    }
+                                }
+                                items(
+                                    items = grouped.keyMovies,
+                                    key = { "movie_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
+                                ) { item ->
+                                    val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                                    val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                    SearchRichPosterRow(
+                                        item = item,
+                                        query = state.searchQuery,
+                                        matchedAltTitle = state.matchedAltTitles[cKey],
+                                        inVault = inVault,
+                                        onOpen = {
+                                            keyboardController?.hide()
+                                            focusManager.clearFocus()
+                                            onOpenSummary(item)
+                                        },
+                                        onQuickAdd = {
+                                            if (state.searchQuery.trim().length >= 2) {
+                                                onSubmitSearch(state.searchQuery.trim())
+                                            }
+                                            onQuickAdd(item)
+                                        }
+                                    )
+                                }
+                            }
+
+                            // Tier 4: Collapsed Extras ("More · N extras")
+                            if (grouped.extras.isNotEmpty()) {
+                                item(key = "tier_toggle_extras") {
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            extrasExpanded = !extrasExpanded
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Onyx,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 6.dp)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("search_extras_toggle")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
+                                            Text(
+                                                text = if (extrasExpanded) {
+                                                    "Hide extras (${grouped.extras.size})"
+                                                } else {
+                                                    "More · ${grouped.extras.size} ${if (grouped.extras.size == 1) "extra" else "extras"} (OVA, Special, Recap)"
+                                                },
+                                                color = TextSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                if (extrasExpanded) {
+                                    items(
+                                        items = grouped.extras,
+                                        key = { "extra_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
+                                    ) { item ->
+                                        val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                                        val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                        SearchRichPosterRow(
+                                            item = item,
+                                            query = state.searchQuery,
+                                            matchedAltTitle = state.matchedAltTitles[cKey],
+                                            inVault = inVault,
+                                            onOpen = {
+                                                keyboardController?.hide()
+                                                focusManager.clearFocus()
+                                                onOpenSummary(item)
+                                            },
+                                            onQuickAdd = {
+                                                if (state.searchQuery.trim().length >= 2) {
+                                                    onSubmitSearch(state.searchQuery.trim())
+                                                }
+                                                onQuickAdd(item)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
                             item(key = "search_create_custom_footer") {
                                 Surface(
                                     onClick = onCreateCustom,
@@ -1177,6 +1312,189 @@ private fun EmptyUniverseState(
             modifier = Modifier.heightIn(min = 48.dp)
         ) {
             Text(text = actionText, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun SearchTierSectionLabel(text: String, accent: Color) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 2.dp, start = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Text(
+            text = text,
+            color = accent,
+            fontFamily = InterFontFamily,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            letterSpacing = 1.4.sp,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Tier 1 obsidian glass hero card for connected franchises & cinematic universes (Naruto, MCU, DC, Star Wars, etc.).
+ * Clicking "Add to Timeline" adds missing mainline canon + key movies and jumps directly to the auto-expanded hub.
+ */
+@Composable
+private fun FranchisePlaylistCard(
+    preview: FranchisePlaylistPreview,
+    onAddToTimeline: () -> Unit
+) {
+    val accent = ChameleonColor.parseHexOrNull(preview.accentHex) ?: FrostCyan
+    SpatialGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+            .testTag("search_playlist_${preview.universeKey}"),
+        shape = RoundedCornerShape(20.dp),
+        auroraAccent = accent,
+        bright = true
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                NovaEmblemBadge(
+                    emblem = preview.emblem,
+                    monogram = preview.monogram,
+                    accentColor = accent,
+                    size = 44.dp
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = accent.copy(alpha = 0.16f),
+                            border = BorderStroke(0.5.dp, accent.copy(alpha = 0.55f))
+                        ) {
+                            Text(
+                                text = "UNIVERSE TIMELINE",
+                                color = accent,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (preview.inVaultCount > 0) {
+                            Text(
+                                text = "${preview.inVaultCount}/${preview.totalCanonCount} in Vault",
+                                color = CompletedMint,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Text(
+                        text = preview.universeName,
+                        color = PureWhite,
+                        fontFamily = OutfitFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val countsText = buildList {
+                        if (preview.mainlineCount > 0) add("${preview.mainlineCount} mainline")
+                        if (preview.movieCount > 0) add("${preview.movieCount} ${if (preview.movieCount == 1) "movie" else "movies"}")
+                        add("Canon watch order")
+                    }.joinToString(" · ")
+                    Text(
+                        text = countsText,
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                if (preview.previewPosterUrls.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+                        preview.previewPosterUrls.forEach { posterUrl ->
+                            NovaPosterImage(
+                                title = preview.universeName,
+                                posterUrlOrPath = posterUrl,
+                                accentHexA = preview.accentHex,
+                                accentHexB = null,
+                                shape = RoundedCornerShape(8.dp),
+                                targetWidthPx = 160,
+                                targetHeightPx = 240,
+                                modifier = Modifier
+                                    .width(34.dp)
+                                    .border(1.dp, VoidBlack, RoundedCornerShape(8.dp))
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Ready to roadmap",
+                        color = TextTertiary,
+                        fontSize = 11.sp
+                    )
+                }
+
+                Surface(
+                    onClick = onAddToTimeline,
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (preview.allTracked) CompletedMint.copy(alpha = 0.18f) else FrostCyan,
+                    border = if (preview.allTracked) BorderStroke(1.dp, CompletedMint.copy(alpha = 0.6f)) else null,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("search_add_timeline_${preview.universeKey}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (preview.allTracked) Icons.Rounded.Check else Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = if (preview.allTracked) CompletedMint else VoidBlack,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (preview.allTracked) "Open Timeline" else "Add to Timeline",
+                            color = if (preview.allTracked) CompletedMint else VoidBlack,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 }

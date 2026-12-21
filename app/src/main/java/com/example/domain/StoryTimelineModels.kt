@@ -103,9 +103,18 @@ data class StoryOrderBlueprint(
     }
 }
 
+data class UniverseAliasEntry(
+    val keys: List<String>,
+    val query: String,
+    val displayTitle: String,
+    val universeKey: String? = null,
+    val scope: String = "all" // "all", "anime", "manga", "movies", "series", "kdrama"
+)
+
 data class StoryBlueprintCatalog(
     val version: Int = 1,
-    val blueprints: List<StoryOrderBlueprint> = emptyList()
+    val blueprints: List<StoryOrderBlueprint> = emptyList(),
+    val aliases: List<UniverseAliasEntry> = emptyList()
 ) {
     fun findForProvider(
         source: String,
@@ -124,6 +133,72 @@ data class StoryBlueprintCatalog(
             blueprints.firstOrNull { it.matchesFranchiseKeyOrTitle(franchiseKey, title) }?.let { return it }
         }
         return null
+    }
+
+    /** Matches an acronym, native/Romaji name, or Hindi-transliterated phrase against the catalog alias packs. */
+    fun findAliasMatches(rawQuery: String): List<UniverseAliasEntry> {
+        val compact = FuzzySearchEngine.compactKey(rawQuery)
+        if (compact.length < 2) return emptyList()
+        val strippedRegional = stripRegionalSearchNoise(rawQuery)
+        val strippedCompact = FuzzySearchEngine.compactKey(strippedRegional)
+
+        return aliases.filter { entry ->
+            entry.keys.any { k ->
+                val kc = FuzzySearchEngine.compactKey(k)
+                if (kc.isEmpty()) return@any false
+                kc == compact ||
+                    (strippedCompact.length >= 2 && kc == strippedCompact) ||
+                    (compact.length >= 4 && kc.startsWith(compact)) ||
+                    (strippedCompact.length >= 4 && kc.startsWith(strippedCompact))
+            } || (strippedCompact.length >= 3 && FuzzySearchEngine.compactKey(entry.displayTitle) == strippedCompact)
+        }.distinctBy { "${it.universeKey.orEmpty()}_${it.query.lowercase(Locale.ROOT)}" }
+    }
+
+    /** Resolves matching curated universe blueprints for a search query (exact alias, keyword, or node title). */
+    fun findMatchingBlueprints(rawQuery: String): List<StoryOrderBlueprint> {
+        val trimmed = rawQuery.trim()
+        val compact = FuzzySearchEngine.compactKey(trimmed)
+        if (compact.length < 2) return emptyList()
+        val strippedCompact = FuzzySearchEngine.compactKey(stripRegionalSearchNoise(trimmed))
+        val effective = strippedCompact.ifEmpty { compact }
+
+        val aliasUniverseKeys = findAliasMatches(trimmed)
+            .mapNotNull { it.universeKey }
+            .toSet()
+
+        val matched = LinkedHashMap<String, StoryOrderBlueprint>()
+        // 1. Direct alias -> universe key (highest precision: MCU, DC, SW, JJK, etc.)
+        aliasUniverseKeys.forEach { uKey ->
+            blueprints.firstOrNull { it.key.equals(uKey, ignoreCase = true) }?.let { matched[it.key] = it }
+        }
+        // 2. Blueprint key / name / keyword match
+        blueprints.forEach { bp ->
+            if (bp.key in matched) return@forEach
+            val keyCompact = FuzzySearchEngine.compactKey(bp.key)
+            val nameCompact = FuzzySearchEngine.compactKey(bp.name)
+            val kwHit = bp.matchTitleKeywords.any { kw ->
+                val kc = FuzzySearchEngine.compactKey(kw)
+                kc.length >= 3 && (effective == kc || (effective.length >= 4 && (kc.contains(effective) || effective.contains(kc))))
+            }
+            val nodeHit = effective.length >= 4 && bp.nodes.any { n ->
+                val nc = FuzzySearchEngine.compactKey(n.title)
+                nc == effective || nc.startsWith(effective)
+            }
+            if (effective == keyCompact || effective == nameCompact || (effective.length >= 4 && nameCompact.contains(effective)) || kwHit || nodeHit) {
+                matched[bp.key] = bp
+            }
+        }
+        return matched.values.toList()
+    }
+
+    companion object {
+        private val REGIONAL_NOISE_REGEX = Regex(
+            "\\b(in\\s+hindi|hindi\\s+dub(bed)?|hindi|dub(bed)?|sub(bed)?|eng\\s+sub|english\\s+dub|dual\\s+audio|full\\s+movie|watch\\s+online|all\\s+seasons?|all\\s+movies?|timeline|watch\\s+order|order)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun stripRegionalSearchNoise(raw: String): String =
+            raw.replace(REGIONAL_NOISE_REGEX, " ").replace(Regex("\\s+"), " ").trim()
     }
 }
 
@@ -306,7 +381,25 @@ object BlueprintCatalogParser {
                     )
                 )
             }
-            StoryBlueprintCatalog(version = version, blueprints = list)
+            val aliasesArr = root.optJSONArray("aliases") ?: JSONArray()
+            val aliases = mutableListOf<UniverseAliasEntry>()
+            for (i in 0 until aliasesArr.length()) {
+                val ao = aliasesArr.optJSONObject(i) ?: continue
+                val query = ao.optString("query").trim()
+                val display = ao.optString("display").trim().ifBlank { query }
+                val keys = ao.optJSONArray("keys")?.toStringList().orEmpty()
+                if (query.isEmpty() || keys.isEmpty()) continue
+                aliases.add(
+                    UniverseAliasEntry(
+                        keys = keys,
+                        query = query,
+                        displayTitle = display,
+                        universeKey = ao.optString("universe").takeIf { it.isNotBlank() && it != "null" },
+                        scope = ao.optString("scope", "all").lowercase(Locale.ROOT)
+                    )
+                )
+            }
+            StoryBlueprintCatalog(version = version, blueprints = list, aliases = aliases)
         }.getOrDefault(StoryBlueprintCatalog())
     }
 

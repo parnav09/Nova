@@ -120,14 +120,32 @@ object UniversalSearchEngine {
         "st" to listOf("Stranger Things")
     )
 
-    fun expandQueries(raw: String): List<String> {
+    fun expandQueries(raw: String, catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()): List<String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
-        val key = FuzzySearchEngine.compactKey(trimmed)
+        val stripped = StoryBlueprintCatalog.stripRegionalSearchNoise(trimmed).ifBlank { trimmed }
+        val key = FuzzySearchEngine.compactKey(stripped)
         val out = linkedSetOf<String>()
+        // 1. Offline catalog aliases (instant 0ms, supports acronyms, native, Romaji, K-drama, Hindi-transliterated)
+        catalog.findAliasMatches(trimmed).forEach { alias ->
+            if (alias.query.isNotBlank()) out.add(alias.query)
+            if (alias.displayTitle.isNotBlank()) out.add(alias.displayTitle)
+        }
+        // 2. Built-in fallback shortcuts
         EXTRA_ALIASES[key]?.forEach { out.add(it) }
-        FuzzySearchEngine.expandSearchQueries(trimmed).forEach { out.add(it) }
+        FuzzySearchEngine.expandSearchQueries(stripped).forEach { out.add(it) }
+        if (!stripped.equals(trimmed, ignoreCase = true)) {
+            out.add(stripped)
+        }
         return out.toList()
+    }
+
+    /** Ensures official English title is always displayed as primary title when available. */
+    fun preferOfficialEnglish(item: UnifiedMediaSummary): UnifiedMediaSummary {
+        val eng = item.englishTitle?.trim()?.takeIf { it.isNotBlank() } ?: return item
+        if (eng == item.title) return item
+        val nextAlts = (listOf(item.title) + item.altTitles).distinct().filter { it.isNotBlank() && it != eng }
+        return item.copy(title = eng, altTitles = nextAlts)
     }
 
     fun cacheKeyFor(query: String): String =
@@ -233,17 +251,18 @@ object UniversalSearchEngine {
         selectedYear: String? = null,
         discoveryTag: String? = null,
         vaultItems: List<MediaItemEntity> = emptyList(),
-        didYouMeanCorpus: List<UnifiedMediaSummary> = emptyList()
+        didYouMeanCorpus: List<UnifiedMediaSummary> = emptyList(),
+        catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()
     ): SearchFilterResult {
         val trimmed = query.trim()
-        val variants = if (trimmed.isNotEmpty()) expandQueries(trimmed) else emptyList()
+        val variants = if (trimmed.isNotEmpty()) expandQueries(trimmed, catalog) else emptyList()
         val vaultKeys = vaultItems.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
         val vaultTitles = vaultItems.map { CanonicalMediaMatcher.titleKey(it.title) }.filter { it.isNotEmpty() }.toSet()
 
-        // Cross-provider canonical deduplication
+        // Cross-provider canonical deduplication + English-first primary title enforcement
         val deduped = rawPool
             .distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-            .map { item -> item.copy(mediaType = resolveMediaType(item)) }
+            .map { item -> preferOfficialEnglish(item.copy(mediaType = resolveMediaType(item))) }
 
         val scored = if (trimmed.isEmpty()) {
             deduped.map { item ->
@@ -303,7 +322,7 @@ object UniversalSearchEngine {
         }
 
         val suggestions = if (ranked.isEmpty() && trimmed.length >= 2) {
-            buildDidYouMeanSuggestions(trimmed, (rawPool + didYouMeanCorpus))
+            buildDidYouMeanSuggestions(trimmed, (rawPool + didYouMeanCorpus), catalog)
         } else {
             emptyList()
         }
@@ -328,13 +347,18 @@ object UniversalSearchEngine {
     }
 
     /** Generates up to 3 closest correction suggestions when a query yields zero results. */
-    fun buildDidYouMeanSuggestions(query: String, pool: List<UnifiedMediaSummary>): List<String> {
+    fun buildDidYouMeanSuggestions(
+        query: String,
+        pool: List<UnifiedMediaSummary>,
+        catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()
+    ): List<String> {
         val trimmed = query.trim()
         if (trimmed.length < 2) return emptyList()
         val qCompact = FuzzySearchEngine.compactKey(trimmed)
         if (qCompact.isEmpty()) return emptyList()
 
         val candidates = linkedSetOf<String>()
+        catalog.aliases.forEach { candidates.add(it.displayTitle) }
         EXTRA_ALIASES.values.flatten().forEach { candidates.add(it) }
         FuzzySearchEngine.resolveAliases(trimmed).forEach { candidates.add(it) }
         pool.forEach { candidates.add(it.title) }

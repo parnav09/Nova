@@ -112,6 +112,8 @@ fun TimelinesTagsScreen(
     blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
     orderMode: TimelineOrderMode = TimelineOrderMode.MY_ORDER,
     onOrderModeChange: (TimelineOrderMode) -> Unit = {},
+    pendingFocusFranchiseKey: String? = null,
+    onConsumePendingFocus: () -> Unit = {},
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
     onToggleFranchiseFiller: (String) -> Unit = {},
@@ -142,6 +144,15 @@ fun TimelinesTagsScreen(
 
     // Per-hub expand/collapse state; smart default opens up to first 3 hubs + any airing today
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(pendingFocusFranchiseKey) {
+        if (!pendingFocusFranchiseKey.isNullOrBlank()) {
+            mode = "timeline"
+            selectedFranchiseKey = null
+            onOrderModeChange(TimelineOrderMode.MY_ORDER)
+            expandedOverrides[pendingFocusFranchiseKey] = true
+            onConsumePendingFocus()
+        }
+    }
     fun isGroupExpanded(hub: EnrichedTimelineHub, index: Int): Boolean {
         if (selectedFranchiseKey != null) return true
         return expandedOverrides[hub.franchiseKey] ?: (hub.hasDropToday || index < 2 || timelineHubs.size <= 2)

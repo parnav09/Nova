@@ -283,6 +283,62 @@
         { "source": "tmdb", "id": "12444", "mediaType": "movie", "title": "Harry Potter and the Deathly Hallows: Part 1", "format": "MOVIE", "phase": "Final Battle", "releaseDate": "2010-11-19", "runtimeMin": 146, "canon": "canon" },
         { "source": "tmdb", "id": "12445", "mediaType": "movie", "title": "Harry Potter and the Deathly Hallows: Part 2", "format": "MOVIE", "phase": "Final Battle", "releaseDate": "2011-07-15", "runtimeMin": 130, "canon": "canon" }
       ]
+    },
+    {
+      "key": "dc",
+      "name": "DC Universe",
+      "scope": "tmdb",
+      "matchKeys": ["tmdb:49521", "tmdb:209112", "tmdb:297762", "tmdb:141052", "tmdb:297802", "tmdb:414906", "tmdb:155", "tmdb:1104040", "tmdb:1061474"],
+      "matchCollections": ["263"],
+      "matchTitles": ["DC Universe", "Justice League", "Batman", "Superman", "Wonder Woman", "Aquaman", "Peacemaker", "The Flash"],
+      "nodes": [
+        { "source": "tmdb", "id": "49521", "mediaType": "movie", "title": "Man of Steel", "format": "MOVIE", "phase": "DC Origins", "releaseDate": "2013-06-14", "runtimeMin": 143, "canon": "canon" },
+        { "source": "tmdb", "id": "209112", "mediaType": "movie", "title": "Batman v Superman: Dawn of Justice", "format": "MOVIE", "phase": "DC Origins", "releaseDate": "2016-03-25", "runtimeMin": 152, "canon": "canon" },
+        { "source": "tmdb", "id": "297762", "mediaType": "movie", "title": "Wonder Woman", "format": "MOVIE", "phase": "Justice League Era", "releaseDate": "2017-06-02", "runtimeMin": 141, "canon": "canon" },
+        { "source": "tmdb", "id": "791373", "mediaType": "movie", "title": "Zack Snyder's Justice League", "format": "MOVIE", "phase": "Justice League Era", "releaseDate": "2021-03-18", "runtimeMin": 242, "canon": "canon" },
+        { "source": "tmdb", "id": "297802", "mediaType": "movie", "title": "Aquaman", "format": "MOVIE", "phase": "Justice League Era", "releaseDate": "2018-12-21", "runtimeMin": 143, "canon": "canon" },
+        { "source": "tmdb", "id": "436969", "mediaType": "movie", "title": "The Suicide Squad", "format": "MOVIE", "phase": "New Era & Elseworlds", "releaseDate": "2021-08-06", "runtimeMin": 132, "canon": "canon" },
+        { "source": "tmdb", "id": "110492", "mediaType": "series", "title": "Peacemaker", "format": "TV", "phase": "New Era & Elseworlds", "releaseDate": "2022-01-13", "totalEp": 8, "canon": "canon" },
+        { "source": "tmdb", "id": "414906", "mediaType": "movie", "title": "The Batman", "format": "MOVIE", "phase": "Elseworlds", "releaseDate": "2022-03-04", "runtimeMin": 176, "canon": "canon" },
+        { "source": "tmdb", "id": "194764", "mediaType": "series", "title": "The Penguin", "format": "TV", "phase": "Elseworlds", "releaseDate": "2024-09-19", "totalEp": 8, "canon": "canon" },
+        { "source": "tmdb", "id": "1061474", "mediaType": "movie", "title": "Superman", "format": "MOVIE", "phase": "DCU Chapter One", "releaseDate": "2025-07-11", "runtimeMin": 129, "canon": "canon" }
+      ]
     }
+  ],
+  "aliases": [
+    { "keys": ["mcu", "marvel", "marvel cinematic universe", "avenger", "avengers", "marvel hindi", "avengers hindi", "iron man", "iron man hindi"], "query": "Avengers", "display": "Marvel Cinematic Universe", "universe": "mcu", "scope": "all" },
+    { "keys": ["dc", "dcu", "dceu", "dc universe", "dc comics", "batman", "superman", "justice league", "batman hindi", "superman hindi"], "query": "Justice League", "display": "DC Universe", "universe": "dc", "scope": "all" },
+    { "keys": ["sw", "star wars", "mandalorian", "jedi", "star wars hindi"], "query": "Star Wars", "display": "Star Wars", "universe": "starwars", "scope": "all" },
+    { "keys": ["lotr", "hobbit", "middle earth", "lord of the rings", "lord of the rings hindi"], "query": "Lord of the Rings", "display": "Middle-earth", "universe": "lotr", "scope": "movies" },
+    { "keys": ["hp", "harry potter", "wizarding world", "harry potter hindi"], "query": "Harry Potter", "display": "Wizarding World", "universe": "harrypotter", "scope": "movies" },
+    { "keys": ["jw", "john wick", "baba yaga", "john wick hindi"], "query": "John Wick", "display": "John Wick", "universe": "johnwick", "scope": "movies" },
+    { "keys": ["naruto", "shippuden", "boruto", "naruto hindi", "naruto shippuden hindi", "ナルト", "uzumaki"], "query": "Naruto", "display": "Naruto", "universe": "naruto", "scope": "all" },
+    { "keys": ["op", "one piece", "luffy", "one piece hindi", "ワンピース"], "query": "One Piece", "display": "One Piece", "universe": "onepiece", "scope": "all" },
+    { "keys": ["bleach", "tybw", "ichigo", "bleach hindi", "thousand year blood war", "ブリーチ"], "query": "Bleach", "display": "Bleach", "universe": "bleach", "scope": "all" },
+    { "keys": ["db", "dbz", "dbs", "dragon ball", "goku", "dragon ball hindi", "dragon ball z hindi"], "query": "Dragon Ball", "display": "Dragon Ball", "universe": "dragonball", "scope": "all" },
+    { "keys": ["jjk", "jujutsu kaisen", "gojo", "sukuna", "jujutsu kaisen hindi", "呪術廻戦"], "query": "Jujutsu Kaisen", "display": "Jujutsu Kaisen", "universe": "jjk", "scope": "all" },
+    { "keys": ["ds", "kny", "kimetsu", "kimetsu no yaiba", "demon slayer", "tanjiro", "demon slayer hindi", "鬼滅の刃"], "query": "Demon Slayer", "display": "Demon Slayer", "universe": "demonslayer", "scope": "all" },
+    { "keys": ["mha", "bnha", "boku no hero", "boku no hero academia", "my hero academia", "deku", "my hero academia hindi"], "query": "My Hero Academia", "display": "My Hero Academia", "universe": "mha", "scope": "all" },
+    { "keys": ["fate", "fate stay night", "fate zero", "ubw", "unlimited blade works", "heavens feel"], "query": "Fate", "display": "Fate", "universe": "fate", "scope": "all" },
+    { "keys": ["aot", "snk", "shingeki", "shingeki no kyojin", "attack on titan", "attack on titan hindi", "進撃の巨人"], "query": "Attack on Titan", "display": "Attack on Titan", "scope": "all" },
+    { "keys": ["orv", "omniscient reader", "omniscient readers viewpoint", "jeonjijeok dokja", "전지적 독자 시점"], "query": "Omniscient Reader's Viewpoint", "display": "Omniscient Reader's Viewpoint", "scope": "manga" },
+    { "keys": ["sl", "solo leveling", "ore dake level up", "jinwoo", "solo leveling hindi", "나 혼자만 레벨업"], "query": "Solo Leveling", "display": "Solo Leveling", "scope": "all" },
+    { "keys": ["frieren", "sousou no frieren", "beyond journeys end", "葬送のフリーレン"], "query": "Frieren: Beyond Journey's End", "display": "Frieren: Beyond Journey's End", "scope": "all" },
+    { "keys": ["hxh", "hunter x hunter", "hunter hunter", "gon", "killua"], "query": "Hunter x Hunter", "display": "Hunter x Hunter", "scope": "all" },
+    { "keys": ["fmab", "fma", "fullmetal alchemist", "brotherhood", "hagane no renkinjutsushi"], "query": "Fullmetal Alchemist: Brotherhood", "display": "Fullmetal Alchemist: Brotherhood", "scope": "all" },
+    { "keys": ["opm", "one punch man", "saitama", "one punch man hindi"], "query": "One-Punch Man", "display": "One-Punch Man", "scope": "all" },
+    { "keys": ["csm", "chainsaw man", "denji", "chainsaw man hindi"], "query": "Chainsaw Man", "display": "Chainsaw Man", "scope": "all" },
+    { "keys": ["dandadan", "dan da dan", "dandadan hindi"], "query": "DAN DA DAN", "display": "DAN DA DAN", "scope": "all" },
+    { "keys": ["cloy", "crash landing", "crash landing on you", "crash landing hindi"], "query": "Crash Landing on You", "display": "Crash Landing on You", "scope": "kdrama" },
+    { "keys": ["sqg", "squid game", "squid game hindi", "오징어 게임"], "query": "Squid Game", "display": "Squid Game", "scope": "kdrama" },
+    { "keys": ["aouad", "all of us are dead", "all of us are dead hindi"], "query": "All of Us Are Dead", "display": "All of Us Are Dead", "scope": "kdrama" },
+    { "keys": ["qot", "queen of tears", "queen of tears hindi"], "query": "Queen of Tears", "display": "Queen of Tears", "scope": "kdrama" },
+    { "keys": ["dots", "descendants of the sun", "dots hindi"], "query": "Descendants of the Sun", "display": "Descendants of the Sun", "scope": "kdrama" },
+    { "keys": ["goblin", "guardian the lonely and great god", "goblin kdrama"], "query": "Guardian: The Lonely and Great God", "display": "Goblin", "scope": "kdrama" },
+    { "keys": ["tdk", "the dark knight", "dark knight"], "query": "The Dark Knight", "display": "The Dark Knight", "scope": "movies" },
+    { "keys": ["itsv", "atsv", "spider verse", "spider-verse", "spiderman hindi"], "query": "Spider-Man: Across the Spider-Verse", "display": "Spider-Man: Across the Spider-Verse", "scope": "movies" },
+    { "keys": ["bb", "breaking bad", "breaking bad hindi", "heisenberg"], "query": "Breaking Bad", "display": "Breaking Bad", "scope": "series" },
+    { "keys": ["got", "game of thrones", "game of thrones hindi"], "query": "Game of Thrones", "display": "Game of Thrones", "scope": "series" },
+    { "keys": ["tlou", "the last of us", "last of us hindi"], "query": "The Last of Us", "display": "The Last of Us", "scope": "series" }
   ]
 }

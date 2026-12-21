@@ -197,6 +197,7 @@ fun NovaApp(viewModel: NovaViewModel) {
     val timelineOrderMode by viewModel.timelineOrderMode.collectAsStateWithLifecycle()
     val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
     val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+    val pendingTimelineFocusKey by viewModel.pendingTimelineFocusKey.collectAsStateWithLifecycle()
 
     val unreadHealthCount = systemLogs.count { it.readAt == null }
     val imeVisible = WindowInsets.isImeVisible
@@ -313,7 +314,8 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onSelectDiscoveryTag = viewModel::setUniverseDiscoveryTag,
                         onClearSearchFilters = viewModel::clearUniverseSearchFilters,
                         onRetrySearch = viewModel::retryUniverseSearch,
-                        onOpenSummary = viewModel::openDetailsForSummary,
+                        onOpenSummary = viewModel::openUniverseSummaryAndReset,
+                        onAddFranchiseToTimeline = viewModel::addFranchiseToTimeline,
                         onQuickAdd = viewModel::quickAddFromUniverse,
                         onCreateCustom = { viewModel.openPlusSheet() },
                         onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
@@ -328,6 +330,8 @@ fun NovaApp(viewModel: NovaViewModel) {
                         blueprintCatalog = blueprintCatalog,
                         orderMode = timelineOrderMode,
                         onOrderModeChange = viewModel::setTimelineOrderMode,
+                        pendingFocusFranchiseKey = pendingTimelineFocusKey,
+                        onConsumePendingFocus = viewModel::consumePendingTimelineFocus,
                         globalSkipFiller = timelineSkipFiller,
                         perFranchiseSkipFiller = timelineFillerOverrides,
                         onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,

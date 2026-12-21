@@ -40,6 +40,9 @@ import com.example.domain.SearchRanker
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.data.TimelineBlueprintLoader
+import com.example.domain.FranchisePlaylistPreview
+import com.example.domain.GroupedSearchResults
+import com.example.domain.SearchTierGrouper
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.StoryTimelineNode
 import com.example.domain.TimelineOrderMode
@@ -123,6 +126,7 @@ data class UniverseState(
     val upcoming: List<UnifiedMediaSummary> = emptyList(),
     val sections: List<UnifiedSection> = emptyList(),
     val searchResults: List<UnifiedMediaSummary> = emptyList(),
+    val groupedSearch: GroupedSearchResults = GroupedSearchResults(),
     val hiddenCategoryCounts: Map<String, Int> = emptyMap(),
     val didYouMeanSuggestions: List<String> = emptyList(),
     val matchedAltTitles: Map<String, String> = emptyMap(),
@@ -239,6 +243,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _timelineFillerOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val timelineFillerOverrides: StateFlow<Map<String, Boolean>> = _timelineFillerOverrides.asStateFlow()
+
+    private val _pendingTimelineFocusKey = MutableStateFlow<String?>(null)
+    val pendingTimelineFocusKey: StateFlow<String?> = _pendingTimelineFocusKey.asStateFlow()
 
     // --- Reactive Room Data ---
     val activeItems: StateFlow<List<MediaItemEntity>> = repo.activeItems
@@ -1580,10 +1587,23 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             selectedYear = u.selectedYearFilter,
             discoveryTag = u.activeDiscoveryTag,
             vaultItems = activeItems.value,
-            didYouMeanCorpus = corpus
+            didYouMeanCorpus = corpus,
+            catalog = _blueprintCatalog.value
         )
+        val grouped = if (activeQuery.isNotEmpty() || u.selectedGenre != null || u.selectedYearFilter != null || u.activeDiscoveryTag != null) {
+            SearchTierGrouper.group(
+                query = activeQuery,
+                rankedItems = processed.items,
+                catalog = _blueprintCatalog.value,
+                vaultItems = activeItems.value,
+                selectedCategory = u.selectedCategory
+            )
+        } else {
+            GroupedSearchResults()
+        }
         _universeState.value = u.copy(
             searchResults = processed.items,
+            groupedSearch = grouped,
             hiddenCategoryCounts = processed.hiddenCategoryCounts,
             didYouMeanSuggestions = processed.didYouMeanSuggestions,
             matchedAltTitles = processed.matchedAltTitles,
@@ -1599,16 +1619,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _universeState.value = _universeState.value.copy(isSearchFocused = focused)
     }
 
-    fun exitUniverseSearch() {
+    /**
+     * Unified Search reset: optionally persists the query to Recent Searches first,
+     * then clears the input, facets, focus, and displayed results so returning starts clean.
+     */
+    fun resetUniverseSearch(saveQuery: Boolean = true) {
+        val prev = _universeState.value
+        val trimmed = prev.searchQuery.trim()
+        val nextRecents = if (saveQuery && trimmed.length >= 2) {
+            (listOf(trimmed) + prev.recentSearches)
+                .distinctBy { it.lowercase() }
+                .take(NovaRepository.MAX_RECENT_SEARCHES)
+                .also { updated -> viewModelScope.launch { repo.saveRecentSearches(updated) } }
+        } else {
+            prev.recentSearches
+        }
         universeSearchJob?.cancel()
         searchRequestSeq.incrementAndGet()
-        _universeState.value = _universeState.value.copy(
+        _universeState.value = prev.copy(
             searchQuery = "",
             isSearchFocused = false,
+            recentSearches = nextRecents,
             selectedGenre = null,
             selectedYearFilter = null,
             activeDiscoveryTag = null,
             searchResults = emptyList(),
+            groupedSearch = GroupedSearchResults(),
             hiddenCategoryCounts = emptyMap(),
             didYouMeanSuggestions = emptyList(),
             matchedAltTitles = emptyMap(),
@@ -1618,6 +1654,57 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             searchProviderWarnings = emptyList(),
             searchError = null
         )
+    }
+
+    fun exitUniverseSearch() {
+        resetUniverseSearch(saveQuery = false)
+    }
+
+    /** Saves query to Recent Searches, clears Search state cleanly, then opens the selected title's Details. */
+    fun openUniverseSummaryAndReset(summary: UnifiedMediaSummary) {
+        resetUniverseSearch(saveQuery = true)
+        openDetailsForSummary(summary)
+    }
+
+    /**
+     * One-tap Franchise Playlist action:
+     * adds missing mainline canon + key canon movies cleanly (zero duplicates), saves & resets Search,
+     * switches to Timelines tab in My Order, and auto-expands the target universe hub.
+     */
+    fun addFranchiseToTimeline(preview: FranchisePlaylistPreview) {
+        resetUniverseSearch(saveQuery = true)
+        _timelineOrderMode.value = TimelineOrderMode.MY_ORDER
+        _pendingTimelineFocusKey.value = preview.universeKey
+        _currentTab.value = NovaTab.TIMELINES
+        _backStack.value = emptyList()
+
+        viewModelScope.launch {
+            var addedCount = 0
+            val linkedIds = mutableListOf<String>()
+            for (summary in preview.canonSummaries) {
+                when (val outcome = repo.addFromSummary(summary, status = "watchlist")) {
+                    is AddItemOutcome.Added -> {
+                        addedCount++
+                        linkedIds.add(outcome.item.id)
+                    }
+                    is AddItemOutcome.Duplicate -> linkedIds.add(outcome.existing.id)
+                    is AddItemOutcome.InTrash -> Unit
+                }
+            }
+            for (i in 0 until linkedIds.size - 1) {
+                repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
+            }
+            val msg = if (addedCount > 0) {
+                "Added $addedCount titles to ${preview.universeName} Timeline"
+            } else {
+                "Opened ${preview.universeName} Timeline"
+            }
+            showToast(msg, accent = CompletedMint)
+        }
+    }
+
+    fun consumePendingTimelineFocus() {
+        _pendingTimelineFocusKey.value = null
     }
 
     fun setUniverseGenre(genre: String?) {
@@ -1710,6 +1797,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _universeState.value = _universeState.value.copy(
                     searchResults = emptyList(),
+                    groupedSearch = GroupedSearchResults(),
                     hiddenCategoryCounts = emptyMap(),
                     didYouMeanSuggestions = emptyList(),
                     matchedAltTitles = emptyMap(),
@@ -1822,7 +1910,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 searchError = null
             )
 
-            val variants = UniversalSearchEngine.expandQueries(trimmed)
+            val variants = UniversalSearchEngine.expandQueries(trimmed, _blueprintCatalog.value)
             val primaryQuery = variants.firstOrNull() ?: trimmed
             val secondaryQuery = variants.firstOrNull { !it.equals(primaryQuery, ignoreCase = true) }
 
