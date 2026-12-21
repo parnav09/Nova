@@ -105,6 +105,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -152,7 +153,14 @@ fun PlusBottomSheet(
     ) -> Unit,
     onDismiss: () -> Unit,
     sheetModifier: Modifier = Modifier,
-    onShowToast: (String) -> Unit = {}
+    onShowToast: (String) -> Unit = {},
+    onRequestExtremeJumpConfirm: (
+        title: String,
+        mediaType: String,
+        currentValue: Int,
+        proposedValue: Int,
+        onConfirm: () -> Unit
+    ) -> Unit = { _, _, _, _, cb -> cb() }
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -249,13 +257,21 @@ fun PlusBottomSheet(
         }
     }
 
-    val effectiveAiredCap = if (mediaType in setOf("anime", "series")) {
-        TrackingEngine.effectiveAiredCount(airedCount, existingItem?.nextAiringEp, isOngoing)
-    } else null
+    val effectiveAiredCap = TrackingEngine.effectiveProgressCap(
+        mediaType = mediaType,
+        airedCount = airedCount,
+        nextAiringEp = existingItem?.nextAiringEp,
+        total = if (mediaType == "manga") totalChapters else totalEpisodes,
+        isOngoing = isOngoing
+    )
 
-    LaunchedEffect(effectiveAiredCap) {
-        if (effectiveAiredCap != null && episode > effectiveAiredCap) {
-            episode = effectiveAiredCap
+    LaunchedEffect(effectiveAiredCap, mediaType) {
+        if (effectiveAiredCap != null) {
+            if (mediaType == "manga" && chapter > effectiveAiredCap) {
+                chapter = effectiveAiredCap
+            } else if (mediaType in setOf("anime", "series") && episode > effectiveAiredCap) {
+                episode = effectiveAiredCap
+            }
         }
     }
 
@@ -808,11 +824,28 @@ fun PlusBottomSheet(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("Chapter", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                        Column {
+                                            Text("Chapter", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                            if (effectiveAiredCap != null) {
+                                                Text(
+                                                    text = if (isOngoing) "$effectiveAiredCap released" else "$effectiveAiredCap total",
+                                                    color = WatchlistGold,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
                                         StepperPill(
                                             value = chapter,
+                                            maxValue = effectiveAiredCap,
                                             onDec = { chapter = (chapter - 1).coerceAtLeast(0) },
-                                            onInc = { chapter++ }
+                                            onInc = { chapter++ },
+                                            onBlockedInc = {
+                                                if (effectiveAiredCap != null) {
+                                                    onShowToast(
+                                                        TrackingEngine.toastCaughtUpFor("manga")
+                                                    )
+                                                }
+                                            }
                                         )
                                     }
                                     Row(
@@ -1126,64 +1159,79 @@ fun PlusBottomSheet(
                     Button(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
-                            val safeEp = if (effectiveAiredCap != null && episode > effectiveAiredCap) {
-                                onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
+                            val safeEp = if (mediaType in setOf("anime", "series") && effectiveAiredCap != null && episode > effectiveAiredCap) {
+                                onShowToast(TrackingEngine.toastOverCapFor(mediaType, effectiveAiredCap, isOngoing))
                                 effectiveAiredCap
                             } else {
                                 episode
                             }
-                            savedLock = true
-                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                            onSave(
-                                existingItem?.id,
-                                source,
-                                providerId,
-                                mediaType,
-                                title,
-                                status,
-                                isOngoing,
-                                season,
-                                safeEp,
-                                totalEpisodes,
-                                chapter,
-                                volume,
-                                totalChapters,
-                                watchCount,
-                                runtimeOverride,
-                                providerRuntime,
-                                posterUrl,
-                                backdropUrl,
-                                accentHex,
-                                publicRating,
-                                synopsis,
-                                studio,
-                                releaseDate,
-                                tagsRaw,
-                                providerFormat,
-                                originCountry,
-                                genres,
-                                watchedMinutes,
-                                saveAndAddAnother,
-                                airedCount
-                            )
-                            if (saveAndAddAnother) {
-                                title = ""
-                                providerId = ""
-                                source = "custom"
-                                providerFormat = null
-                                originCountry = ""
-                                genres = emptyList()
-                                airedCount = null
-                                episode = 0
-                                chapter = 0
-                                watchedMinutes = 0
-                                allowMovieRuntimeEdit = false
-                                runtimeOverride = null
-                                providerRuntime = null
-                                posterUrl = null
-                                totalInputText = ""
-                                tagsRaw = ""
-                                savedLock = false
+                            val safeCh = if (mediaType == "manga" && effectiveAiredCap != null && chapter > effectiveAiredCap) {
+                                onShowToast(TrackingEngine.toastOverCapFor("manga", effectiveAiredCap, isOngoing))
+                                effectiveAiredCap
+                            } else {
+                                chapter
+                            }
+                            val proposedPrimary = if (mediaType == "manga") safeCh else safeEp
+                            val currentPrimary = if (mediaType == "manga") (existingItem?.chapter ?: 0) else (existingItem?.episode ?: 0)
+                            val executeSave: () -> Unit = {
+                                savedLock = true
+                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                onSave(
+                                    existingItem?.id,
+                                    source,
+                                    providerId,
+                                    mediaType,
+                                    title,
+                                    status,
+                                    isOngoing,
+                                    season,
+                                    safeEp,
+                                    totalEpisodes,
+                                    safeCh,
+                                    volume,
+                                    totalChapters,
+                                    watchCount,
+                                    runtimeOverride,
+                                    providerRuntime,
+                                    posterUrl,
+                                    backdropUrl,
+                                    accentHex,
+                                    publicRating,
+                                    synopsis,
+                                    studio,
+                                    releaseDate,
+                                    tagsRaw,
+                                    providerFormat,
+                                    originCountry,
+                                    genres,
+                                    watchedMinutes,
+                                    saveAndAddAnother,
+                                    airedCount
+                                )
+                                if (saveAndAddAnother) {
+                                    title = ""
+                                    providerId = ""
+                                    source = "custom"
+                                    providerFormat = null
+                                    originCountry = ""
+                                    genres = emptyList()
+                                    airedCount = null
+                                    episode = 0
+                                    chapter = 0
+                                    watchedMinutes = 0
+                                    allowMovieRuntimeEdit = false
+                                    runtimeOverride = null
+                                    providerRuntime = null
+                                    posterUrl = null
+                                    totalInputText = ""
+                                    tagsRaw = ""
+                                    savedLock = false
+                                }
+                            }
+                            if (mediaType != "movie" && TrackingEngine.requiresExtremeJumpConfirm(proposedPrimary, currentPrimary, effectiveAiredCap)) {
+                                onRequestExtremeJumpConfirm(title, mediaType, currentPrimary, proposedPrimary, executeSave)
+                            } else {
+                                executeSave()
                             }
                         },
                         enabled = title.isNotBlank(),
@@ -1223,11 +1271,14 @@ fun PlusBottomSheet(
 private fun StepperPill(
     value: Int,
     onDec: () -> Unit,
-    onInc: () -> Unit
+    onInc: () -> Unit,
+    maxValue: Int? = null,
+    onBlockedInc: (() -> Unit)? = null
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val atMax = maxValue != null && value >= maxValue
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -1249,10 +1300,20 @@ private fun StepperPill(
             modifier = Modifier.padding(horizontal = 8.dp)
         )
         IconButton(onClick = {
-            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-            onInc()
+            if (atMax) {
+                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                onBlockedInc?.invoke()
+            } else {
+                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                onInc()
+            }
         }) {
-            Icon(Icons.Rounded.Add, contentDescription = "Increase", tint = FrostCyan, modifier = Modifier.size(18.dp))
+            Icon(
+                Icons.Rounded.Add,
+                contentDescription = if (atMax) "At released limit" else "Increase",
+                tint = if (atMax) TextTertiary else FrostCyan,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }

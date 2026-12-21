@@ -37,7 +37,7 @@ import kotlin.coroutines.resumeWithException
  * Suspends until an OkHttp call completes, immediately cancelling the underlying socket
  * when the coroutine is cancelled (essential for continuous search typing).
  */
-private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+internal suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation {
         runCatching { cancel() }
     }

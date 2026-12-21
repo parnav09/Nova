@@ -16,6 +16,7 @@ data class UnifiedMediaSummary(
     val publicRating: Float? = null, // 0..10 scale
     val totalEpisodes: Int? = null,
     val totalChapters: Int? = null,
+    val totalVolumes: Int? = null,
     val runtimeMin: Int? = null,
     val providerFormat: String? = null,
     val originCountry: String? = null,

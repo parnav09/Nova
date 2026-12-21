@@ -74,6 +74,7 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseTimelineResolver
+import com.example.domain.MediaTerminology
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
 import com.example.domain.TrackingEngine
@@ -185,6 +186,7 @@ fun DetailsScreen(
     val studio = remoteDetails?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
     val totalEpisodes = remoteDetails?.summary?.totalEpisodes ?: localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes
     val totalChapters = remoteDetails?.summary?.totalChapters ?: localItem?.totalChapters ?: fallbackSummary?.totalChapters
+    val totalVolumes = remoteDetails?.summary?.totalVolumes ?: fallbackSummary?.totalVolumes
     val airedCount = remoteDetails?.airedCount ?: localItem?.airedCount
     val runtimeMin = localItem?.runtimeMin ?: remoteDetails?.summary?.runtimeMin ?: 24
     val runtimeSource = localItem?.runtimeSource ?: if (remoteDetails?.summary?.runtimeMin != null) "provider" else "estimated"
@@ -247,12 +249,13 @@ fun DetailsScreen(
                             if (airingStatus == "airing") {
                                 PulsingLiveDot(color = AlertDotRed, size = 8.dp, contentDescriptionText = "Currently airing")
                             }
+                            val statusLabel = MediaTerminology.statusBadge(mediaType, airingStatus)
                             Text(
                                 text = buildString {
                                     append(resolvedBadge.uppercase())
-                                    if (airingStatus != "unknown") {
+                                    if (statusLabel.isNotEmpty()) {
                                         append(" · ")
-                                        append(airingStatus.uppercase())
+                                        append(statusLabel)
                                     }
                                 },
                                 color = FrostCyan,
@@ -384,14 +387,25 @@ fun DetailsScreen(
                                         StatMini("Time Left", NovaTextUtils.formatMinutes(movieLeft, runtimeSource == "estimated"))
                                     }
                                 } else {
+                                    val isReading = MediaTerminology.isReading(localItem.mediaType)
+                                    val volFallback = totalVolumes?.takeIf { it > 0 } ?: localItem.volume.takeIf { it > 0 }
+                                    val fourthLabel = MediaTerminology.fourthStatLabel(
+                                        mediaType = localItem.mediaType,
+                                        hasRemaining = remaining != null,
+                                        hasVolumeFallback = volFallback != null
+                                    )
+                                    val fourthValue = when {
+                                        isReading && remaining != null -> "$remaining ch"
+                                        isReading && volFallback != null -> "Vol $volFallback"
+                                        isReading -> "—"
+                                        remaining != null -> NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated")
+                                        else -> "—"
+                                    }
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        StatMini("Watched", localItem.primaryProgress.toString())
-                                        StatMini("Aired", airedCount?.toString() ?: "—")
+                                        StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), localItem.primaryProgress.toString())
+                                        StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), airedCount?.toString() ?: "—")
                                         StatMini("Total", localItem.primaryTotal?.toString() ?: if (localItem.isOngoing) "Ongoing" else "TBA")
-                                        StatMini(
-                                            "Time Left",
-                                            if (remaining != null) NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated") else "—"
-                                        )
+                                        StatMini(fourthLabel, fourthValue)
                                     }
                                 }
                                 if (frac != null) {
@@ -814,15 +828,13 @@ fun DetailsScreen(
             if (localItem != null) {
                 val pillInteraction = remember { MutableInteractionSource() }
                 val pillPressed by pillInteraction.collectIsPressedAsState()
-                val effectiveAiredCount = if (localItem.isMovie || localItem.mediaType.equals("manga", ignoreCase = true)) {
-                    null
-                } else {
-                    com.example.domain.TrackingEngine.effectiveAiredCount(
-                        airedCount = airedCount ?: localItem.airedCount,
-                        nextAiringEp = localItem.nextAiringEp,
-                        isOngoing = localItem.isOngoing
-                    )
-                }
+                val effectiveAiredCount = TrackingEngine.effectiveProgressCap(
+                    mediaType = localItem.mediaType,
+                    airedCount = airedCount ?: localItem.airedCount,
+                    nextAiringEp = localItem.nextAiringEp,
+                    total = localItem.primaryTotal,
+                    isOngoing = localItem.isOngoing
+                )
                 val isCompletedOrCap = if (localItem.isMovie) {
                     localItem.status.equals("completed", ignoreCase = true) ||
                         (localItem.runtimeMin > 0 && localItem.watchedMinutes >= localItem.runtimeMin)
@@ -835,7 +847,6 @@ fun DetailsScreen(
                     )
                 }
                 val atAiredLimit = !localItem.isMovie &&
-                    !localItem.mediaType.equals("manga", ignoreCase = true) &&
                     effectiveAiredCount != null &&
                     localItem.primaryProgress >= effectiveAiredCount
                 val isFinalStep = if (localItem.isMovie) {
@@ -909,11 +920,11 @@ fun DetailsScreen(
                                 else -> "${localItem.watchedMinutes} / ${localItem.runtimeMin}m  ·  Tap for +15m"
                             }
                         } else {
-                            val unit = if (localItem.mediaType == "manga") "Ch" else "Ep"
+                            val unit = MediaTerminology.unitShort(localItem.mediaType)
                             val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
                             when {
                                 isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
-                                atAiredLimit -> "Caught up · $unit ${localItem.primaryProgress} ($effectiveAiredCount aired)"
+                                atAiredLimit -> MediaTerminology.caughtUpPill(localItem.mediaType, localItem.primaryProgress, effectiveAiredCount ?: localItem.primaryProgress)
                                 actionLocked -> "Added!"
                                 else -> "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1"
                             }

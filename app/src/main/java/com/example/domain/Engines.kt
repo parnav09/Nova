@@ -938,9 +938,16 @@ object TrackingEngine {
     const val ONGOING_MAX = 9999
     const val SEASON_MAX = 99
     const val CATCHUP_THRESHOLD = 3
+    const val UNKNOWN_ONGOING_CONFIRM_THRESHOLD = MediaTerminology.EXTREME_JUMP_THRESHOLD
     const val TOAST_CAUGHT_UP = "All caught up. Next episode hasn't aired yet."
 
-    fun toastAiredLimit(aired: Int): String = "Only $aired episodes have aired so far."
+    fun toastAiredLimit(aired: Int): String = MediaTerminology.toastOverCap("anime", aired)
+
+    fun toastCaughtUpFor(mediaType: String): String = MediaTerminology.toastCaughtUp(mediaType)
+
+    fun toastOverCapFor(mediaType: String, cap: Int, isOngoing: Boolean): String =
+        if (isOngoing) MediaTerminology.toastOverCap(mediaType, cap)
+        else MediaTerminology.toastFinishedCap(mediaType, cap)
 
     /**
      * Resolves the authoritative aired-episode ceiling for an ongoing TV/anime title.
@@ -956,6 +963,59 @@ object TrackingEngine {
         return nextAiringEp?.takeIf { it > 1 }?.minus(1)
     }
 
+    /**
+     * Single unified progress cap across ALL non-movie media types:
+     *   - Ongoing video (anime/series/K-Drama): airedCount OR (nextAiringEp - 1) OR total
+     *   - Ongoing reading (manga/manhwa/novel): airedCount (released chapters) OR total
+     *   - Finished non-movie: finite total if known
+     * Returns null when neither an aired/released count nor finite total is known
+     * (in which case manual entries > 1500 trigger the confirmation gate).
+     */
+    fun effectiveProgressCap(
+        mediaType: String,
+        airedCount: Int?,
+        nextAiringEp: Int?,
+        total: Int?,
+        isOngoing: Boolean
+    ): Int? {
+        if (MediaTerminology.isMovie(mediaType)) return null
+        if (isOngoing) {
+            if (MediaTerminology.isReading(mediaType)) {
+                return airedCount?.takeIf { it > 0 } ?: total?.takeIf { it > 0 }
+            }
+            return effectiveAiredCount(airedCount, nextAiringEp, true) ?: total?.takeIf { it > 0 }
+        }
+        return total?.takeIf { it > 0 }
+    }
+
+    /** True when no authoritative cap exists and a manual entry jumps above 1500. */
+    fun requiresExtremeJumpConfirm(
+        targetProgress: Int,
+        currentProgress: Int,
+        knownCap: Int?
+    ): Boolean {
+        return knownCap == null &&
+            targetProgress > UNKNOWN_ONGOING_CONFIRM_THRESHOLD &&
+            targetProgress > currentProgress
+    }
+
+    /** Clamps persisted progress against known ceilings (movie runtime, ongoing aired/released, or finished total). */
+    fun sanitizeSavedProgress(
+        mediaType: String,
+        progress: Int,
+        airedCount: Int?,
+        nextAiringEp: Int?,
+        total: Int?,
+        runtimeMin: Int?,
+        isOngoing: Boolean
+    ): Int {
+        if (MediaTerminology.isMovie(mediaType)) {
+            return ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(progress, runtimeMin)
+        }
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing)
+        return if (cap != null) progress.coerceIn(0, cap) else progress.coerceIn(0, ONGOING_MAX)
+    }
+
     /** True when an ongoing show has a known aired count and progress has reached or exceeded it. */
     fun isAtAiredLimit(
         progress: Int,
@@ -964,6 +1024,19 @@ object TrackingEngine {
         isOngoing: Boolean
     ): Boolean {
         val cap = effectiveAiredCount(airedCount, nextAiringEp, isOngoing) ?: return false
+        return progress >= cap
+    }
+
+    /** True when ANY non-movie title (video OR reading) has reached its known released/aired/total cap. */
+    fun isAtProgressCap(
+        mediaType: String,
+        progress: Int,
+        airedCount: Int?,
+        nextAiringEp: Int?,
+        total: Int?,
+        isOngoing: Boolean
+    ): Boolean {
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing) ?: return false
         return progress >= cap
     }
 

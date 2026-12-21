@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -54,9 +55,14 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -166,6 +172,7 @@ fun NovaApp(viewModel: NovaViewModel) {
     val plusSheet by viewModel.plusSheet.collectAsStateWithLifecycle()
     val providerSearchResults by viewModel.providerSearchResults.collectAsStateWithLifecycle()
     val miniPad by viewModel.miniPad.collectAsStateWithLifecycle()
+    val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
     val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
     val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
     val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
@@ -533,6 +540,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                     },
                     onDismiss = viewModel::closePlusSheet,
                     onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
+                    onRequestExtremeJumpConfirm = viewModel::requestExtremeJumpConfirm,
                     sheetModifier = Modifier.animateEnterExit(
                         enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
                         exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })
@@ -557,9 +565,13 @@ fun NovaApp(viewModel: NovaViewModel) {
                         maxValue = target.maxValue,
                         onConfirm = viewModel::confirmMiniPad,
                         onDismiss = viewModel::dismissMiniPad,
-                        unitLabel = if (target.isMinutes) "min" else "",
+                        unitLabel = when {
+                            target.isMinutes -> "min"
+                            target.mediaType.equals("manga", ignoreCase = true) -> "Ch"
+                            else -> "Ep"
+                        },
                         isAiredLimit = target.isAiredLimit,
-                        onExceedMax = { max -> viewModel.showAiredLimitToast(max) },
+                        onExceedMax = { max -> viewModel.showAiredLimitToast(max, target.mediaType, target.isOngoing) },
                         cardModifier = Modifier.animateEnterExit(
                             enter = scaleIn(initialScale = 0.90f, animationSpec = tierConfig.sheetSpringSpec()) +
                                 slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { 28 }) +
@@ -568,6 +580,47 @@ fun NovaApp(viewModel: NovaViewModel) {
                         )
                     )
                 }
+            }
+
+            // Glassmorphic Extreme-Jump Confirmation Dialog (unknown ongoing titles > 1500)
+            extremeJumpConfirm?.let { pending ->
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissExtremeJumpConfirm,
+                    containerColor = Color(0xF011121A),
+                    titleContentColor = Color.White,
+                    textContentColor = Color(0xFFD0D5E2),
+                    title = {
+                        Text(
+                            text = "Confirm unusual count?",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = com.example.domain.MediaTerminology.extremeJumpSubtitle(
+                                mediaType = pending.mediaType,
+                                value = pending.proposedValue
+                            )
+                        )
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = viewModel::dismissExtremeJumpConfirm,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Keep ${pending.currentValue}", color = FrostCyan, fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = viewModel::confirmExtremeJump,
+                            colors = ButtonDefaults.buttonColors(containerColor = WatchlistGold, contentColor = VoidBlack),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Confirm ${pending.proposedValue}", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                )
             }
 
             }

@@ -750,11 +750,13 @@ private fun StackDrawerItemRow(
         watchedMinutes = item.watchedMinutes,
         runtimeMin = item.runtimeMin
     )
-    val effectiveAiredCount = if (item.isMovie || item.mediaType.equals("manga", ignoreCase = true)) {
-        null
-    } else {
-        TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
-    }
+    val effectiveAiredCount = TrackingEngine.effectiveProgressCap(
+        mediaType = item.mediaType,
+        airedCount = item.airedCount,
+        nextAiringEp = item.nextAiringEp,
+        total = item.primaryTotal,
+        isOngoing = item.isOngoing
+    )
     val timeLeftText = TrackingEngine.formatTimeLeftLine(
         mediaType = item.mediaType,
         progress = item.primaryProgress,
@@ -783,8 +785,14 @@ private fun StackDrawerItemRow(
         TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
     }
     val atAiredLimit = !item.isMovie &&
-        !item.mediaType.equals("manga", ignoreCase = true) &&
-        TrackingEngine.isAtAiredLimit(item.primaryProgress, item.airedCount, item.nextAiringEp, item.isOngoing)
+        TrackingEngine.isAtProgressCap(
+            mediaType = item.mediaType,
+            progress = item.primaryProgress,
+            airedCount = item.airedCount,
+            nextAiringEp = item.nextAiringEp,
+            total = item.primaryTotal,
+            isOngoing = item.isOngoing
+        )
     val isFinalStep = if (item.isMovie) {
         item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
     } else {
