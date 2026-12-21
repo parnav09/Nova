@@ -149,5 +149,28 @@ class SmartIdentityAndTimelineUnitTest {
         assertEquals("lg", PosterUrlUpgrader.cacheSizeBucket(1080))
     }
 
+    @Test
+    fun posterUrlUpgrader_rewritesTmdbUrlsToConfiguredProxy() {
+        val proxyBase = "https://tmdb-proxy.example.workers.dev/t/p/"
+        val raw = "https://image.tmdb.org/t/p/w342/poster.jpg"
+        assertEquals(
+            "https://tmdb-proxy.example.workers.dev/t/p/w780/poster.jpg",
+            PosterUrlUpgrader.upgradeForWidth(raw, 780, isBackdrop = false, imageBaseUrl = proxyBase)
+        )
+        assertEquals(
+            "https://tmdb-proxy.example.workers.dev/t/p/original/poster.jpg",
+            PosterUrlUpgrader.upgradeForWidth(
+                "https://tmdb-proxy.example.workers.dev/t/p/w780/poster.jpg",
+                1080,
+                isBackdrop = true,
+                imageBaseUrl = proxyBase
+            )
+        )
+        assertEquals(
+            "https://image.tmdb.org/t/p/w780/poster.jpg",
+            PosterUrlUpgrader.upgradeForWidth(raw, 780, isBackdrop = false, imageBaseUrl = "MY_PROXY_URL")
+        )
+    }
+
     private fun com.example.domain.SmartIdentity.emblemTagNameCompat(): String = primaryTagName
 }

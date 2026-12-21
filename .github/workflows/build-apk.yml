@@ -60,11 +60,21 @@ jobs:
       - name: Prepare .env file
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_BASE_URL: ${{ secrets.TMDB_BASE_URL }}
+          TMDB_IMAGE_BASE_URL: ${{ secrets.TMDB_IMAGE_BASE_URL }}
         run: |
+          cp .env.example .env
           if [ -n "$TMDB_API_KEY" ]; then
-            echo "TMDB_API_KEY=$TMDB_API_KEY" > .env
-          else
-            cp .env.example .env
+            sed -i '/^TMDB_API_KEY=/d' .env
+            echo "TMDB_API_KEY=$TMDB_API_KEY" >> .env
+          fi
+          if [ -n "$TMDB_BASE_URL" ]; then
+            sed -i '/^TMDB_BASE_URL=/d' .env
+            echo "TMDB_BASE_URL=$TMDB_BASE_URL" >> .env
+          fi
+          if [ -n "$TMDB_IMAGE_BASE_URL" ]; then
+            sed -i '/^TMDB_IMAGE_BASE_URL=/d' .env
+            echo "TMDB_IMAGE_BASE_URL=$TMDB_IMAGE_BASE_URL" >> .env
           fi
 
       - name: Grant execute permission for gradlew

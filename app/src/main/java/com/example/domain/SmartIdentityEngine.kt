@@ -453,17 +453,62 @@ object TimelineGroupEngine {
 }
 
 /**
+ * Configurable TMDB API & image base URLs backed by BuildConfig (.env / AI Studio Secrets).
+ * Defaults directly to official TMDB endpoints, or cleanly routes through a Cloudflare Worker
+ * proxy when TMDB_BASE_URL / TMDB_IMAGE_BASE_URL are set.
+ */
+object TmdbEndpoints {
+    const val DEFAULT_API_BASE_URL = "https://api.themoviedb.org/3"
+    const val DEFAULT_IMAGE_BASE_URL = "https://image.tmdb.org/t/p"
+
+    val apiBaseUrl: String
+        get() = sanitizeBaseUrl(
+            raw = runCatching { com.example.BuildConfig.TMDB_BASE_URL }.getOrDefault(""),
+            fallback = DEFAULT_API_BASE_URL
+        )
+
+    val imageBaseUrl: String
+        get() = sanitizeBaseUrl(
+            raw = runCatching { com.example.BuildConfig.TMDB_IMAGE_BASE_URL }.getOrDefault(""),
+            fallback = DEFAULT_IMAGE_BASE_URL
+        )
+
+    val isUsingProxy: Boolean
+        get() = !apiBaseUrl.startsWith("https://api.themoviedb.org") ||
+            !imageBaseUrl.startsWith("https://image.tmdb.org")
+
+    internal fun sanitizeBaseUrl(raw: String?, fallback: String): String {
+        val cleaned = raw.orEmpty()
+            .trim()
+            .trim('"', '\'')
+            .trimEnd('/')
+        if (cleaned.isEmpty()) return fallback
+        val upper = cleaned.uppercase()
+        if (upper.startsWith("MY_") || upper.startsWith("YOUR_") || upper.contains("PLACEHOLDER") || upper == "NULL" || upper == "UNDEFINED") {
+            return fallback
+        }
+        return if (cleaned.startsWith("https://") || cleaned.startsWith("http://")) cleaned else fallback
+    }
+}
+
+/**
  * Enforces crisp high-resolution artwork variants across both live and cached URLs:
  * - TMDB posters: minimum w780, upgrading to original for hero/detail slots.
  * - TMDB backdrops: minimum w1280, upgrading to original for hero/detail slots.
+ * - Automatically routes TMDB /t/p/ URLs through TmdbEndpoints.imageBaseUrl (proxy-safe!).
  * - AniList covers & character portraits: upgrades /medium/ or /small/ to /large/.
  */
 object PosterUrlUpgrader {
-    private val tmdbSizeRegex = Regex("https://image\\.tmdb\\.org/t/p/(w\\d+|original)/")
+    private val tmdbSizeRegex = Regex("(https?://[^/]+(?:/[^/]+)*/t/p)/(w\\d+|original)/")
     private val aniListCoverLowRegex = Regex("/cover/(small|medium)/")
     private val aniListCharLowRegex = Regex("/character/(small|medium)/")
 
-    fun upgradeForWidth(url: String?, targetWidthPx: Int, isBackdrop: Boolean = false): String? {
+    fun upgradeForWidth(
+        url: String?,
+        targetWidthPx: Int,
+        isBackdrop: Boolean = false,
+        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
+    ): String? {
         if (url.isNullOrBlank()) return url
 
         if (url.contains("anilistcdn/")) {
@@ -472,7 +517,10 @@ object PosterUrlUpgrader {
                 .replace(aniListCharLowRegex, "/character/large/")
         }
 
-        if (!url.contains("image.tmdb.org/t/p/")) return url
+        val match = tmdbSizeRegex.find(url) ?: return url
+        val existingBase = match.groupValues.getOrNull(1) ?: return url
+        val existing = match.groupValues.getOrNull(2) ?: return url
+        val targetBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
 
         val desired = if (isBackdrop) {
             if (targetWidthPx >= 1080) "original" else "w1280"
@@ -480,16 +528,15 @@ object PosterUrlUpgrader {
             if (targetWidthPx >= 960) "original" else "w780"
         }
 
-        val match = tmdbSizeRegex.find(url) ?: return url
-        val existing = match.groupValues.getOrNull(1) ?: return url
-        if (existing == "original") return url
-        if (desired == "original") {
-            return url.replaceFirst(match.value, "https://image.tmdb.org/t/p/original/")
+        val finalSize = when {
+            existing == "original" -> "original"
+            desired == "original" -> "original"
+            (existing.removePrefix("w").toIntOrNull() ?: 0) >= (desired.removePrefix("w").toIntOrNull() ?: 0) -> existing
+            else -> desired
         }
-        val existingNum = existing.removePrefix("w").toIntOrNull() ?: 0
-        val desiredNum = desired.removePrefix("w").toIntOrNull() ?: 0
-        if (existingNum >= desiredNum) return url
-        return url.replaceFirst(match.value, "https://image.tmdb.org/t/p/$desired/")
+
+        if (existingBase == targetBase && finalSize == existing) return url
+        return url.replaceFirst(match.value, "$targetBase/$finalSize/")
     }
 
     fun cacheSizeBucket(targetWidthPx: Int): String = when {

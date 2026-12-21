@@ -5,6 +5,7 @@ import com.example.BuildConfig
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseSeasonEngine
 import com.example.domain.NovaTextUtils
+import com.example.domain.TmdbEndpoints
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -544,7 +545,10 @@ class TmdbClient(
     val isConfigured: Boolean
         get() = !isPlaceholder
 
-    private val baseUrl = "https://api.themoviedb.org/3"
+    private val baseUrl: String
+        get() = TmdbEndpoints.apiBaseUrl
+    private val imageBaseUrl: String
+        get() = TmdbEndpoints.imageBaseUrl
     private val rateLimiter = ProviderRateLimiter(180L)
     private val logTag = "NOVA_TMDB"
 
@@ -571,6 +575,7 @@ class TmdbClient(
 
     private fun imageUrl(path: String?, width: Int, isBackdrop: Boolean = false): String? {
         if (path.isNullOrBlank() || path == "null") return null
+        val normalizedPath = if (path.startsWith("/")) path else "/$path"
         val safeW = if (isBackdrop) {
             if (width >= 1400) "original" else "w1280"
         } else {
@@ -579,7 +584,7 @@ class TmdbClient(
                 else -> "w780"
             }
         }
-        return "https://image.tmdb.org/t/p/$safeW$path"
+        return "$imageBaseUrl/$safeW$normalizedPath"
     }
 
     @Volatile
@@ -589,7 +594,7 @@ class TmdbClient(
         if (!startupLogged) {
             startupLogged = true
             val mode = if (isBearerToken) "v4_bearer" else "v3_api_key"
-            Log.i(logTag, "TMDB config status: configured=$isConfigured, mode=$mode, keyLen=${rawCredential.length}")
+            Log.i(logTag, "TMDB config status: configured=$isConfigured, mode=$mode, keyLen=${rawCredential.length}, proxy=${TmdbEndpoints.isUsingProxy}, apiBase=$baseUrl, imgBase=$imageBaseUrl")
         }
     }
 
