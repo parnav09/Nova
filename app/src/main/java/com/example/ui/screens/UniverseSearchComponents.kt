@@ -86,6 +86,7 @@ import com.example.ui.theme.OnHoldAmber
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
+import com.example.ui.theme.TextMeta
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
@@ -398,15 +399,22 @@ fun SearchZeroStatePanel(
                                 text = buildString {
                                     append(
                                         if (UniversalSearchEngine.isKDrama(item)) "K-Drama"
-                                        else ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolved, item.providerFormat)
+                                        else ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                                            mediaType = resolved,
+                                            providerFormat = item.providerFormat,
+                                            source = item.source,
+                                            originCountry = item.originCountry,
+                                            genres = item.genres
+                                        )
                                     )
                                     if (year != null) append(" · $year")
                                     if (item.publicRating != null && item.publicRating > 0f) {
                                         append(" · ★ ${String.format(Locale.US, "%.1f", item.publicRating)}")
                                     }
                                 },
-                                color = TextTertiary,
+                                color = TextMeta,
                                 fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -414,7 +422,7 @@ fun SearchZeroStatePanel(
                         Icon(
                             imageVector = Icons.Rounded.Search,
                             contentDescription = null,
-                            tint = TextTertiary,
+                            tint = TextSecondary,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -582,12 +590,19 @@ fun SearchRichPosterRow(
     val highlightedTitle = remember(item.title, query) {
         buildHighlightedTitle(item.title, query)
     }
-    val badgeText = remember(resolvedType, item.providerFormat, item.runtimeMin, isKDrama) {
+    val badgeText = remember(resolvedType, item.providerFormat, item.runtimeMin, isKDrama, item.source, item.originCountry, item.genres) {
+        val baseBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+            mediaType = resolvedType,
+            providerFormat = item.providerFormat,
+            source = item.source,
+            originCountry = item.originCountry,
+            genres = item.genres
+        )
         when {
             isKDrama -> "K-Drama"
             resolvedType == "movie" && item.runtimeMin != null && item.runtimeMin > 0 ->
-                "${ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, item.providerFormat)} · ${item.runtimeMin}m"
-            else -> ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, item.providerFormat)
+                "$baseBadge · ${item.runtimeMin}m"
+            else -> baseBadge
         }
     }
 
@@ -657,7 +672,7 @@ fun SearchRichPosterRow(
                     if (year != null) {
                         Text(
                             text = year.toString(),
-                            color = TextSecondary,
+                            color = TextMeta,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1
@@ -678,7 +693,7 @@ fun SearchRichPosterRow(
                         val sLabel = if ((item.seasonCount ?: 1) > 1) "${item.seasonCount} Seasons" else "S${item.seasonNumber}"
                         Text(
                             text = sLabel,
-                            color = TextSecondary,
+                            color = TextMeta,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1

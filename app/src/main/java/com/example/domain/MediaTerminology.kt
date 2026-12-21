@@ -90,4 +90,16 @@ object MediaTerminology {
 
     fun progressFieldLabel(mediaType: String?): String =
         if (isReading(mediaType)) "Chapter" else "Episode"
+
+    fun activeStatusVerb(mediaType: String?): String =
+        if (isReading(mediaType)) "Reading" else "Watching"
+
+    fun activeStatusShort(mediaType: String?): String =
+        if (isReading(mediaType)) "Reading" else "Watch"
+
+    fun ongoingToggleLabel(mediaType: String?): String =
+        if (isReading(mediaType)) "Ongoing / Releasing" else "Ongoing / Currently Airing"
+
+    fun toastOngoingCannotComplete(mediaType: String?): String =
+        "This title is still ongoing. Kept in ${activeStatusVerb(mediaType)}."
 }

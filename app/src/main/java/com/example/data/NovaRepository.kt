@@ -45,6 +45,12 @@ sealed class AddItemOutcome {
     data class InTrash(val trashed: MediaItemEntity) : AddItemOutcome()
 }
 
+sealed class StatusUpdateOutcome {
+    data class Updated(val status: String, val mediaType: String) : StatusUpdateOutcome()
+    data class BlockedOngoing(val keptStatus: String, val mediaType: String) : StatusUpdateOutcome()
+    data object NotFound : StatusUpdateOutcome()
+}
+
 sealed class RestoreOutcome {
     data class Restored(val mergedCount: Int, val addedCount: Int) : RestoreOutcome()
     data class Invalid(val message: String) : RestoreOutcome()
@@ -496,9 +502,44 @@ class NovaRepository(
             ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
         }
 
+        val safeIsOngoing = if (authoritativeType == "movie") false else summary.isOngoing
+        val (effectiveStatus, _) = TrackingEngine.enforceStatusTransition(
+            mediaType = authoritativeType,
+            requestedStatus = status,
+            isOngoing = safeIsOngoing
+        )
         val movieWatched = if (authoritativeType == "movie") {
-            if (status == "completed") resolved.runtimeMin
+            if (effectiveStatus == "completed") resolved.runtimeMin
             else ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(initialProgress, resolved.runtimeMin)
+        } else 0
+        val nonMovieCap = if (authoritativeType != "movie") {
+            TrackingEngine.effectiveProgressCap(
+                mediaType = authoritativeType,
+                airedCount = null,
+                nextAiringEp = summary.nextAiringEp,
+                total = if (authoritativeType == "manga") summary.totalChapters else summary.totalEpisodes,
+                isOngoing = safeIsOngoing
+            )
+        } else null
+        val resolvedEpisode = when (authoritativeType) {
+            "manga" -> 0
+            "movie" -> movieWatched
+            else -> {
+                val base = if (nonMovieCap != null) initialProgress.coerceIn(0, nonMovieCap) else initialProgress
+                if (effectiveStatus == "completed" && !safeIsOngoing) {
+                    TrackingEngine.completedProgressFor(base, summary.totalEpisodes, nonMovieCap)
+                } else {
+                    base
+                }
+            }
+        }
+        val resolvedChapter = if (authoritativeType == "manga") {
+            val base = if (nonMovieCap != null) initialProgress.coerceIn(0, nonMovieCap) else initialProgress
+            if (effectiveStatus == "completed" && !safeIsOngoing) {
+                TrackingEngine.completedProgressFor(base, summary.totalChapters, nonMovieCap)
+            } else {
+                base
+            }
         } else 0
 
         val item = MediaItemEntity(
@@ -509,20 +550,13 @@ class NovaRepository(
             title = summary.title,
             titleNorm = NovaTextUtils.normalizeTitle(summary.title),
             altTitlesJson = JSONArray(summary.altTitles).toString(),
-            status = status,
-            isOngoing = if (authoritativeType == "movie") false else summary.isOngoing,
-            episode = when (authoritativeType) {
-                "manga" -> 0
-                "movie" -> movieWatched
-                else -> {
-                    val cap = TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
-                    if (cap != null) initialProgress.coerceIn(0, cap) else initialProgress
-                }
-            },
+            status = effectiveStatus,
+            isOngoing = safeIsOngoing,
+            episode = resolvedEpisode,
             totalEpisodes = if (authoritativeType == "movie") 1 else if (authoritativeType == "manga") null else summary.totalEpisodes,
-            chapter = if (authoritativeType == "manga") initialProgress else 0,
+            chapter = resolvedChapter,
             totalChapters = if (authoritativeType == "manga") summary.totalChapters else null,
-            watchCount = if (authoritativeType == "movie" && (status == "completed" || (resolved.runtimeMin > 0 && movieWatched >= resolved.runtimeMin))) 1 else 0,
+            watchCount = if (authoritativeType == "movie" && (effectiveStatus == "completed" || (resolved.runtimeMin > 0 && movieWatched >= resolved.runtimeMin))) 1 else 0,
             runtimeMin = resolved.runtimeMin,
             runtimeSource = resolved.runtimeSource,
             subtype = resolved.subtype,
@@ -725,17 +759,28 @@ class NovaRepository(
         }
     }
 
-    suspend fun setStatus(itemId: String, status: String, holdReason: String = "") {
+    suspend fun setStatus(itemId: String, status: String, holdReason: String = ""): StatusUpdateOutcome {
         val now = NovaTextUtils.utcNowMs()
+        var outcome: StatusUpdateOutcome = StatusUpdateOutcome.NotFound
         db.withTransaction {
             val item = dao.getItemById(itemId) ?: return@withTransaction
-            if (status.equals("completed", ignoreCase = true)) {
+            val (effectiveStatus, blockedOngoing) = TrackingEngine.enforceStatusTransition(
+                mediaType = item.mediaType,
+                requestedStatus = status,
+                isOngoing = item.isOngoing
+            )
+            if (blockedOngoing) {
+                dao.updateItem(item.copy(status = effectiveStatus, holdReason = "", updatedAt = now))
+                outcome = StatusUpdateOutcome.BlockedOngoing(effectiveStatus, item.mediaType)
+                return@withTransaction
+            }
+            if (effectiveStatus.equals("completed", ignoreCase = true)) {
                 if (item.isMovie) {
                     val targetMin = TodayWatchTimeEngine.safeRuntimeMinutes("movie", item.runtimeMin)
                     val finalMin = maxOf(item.watchedMinutes, targetMin)
                     val deltaMin = finalMin - item.watchedMinutes
                     val updated = item.copy(
-                        status = status,
+                        status = effectiveStatus,
                         holdReason = holdReason,
                         episode = finalMin,
                         runtimeMin = if (item.runtimeMin > 0) item.runtimeMin else targetMin,
@@ -758,20 +803,26 @@ class NovaRepository(
                         )
                     }
                 } else {
-                    val total = item.primaryTotal
                     val prevProgress = item.primaryProgress
-                    val nextProgress = if (total != null && total > prevProgress) total else prevProgress
+                    val cap = TrackingEngine.effectiveProgressCap(
+                        mediaType = item.mediaType,
+                        airedCount = item.airedCount,
+                        nextAiringEp = item.nextAiringEp,
+                        total = item.primaryTotal,
+                        isOngoing = item.isOngoing
+                    )
+                    val nextProgress = TrackingEngine.completedProgressFor(prevProgress, item.primaryTotal, cap)
                     val delta = nextProgress - prevProgress
                     val updated = when (item.mediaType.lowercase()) {
                         "manga" -> item.copy(
-                            status = status,
+                            status = effectiveStatus,
                             holdReason = holdReason,
                             chapter = nextProgress,
                             updatedAt = now,
                             lastProgressAt = if (delta != 0) now else item.lastProgressAt
                         )
                         else -> item.copy(
-                            status = status,
+                            status = effectiveStatus,
                             holdReason = holdReason,
                             episode = nextProgress,
                             updatedAt = now,
@@ -794,9 +845,11 @@ class NovaRepository(
                     }
                 }
             } else {
-                dao.updateItem(item.copy(status = status, holdReason = holdReason, updatedAt = now))
+                dao.updateItem(item.copy(status = effectiveStatus, holdReason = holdReason, updatedAt = now))
             }
+            outcome = StatusUpdateOutcome.Updated(effectiveStatus, item.mediaType)
         }
+        return outcome
     }
 
     suspend fun togglePin(itemId: String) {

@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.remote.MangaDexClient
+import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.MediaTerminology
 import com.example.domain.TrackingEngine
 import org.junit.Assert.assertEquals
@@ -117,5 +118,110 @@ class MediaTerminologyAndValidationUnitTest {
         assertNotNull(agg)
         assertEquals(251, agg?.first)
         assertEquals(14, agg?.second)
+    }
+
+    @Test
+    fun ongoingStatusGuard_blocksCompletedAndReturnsMediumAwareToast() {
+        val (animeStatus, animeBlocked) = TrackingEngine.enforceStatusTransition("anime", "completed", isOngoing = true)
+        assertEquals("watching", animeStatus)
+        assertTrue(animeBlocked)
+        assertEquals("This title is still ongoing. Kept in Watching.", MediaTerminology.toastOngoingCannotComplete("anime"))
+
+        val (seriesStatus, seriesBlocked) = TrackingEngine.enforceStatusTransition("series", "completed", isOngoing = true)
+        assertEquals("watching", seriesStatus)
+        assertTrue(seriesBlocked)
+
+        val (mangaStatus, mangaBlocked) = TrackingEngine.enforceStatusTransition("manga", "completed", isOngoing = true)
+        assertEquals("watching", mangaStatus)
+        assertTrue(mangaBlocked)
+        assertEquals("This title is still ongoing. Kept in Reading.", MediaTerminology.toastOngoingCannotComplete("manga"))
+
+        // Finished titles and movies are allowed to complete
+        val (finishedStatus, finishedBlocked) = TrackingEngine.enforceStatusTransition("anime", "completed", isOngoing = false)
+        assertEquals("completed", finishedStatus)
+        assertFalse(finishedBlocked)
+
+        val (movieStatus, movieBlocked) = TrackingEngine.enforceStatusTransition("movie", "completed", isOngoing = true)
+        assertEquals("completed", movieStatus)
+        assertFalse(movieBlocked)
+    }
+
+    @Test
+    fun completedProgressFor_autoFillsFullTotalsForFinishedMedia() {
+        assertEquals(220, TrackingEngine.completedProgressFor(currentProgress = 0, total = 220))
+        assertEquals(12, TrackingEngine.completedProgressFor(currentProgress = 4, total = 12))
+        assertEquals(150, TrackingEngine.completedProgressFor(currentProgress = 0, total = 150, effectiveCap = 150))
+        assertEquals(18, TrackingEngine.completedProgressFor(currentProgress = 18, total = null))
+    }
+
+    @Test
+    fun movieClassification_distinguishesLiveActionTmdbFromAnimeMovie() {
+        // Live-action TMDB movie with raw providerFormat = "MOVIE"
+        assertEquals(
+            "movie",
+            ContentClassifierAndRuntimeResolver.classifySubtype(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                originCountry = "US",
+                genres = listOf("Action", "Sci-Fi"),
+                totalEpisodes = 1,
+                source = "tmdb"
+            )
+        )
+        assertEquals(
+            "Movie",
+            ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                source = "tmdb",
+                originCountry = "US",
+                genres = listOf("Action", "Sci-Fi")
+            )
+        )
+        // Stale subtype="anime_movie" from a previous TMDB fetch still renders as Movie when source="tmdb"
+        assertEquals(
+            "Movie",
+            ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                subtype = "anime_movie",
+                source = "tmdb",
+                originCountry = "US",
+                genres = listOf("Action", "Adventure")
+            )
+        )
+        // Genuine AniList anime movie
+        assertEquals(
+            "anime_movie",
+            ContentClassifierAndRuntimeResolver.classifySubtype(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                originCountry = "JP",
+                genres = listOf("Animation", "Fantasy"),
+                totalEpisodes = 1,
+                source = "anilist"
+            )
+        )
+        assertEquals(
+            "Anime Movie",
+            ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                source = "anilist",
+                originCountry = "JP",
+                genres = listOf("Animation", "Fantasy")
+            )
+        )
+        // Japanese animated movie fetched via TMDB
+        assertEquals(
+            "Anime Movie",
+            ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                mediaType = "movie",
+                providerFormat = "MOVIE",
+                source = "tmdb",
+                originCountry = "JP",
+                genres = listOf("Animation", "Drama")
+            )
+        )
     }
 }

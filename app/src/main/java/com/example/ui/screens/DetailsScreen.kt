@@ -164,11 +164,6 @@ fun DetailsScreen(
         else -> "anime"
     }
     val isMovie = mediaType == "movie"
-    val resolvedBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
-        mediaType = mediaType,
-        providerFormat = remoteDetails?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
-        subtype = localItem?.subtype
-    )
     val fullSynopsis = remoteDetails?.fullSynopsis?.takeIf { it.isNotBlank() }
         ?: localItem?.synopsis?.takeIf { it.isNotBlank() }
         ?: fallbackSummary?.synopsis.orEmpty()
@@ -181,7 +176,17 @@ fun DetailsScreen(
                 val arr = JSONArray(json)
                 List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
             }.getOrDefault(emptyList())
-        } ?: emptyList()
+        } ?: fallbackSummary?.genres ?: emptyList()
+    val badgeSource = remoteDetails?.summary?.source ?: localItem?.source ?: fallbackSummary?.source
+    val badgeOrigin = remoteDetails?.summary?.originCountry ?: localItem?.originCountry ?: fallbackSummary?.originCountry
+    val resolvedBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+        mediaType = mediaType,
+        providerFormat = remoteDetails?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
+        subtype = localItem?.subtype?.takeUnless { badgeSource.equals("tmdb", ignoreCase = true) && it == "anime_movie" },
+        source = badgeSource,
+        originCountry = badgeOrigin,
+        genres = genres
+    )
     val airingStatus = remoteDetails?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
     val studio = remoteDetails?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
     val totalEpisodes = remoteDetails?.summary?.totalEpisodes ?: localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes

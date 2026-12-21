@@ -221,6 +221,7 @@ fun UniverseScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 50.dp)
                         .padding(start = 16.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -231,16 +232,12 @@ fun UniverseScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(10.dp))
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (state.searchQuery.isEmpty()) {
-                            Text(
-                                text = "Search anime, K-dramas, movies, manga…",
-                                color = TextTertiary,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 40.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
                         BasicTextField(
                             value = state.searchQuery,
                             onValueChange = onSearchChange,
@@ -249,6 +246,7 @@ fun UniverseScreen(
                                 color = TextPrimary,
                                 fontFamily = InterFontFamily,
                                 fontSize = 14.sp,
+                                lineHeight = 18.sp,
                                 fontWeight = FontWeight.Medium
                             ),
                             cursorBrush = SolidColor(FrostCyan),
@@ -260,6 +258,25 @@ fun UniverseScreen(
                                     focusManager.clearFocus()
                                 }
                             ),
+                            decorationBox = { innerTextField ->
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (state.searchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Search anime, K-dramas, movies, manga…",
+                                            color = TextSecondary,
+                                            fontFamily = InterFontFamily,
+                                            fontSize = 14.sp,
+                                            lineHeight = 18.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .onFocusChanged { focus ->
@@ -1078,7 +1095,10 @@ fun UniversePosterCard(
                 if (isHero) {
                     val heroBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
                         mediaType = summary.mediaType,
-                        providerFormat = summary.providerFormat
+                        providerFormat = summary.providerFormat,
+                        source = summary.source,
+                        originCountry = summary.originCountry,
+                        genres = summary.genres
                     )
                     Text(
                         text = buildString {

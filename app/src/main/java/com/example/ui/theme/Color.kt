@@ -12,12 +12,14 @@ val LogoNavyBg = Color(0xFF010028)
 val GlassFill = Color(0x0FFFFFFF)        // white 6%
 val GlassFillBright = Color(0x1AFFFFFF)  // white 10%
 val GlassFillSheet = Color(0xD90E0E13)   // frosted dark tint allowing subtle backdrop visibility
+val GlassFillModalSheet = Color(0xEB0C0C12) // 92% obsidian glass for Add/Edit modal legibility
 val GlassFillStatic = Color(0xE60D0D11)  // Single-Active-Glass flattened state
 val GlassBorder = Color(0x14FFFFFF)      // 1dp white 8%
 val EcoBorder = Color(0x24FFFFFF)        // 1dp white 14%
 val BrightScrim = Color(0x260A0A0C)      // 15% Onyx scrim for mostly-white posters (A-10)
 
 val TextPrimary = Color(0xFFEAEAEA)      // Soft White
+val TextMeta = Color(0xC7EAEAEA)         // 78% crisp light gray for Trending & search metadata
 val TextSecondary = Color(0xA3EAEAEA)    // 64%
 val TextTertiary = Color(0x66EAEAEA)     // 40%
 val TextDisabled = Color(0x47EAEAEA)     // 28%
@@ -39,3 +41,4 @@ val SpoilerGlassRed = Color(0x33FF3C50)  // rgba(255,60,80,0.20)
 val AlertDotRed = Color(0xFFFF4D5E)      // red dot on Profile icon
 
 val ScrimDim = Color(0x66000000)         // 40% translucent scrim (B-16: never solid black)
+val ScrimModal = Color(0xBF030306)       // 75% deeper obsidian scrim for modal readability

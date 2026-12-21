@@ -84,6 +84,7 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.MediaTerminology
 import com.example.domain.TrackingEngine
 import com.example.ui.PlusSheetState
 import com.example.ui.design.HapticPickerWheel
@@ -100,7 +101,7 @@ import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.ScrimDim
+import com.example.ui.theme.ScrimModal
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
@@ -296,7 +297,7 @@ fun PlusBottomSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ScrimDim)
+            .background(ScrimModal)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -504,7 +505,15 @@ fun PlusBottomSheet(
                                     fallbackMediaType = result.mediaType
                                 )
                                 val badgeLabel = buildString {
-                                    append(ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(resolvedType, result.providerFormat))
+                                    append(
+                                        ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+                                            mediaType = resolvedType,
+                                            providerFormat = result.providerFormat,
+                                            source = result.source,
+                                            originCountry = result.originCountry,
+                                            genres = result.genres
+                                        )
+                                    )
                                     if (resolvedType == "movie" && result.runtimeMin != null && result.runtimeMin > 0) {
                                         append(" · ${result.runtimeMin} min")
                                     }
@@ -519,7 +528,8 @@ fun PlusBottomSheet(
                                         genres = result.genres
                                         mediaType = resolvedType
                                         title = result.title
-                                        isOngoing = if (resolvedType == "movie") false else result.isOngoing
+                                        val nextOngoing = if (resolvedType == "movie") false else result.isOngoing
+                                        isOngoing = nextOngoing
                                         airedCount = if (resolvedType in setOf("anime", "series")) {
                                             TrackingEngine.effectiveAiredCount(null, result.nextAiringEp, result.isOngoing)
                                         } else null
@@ -532,6 +542,15 @@ fun PlusBottomSheet(
                                         watchedMinutes = 0
                                         if (resolvedType == "movie" && status !in listOf("watchlist", "watching", "completed")) {
                                             status = "watchlist"
+                                        } else if (resolvedType != "movie" && nextOngoing && status == "completed") {
+                                            status = "watching"
+                                            onShowToast(MediaTerminology.toastOngoingCannotComplete(resolvedType))
+                                        } else if (resolvedType != "movie" && !nextOngoing && status == "completed") {
+                                            if (resolvedType == "manga") {
+                                                chapter = TrackingEngine.completedProgressFor(chapter, result.totalChapters)
+                                            } else {
+                                                episode = TrackingEngine.completedProgressFor(episode, result.totalEpisodes)
+                                            }
                                         }
                                         posterUrl = result.posterUrl
                                         backdropUrl = result.backdropUrl
@@ -664,10 +683,14 @@ fun PlusBottomSheet(
                                 options = statusOptions,
                                 selectedStatus = if (status in statusOptions) status else statusOptions.first(),
                                 isManga = mediaType == "manga",
+                                disabledOptions = if (isOngoing && mediaType != "movie") setOf("completed") else emptySet(),
+                                onDisabledSelect = {
+                                    onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                                },
                                 onSelect = { nextStatus ->
                                     status = nextStatus
-                                    if (mediaType == "movie") {
-                                        when (nextStatus) {
+                                    when {
+                                        mediaType == "movie" -> when (nextStatus) {
                                             "completed" -> {
                                                 watchedMinutes = effectiveMovieRuntime
                                                 watchCount = watchCount.coerceAtLeast(1)
@@ -682,6 +705,13 @@ fun PlusBottomSheet(
                                                 }
                                             }
                                         }
+                                        nextStatus == "completed" && !isOngoing -> {
+                                            if (mediaType == "manga") {
+                                                chapter = TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveAiredCap)
+                                            } else {
+                                                episode = TrackingEngine.completedProgressFor(episode, totalEpisodes, effectiveAiredCap)
+                                            }
+                                        }
                                     }
                                 }
                             )
@@ -692,15 +722,38 @@ fun PlusBottomSheet(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column {
-                                        Text("Ongoing / Currently Airing", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                        Text("Allows tracking past known total (+1 unlock)", color = TextTertiary, fontSize = 11.sp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = MediaTerminology.ongoingToggleLabel(mediaType),
+                                            color = TextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "Allows tracking past known total (+1 unlock)",
+                                            color = TextTertiary,
+                                            fontSize = 11.sp
+                                        )
                                     }
                                     Switch(
                                         checked = isOngoing,
-                                        onCheckedChange = {
-                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            isOngoing = it
+                                        onCheckedChange = { turnedOn ->
+                                            if (turnedOn && status == "completed") {
+                                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                isOngoing = true
+                                                status = "watching"
+                                                onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                                            } else {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                isOngoing = turnedOn
+                                                if (!turnedOn && status == "completed") {
+                                                    if (mediaType == "manga") {
+                                                        chapter = TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveAiredCap)
+                                                    } else {
+                                                        episode = TrackingEngine.completedProgressFor(episode, totalEpisodes, effectiveAiredCap)
+                                                    }
+                                                }
+                                            }
                                         },
                                         colors = SwitchDefaults.colors(checkedThumbColor = VoidBlack, checkedTrackColor = FrostCyan)
                                     )

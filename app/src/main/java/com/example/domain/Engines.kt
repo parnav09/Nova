@@ -822,13 +822,26 @@ object ContentClassifierAndRuntimeResolver {
     fun formatMediaTypeBadge(
         mediaType: String,
         providerFormat: String? = null,
-        subtype: String? = null
+        subtype: String? = null,
+        source: String? = null,
+        originCountry: String? = null,
+        genres: List<String> = emptyList()
     ): String {
         val type = mediaType.lowercase(Locale.ROOT)
-        val fmt = providerFormat?.uppercase(Locale.ROOT).orEmpty()
         val sub = subtype?.lowercase(Locale.ROOT).orEmpty()
+        val src = source?.lowercase(Locale.ROOT).orEmpty()
+        val country = originCountry?.uppercase(Locale.ROOT).orEmpty()
+        val lowerGenres = genres.map { it.lowercase(Locale.ROOT) }
         return when (type) {
-            "movie" -> if (sub == "anime_movie" || fmt == "MOVIE") "Anime Movie" else "Movie"
+            "movie" -> {
+                val isAnimeMovie = when {
+                    src == "anilist" -> true
+                    src == "tmdb" -> country == "JP" && lowerGenres.any { it.contains("animat") }
+                    sub == "anime_movie" -> true
+                    else -> country == "JP" && lowerGenres.any { it.contains("animat") }
+                }
+                if (isAnimeMovie) "Anime Movie" else "Movie"
+            }
             "manga" -> "Manga"
             "series" -> "Series"
             else -> "Anime"
@@ -862,7 +875,6 @@ object ContentClassifierAndRuntimeResolver {
             "manga" -> "manga"
             "movie" -> if (
                 src == "anilist" ||
-                fmt == "MOVIE" ||
                 (country == "JP" && lowerGenres.any { it.contains("animat") })
             ) "anime_movie" else "movie"
             "anime" -> when (fmt) {
@@ -1066,6 +1078,38 @@ object TrackingEngine {
     ): Boolean {
         if (status.equals("completed", ignoreCase = true)) return true
         return !isOngoing && total != null && total > 0 && progress >= total
+    }
+
+    /**
+     * Authoritative guard: ongoing non-movie titles can never be marked "completed".
+     * Returns (effectiveStatus, wasBlockedOngoing).
+     */
+    fun enforceStatusTransition(
+        mediaType: String,
+        requestedStatus: String,
+        isOngoing: Boolean
+    ): Pair<String, Boolean> {
+        val normType = mediaType.lowercase(Locale.ROOT)
+        val normStatus = requestedStatus.lowercase(Locale.ROOT)
+        return if (normType != "movie" && isOngoing && normStatus == "completed") {
+            "watching" to true
+        } else {
+            requestedStatus to false
+        }
+    }
+
+    /**
+     * Returns auto-filled progress when a finished non-movie title is marked "completed".
+     * Always fills to the full known total (or preserves current progress if total is unknown),
+     * while honoring any finite cap.
+     */
+    fun completedProgressFor(
+        currentProgress: Int,
+        total: Int?,
+        effectiveCap: Int? = null
+    ): Int {
+        val filled = if (total != null && total > 0) maxOf(currentProgress, total) else currentProgress
+        return if (effectiveCap != null && effectiveCap > 0) filled.coerceIn(0, effectiveCap) else filled.coerceAtLeast(0)
     }
 
     fun step(

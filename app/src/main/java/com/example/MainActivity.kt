@@ -1,5 +1,6 @@
 package com.example
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -10,6 +11,7 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -82,6 +84,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
@@ -228,6 +231,15 @@ fun NovaApp(viewModel: NovaViewModel) {
                 .background(VoidBlack)
         ) {
             // Live app layer stays mounted underneath for zero blank frame; settles subtly during Stage 4 dissolve
+            val modalBackdropBlur by animateDpAsState(
+                targetValue = if (
+                    plusSheet.isOpen &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    tierConfig.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT
+                ) 12.dp else 0.dp,
+                animationSpec = tween(180),
+                label = "plus_modal_backdrop_blur"
+            )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -236,6 +248,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                         scaleX = s
                         scaleY = s
                     }
+                    .then(if (modalBackdropBlur > 0.dp) Modifier.blur(modalBackdropBlur) else Modifier)
             ) {
             // Root tab content with crisp GPU cross-fade + subtle directional ~10dp slide
             AnimatedContent(

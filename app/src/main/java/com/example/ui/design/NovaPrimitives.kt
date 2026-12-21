@@ -71,6 +71,7 @@ import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFill
 import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.GlassFillModalSheet
 import com.example.ui.theme.GlassFillSheet
 import com.example.ui.theme.GlassFillStatic
 import com.example.ui.theme.LocalNovaTier
@@ -102,7 +103,7 @@ fun SpatialGlassSurface(
     val borderColor = if (tier.activeTier == PerformanceTier.ECO_VAULT) EcoBorder else GlassBorder
     val backgroundBrush = when {
         isSheetLayer -> Brush.verticalGradient(
-            listOf(GlassFillSheet, Onyx.copy(alpha = 0.94f))
+            listOf(GlassFillModalSheet, Onyx.copy(alpha = 0.97f))
         )
         tier.activeTier == PerformanceTier.ECO_VAULT -> Brush.verticalGradient(
             listOf(OnyxEcoSurface, OnyxEcoSurface)

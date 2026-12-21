@@ -527,7 +527,9 @@ fun MagneticStatusTrack(
     selectedStatus: String,
     isManga: Boolean,
     onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    disabledOptions: Set<String> = emptySet(),
+    onDisabledSelect: ((String) -> Unit)? = null
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -577,6 +579,7 @@ fun MagneticStatusTrack(
         Row(modifier = Modifier.fillMaxWidth()) {
             options.forEach { status ->
                 val selected = status == selectedStatus
+                val isDisabled = status in disabledOptions
                 val label = when {
                     status == "watching" && isManga -> "Reading"
                     status == "watching" -> "Watch"
@@ -592,19 +595,28 @@ fun MagneticStatusTrack(
                         .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
-                            if (status != selectedStatus) {
-                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            if (isDisabled) {
+                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                onDisabledSelect?.invoke(status)
+                            } else {
+                                if (status != selectedStatus) {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                }
+                                onSelect(status)
                             }
-                            onSelect(status)
                         }
                         .testTag("track_status_$status"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = label,
-                        color = if (selected) activeColor else TextSecondary,
+                        color = when {
+                            isDisabled -> TextSecondary.copy(alpha = 0.36f)
+                            selected -> activeColor
+                            else -> TextSecondary
+                        },
                         fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = if (selected && !isDisabled) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis

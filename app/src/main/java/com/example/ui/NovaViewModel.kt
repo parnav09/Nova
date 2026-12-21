@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AddItemOutcome
 import com.example.data.NovaRepository
 import com.example.data.RestoreOutcome
+import com.example.data.StatusUpdateOutcome
 import com.example.data.local.DraftEntity
 import com.example.data.local.ItemLinkEntity
 import com.example.data.local.ItemTagEntity
@@ -877,8 +878,26 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         pendingProgressWrites[itemId]?.cancel()
         pendingOptimisticProgress.remove(itemId)
         viewModelScope.launch {
-            repo.setStatus(itemId, status, holdReason)
-            showToast("Moved to ${status.replaceFirstChar { it.uppercase() }}", accent = FrostCyan)
+            when (val outcome = repo.setStatus(itemId, status, holdReason)) {
+                is StatusUpdateOutcome.BlockedOngoing -> {
+                    showToast(
+                        MediaTerminology.toastOngoingCannotComplete(outcome.mediaType),
+                        accent = WatchlistGold
+                    )
+                }
+                is StatusUpdateOutcome.Updated -> {
+                    val label = when {
+                        outcome.status == "watching" -> MediaTerminology.activeStatusVerb(outcome.mediaType)
+                        outcome.status == "watchlist" -> "Plan"
+                        outcome.status == "completed" -> "Completed"
+                        outcome.status == "onhold" -> "On Hold"
+                        outcome.status == "dropped" -> "Dropped"
+                        else -> outcome.status.replaceFirstChar { it.uppercase() }
+                    }
+                    showToast("Moved to $label", accent = FrostCyan)
+                }
+                StatusUpdateOutcome.NotFound -> Unit
+            }
         }
     }
 
@@ -2069,17 +2088,23 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         userOverrideMin = runtimeOverrideMin,
                         source = source
                     )
+                    val safeEditOngoing = if (normalizedType == "movie") false else isOngoing
+                    val (guardedStatus, blockedOngoing) = TrackingEngine.enforceStatusTransition(
+                        mediaType = normalizedType,
+                        requestedStatus = status,
+                        isOngoing = safeEditOngoing
+                    )
                     val clampedMovieMinutes = if (normalizedType == "movie") {
                         ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, resolved.runtimeMin)
                     } else 0
                     val movieCompleted = normalizedType == "movie" && (
-                        status == "completed" || (resolved.runtimeMin > 0 && clampedMovieMinutes >= resolved.runtimeMin)
+                        guardedStatus == "completed" || (resolved.runtimeMin > 0 && clampedMovieMinutes >= resolved.runtimeMin)
                     )
                     val finalStatus = when {
-                        normalizedType != "movie" -> status
+                        normalizedType != "movie" -> guardedStatus
                         movieCompleted -> "completed"
-                        clampedMovieMinutes > 0 && status == "watchlist" -> "watching"
-                        else -> status
+                        clampedMovieMinutes > 0 && guardedStatus == "watchlist" -> "watching"
+                        else -> guardedStatus
                     }
                     val finalMovieMinutes = if (normalizedType == "movie" && movieCompleted && resolved.runtimeMin > 0) {
                         resolved.runtimeMin
@@ -2090,23 +2115,23 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         airedCount = airedCount ?: existing.airedCount,
                         nextAiringEp = existing.nextAiringEp,
                         total = if (normalizedType == "manga") totalChapters else totalEpisodes,
-                        isOngoing = isOngoing
+                        isOngoing = safeEditOngoing
                     )
                     val completingNonMovieNow = normalizedType != "movie" &&
-                        existing.status != "completed" &&
-                        status == "completed"
+                        !safeEditOngoing &&
+                        finalStatus == "completed"
                     val rawEpisode = when (normalizedType) {
                         "movie" -> finalMovieMinutes
-                        "anime", "series" -> if (completingNonMovieNow && totalEpisodes != null && totalEpisodes > 0 && episode < totalEpisodes) {
-                            totalEpisodes
+                        "anime", "series" -> if (completingNonMovieNow) {
+                            TrackingEngine.completedProgressFor(episode, totalEpisodes, effectiveCap)
                         } else {
                             episode
                         }
                         else -> 0
                     }
                     val rawChapter = if (normalizedType == "manga") {
-                        if (completingNonMovieNow && totalChapters != null && totalChapters > 0 && chapter < totalChapters) {
-                            totalChapters
+                        if (completingNonMovieNow) {
+                            TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveCap)
                         } else {
                             chapter
                         }
@@ -2122,7 +2147,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         title = cleanTitle,
                         titleNorm = NovaTextUtils.normalizeTitle(cleanTitle),
                         status = finalStatus,
-                        isOngoing = if (normalizedType == "movie") false else isOngoing,
+                        isOngoing = safeEditOngoing,
                         airedCount = when (normalizedType) {
                             "movie" -> null
                             "manga" -> airedCount ?: existing.airedCount
@@ -2153,10 +2178,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         lastProgressAt = now
                     )
                     repo.updateItemAndTags(updated, parsedTags)
-                    if ((exceededEpisodeCap || exceededChapterCap) && effectiveCap != null) {
-                        showAiredLimitToast(effectiveCap, normalizedType, isOngoing)
-                    } else {
-                        showToast("Updated $cleanTitle", accent = CompletedMint)
+                    when {
+                        blockedOngoing -> showToast(
+                            MediaTerminology.toastOngoingCannotComplete(normalizedType),
+                            accent = WatchlistGold
+                        )
+                        (exceededEpisodeCap || exceededChapterCap) && effectiveCap != null ->
+                            showAiredLimitToast(effectiveCap, normalizedType, safeEditOngoing)
+                        else -> showToast("Updated $cleanTitle", accent = CompletedMint)
                     }
                     onSaved(updated)
                     if (!saveAndAddAnother) closePlusSheet()
@@ -2174,17 +2203,23 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 userOverrideMin = runtimeOverrideMin,
                 source = source
             )
+            val safeNewOngoing = if (normalizedType == "movie") false else isOngoing
+            val (guardedNewStatus, blockedNewOngoing) = TrackingEngine.enforceStatusTransition(
+                mediaType = normalizedType,
+                requestedStatus = status,
+                isOngoing = safeNewOngoing
+            )
             val clampedMovieMinutes = if (normalizedType == "movie") {
                 ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, resolved.runtimeMin)
             } else 0
             val movieCompleted = normalizedType == "movie" && (
-                status == "completed" || (resolved.runtimeMin > 0 && clampedMovieMinutes >= resolved.runtimeMin)
+                guardedNewStatus == "completed" || (resolved.runtimeMin > 0 && clampedMovieMinutes >= resolved.runtimeMin)
             )
             val finalStatus = when {
-                normalizedType != "movie" -> status
+                normalizedType != "movie" -> guardedNewStatus
                 movieCompleted -> "completed"
-                clampedMovieMinutes > 0 && status == "watchlist" -> "watching"
-                else -> status
+                clampedMovieMinutes > 0 && guardedNewStatus == "watchlist" -> "watching"
+                else -> guardedNewStatus
             }
             val finalMovieMinutes = if (normalizedType == "movie" && movieCompleted && resolved.runtimeMin > 0) {
                 resolved.runtimeMin
@@ -2209,17 +2244,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 airedCount = airedCount,
                 nextAiringEp = null,
                 total = if (normalizedType == "manga") totalChapters else totalEpisodes,
-                isOngoing = isOngoing
+                isOngoing = safeNewOngoing
             )
             val exceededNewEpisode = normalizedType in setOf("anime", "series") && newProgressCap != null && episode > newProgressCap
             val exceededNewChapter = normalizedType == "manga" && newProgressCap != null && chapter > newProgressCap
+            val autoFillNew = normalizedType != "movie" && !safeNewOngoing && finalStatus == "completed"
             val safeNewEpisode = when (normalizedType) {
                 "movie" -> finalMovieMinutes
-                "anime", "series" -> if (newProgressCap != null) episode.coerceIn(0, newProgressCap) else episode
+                "anime", "series" -> {
+                    val base = if (newProgressCap != null) episode.coerceIn(0, newProgressCap) else episode
+                    if (autoFillNew) TrackingEngine.completedProgressFor(base, totalEpisodes, newProgressCap) else base
+                }
                 else -> 0
             }
             val safeNewChapter = if (normalizedType == "manga") {
-                if (newProgressCap != null) chapter.coerceIn(0, newProgressCap) else chapter
+                val base = if (newProgressCap != null) chapter.coerceIn(0, newProgressCap) else chapter
+                if (autoFillNew) TrackingEngine.completedProgressFor(base, totalChapters, newProgressCap) else base
             } else 0
 
             val newItem = MediaItemEntity(
@@ -2230,8 +2270,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 title = cleanTitle,
                 titleNorm = NovaTextUtils.normalizeTitle(cleanTitle),
                 status = finalStatus,
-                isOngoing = if (normalizedType == "movie") false else isOngoing,
-                airedCount = if (normalizedType == "movie") null else (airedCount ?: newProgressCap.takeIf { isOngoing }),
+                isOngoing = safeNewOngoing,
+                airedCount = if (normalizedType == "movie") null else (airedCount ?: newProgressCap.takeIf { safeNewOngoing }),
                 season = season,
                 episode = safeNewEpisode,
                 totalEpisodes = when (normalizedType) {
@@ -2273,10 +2313,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             when (val outcome = repo.addItem(newItem, parsedTags)) {
                 is AddItemOutcome.Added -> {
                     repo.clearDraft()
-                    if ((exceededNewEpisode || exceededNewChapter) && newProgressCap != null) {
-                        showAiredLimitToast(newProgressCap, normalizedType, isOngoing)
-                    } else {
-                        showToast("Added $cleanTitle to Vault", accent = CompletedMint)
+                    when {
+                        blockedNewOngoing -> showToast(
+                            MediaTerminology.toastOngoingCannotComplete(normalizedType),
+                            accent = WatchlistGold
+                        )
+                        (exceededNewEpisode || exceededNewChapter) && newProgressCap != null ->
+                            showAiredLimitToast(newProgressCap, normalizedType, safeNewOngoing)
+                        else -> showToast("Added $cleanTitle to Vault", accent = CompletedMint)
                     }
                     // Silently backfill MangaDex released chapters for newly added ongoing manga/manhwa with null count
                     if (normalizedType == "manga" && outcome.item.isOngoing && outcome.item.airedCount == null && outcome.item.totalChapters == null) {

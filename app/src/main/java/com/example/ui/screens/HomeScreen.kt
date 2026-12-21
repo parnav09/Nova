@@ -810,27 +810,34 @@ fun HomeScreen(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             listOf("watching", "completed", "onhold").forEach { st ->
+                                val isBlockedDone = st == "completed" && item.isOngoing && !item.isMovie
+                                val pillAccent = statusAccentColor(st)
                                 Surface(
                                     onClick = {
-                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        contextMenuItem = null
+                                        if (isBlockedDone) {
+                                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                        } else {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            contextMenuItem = null
+                                        }
                                         onSetStatus(item.id, st)
                                     },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = statusAccentColor(st).copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, statusAccentColor(st).copy(alpha = 0.4f)),
+                                    color = pillAccent.copy(alpha = if (isBlockedDone) 0.06f else 0.14f),
+                                    border = BorderStroke(1.dp, pillAccent.copy(alpha = if (isBlockedDone) 0.18f else 0.4f)),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
+                                        .testTag("context_status_$st")
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Text(
                                             text = when (st) {
-                                                "watching" -> "Watch"
+                                                "watching" -> com.example.domain.MediaTerminology.activeStatusShort(item.mediaType)
                                                 "completed" -> "Done"
                                                 else -> "Hold"
                                             },
-                                            color = statusAccentColor(st),
+                                            color = pillAccent.copy(alpha = if (isBlockedDone) 0.38f else 1f),
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
