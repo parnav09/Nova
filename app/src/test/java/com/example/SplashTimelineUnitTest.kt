@@ -16,7 +16,7 @@ class SplashTimelineUnitTest {
     }
 
     @Test
-    fun coldStartGate_showsOnceThenSkipsWarmLaunches() {
+    fun coldStartGate_playsOncePerFreshProcess() {
         assertTrue(SplashColdStartGate.shouldShowSplash(hasSavedInstanceState = false))
         assertFalse(SplashColdStartGate.shouldShowSplash(hasSavedInstanceState = true))
 
@@ -27,76 +27,74 @@ class SplashTimelineUnitTest {
     }
 
     @Test
-    fun fullTimeline_matchesFourStageChoreography() {
+    fun fullTimeline_matches800msChoreographyAndStages() {
+        assertEquals(800, SplashTimeline.COLD_START_DURATION_MS)
+        assertEquals(480, SplashTimeline.SIMPLIFIED_DURATION_MS)
+
         val start = SplashTimeline.sample(0f, isSimplified = false)
-        assertEquals(0f, start.ribbonDrawProgress, 0.001f)
-        assertEquals(0f, start.wordmarkAlpha, 0.001f)
-        assertEquals(1f, start.splashAlpha, 0.001f)
+        assertEquals(1.0f, start.backdropAlpha, 0.001f)
+        assertEquals(0.0f, start.logoAlpha, 0.001f)
+        assertEquals(0.0f, start.sweepAlpha, 0.001f)
+        assertEquals(0.985f, start.homeScale, 0.001f)
         assertFalse(start.isInteractivePassThrough)
         assertFalse(start.isFinished)
 
-        // Stage 1 complete around 620ms (~0.44)
-        val ignited = SplashTimeline.sample(0.45f, isSimplified = false)
-        assertEquals(1f, ignited.ribbonDrawProgress, 0.01f)
-        assertTrue(ignited.splashScale in 0.99f..1.01f)
-        assertTrue(ignited.flareIntensity > 0f)
+        // Stage 1 settled & Stage 2 diagonal glass light sweep active at midpoint
+        val midSweep = SplashTimeline.sample(0.475f, isSimplified = false)
+        assertTrue(midSweep.logoAlpha > 0.99f)
+        assertTrue(midSweep.haloAlpha > 0.85f)
+        assertTrue(midSweep.sweepProgress in 0.3f..0.7f)
+        assertTrue(midSweep.sweepAlpha > 0.20f)
+        assertFalse(midSweep.isInteractivePassThrough)
 
-        // Stage 2 glow sweep & wisps active
-        val sweep = SplashTimeline.sample(0.65f, isSimplified = false)
-        assertTrue(sweep.energySweepPhase > 0.3f)
-        assertTrue(sweep.wispProgress > 0.7f)
-        assertTrue(sweep.dustAlpha > 0.5f)
-        assertTrue(sweep.wordmarkAlpha > 0.4f)
-
-        // Stage 3 wordmark settled just before exit
-        val preExit = SplashTimeline.sample(0.79f, isSimplified = false)
-        assertEquals(1f, preExit.wordmarkAlpha, 0.01f)
-        assertEquals(0f, preExit.wordmarkOffsetFactor, 0.01f)
+        // Just before Stage 3 dissolve
+        val preExit = SplashTimeline.sample(0.69f, isSimplified = false)
         assertFalse(preExit.isInteractivePassThrough)
+        assertEquals(1.0f, preExit.backdropAlpha, 0.001f)
 
-        // Stage 4 portal dissolve active + touch pass-through enabled
-        val midExit = SplashTimeline.sample(0.90f, isSimplified = false)
+        // Stage 3 dissolve in progress — touch pass-through open & Home settling toward 1.0
+        val midExit = SplashTimeline.sample(0.85f, isSimplified = false)
         assertTrue(midExit.isInteractivePassThrough)
-        assertTrue(midExit.splashScale > 1.01f)
-        assertTrue(midExit.splashAlpha in 0.05f..0.95f)
-        assertTrue(midExit.homeScale in 0.97f..1.00f)
+        assertTrue(midExit.backdropAlpha in 0.1f..0.9f)
+        assertTrue(midExit.logoScale > 1.00f && midExit.logoScale < 1.06f)
+        assertTrue(midExit.homeScale in 0.985f..1.00f)
 
-        // Complete at 1.0f
+        // Final frame completely dissolved
         val end = SplashTimeline.sample(1.0f, isSimplified = false)
-        assertEquals(1.12f, end.splashScale, 0.001f)
-        assertEquals(0f, end.splashAlpha, 0.001f)
-        assertEquals(1f, end.homeScale, 0.001f)
+        assertEquals(0.0f, end.backdropAlpha, 0.001f)
+        assertEquals(0.0f, end.logoAlpha, 0.001f)
+        assertEquals(0.0f, end.haloAlpha, 0.001f)
+        assertEquals(1.0f, end.homeScale, 0.001f)
         assertTrue(end.isInteractivePassThrough)
         assertTrue(end.isFinished)
     }
 
     @Test
-    fun simplifiedTimeline_disablesHeavyEffectsAndCrossfadesCleanly() {
-        val mid = SplashTimeline.sample(0.55f, isSimplified = true)
-        assertEquals(0f, mid.flareIntensity, 0.0001f)
-        assertEquals(0f, mid.wispProgress, 0.0001f)
-        assertEquals(0f, mid.dustAlpha, 0.0001f)
-        assertEquals(1f, mid.ribbonDrawProgress, 0.001f)
+    fun simplifiedTimeline_skipsSweepAndRespectsReducedMotion() {
+        val mid = SplashTimeline.sample(0.45f, isSimplified = true)
+        assertEquals(0.0f, mid.sweepAlpha, 0.001f)
+        assertEquals(0.0f, mid.sweepProgress, 0.001f)
+        assertTrue(mid.logoAlpha > 0.9f)
+        assertFalse(mid.isInteractivePassThrough)
 
-        val exit = SplashTimeline.sample(0.85f, isSimplified = true)
+        val exit = SplashTimeline.sample(0.82f, isSimplified = true)
         assertTrue(exit.isInteractivePassThrough)
-        assertTrue(exit.splashScale <= 1.02f)
+        assertTrue(exit.backdropAlpha < 1.0f)
 
-        val done = SplashTimeline.sample(1f, isSimplified = true)
+        val done = SplashTimeline.sample(1.0f, isSimplified = true)
+        assertEquals(0.0f, done.logoAlpha, 0.001f)
+        assertEquals(0.0f, done.backdropAlpha, 0.001f)
         assertTrue(done.isFinished)
-        assertEquals(0f, done.splashAlpha, 0.0001f)
-        assertEquals(1f, done.homeScale, 0.0001f)
     }
 
     @Test
-    fun timeline_clampsOutOfRangeInputsSafely() {
+    fun timeline_clampsOutOfRangeProgressSafely() {
         val under = SplashTimeline.sample(-0.5f, isSimplified = false)
-        assertEquals(0f, under.rawProgress, 0.0001f)
-        assertEquals(1f, under.splashAlpha, 0.0001f)
+        assertEquals(0.0f, under.rawProgress, 0.001f)
+        assertFalse(under.isFinished)
 
         val over = SplashTimeline.sample(1.8f, isSimplified = false)
-        assertEquals(1f, over.rawProgress, 0.0001f)
+        assertEquals(1.0f, over.rawProgress, 0.001f)
         assertTrue(over.isFinished)
-        assertEquals(0f, over.splashAlpha, 0.0001f)
     }
 }

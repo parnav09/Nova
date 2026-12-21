@@ -118,7 +118,7 @@ import com.example.ui.screens.SystemHealthScreen
 import com.example.ui.screens.TimelinesTagsScreen
 import com.example.ui.screens.TrashScreen
 import com.example.ui.screens.UniverseScreen
-import com.example.ui.splash.NovaVectorSplashPortal
+import com.example.ui.splash.NovaLogoSplashPortal
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewModel.configureLaunchSplash(hasSavedInstanceState = savedInstanceState != null)
-        // Transparent dark system bars let #03041A splash and #000000 live app flow edge-to-edge with zero seam
+        // Transparent dark system bars let #010028 launch canvas and #000000 live app flow edge-to-edge with zero seam
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -212,7 +212,7 @@ fun NovaApp(viewModel: NovaViewModel) {
         viewModel.handleBack()
     }
 
-    val homePortalScale = remember { mutableFloatStateOf(if (showSplash) 0.97f else 1f) }
+    val homePortalScale = remember { mutableFloatStateOf(if (showSplash) 0.985f else 1f) }
 
     NovaTheme(tierConfig = tierConfig) {
         Box(
@@ -572,11 +572,11 @@ fun NovaApp(viewModel: NovaViewModel) {
 
             }
 
-            // Dynamic Compose Vector Launch Portal (1.45s cold start only, zero PNG box, skips on warm resume)
+            // Seamless real-logo launch portal (0.8s cold start only, zero fake vector loop, 0ms on warm resume)
             if (showSplash) {
-                NovaVectorSplashPortal(
+                NovaLogoSplashPortal(
                     onHomeScaleChange = { homePortalScale.floatValue = it },
-                    onInteractiveChange = { /* portal drops clickable modifier automatically at Stage 4 */ },
+                    onInteractiveChange = { /* touch pass-through opens automatically at Stage 3 */ },
                     onFinished = {
                         homePortalScale.floatValue = 1f
                         viewModel.dismissSplash()

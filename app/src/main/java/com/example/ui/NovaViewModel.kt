@@ -420,7 +420,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             launch { repo.runStartupJanitor() }
             launch { loadUniverseDiscovery(category = "all", resetPage = true) }
 
-            // Splash timing & exit are driven by NovaVectorSplashPortal's single monotonic 1.45s clock
+            // Splash timing & exit are driven by NovaLogoSplashPortal's single monotonic 0.8s clock
         }
     }
 

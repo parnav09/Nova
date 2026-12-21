@@ -2,9 +2,10 @@ package com.example.ui.splash
 
 import androidx.compose.runtime.Immutable
 import kotlin.math.pow
+import kotlin.math.sin
 
 /**
- * Process-level gate ensuring the cold-start splash portal runs exactly once per
+ * Process-level gate ensuring the cold-start launch portal runs exactly once per
  * fresh process launch and skips instantaneously (0ms) on warm resumes, app
  * switches, orientation changes, and activity recreations.
  */
@@ -27,42 +28,34 @@ object SplashColdStartGate {
 
 /**
  * Immutable snapshot produced from the single monotonic splash clock (0f..1f).
- * Every visual layer consumes these normalized values in lockstep—zero timer drift.
+ * Every visual layer reads these normalized GPU-ready values in lockstep—zero timer drift.
  */
 @Immutable
 data class SplashFrameState(
     val rawProgress: Float,
-    val haloProgress: Float,
-    val ribbonDrawProgress: Float,
-    val energySweepPhase: Float,
-    val flareIntensity: Float,
-    val wispProgress: Float,
-    val dustAlpha: Float,
-    val wordmarkAlpha: Float,
-    val wordmarkOffsetFactor: Float,
-    val wordmarkTrackingFactor: Float,
-    val splashScale: Float,
-    val splashAlpha: Float,
+    val backdropAlpha: Float,
+    val haloAlpha: Float,
+    val haloScale: Float,
+    val logoAlpha: Float,
+    val logoScale: Float,
+    val sweepProgress: Float,
+    val sweepAlpha: Float,
     val homeScale: Float,
     val isInteractivePassThrough: Boolean,
     val isFinished: Boolean
 )
 
 /**
- * Pure Kotlin timeline math mapping the single 1.45s cold-start clock to the
- * 4 choreographed launch stages:
- *   - 0..120ms   (0.000..0.083): Seamless #03041A native-to-Compose core halo bloom
- *   - 120..620ms (0.083..0.428): Stage 1 — Expand & Ignite (lemniscate draw-in)
- *   - 520..1020ms(0.359..0.703): Stage 2 — Glow Sweep & Depth (energy pulse, wisps, flares)
- *   - 780..1160ms(0.538..0.800): Stage 3 — Wordmark Reveal ("NOVA" glides & illuminates)
- *   - 1160..1450ms(0.800..1.000):Stage 4 — Soft-Scale Portal Dissolve into live Home
+ * Pure Kotlin choreography math mapping the ultra-fast 0.8s cold-start clock
+ * to 3 continuous stages built around the real NOVA logo artwork:
+ *   - 0..260ms   (0.000..0.325): Stage 1 — Living Emergence (navy-violet halo blooms, real logo settles 0.94 -> 1.00)
+ *   - 140..620ms (0.175..0.775): Stage 2 — Cinematic Glass Light Sweep (soft feathered diagonal sheen glides across ribbon)
+ *   - 560..800ms (0.700..1.000): Stage 3 — Silky Portal Dissolve (logo lifts 1.00 -> 1.055, Home settles 0.985 -> 1.00)
  */
 object SplashTimeline {
-    const val COLD_START_DURATION_MS: Int = 1450
-    const val SIMPLIFIED_DURATION_MS: Int = 680
-    const val SKIP_ACCEL_DURATION_MS: Int = 240
-    const val EXIT_STAGE_START: Float = 0.80f
-    const val SKIP_ALLOWED_START: Float = 0.14f
+    const val COLD_START_DURATION_MS: Int = 800
+    const val SIMPLIFIED_DURATION_MS: Int = 480
+    const val EXIT_STAGE_START: Float = 0.70f
 
     fun sample(rawProgress: Float, isSimplified: Boolean): SplashFrameState {
         val t = rawProgress.coerceIn(0f, 1f)
@@ -70,54 +63,38 @@ object SplashTimeline {
     }
 
     private fun sampleFull(t: Float): SplashFrameState {
-        // Core ambient radial halo blooms right away from frame zero
-        val haloIn = easeOutCubic(segment(t, 0.0f, 0.36f))
-        val haloExit = easeInOutCubic(segment(t, EXIT_STAGE_START, 1.0f))
-        val haloProgress = (haloIn * (1f - 0.35f * haloExit)).coerceIn(0f, 1f)
+        // Stage 1: Real logo emerges smoothly out of the icon-matched #010028 canvas
+        val logoIn = easeOutCubic(segment(t, 0.0f, 0.28f))
+        val emergeScale = lerp(0.94f, 1.00f, easeOutQuint(segment(t, 0.0f, 0.44f)))
 
-        // Stage 1: Expand & Ignite (120ms..620ms, starting gently at 4% so frame 1 is alive)
-        val ribbonDraw = easeOutQuint(segment(t, 0.04f, 0.44f))
-        val igniteScale = lerp(0.92f, 1.00f, easeOutCubic(segment(t, 0.0f, 0.46f)))
+        // Ambient navy-violet halo breathes gently behind the glass infinity ribbon
+        val haloIn = easeOutCubic(segment(t, 0.0f, 0.34f))
+        val haloPulse = 0.94f + 0.06f * sin(segment(t, 0.12f, 0.76f) * Math.PI).toFloat()
+        val haloScale = lerp(0.90f, 1.04f, easeOutCubic(segment(t, 0.0f, 0.78f))) * haloPulse
 
-        // Stage 2: Glow Sweep & Depth (520ms..1020ms + graceful continuation through exit)
-        val energySweep = segment(t, 0.30f, 1.0f)
-        val flareRise = easeOutCubic(segment(t, 0.36f, 0.60f))
-        val flareSettle = 1f - 0.28f * easeInOutCubic(segment(t, 0.72f, 1.0f))
-        val flareIntensity = (flareRise * flareSettle).coerceIn(0f, 1f)
+        // Stage 2: Soft diagonal glass reflection sweeps across the ribbon (140ms..620ms)
+        val sweepProgress = easeInOutCubic(segment(t, 0.175f, 0.775f))
+        val sweepWindow = sin(segment(t, 0.175f, 0.775f) * Math.PI).toFloat().coerceIn(0f, 1f)
+        val sweepAlpha = sweepWindow * 0.28f
 
-        // Lagged orbital wisps & floor halo trace out gracefully behind the ribbon
-        val wispProgress = easeOutCubic(segment(t, 0.28f, 0.74f))
-
-        // Gentle deterministic starlight dust breathes in without distracting shimmer
-        val dustIn = easeOutCubic(segment(t, 0.16f, 0.56f))
-        val dustAlpha = (dustIn * (1f - easeInOutCubic(segment(t, EXIT_STAGE_START, 0.96f)))).coerceIn(0f, 1f)
-
-        // Stage 3: Wordmark Reveal (780ms..1160ms)
-        val wordmarkEase = easeOutCubic(segment(t, 0.52f, 0.78f))
-        val wordmarkOffsetFactor = 1f - wordmarkEase
-        val wordmarkTrackingFactor = easeOutCubic(segment(t, 0.52f, 0.84f))
-
-        // Stage 4: Soft-Scale Portal Dissolve (1160ms..1450ms)
+        // Stage 3: Silky Portal Dissolve (560ms..800ms)
         val exitRaw = segment(t, EXIT_STAGE_START, 1.0f)
         val exitEase = easeInOutCubic(exitRaw)
-        val portalZoom = lerp(1.00f, 1.12f, easeInCubic(exitRaw))
-        val splashScale = igniteScale * portalZoom
-        val splashAlpha = (1f - exitEase).coerceIn(0f, 1f)
-        val homeScale = lerp(0.97f, 1.00f, easeOutCubic(exitRaw))
+        val portalZoom = lerp(1.00f, 1.055f, easeInCubic(exitRaw))
+        val logoAlpha = (logoIn * (1f - exitEase)).coerceIn(0f, 1f)
+        val backdropAlpha = (1f - exitEase).coerceIn(0f, 1f)
+        val haloAlpha = (haloIn * haloPulse * (1f - exitEase)).coerceIn(0f, 1f)
+        val homeScale = lerp(0.985f, 1.00f, easeOutCubic(exitRaw))
 
         return SplashFrameState(
             rawProgress = t,
-            haloProgress = haloProgress,
-            ribbonDrawProgress = ribbonDraw,
-            energySweepPhase = energySweep,
-            flareIntensity = flareIntensity,
-            wispProgress = wispProgress,
-            dustAlpha = dustAlpha,
-            wordmarkAlpha = wordmarkEase,
-            wordmarkOffsetFactor = wordmarkOffsetFactor,
-            wordmarkTrackingFactor = wordmarkTrackingFactor,
-            splashScale = splashScale,
-            splashAlpha = splashAlpha,
+            backdropAlpha = backdropAlpha,
+            haloAlpha = haloAlpha,
+            haloScale = haloScale,
+            logoAlpha = logoAlpha,
+            logoScale = emergeScale * portalZoom,
+            sweepProgress = sweepProgress,
+            sweepAlpha = sweepAlpha,
             homeScale = homeScale,
             isInteractivePassThrough = t >= EXIT_STAGE_START,
             isFinished = t >= 1.0f
@@ -125,29 +102,25 @@ object SplashTimeline {
     }
 
     /**
-     * Eco-Vault / Reduced Motion calm path: clean single-pass vector draw-in
-     * and gentle opacity crossfade with minimal scale and zero orbital dust.
+     * Eco-Vault / Reduced Motion calm path (480ms): crisp opacity reveal and
+     * dissolve with minimal scale and zero moving light sweep.
      */
     private fun sampleSimplified(t: Float): SplashFrameState {
-        val draw = easeOutCubic(segment(t, 0.0f, 0.55f))
-        val wordmark = easeOutCubic(segment(t, 0.30f, 0.66f))
-        val exit = easeInOutCubic(segment(t, 0.72f, 1.0f))
+        val enter = easeOutCubic(segment(t, 0.0f, 0.34f))
+        val exitRaw = segment(t, 0.64f, 1.0f)
+        val exit = easeInOutCubic(exitRaw)
 
         return SplashFrameState(
             rawProgress = t,
-            haloProgress = (0.72f * (1f - 0.5f * exit)).coerceIn(0f, 1f),
-            ribbonDrawProgress = draw,
-            energySweepPhase = 0f,
-            flareIntensity = 0f,
-            wispProgress = 0f,
-            dustAlpha = 0f,
-            wordmarkAlpha = wordmark,
-            wordmarkOffsetFactor = 0f,
-            wordmarkTrackingFactor = 1f,
-            splashScale = lerp(1.00f, 1.02f, exit),
-            splashAlpha = (1f - exit).coerceIn(0f, 1f),
-            homeScale = lerp(0.99f, 1.00f, exit),
-            isInteractivePassThrough = t >= 0.72f,
+            backdropAlpha = (1f - exit).coerceIn(0f, 1f),
+            haloAlpha = (0.58f * enter * (1f - exit)).coerceIn(0f, 1f),
+            haloScale = 1.0f,
+            logoAlpha = (enter * (1f - exit)).coerceIn(0f, 1f),
+            logoScale = lerp(0.99f, 1.02f, exit),
+            sweepProgress = 0f,
+            sweepAlpha = 0f,
+            homeScale = lerp(0.994f, 1.00f, exit),
+            isInteractivePassThrough = t >= 0.64f,
             isFinished = t >= 1.0f
         )
     }
