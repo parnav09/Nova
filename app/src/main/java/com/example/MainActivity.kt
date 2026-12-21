@@ -470,6 +470,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                     onOpenPlus = { viewModel.openPlusSheet() }
                 )
             }
+            } // Close blurred live-app layer so overlays/modals/toasts stay razor sharp above it!
 
             // Franchise Stack Drawer rendered strictly ABOVE FloatingOnyxIsland so bottom cards are never clipped
             val drawerMeta = lastActiveStackMeta
@@ -544,11 +545,11 @@ fun NovaApp(viewModel: NovaViewModel) {
                     onImportGallery = viewModel::importGalleryPoster,
                     onSaveDraft = viewModel::saveDraft,
                     onDiscardDraft = viewModel::discardDraft,
-                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt ->
+                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus ->
                         viewModel.savePlusItem(
                             editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
                             rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
-                            provFmt, origCountry, genres, watchedMin, addMore, airedCnt
+                            provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus
                         ) {}
                     },
                     onDismiss = viewModel::closePlusSheet,
@@ -634,8 +635,6 @@ fun NovaApp(viewModel: NovaViewModel) {
                         }
                     }
                 )
-            }
-
             }
 
             // Seamless real-logo launch portal (0.8s cold start only, zero fake vector loop, 0ms on warm resume)

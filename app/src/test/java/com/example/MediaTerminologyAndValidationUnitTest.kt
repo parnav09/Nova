@@ -1,7 +1,9 @@
 package com.example
 
 import com.example.data.remote.MangaDexClient
+import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.FranchiseTimelineResolver
 import com.example.domain.MediaTerminology
 import com.example.domain.TrackingEngine
 import org.junit.Assert.assertEquals
@@ -223,5 +225,132 @@ class MediaTerminologyAndValidationUnitTest {
                 genres = listOf("Animation", "Drama")
             )
         )
+    }
+
+    @Test
+    fun unreleasedLock_clampsProgressToZeroAndForcesPlanOnlyAcrossAllMediaTypes() {
+        assertTrue(TrackingEngine.isUnreleased("upcoming"))
+        assertTrue(TrackingEngine.isUnreleased("not_yet_released"))
+        assertTrue(TrackingEngine.isUnreleased("unknown", isOngoing = true, airedCount = 0, total = null))
+        assertFalse(TrackingEngine.isUnreleased("airing", isOngoing = true, airedCount = 8, total = null))
+        assertFalse(TrackingEngine.isUnreleased("finished", isOngoing = false, airedCount = null, total = 12))
+
+        // Cap is strictly 0 across anime, manga, series, and movies
+        assertEquals(0, TrackingEngine.effectiveProgressCap("anime", airedCount = null, nextAiringEp = null, total = null, isOngoing = true, airingStatus = "upcoming"))
+        assertEquals(0, TrackingEngine.effectiveProgressCap("manga", airedCount = null, nextAiringEp = null, total = null, isOngoing = false, airingStatus = "not_yet_released"))
+        assertEquals(0, TrackingEngine.effectiveProgressCap("movie", airedCount = null, nextAiringEp = null, total = 1, isOngoing = false, airingStatus = "upcoming"))
+
+        // Auto-sanitizes invalid saved progress (e.g. Watched: 31) back to 0
+        assertEquals(0, TrackingEngine.sanitizeSavedProgress("anime", progress = 31, airedCount = null, nextAiringEp = null, total = null, runtimeMin = 24, isOngoing = false, airingStatus = "upcoming"))
+        assertEquals(0, TrackingEngine.sanitizeSavedProgress("movie", progress = 45, airedCount = null, nextAiringEp = null, total = 1, runtimeMin = 120, isOngoing = false, airingStatus = "upcoming"))
+
+        // Only Plan ("watchlist") is allowed
+        for (req in listOf("watching", "completed", "onhold", "dropped")) {
+            val (effective, blocked) = TrackingEngine.enforceStatusTransition("anime", req, isOngoing = false, isUnreleased = true)
+            assertEquals("watchlist", effective)
+            assertTrue(blocked)
+        }
+        val (planEffective, planBlocked) = TrackingEngine.enforceStatusTransition("anime", "watchlist", isOngoing = false, isUnreleased = true)
+        assertEquals("watchlist", planEffective)
+        assertFalse(planBlocked)
+
+        // Accurate toast copy
+        assertEquals("This season hasn't aired yet.", MediaTerminology.toastNotReleased("anime", isSeason = true))
+        assertEquals("This title hasn't aired yet.", MediaTerminology.toastNotReleased("anime", isSeason = false))
+        assertEquals("This title hasn't released yet.", MediaTerminology.toastNotReleased("manga", isSeason = false))
+        assertEquals("This movie hasn't released yet.", MediaTerminology.toastNotReleased("movie", isSeason = false))
+    }
+
+    @Test
+    fun franchiseTimelineResolver_neverEmitsOrphanPart2AfterSeason3() {
+        val entries = listOf(
+            UnifiedMediaSummary(
+                source = "anilist", providerId = "1", mediaType = "anime",
+                title = "Jujutsu Kaisen", providerFormat = "TV",
+                totalEpisodes = 24, releaseDate = "2020-10-03", airingStatus = "finished"
+            ),
+            UnifiedMediaSummary(
+                source = "anilist", providerId = "2", mediaType = "anime",
+                title = "Jujutsu Kaisen 2nd Season", providerFormat = "TV",
+                totalEpisodes = 23, releaseDate = "2023-07-06", airingStatus = "finished"
+            ),
+            UnifiedMediaSummary(
+                source = "anilist", providerId = "3", mediaType = "anime",
+                title = "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen", providerFormat = "TV",
+                totalEpisodes = 12, releaseDate = "2026-01-09", airingStatus = "finished"
+            ),
+            UnifiedMediaSummary(
+                source = "anilist", providerId = "4", mediaType = "anime",
+                title = "Jujutsu Kaisen: Shimetsu Kaiyuu - Kouhen", providerFormat = "TV",
+                totalEpisodes = null, releaseDate = "2026-07-01", airingStatus = "upcoming"
+            )
+        )
+        val graph = mapOf(
+            "anilist:1" to com.example.domain.FranchiseGraphNode(
+                summary = entries[0],
+                edges = listOf(com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:2", entries[1]))
+            ),
+            "anilist:2" to com.example.domain.FranchiseGraphNode(
+                summary = entries[1],
+                edges = listOf(
+                    com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:1", entries[0]),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:3", entries[2])
+                )
+            ),
+            "anilist:3" to com.example.domain.FranchiseGraphNode(
+                summary = entries[2],
+                edges = listOf(
+                    com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:2", entries[1]),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:4", entries[3])
+                )
+            ),
+            "anilist:4" to com.example.domain.FranchiseGraphNode(
+                summary = entries[3],
+                edges = listOf(com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:3", entries[2]))
+            )
+        )
+        val resolved = FranchiseTimelineResolver.resolve(
+            currentSummary = entries[3],
+            graph = graph
+        )
+        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolved.seasons.map { it.label })
+        assertTrue(resolved.seasons.last().isUpcoming)
+
+        // Even if a provider titles an upcoming entry "Season 4 Part 2" directly after S3 with no S4 P1
+        val bogusUpcoming = UnifiedMediaSummary(
+            source = "anilist", providerId = "5", mediaType = "anime",
+            title = "Jujutsu Kaisen Season 4 Part 2", providerFormat = "TV",
+            totalEpisodes = null, releaseDate = "2026-10-01", airingStatus = "upcoming"
+        )
+        val bogusGraph = mapOf(
+            "anilist:1" to com.example.domain.FranchiseGraphNode(
+                summary = entries[0],
+                edges = listOf(com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:2", entries[1]))
+            ),
+            "anilist:2" to com.example.domain.FranchiseGraphNode(
+                summary = entries[1],
+                edges = listOf(
+                    com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:1", entries[0]),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:3", entries[2])
+                )
+            ),
+            "anilist:3" to com.example.domain.FranchiseGraphNode(
+                summary = entries[2],
+                edges = listOf(
+                    com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:2", entries[1]),
+                    com.example.domain.FranchiseGraphEdge("SEQUEL", "anilist:5", bogusUpcoming)
+                )
+            ),
+            "anilist:5" to com.example.domain.FranchiseGraphNode(
+                summary = bogusUpcoming,
+                edges = listOf(com.example.domain.FranchiseGraphEdge("PREQUEL", "anilist:3", entries[2]))
+            )
+        )
+        val resolvedBogus = FranchiseTimelineResolver.resolve(
+            currentSummary = bogusUpcoming,
+            graph = bogusGraph
+        )
+        assertFalse("Must never emit orphan S4 P2", resolvedBogus.seasons.any { it.label == "S4 P2" })
+        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolvedBogus.seasons.map { it.label })
     }
 }

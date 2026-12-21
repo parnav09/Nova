@@ -150,7 +150,8 @@ fun PlusBottomSheet(
         genres: List<String>,
         watchedMinutes: Int,
         saveAndAddAnother: Boolean,
-        airedCount: Int?
+        airedCount: Int?,
+        airingStatus: String
     ) -> Unit,
     onDismiss: () -> Unit,
     sheetModifier: Modifier = Modifier,
@@ -212,6 +213,13 @@ fun PlusBottomSheet(
     var title by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
     var status by remember(state, existingItem) { mutableStateOf(existingItem?.status ?: "watchlist") }
     var isOngoing by remember(state, existingItem) { mutableStateOf(existingItem?.isOngoing ?: prefill?.isOngoing ?: false) }
+    var airingStatus by remember(state, existingItem) {
+        mutableStateOf(
+            prefill?.airingStatus?.takeIf { it != "unknown" }
+                ?: existingItem?.airingStatus
+                ?: "unknown"
+        )
+    }
     var airedCount by remember(state, existingItem) {
         mutableStateOf(
             existingItem?.airedCount?.takeIf { it > 0 }
@@ -258,16 +266,29 @@ fun PlusBottomSheet(
         }
     }
 
+    val isUnreleased = TrackingEngine.isUnreleased(
+        airingStatus = airingStatus,
+        isOngoing = if (mediaType == "movie") false else isOngoing,
+        airedCount = airedCount,
+        total = if (mediaType == "manga") totalChapters else totalEpisodes
+    )
     val effectiveAiredCap = TrackingEngine.effectiveProgressCap(
         mediaType = mediaType,
         airedCount = airedCount,
         nextAiringEp = existingItem?.nextAiringEp,
         total = if (mediaType == "manga") totalChapters else totalEpisodes,
-        isOngoing = isOngoing
+        isOngoing = isOngoing,
+        airingStatus = airingStatus
     )
 
-    LaunchedEffect(effectiveAiredCap, mediaType) {
-        if (effectiveAiredCap != null) {
+    LaunchedEffect(effectiveAiredCap, mediaType, isUnreleased) {
+        if (isUnreleased) {
+            status = "watchlist"
+            episode = 0
+            chapter = 0
+            watchedMinutes = 0
+            watchCount = 0
+        } else if (effectiveAiredCap != null) {
             if (mediaType == "manga" && chapter > effectiveAiredCap) {
                 chapter = effectiveAiredCap
             } else if (mediaType in setOf("anime", "series") && episode > effectiveAiredCap) {
@@ -530,7 +551,15 @@ fun PlusBottomSheet(
                                         title = result.title
                                         val nextOngoing = if (resolvedType == "movie") false else result.isOngoing
                                         isOngoing = nextOngoing
-                                        airedCount = if (resolvedType in setOf("anime", "series")) {
+                                        airingStatus = result.airingStatus
+                                        val nextTotal = if (resolvedType == "manga") result.totalChapters else result.totalEpisodes
+                                        val nextUnreleased = TrackingEngine.isUnreleased(
+                                            airingStatus = result.airingStatus,
+                                            isOngoing = nextOngoing,
+                                            airedCount = null,
+                                            total = nextTotal
+                                        )
+                                        airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
                                             TrackingEngine.effectiveAiredCount(null, result.nextAiringEp, result.isOngoing)
                                         } else null
                                         totalEpisodes = if (resolvedType == "movie") 1 else result.totalEpisodes
@@ -540,7 +569,12 @@ fun PlusBottomSheet(
                                         runtimeOverride = null
                                         allowMovieRuntimeEdit = false
                                         watchedMinutes = 0
-                                        if (resolvedType == "movie" && status !in listOf("watchlist", "watching", "completed")) {
+                                        if (nextUnreleased) {
+                                            status = "watchlist"
+                                            episode = 0
+                                            chapter = 0
+                                            watchCount = 0
+                                        } else if (resolvedType == "movie" && status !in listOf("watchlist", "watching", "completed")) {
                                             status = "watchlist"
                                         } else if (resolvedType != "movie" && nextOngoing && status == "completed") {
                                             status = "watching"
@@ -679,13 +713,24 @@ fun PlusBottomSheet(
                             } else {
                                 listOf("watching", "watchlist", "completed", "onhold", "dropped")
                             }
+                            val isSeasonForm = mediaType != "movie" && !MediaTerminology.isReading(mediaType) &&
+                                (season > 1 || providerFormat.equals("TV", ignoreCase = true) ||
+                                    Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|s\d+)\b|後編""").containsMatchIn(title))
                             MagneticStatusTrack(
                                 options = statusOptions,
-                                selectedStatus = if (status in statusOptions) status else statusOptions.first(),
+                                selectedStatus = if (isUnreleased) "watchlist" else if (status in statusOptions) status else statusOptions.first(),
                                 isManga = mediaType == "manga",
-                                disabledOptions = if (isOngoing && mediaType != "movie") setOf("completed") else emptySet(),
+                                disabledOptions = when {
+                                    isUnreleased -> statusOptions.filterNot { it == "watchlist" }.toSet()
+                                    isOngoing && mediaType != "movie" -> setOf("completed")
+                                    else -> emptySet()
+                                },
                                 onDisabledSelect = {
-                                    onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                                    if (isUnreleased) {
+                                        onShowToast(MediaTerminology.toastNotReleased(mediaType, isSeason = isSeasonForm))
+                                    } else {
+                                        onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                                    }
                                 },
                                 onSelect = { nextStatus ->
                                     status = nextStatus
@@ -738,7 +783,12 @@ fun PlusBottomSheet(
                                     Switch(
                                         checked = isOngoing,
                                         onCheckedChange = { turnedOn ->
-                                            if (turnedOn && status == "completed") {
+                                            if (isUnreleased) {
+                                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                isOngoing = turnedOn
+                                                status = "watchlist"
+                                                onShowToast(MediaTerminology.toastNotReleased(mediaType, isSeason = isSeasonForm))
+                                            } else if (turnedOn && status == "completed") {
                                                 haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                                 isOngoing = true
                                                 status = "watching"
@@ -765,23 +815,30 @@ fun PlusBottomSheet(
                                 "movie" -> {
                                     val movieProgressFrac = (watchedMinutes.toFloat() / effectiveMovieRuntime.toFloat()).coerceIn(0f, 1f)
                                     val updateMovieWatched: (Int) -> Unit = { raw ->
-                                        val clamped = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(raw, effectiveMovieRuntime)
-                                        val justCompleted = clamped >= effectiveMovieRuntime && watchedMinutes < effectiveMovieRuntime
-                                        watchedMinutes = clamped
-                                        when {
-                                            clamped >= effectiveMovieRuntime -> {
-                                                status = "completed"
-                                                watchCount = watchCount.coerceAtLeast(1)
-                                                if (justCompleted) {
-                                                    haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                        if (isUnreleased) {
+                                            watchedMinutes = 0
+                                            status = "watchlist"
+                                            watchCount = 0
+                                            onShowToast(MediaTerminology.toastNotReleased("movie"))
+                                        } else {
+                                            val clamped = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(raw, effectiveMovieRuntime)
+                                            val justCompleted = clamped >= effectiveMovieRuntime && watchedMinutes < effectiveMovieRuntime
+                                            watchedMinutes = clamped
+                                            when {
+                                                clamped >= effectiveMovieRuntime -> {
+                                                    status = "completed"
+                                                    watchCount = watchCount.coerceAtLeast(1)
+                                                    if (justCompleted) {
+                                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                                    }
                                                 }
-                                            }
-                                            clamped > 0 -> {
-                                                if (status == "watchlist" || status == "completed") status = "watching"
-                                            }
-                                            else -> {
-                                                if (status == "watching" || status == "completed") status = "watchlist"
-                                                watchCount = 0
+                                                clamped > 0 -> {
+                                                    if (status == "watchlist" || status == "completed") status = "watching"
+                                                }
+                                                else -> {
+                                                    if (status == "watching" || status == "completed") status = "watchlist"
+                                                    watchCount = 0
+                                                }
                                             }
                                         }
                                     }
@@ -790,13 +847,36 @@ fun PlusBottomSheet(
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
-                                        HapticPickerWheel(
-                                            label = "Time Watched (min)",
-                                            value = watchedMinutes.coerceIn(0, effectiveMovieRuntime),
-                                            minValue = 0,
-                                            maxValue = effectiveMovieRuntime,
-                                            onValueChange = updateMovieWatched
-                                        )
+                                        if (isUnreleased) {
+                                            Surface(
+                                                shape = RoundedCornerShape(16.dp),
+                                                color = OnyxRaised,
+                                                border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(14.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
+                                                    Text(
+                                                        text = MediaTerminology.toastNotReleased("movie"),
+                                                        color = WatchlistGold,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            HapticPickerWheel(
+                                                label = "Time Watched (min)",
+                                                value = watchedMinutes.coerceIn(0, effectiveMovieRuntime),
+                                                minValue = 0,
+                                                maxValue = effectiveMovieRuntime,
+                                                onValueChange = updateMovieWatched
+                                            )
+                                        }
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -811,7 +891,8 @@ fun PlusBottomSheet(
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 Surface(
                                                     onClick = {
-                                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                        if (isUnreleased) haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                        else haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                         updateMovieWatched(watchedMinutes + 15)
                                                     },
                                                     shape = RoundedCornerShape(999.dp),
@@ -820,7 +901,7 @@ fun PlusBottomSheet(
                                                     modifier = Modifier.heightIn(min = 48.dp)
                                                 ) {
                                                     Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                                        Text("+15m", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                        Text("+15m", color = if (isUnreleased) TextTertiary else FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                                     }
                                                 }
                                                 Surface(
@@ -828,10 +909,10 @@ fun PlusBottomSheet(
                                                         updateMovieWatched(effectiveMovieRuntime)
                                                     },
                                                     shape = RoundedCornerShape(999.dp),
-                                                    color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint.copy(alpha = 0.2f) else GlassFillBright,
+                                                    color = if (!isUnreleased && watchedMinutes >= effectiveMovieRuntime) CompletedMint.copy(alpha = 0.2f) else GlassFillBright,
                                                     border = BorderStroke(
                                                         1.dp,
-                                                        if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else GlassBorder
+                                                        if (!isUnreleased && watchedMinutes >= effectiveMovieRuntime) CompletedMint else GlassBorder
                                                     ),
                                                     modifier = Modifier.heightIn(min = 48.dp)
                                                 ) {
@@ -879,8 +960,13 @@ fun PlusBottomSheet(
                                     ) {
                                         Column {
                                             Text("Chapter", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                            if (effectiveAiredCap != null) {
-                                                Text(
+                                            when {
+                                                isUnreleased -> Text(
+                                                    text = "Upcoming · Locked at 0",
+                                                    color = WatchlistGold,
+                                                    fontSize = 11.sp
+                                                )
+                                                effectiveAiredCap != null -> Text(
                                                     text = if (isOngoing) "$effectiveAiredCap released" else "$effectiveAiredCap total",
                                                     color = WatchlistGold,
                                                     fontSize = 11.sp
@@ -888,12 +974,14 @@ fun PlusBottomSheet(
                                             }
                                         }
                                         StepperPill(
-                                            value = chapter,
-                                            maxValue = effectiveAiredCap,
+                                            value = if (isUnreleased) 0 else chapter,
+                                            maxValue = if (isUnreleased) 0 else effectiveAiredCap,
                                             onDec = { chapter = (chapter - 1).coerceAtLeast(0) },
                                             onInc = { chapter++ },
                                             onBlockedInc = {
-                                                if (effectiveAiredCap != null) {
+                                                if (isUnreleased) {
+                                                    onShowToast(MediaTerminology.toastNotReleased("manga"))
+                                                } else if (effectiveAiredCap != null) {
                                                     onShowToast(
                                                         TrackingEngine.toastCaughtUpFor("manga")
                                                     )
@@ -920,49 +1008,103 @@ fun PlusBottomSheet(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceEvenly
-                                        ) {
-                                            HapticPickerWheel(
-                                                label = "Season",
-                                                value = season,
-                                                minValue = 1,
-                                                maxValue = 99,
-                                                onValueChange = { season = it }
-                                            )
-                                            HapticPickerWheel(
-                                                label = "Episode",
-                                                value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
-                                                minValue = 0,
-                                                maxValue = when {
-                                                    effectiveAiredCap != null -> effectiveAiredCap
-                                                    isOngoing -> (totalEpisodes ?: 9999) + 1
-                                                    else -> totalEpisodes ?: 9999
-                                                },
-                                                isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
-                                                onValueChange = { picked ->
-                                                    if (effectiveAiredCap != null && picked > effectiveAiredCap) {
-                                                        episode = effectiveAiredCap
-                                                        onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
-                                                    } else {
-                                                        episode = picked
+                                        if (isUnreleased) {
+                                            Surface(
+                                                shape = RoundedCornerShape(16.dp),
+                                                color = OnyxRaised,
+                                                border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onShowToast(MediaTerminology.toastNotReleased("series", isSeason = isSeasonForm))
                                                     }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(14.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
+                                                    Text(
+                                                        text = "${MediaTerminology.toastNotReleased("series", isSeason = isSeasonForm)} Progress locked at 0.",
+                                                        color = WatchlistGold,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
                                                 }
-                                            )
-                                        }
-                                        if (effectiveAiredCap != null) {
-                                            Text(
-                                                text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
-                                                color = TextTertiary,
-                                                fontSize = 11.sp
-                                            )
+                                            }
+                                        } else {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceEvenly
+                                            ) {
+                                                HapticPickerWheel(
+                                                    label = "Season",
+                                                    value = season,
+                                                    minValue = 1,
+                                                    maxValue = 99,
+                                                    onValueChange = { season = it }
+                                                )
+                                                HapticPickerWheel(
+                                                    label = "Episode",
+                                                    value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
+                                                    minValue = 0,
+                                                    maxValue = when {
+                                                        effectiveAiredCap != null -> effectiveAiredCap
+                                                        isOngoing -> (totalEpisodes ?: 9999) + 1
+                                                        else -> totalEpisodes ?: 9999
+                                                    },
+                                                    isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
+                                                    onValueChange = { picked ->
+                                                        if (effectiveAiredCap != null && picked > effectiveAiredCap) {
+                                                            episode = effectiveAiredCap
+                                                            onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
+                                                        } else {
+                                                            episode = picked
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            if (effectiveAiredCap != null) {
+                                                Text(
+                                                    text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
+                                                    color = TextTertiary,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                         }
                                     }
                                 }
                                 else -> {
-                                    // Anime: Episode Wheel or TBA pill when known total is 0
-                                    if (!isOngoing && totalEpisodes == 0) {
+                                    // Anime: Locked banner when upcoming, TBA pill when known total is 0, else Episode Wheel
+                                    if (isUnreleased) {
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = OnyxRaised,
+                                            border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                                    onShowToast(MediaTerminology.toastNotReleased("anime", isSeason = isSeasonForm))
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
+                                                Text(
+                                                    text = "${MediaTerminology.toastNotReleased("anime", isSeason = isSeasonForm)} Progress locked at 0.",
+                                                    color = WatchlistGold,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    } else if (!isOngoing && totalEpisodes == 0) {
                                         Surface(
                                             shape = RoundedCornerShape(16.dp),
                                             color = OnyxRaised,
@@ -1212,18 +1354,25 @@ fun PlusBottomSheet(
                     Button(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
-                            val safeEp = if (mediaType in setOf("anime", "series") && effectiveAiredCap != null && episode > effectiveAiredCap) {
-                                onShowToast(TrackingEngine.toastOverCapFor(mediaType, effectiveAiredCap, isOngoing))
-                                effectiveAiredCap
-                            } else {
-                                episode
+                            val safeEp = when {
+                                isUnreleased -> 0
+                                mediaType in setOf("anime", "series") && effectiveAiredCap != null && episode > effectiveAiredCap -> {
+                                    onShowToast(TrackingEngine.toastOverCapFor(mediaType, effectiveAiredCap, isOngoing))
+                                    effectiveAiredCap
+                                }
+                                else -> episode
                             }
-                            val safeCh = if (mediaType == "manga" && effectiveAiredCap != null && chapter > effectiveAiredCap) {
-                                onShowToast(TrackingEngine.toastOverCapFor("manga", effectiveAiredCap, isOngoing))
-                                effectiveAiredCap
-                            } else {
-                                chapter
+                            val safeCh = when {
+                                isUnreleased -> 0
+                                mediaType == "manga" && effectiveAiredCap != null && chapter > effectiveAiredCap -> {
+                                    onShowToast(TrackingEngine.toastOverCapFor("manga", effectiveAiredCap, isOngoing))
+                                    effectiveAiredCap
+                                }
+                                else -> chapter
                             }
+                            val safeSaveStatus = if (isUnreleased) "watchlist" else status
+                            val safeSaveWatchedMin = if (isUnreleased) 0 else watchedMinutes
+                            val safeSaveWatchCount = if (isUnreleased) 0 else watchCount
                             val proposedPrimary = if (mediaType == "manga") safeCh else safeEp
                             val currentPrimary = if (mediaType == "manga") (existingItem?.chapter ?: 0) else (existingItem?.episode ?: 0)
                             val executeSave: () -> Unit = {
@@ -1235,7 +1384,7 @@ fun PlusBottomSheet(
                                     providerId,
                                     mediaType,
                                     title,
-                                    status,
+                                    safeSaveStatus,
                                     isOngoing,
                                     season,
                                     safeEp,
@@ -1243,7 +1392,7 @@ fun PlusBottomSheet(
                                     safeCh,
                                     volume,
                                     totalChapters,
-                                    watchCount,
+                                    safeSaveWatchCount,
                                     runtimeOverride,
                                     providerRuntime,
                                     posterUrl,
@@ -1257,9 +1406,10 @@ fun PlusBottomSheet(
                                     providerFormat,
                                     originCountry,
                                     genres,
-                                    watchedMinutes,
+                                    safeSaveWatchedMin,
                                     saveAndAddAnother,
-                                    airedCount
+                                    if (isUnreleased) null else airedCount,
+                                    airingStatus
                                 )
                                 if (saveAndAddAnother) {
                                     title = ""
@@ -1269,6 +1419,7 @@ fun PlusBottomSheet(
                                     originCountry = ""
                                     genres = emptyList()
                                     airedCount = null
+                                    airingStatus = "unknown"
                                     episode = 0
                                     chapter = 0
                                     watchedMinutes = 0
@@ -1281,7 +1432,7 @@ fun PlusBottomSheet(
                                     savedLock = false
                                 }
                             }
-                            if (mediaType != "movie" && TrackingEngine.requiresExtremeJumpConfirm(proposedPrimary, currentPrimary, effectiveAiredCap)) {
+                            if (!isUnreleased && mediaType != "movie" && TrackingEngine.requiresExtremeJumpConfirm(proposedPrimary, currentPrimary, effectiveAiredCap)) {
                                 onRequestExtremeJumpConfirm(title, mediaType, currentPrimary, proposedPrimary, executeSave)
                             } else {
                                 executeSave()

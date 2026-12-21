@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -196,6 +197,17 @@ fun DetailsScreen(
     val runtimeMin = localItem?.runtimeMin ?: remoteDetails?.summary?.runtimeMin ?: 24
     val runtimeSource = localItem?.runtimeSource ?: if (remoteDetails?.summary?.runtimeMin != null) "provider" else "estimated"
 
+    val isUnreleased = TrackingEngine.isUnreleased(
+        airingStatus = airingStatus,
+        isOngoing = localItem?.isOngoing ?: false,
+        airedCount = airedCount,
+        total = localItem?.primaryTotal ?: (totalEpisodes ?: totalChapters)
+    )
+    val isSeasonContext = !isMovie && !MediaTerminology.isReading(mediaType) && (
+        (remoteDetails?.seasons?.size ?: 0) > 1 ||
+            (localItem?.season ?: 1) > 1
+    )
+
     val parallaxOffset = if (tier.allowParallax && listState.firstVisibleItemIndex == 0) {
         listState.firstVisibleItemScrollOffset * 0.25f
     } else 0f
@@ -206,12 +218,13 @@ fun DetailsScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 128.dp)
         ) {
-            // 1. Immersive Cinematic Header with bottom glass strip & Apex parallax
+            // 1. Immersive Cinematic Header with clipped parallax & smooth solid fade to VoidBlack
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(380.dp)
+                        .clipToBounds()
                 ) {
                     NovaPosterImage(
                         title = title,
@@ -231,12 +244,11 @@ fun DetailsScreen(
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(
-                                        Color(0x66000000),
-                                        Color(0x22000000),
-                                        Color(0xCC06060A),
-                                        VoidBlack
-                                    )
+                                    0.0f to Color(0x55000000),
+                                    0.46f to Color(0x24000000),
+                                    0.78f to Color(0xDF050508),
+                                    0.95f to VoidBlack,
+                                    1.0f to VoidBlack
                                 )
                             )
                     )
@@ -304,39 +316,76 @@ fun DetailsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Progress Card (if tracked)
+                    // Progress Card (if tracked) — uniform obsidian glass surface, zero poster bleed, Edit strictly inside border
                     if (localItem != null) {
-                        val accent = statusAccentColor(localItem.status)
-                        val remaining = TrackingEngine.remainingCount(
-                            localItem.primaryProgress, localItem.primaryTotal, airedCount, localItem.isOngoing
+                        val displayStatus = if (isUnreleased) "watchlist" else localItem.status
+                        val displayProgress = if (isUnreleased) 0 else localItem.primaryProgress
+                        val displayMovieWatched = if (isUnreleased) 0 else localItem.watchedMinutes
+                        val accent = if (isUnreleased) WatchlistGold else statusAccentColor(displayStatus)
+                        val remaining = if (isUnreleased) null else TrackingEngine.remainingCount(
+                            displayProgress, localItem.primaryTotal, airedCount, localItem.isOngoing
                         )
-                        val finishEstimate = if (localItem.isMovie || isMovie) null else TrackingEngine.estimateFinishLabel(
+                        val finishEstimate = if (isUnreleased || localItem.isMovie || isMovie) null else TrackingEngine.estimateFinishLabel(
                             remainingUnits = remaining,
                             recentEntriesLast14Days = stats.recentEntries14Days,
                             totalUnitsLast14Days = stats.recentUnits14Days
                         )
-                        val frac = localItem.primaryTotal?.takeIf { it > 0 }?.let {
-                            (localItem.primaryProgress.toFloat() / it).coerceIn(0f, 1f)
+                        val frac = if (isUnreleased) null else localItem.primaryTotal?.takeIf { it > 0 }?.let {
+                            (displayProgress.toFloat() / it).coerceIn(0f, 1f)
                         }
-                        SpatialGlassSurface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            auroraAccent = accent
+                        val cardShape = RoundedCornerShape(20.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(cardShape)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Onyx.copy(alpha = 0.96f),
+                                            Color(0xF5090A10)
+                                        )
+                                    ),
+                                    cardShape
+                                )
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(accent.copy(alpha = 0.08f), Color.Transparent)
+                                    ),
+                                    cardShape
+                                )
+                                .border(BorderStroke(1.dp, accent.copy(alpha = 0.28f)), cardShape)
                         ) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Text("YOUR PROGRESS", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                                        Text(
+                                            text = "YOUR PROGRESS",
+                                            color = accent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.0.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = CompletedMint.copy(alpha = 0.16f),
@@ -354,11 +403,12 @@ fun DetailsScreen(
                                                     modifier = Modifier.size(11.dp)
                                                 )
                                                 Text(
-                                                    "In Vault",
+                                                    text = "In Vault",
                                                     color = CompletedMint,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
@@ -370,6 +420,7 @@ fun DetailsScreen(
                                         },
                                         shape = RoundedCornerShape(999.dp),
                                         color = GlassFillBright,
+                                        border = BorderStroke(1.dp, GlassBorder),
                                         modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Row(
@@ -377,29 +428,37 @@ fun DetailsScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(14.dp))
-                                            Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
+                                            Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                                         }
                                     }
                                 }
                                 if (localItem.isMovie || isMovie) {
                                     val movieTotal = (localItem.runtimeMin).coerceAtLeast(1)
-                                    val movieWatched = localItem.watchedMinutes.coerceIn(0, movieTotal)
+                                    val movieWatched = displayMovieWatched.coerceIn(0, movieTotal)
                                     val movieLeft = (movieTotal - movieWatched).coerceAtLeast(0)
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         StatMini("Watched", "${movieWatched}m")
-                                        StatMini("Total", "${movieTotal}m")
-                                        StatMini("Time Left", NovaTextUtils.formatMinutes(movieLeft, runtimeSource == "estimated"))
+                                        StatMini("Total", if (isUnreleased) "TBA" else "${movieTotal}m")
+                                        StatMini(
+                                            if (isUnreleased) "Status" else "Time Left",
+                                            if (isUnreleased) "Upcoming" else NovaTextUtils.formatMinutes(movieLeft, runtimeSource == "estimated")
+                                        )
                                     }
                                 } else {
                                     val isReading = MediaTerminology.isReading(localItem.mediaType)
                                     val volFallback = totalVolumes?.takeIf { it > 0 } ?: localItem.volume.takeIf { it > 0 }
-                                    val fourthLabel = MediaTerminology.fourthStatLabel(
-                                        mediaType = localItem.mediaType,
-                                        hasRemaining = remaining != null,
-                                        hasVolumeFallback = volFallback != null
-                                    )
+                                    val fourthLabel = if (isUnreleased) {
+                                        "Status"
+                                    } else {
+                                        MediaTerminology.fourthStatLabel(
+                                            mediaType = localItem.mediaType,
+                                            hasRemaining = remaining != null,
+                                            hasVolumeFallback = volFallback != null
+                                        )
+                                    }
                                     val fourthValue = when {
+                                        isUnreleased -> "Upcoming"
                                         isReading && remaining != null -> "$remaining ch"
                                         isReading && volFallback != null -> "Vol $volFallback"
                                         isReading -> "—"
@@ -407,9 +466,9 @@ fun DetailsScreen(
                                         else -> "—"
                                     }
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), localItem.primaryProgress.toString())
-                                        StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), airedCount?.toString() ?: "—")
-                                        StatMini("Total", localItem.primaryTotal?.toString() ?: if (localItem.isOngoing) "Ongoing" else "TBA")
+                                        StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), displayProgress.toString())
+                                        StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), if (isUnreleased) "—" else airedCount?.toString() ?: "—")
+                                        StatMini("Total", localItem.primaryTotal?.toString() ?: if (isUnreleased) "TBA" else if (localItem.isOngoing) "Ongoing" else "TBA")
                                         StatMini(fourthLabel, fourthValue)
                                     }
                                 }
@@ -421,7 +480,20 @@ fun DetailsScreen(
                                         trackColor = Color(0x26FFFFFF)
                                     )
                                 }
-                                if (finishEstimate != null) {
+                                if (isUnreleased) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(13.dp))
+                                        Text(
+                                            text = "${MediaTerminology.toastNotReleased(localItem.mediaType, isSeason = isSeasonContext)} Locked in Plan.",
+                                            color = WatchlistGold,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                } else if (finishEstimate != null) {
                                     Text(finishEstimate, color = CompletedMint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
@@ -838,9 +910,10 @@ fun DetailsScreen(
                     airedCount = airedCount ?: localItem.airedCount,
                     nextAiringEp = localItem.nextAiringEp,
                     total = localItem.primaryTotal,
-                    isOngoing = localItem.isOngoing
+                    isOngoing = localItem.isOngoing,
+                    airingStatus = airingStatus
                 )
-                val isCompletedOrCap = if (localItem.isMovie) {
+                val isCompletedOrCap = !isUnreleased && if (localItem.isMovie) {
                     localItem.status.equals("completed", ignoreCase = true) ||
                         (localItem.runtimeMin > 0 && localItem.watchedMinutes >= localItem.runtimeMin)
                 } else {
@@ -851,10 +924,10 @@ fun DetailsScreen(
                         localItem.isOngoing
                     )
                 }
-                val atAiredLimit = !localItem.isMovie &&
+                val atAiredLimit = !isUnreleased && !localItem.isMovie &&
                     effectiveAiredCount != null &&
                     localItem.primaryProgress >= effectiveAiredCount
-                val isFinalStep = if (localItem.isMovie) {
+                val isFinalStep = if (isUnreleased) false else if (localItem.isMovie) {
                     localItem.runtimeMin > 0 && !isCompletedOrCap && (localItem.watchedMinutes + 15) >= localItem.runtimeMin
                 } else {
                     val tot = localItem.primaryTotal
@@ -862,6 +935,7 @@ fun DetailsScreen(
                 }
                 val pillColor by animateColorAsState(
                     targetValue = when {
+                        isUnreleased -> OnyxRaised
                         atAiredLimit -> OnyxRaised
                         actionLocked || isCompletedOrCap -> CompletedMint
                         else -> FrostCyan
@@ -869,10 +943,23 @@ fun DetailsScreen(
                     animationSpec = tier.motionSpec(),
                     label = "details_pill_bg"
                 )
-                val pillContentColor = if (atAiredLimit) CompletedMint else VoidBlack
-                val pillBorder = if (atAiredLimit) BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)) else null
+                val pillContentColor = when {
+                    isUnreleased -> WatchlistGold
+                    atAiredLimit -> CompletedMint
+                    else -> VoidBlack
+                }
+                val pillBorder = when {
+                    isUnreleased -> BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.5f))
+                    atAiredLimit -> BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f))
+                    else -> null
+                }
                 Surface(
                     onClick = {
+                        if (isUnreleased) {
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                            onStepProgress(localItem.copy(airingStatus = airingStatus), 1)
+                            return@Surface
+                        }
                         if (isCompletedOrCap) {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             onEditItem(localItem.id)
@@ -903,7 +990,7 @@ fun DetailsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
-                        .tactilePressScale(pillPressed && !atAiredLimit, pressedScale = 0.95f)
+                        .tactilePressScale(pillPressed && !atAiredLimit && !isUnreleased, pressedScale = 0.95f)
                         .testTag("details_action_pill")
                 ) {
                     Row(
@@ -912,33 +999,41 @@ fun DetailsScreen(
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(
-                            if (actionLocked || isCompletedOrCap || atAiredLimit) Icons.Rounded.Check else Icons.Rounded.PlayArrow,
+                            imageVector = when {
+                                isUnreleased -> Icons.Rounded.Lock
+                                actionLocked || isCompletedOrCap || atAiredLimit -> Icons.Rounded.Check
+                                else -> Icons.Rounded.PlayArrow
+                            },
                             contentDescription = null,
                             tint = pillContentColor,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        val pillText = if (localItem.isMovie) {
-                            when {
+                        val pillText = when {
+                            isUnreleased -> "Upcoming · ${MediaTerminology.toastNotReleased(localItem.mediaType, isSeason = isSeasonContext)}"
+                            localItem.isMovie -> when {
                                 isCompletedOrCap -> "Completed · ${localItem.runtimeMin}m · Edit"
                                 actionLocked -> "Added +15m!"
                                 else -> "${localItem.watchedMinutes} / ${localItem.runtimeMin}m  ·  Tap for +15m"
                             }
-                        } else {
-                            val unit = MediaTerminology.unitShort(localItem.mediaType)
-                            val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
-                            when {
-                                isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
-                                atAiredLimit -> MediaTerminology.caughtUpPill(localItem.mediaType, localItem.primaryProgress, effectiveAiredCount ?: localItem.primaryProgress)
-                                actionLocked -> "Added!"
-                                else -> "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1"
+                            else -> {
+                                val unit = MediaTerminology.unitShort(localItem.mediaType)
+                                val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
+                                when {
+                                    isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
+                                    atAiredLimit -> MediaTerminology.caughtUpPill(localItem.mediaType, localItem.primaryProgress, effectiveAiredCount ?: localItem.primaryProgress)
+                                    actionLocked -> "Added!"
+                                    else -> "$unit ${localItem.primaryProgress}$totalText  ·  Tap for +1"
+                                }
                             }
                         }
                         Text(
                             text = pillText,
                             color = pillContentColor,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
+                            fontSize = if (isUnreleased) 13.sp else 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

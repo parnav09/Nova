@@ -809,12 +809,18 @@ fun HomeScreen(
                             onTogglePin(item.id)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            val isItemUnreleased = TrackingEngine.isUnreleased(
+                                airingStatus = item.airingStatus,
+                                isOngoing = item.isOngoing,
+                                airedCount = item.airedCount,
+                                total = item.primaryTotal
+                            )
                             listOf("watching", "completed", "onhold").forEach { st ->
-                                val isBlockedDone = st == "completed" && item.isOngoing && !item.isMovie
+                                val isBlockedStatus = isItemUnreleased || (st == "completed" && item.isOngoing && !item.isMovie)
                                 val pillAccent = statusAccentColor(st)
                                 Surface(
                                     onClick = {
-                                        if (isBlockedDone) {
+                                        if (isBlockedStatus) {
                                             haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                         } else {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
@@ -823,8 +829,8 @@ fun HomeScreen(
                                         onSetStatus(item.id, st)
                                     },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = pillAccent.copy(alpha = if (isBlockedDone) 0.06f else 0.14f),
-                                    border = BorderStroke(1.dp, pillAccent.copy(alpha = if (isBlockedDone) 0.18f else 0.4f)),
+                                    color = pillAccent.copy(alpha = if (isBlockedStatus) 0.06f else 0.14f),
+                                    border = BorderStroke(1.dp, pillAccent.copy(alpha = if (isBlockedStatus) 0.18f else 0.4f)),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
@@ -837,7 +843,7 @@ fun HomeScreen(
                                                 "completed" -> "Done"
                                                 else -> "Hold"
                                             },
-                                            color = pillAccent.copy(alpha = if (isBlockedDone) 0.38f else 1f),
+                                            color = pillAccent.copy(alpha = if (isBlockedStatus) 0.38f else 1f),
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
@@ -1003,17 +1009,28 @@ private fun VaultBentoCard(
     modifier: Modifier = Modifier
 ) {
     val accent = statusAccentColor(item.status)
+    val isUnreleased = TrackingEngine.isUnreleased(
+        airingStatus = item.airingStatus,
+        isOngoing = item.isOngoing,
+        airedCount = item.airedCount,
+        total = item.primaryTotal
+    )
+    val safeDisplayEpisode = if (isUnreleased) 0 else item.episode
+    val safeDisplayChapter = if (isUnreleased) 0 else item.chapter
+    val safeDisplayWatchedMin = if (isUnreleased) 0 else item.watchedMinutes
+    val safeDisplayWatchCount = if (isUnreleased) 0 else item.watchCount
+    val safeDisplayPrimary = if (isUnreleased) 0 else item.primaryProgress
     val counterText = TrackingEngine.formatCardCounter(
         mediaType = item.mediaType,
         season = item.season,
-        episode = item.episode,
+        episode = safeDisplayEpisode,
         totalEpisodes = item.totalEpisodes,
-        chapter = item.chapter,
+        chapter = safeDisplayChapter,
         volume = item.volume,
         totalChapters = item.totalChapters,
-        watchCount = item.watchCount,
-        status = item.status,
-        watchedMinutes = item.watchedMinutes,
+        watchCount = safeDisplayWatchCount,
+        status = if (isUnreleased) "watchlist" else item.status,
+        watchedMinutes = safeDisplayWatchedMin,
         runtimeMin = item.runtimeMin
     )
     val effectiveAiredCount = TrackingEngine.effectiveProgressCap(
@@ -1021,40 +1038,46 @@ private fun VaultBentoCard(
         airedCount = item.airedCount,
         nextAiringEp = item.nextAiringEp,
         total = item.primaryTotal,
-        isOngoing = item.isOngoing
-    )
-    val timeLeftText = TrackingEngine.formatTimeLeftLine(
-        mediaType = item.mediaType,
-        progress = item.primaryProgress,
-        total = item.primaryTotal,
-        airedCount = effectiveAiredCount ?: item.airedCount,
         isOngoing = item.isOngoing,
-        runtimeMin = item.runtimeMin,
-        runtimeSource = item.runtimeSource,
-        status = item.status
+        airingStatus = item.airingStatus
     )
-    val newEps = if (item.isMovie) 0 else TrackingEngine.newAiredEpisodes(item.primaryProgress, effectiveAiredCount ?: item.airedCount, item.isOngoing)
-    val total = item.primaryTotal
-    val progressFraction = if (total != null && total > 0) (item.primaryProgress.toFloat() / total).coerceIn(0f, 1f) else null
-    val isCompletedOrCap = if (item.isMovie) {
-        item.status.equals("completed", ignoreCase = true) ||
-            (item.runtimeMin > 0 && item.watchedMinutes >= item.runtimeMin)
+    val timeLeftText = if (isUnreleased) {
+        "Upcoming · Not released"
     } else {
-        TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
+        TrackingEngine.formatTimeLeftLine(
+            mediaType = item.mediaType,
+            progress = safeDisplayPrimary,
+            total = item.primaryTotal,
+            airedCount = effectiveAiredCount ?: item.airedCount,
+            isOngoing = item.isOngoing,
+            runtimeMin = item.runtimeMin,
+            runtimeSource = item.runtimeSource,
+            status = item.status
+        )
     }
-    val atAiredLimit = !item.isMovie &&
+    val newEps = if (isUnreleased || item.isMovie) 0 else TrackingEngine.newAiredEpisodes(safeDisplayPrimary, effectiveAiredCount ?: item.airedCount, item.isOngoing)
+    val total = item.primaryTotal
+    val progressFraction = if (!isUnreleased && total != null && total > 0) (safeDisplayPrimary.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+    val isCompletedOrCap = !isUnreleased && if (item.isMovie) {
+        item.status.equals("completed", ignoreCase = true) ||
+            (item.runtimeMin > 0 && safeDisplayWatchedMin >= item.runtimeMin)
+    } else {
+        TrackingEngine.isAtCompletionCap(item.status, safeDisplayPrimary, item.primaryTotal, item.isOngoing)
+    }
+    val atAiredLimit = isUnreleased || (!item.isMovie &&
         TrackingEngine.isAtProgressCap(
             mediaType = item.mediaType,
-            progress = item.primaryProgress,
+            progress = safeDisplayPrimary,
             airedCount = item.airedCount,
             nextAiringEp = item.nextAiringEp,
             total = item.primaryTotal,
-            isOngoing = item.isOngoing
-        )
-    val isFinalStep = if (item.isMovie) {
-        item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
+            isOngoing = item.isOngoing,
+            airingStatus = item.airingStatus
+        ))
+    val isFinalStep = if (isUnreleased) false else if (item.isMovie) {
+        item.runtimeMin > 0 && !isCompletedOrCap && (safeDisplayWatchedMin + 15) >= item.runtimeMin
     } else {
-        !item.isOngoing && total != null && total > 0 && !isCompletedOrCap && (item.primaryProgress + 1) >= total
+        !item.isOngoing && total != null && total > 0 && !isCompletedOrCap && (safeDisplayPrimary + 1) >= total
     }
 
     SpatialGlassSurface(
@@ -1188,7 +1211,7 @@ private fun VaultBentoCard(
                     ) {
                         val decInteraction = remember { MutableInteractionSource() }
                         val decPressed by decInteraction.collectIsPressedAsState()
-                        val canDecrement = if (item.isMovie) item.watchedMinutes > 0 || item.status.equals("completed", ignoreCase = true) else item.primaryProgress > 0
+                        val canDecrement = !isUnreleased && if (item.isMovie) safeDisplayWatchedMin > 0 || item.status.equals("completed", ignoreCase = true) else safeDisplayPrimary > 0
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -1250,6 +1273,7 @@ private fun VaultBentoCard(
                                 accent = accent,
                                 testTag = "increment_${item.id}",
                                 contentDescriptionText = when {
+                                    isUnreleased -> "${item.title} hasn't released yet"
                                     atAiredLimit -> "All caught up on ${item.title}"
                                     item.isMovie -> "Add 15 minutes to ${item.title}"
                                     else -> "Add one to ${item.title}"

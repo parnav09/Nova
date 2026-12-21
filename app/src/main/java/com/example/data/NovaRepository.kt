@@ -48,6 +48,7 @@ sealed class AddItemOutcome {
 sealed class StatusUpdateOutcome {
     data class Updated(val status: String, val mediaType: String) : StatusUpdateOutcome()
     data class BlockedOngoing(val keptStatus: String, val mediaType: String) : StatusUpdateOutcome()
+    data class BlockedUnreleased(val keptStatus: String, val mediaType: String) : StatusUpdateOutcome()
     data object NotFound : StatusUpdateOutcome()
 }
 
@@ -149,32 +150,44 @@ class NovaRepository(
                     )
                 else -> item.mediaType.lowercase()
             }
+            val itemUnreleased = TrackingEngine.isUnreleased(
+                airingStatus = item.airingStatus,
+                isOngoing = item.isOngoing,
+                airedCount = item.airedCount,
+                total = if (normalizedType == "manga") item.totalChapters else item.totalEpisodes
+            )
             val derivedCap = TrackingEngine.effectiveProgressCap(
                 mediaType = normalizedType,
                 airedCount = item.airedCount,
                 nextAiringEp = item.nextAiringEp,
                 total = if (normalizedType == "manga") item.totalChapters else item.totalEpisodes,
-                isOngoing = item.isOngoing
+                isOngoing = item.isOngoing,
+                airingStatus = item.airingStatus
             )
             val safeEpisode = when {
+                itemUnreleased -> 0
                 normalizedType == "movie" && item.runtimeMin > 0 ->
                     ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(item.episode, item.runtimeMin)
                 normalizedType != "manga" && derivedCap != null -> item.episode.coerceIn(0, derivedCap)
                 else -> item.episode.coerceAtLeast(0)
             }
             val safeChapter = when {
+                itemUnreleased -> 0
                 normalizedType == "manga" && derivedCap != null -> item.chapter.coerceIn(0, derivedCap)
                 normalizedType == "manga" -> item.chapter.coerceAtLeast(0)
                 else -> 0
             }
-            val fixedStatus = if (normalizedType == "movie" && item.runtimeMin > 0 && safeEpisode >= item.runtimeMin) {
-                "completed"
-            } else item.status
+            val fixedStatus = when {
+                itemUnreleased -> "watchlist"
+                normalizedType == "movie" && item.runtimeMin > 0 && safeEpisode >= item.runtimeMin -> "completed"
+                else -> item.status
+            }
+            val fixedWatchCount = if (itemUnreleased) 0 else if (fixedStatus == "completed" && normalizedType == "movie") item.watchCount.coerceAtLeast(1) else item.watchCount
             val derivedVideoAired = if (normalizedType == "anime" || normalizedType == "series") {
                 TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
             } else null
             val airedChanged = derivedVideoAired != null && derivedVideoAired != item.airedCount
-            if (normalizedType != item.mediaType || safeEpisode != item.episode || safeChapter != item.chapter || fixedStatus != item.status || airedChanged) {
+            if (normalizedType != item.mediaType || safeEpisode != item.episode || safeChapter != item.chapter || fixedStatus != item.status || fixedWatchCount != item.watchCount || airedChanged) {
                 val fixed = if (normalizedType == "movie") {
                     item.copy(
                         mediaType = "movie",
@@ -184,14 +197,16 @@ class NovaRepository(
                         episode = safeEpisode,
                         totalEpisodes = 1,
                         status = fixedStatus,
-                        watchCount = if (fixedStatus == "completed") item.watchCount.coerceAtLeast(1) else item.watchCount,
+                        watchCount = fixedWatchCount,
                         updatedAt = now
                     )
                 } else {
                     item.copy(
                         mediaType = normalizedType,
+                        status = fixedStatus,
                         episode = safeEpisode,
                         chapter = safeChapter,
+                        watchCount = fixedWatchCount,
                         airedCount = if (normalizedType == "manga") item.airedCount else (derivedVideoAired ?: item.airedCount),
                         updatedAt = now
                     )
@@ -262,17 +277,29 @@ class NovaRepository(
             existing.chapter
         }
 
+        val effectiveAiringStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus
+        val syncUnreleased = TrackingEngine.isUnreleased(
+            airingStatus = effectiveAiringStatus,
+            isOngoing = summary.isOngoing,
+            airedCount = nextAiredCount,
+            total = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else (summary.totalEpisodes ?: existing.totalEpisodes)
+        )
+        val safeClampedEpisode = if (syncUnreleased) 0 else clampedNonMovieEpisode
+        val safeClampedChapter = if (syncUnreleased) 0 else clampedChapter
+
         val typeChanged = !existing.mediaType.equals(authoritativeType, ignoreCase = true)
         val runtimeChanged = existing.runtimeMin != resolved.runtimeMin || existing.runtimeSource != resolved.runtimeSource
         val subtypeChanged = existing.subtype != resolved.subtype
         val totalChanged = (authoritativeType == "manga" && summary.totalChapters != null && summary.totalChapters != existing.totalChapters) ||
             (authoritativeType != "manga" && summary.totalEpisodes != null && summary.totalEpisodes != existing.totalEpisodes)
+        val statusMustReset = syncUnreleased && existing.status != "watchlist"
         val airingChanged = (summary.airingStatus != "unknown" && summary.airingStatus != existing.airingStatus) ||
             summary.nextAiringAtUtcMs != existing.nextAiringAt ||
             summary.nextAiringEp != existing.nextAiringEp ||
             nextAiredCount != existing.airedCount ||
-            clampedNonMovieEpisode != existing.episode ||
-            clampedChapter != existing.chapter
+            safeClampedEpisode != existing.episode ||
+            safeClampedChapter != existing.chapter ||
+            statusMustReset
 
         if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged) {
             return existing
@@ -280,11 +307,12 @@ class NovaRepository(
 
         val now = NovaTextUtils.utcNowMs()
         val updated = if (authoritativeType == "movie") {
-            val clampedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
+            val clampedMinutes = if (syncUnreleased) 0 else ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
                 if (typeChanged && existing.status == "completed") resolved.runtimeMin else existing.episode,
                 resolved.runtimeMin
             )
             val nextStatus = when {
+                syncUnreleased -> "watchlist"
                 resolved.runtimeMin > 0 && clampedMinutes >= resolved.runtimeMin -> "completed"
                 clampedMinutes > 0 && existing.status == "watchlist" -> "watching"
                 else -> existing.status
@@ -300,8 +328,8 @@ class NovaRepository(
                 volume = 0,
                 totalChapters = null,
                 status = nextStatus,
-                watchCount = if (nextStatus == "completed") existing.watchCount.coerceAtLeast(1) else existing.watchCount,
-                airingStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus,
+                watchCount = if (syncUnreleased) 0 else if (nextStatus == "completed") existing.watchCount.coerceAtLeast(1) else existing.watchCount,
+                airingStatus = effectiveAiringStatus,
                 isOngoing = false,
                 originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
                 genresJson = if (summary.genres.isNotEmpty()) JSONArray(summary.genres).toString() else existing.genresJson,
@@ -314,11 +342,12 @@ class NovaRepository(
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
                 runtimeSource = resolved.runtimeSource,
-                episode = clampedNonMovieEpisode,
-                chapter = clampedChapter,
+                status = if (syncUnreleased) "watchlist" else existing.status,
+                episode = safeClampedEpisode,
+                chapter = safeClampedChapter,
                 totalEpisodes = if (authoritativeType == "manga") null else (summary.totalEpisodes ?: existing.totalEpisodes),
                 totalChapters = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else null,
-                airingStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus,
+                airingStatus = effectiveAiringStatus,
                 isOngoing = summary.isOngoing,
                 airedCount = nextAiredCount,
                 nextAiringAt = summary.nextAiringAtUtcMs,
@@ -503,13 +532,22 @@ class NovaRepository(
         }
 
         val safeIsOngoing = if (authoritativeType == "movie") false else summary.isOngoing
+        val summaryTotal = if (authoritativeType == "manga") summary.totalChapters else summary.totalEpisodes
+        val isUnreleased = TrackingEngine.isUnreleased(
+            airingStatus = summary.airingStatus,
+            isOngoing = safeIsOngoing,
+            airedCount = null,
+            total = summaryTotal
+        )
         val (effectiveStatus, _) = TrackingEngine.enforceStatusTransition(
             mediaType = authoritativeType,
             requestedStatus = status,
-            isOngoing = safeIsOngoing
+            isOngoing = safeIsOngoing,
+            isUnreleased = isUnreleased
         )
         val movieWatched = if (authoritativeType == "movie") {
-            if (effectiveStatus == "completed") resolved.runtimeMin
+            if (isUnreleased) 0
+            else if (effectiveStatus == "completed") resolved.runtimeMin
             else ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(initialProgress, resolved.runtimeMin)
         } else 0
         val nonMovieCap = if (authoritativeType != "movie") {
@@ -517,13 +555,15 @@ class NovaRepository(
                 mediaType = authoritativeType,
                 airedCount = null,
                 nextAiringEp = summary.nextAiringEp,
-                total = if (authoritativeType == "manga") summary.totalChapters else summary.totalEpisodes,
-                isOngoing = safeIsOngoing
+                total = summaryTotal,
+                isOngoing = safeIsOngoing,
+                airingStatus = summary.airingStatus
             )
         } else null
-        val resolvedEpisode = when (authoritativeType) {
-            "manga" -> 0
-            "movie" -> movieWatched
+        val resolvedEpisode = when {
+            isUnreleased -> 0
+            authoritativeType == "manga" -> 0
+            authoritativeType == "movie" -> movieWatched
             else -> {
                 val base = if (nonMovieCap != null) initialProgress.coerceIn(0, nonMovieCap) else initialProgress
                 if (effectiveStatus == "completed" && !safeIsOngoing) {
@@ -533,7 +573,7 @@ class NovaRepository(
                 }
             }
         }
-        val resolvedChapter = if (authoritativeType == "manga") {
+        val resolvedChapter = if (!isUnreleased && authoritativeType == "manga") {
             val base = if (nonMovieCap != null) initialProgress.coerceIn(0, nonMovieCap) else initialProgress
             if (effectiveStatus == "completed" && !safeIsOngoing) {
                 TrackingEngine.completedProgressFor(base, summary.totalChapters, nonMovieCap)
@@ -556,7 +596,7 @@ class NovaRepository(
             totalEpisodes = if (authoritativeType == "movie") 1 else if (authoritativeType == "manga") null else summary.totalEpisodes,
             chapter = resolvedChapter,
             totalChapters = if (authoritativeType == "manga") summary.totalChapters else null,
-            watchCount = if (authoritativeType == "movie" && (effectiveStatus == "completed" || (resolved.runtimeMin > 0 && movieWatched >= resolved.runtimeMin))) 1 else 0,
+            watchCount = if (!isUnreleased && authoritativeType == "movie" && (effectiveStatus == "completed" || (resolved.runtimeMin > 0 && movieWatched >= resolved.runtimeMin))) 1 else 0,
             runtimeMin = resolved.runtimeMin,
             runtimeSource = resolved.runtimeSource,
             subtype = resolved.subtype,
@@ -589,11 +629,31 @@ class NovaRepository(
         val now = NovaTextUtils.utcNowMs()
         db.withTransaction {
             val previous = dao.getItemById(item.id)
+            val isUnreleased = TrackingEngine.isUnreleased(
+                airingStatus = item.airingStatus,
+                isOngoing = item.isOngoing,
+                airedCount = item.airedCount,
+                total = item.primaryTotal
+            )
             val airedCap = if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true)) {
-                TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
+                TrackingEngine.effectiveProgressCap(
+                    mediaType = item.mediaType,
+                    airedCount = item.airedCount,
+                    nextAiringEp = item.nextAiringEp,
+                    total = item.primaryTotal,
+                    isOngoing = item.isOngoing,
+                    airingStatus = item.airingStatus
+                )
             } else null
-            val safeEpisode = if (airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
-            val updatedItem = item.copy(episode = safeEpisode, updatedAt = now)
+            val safeEpisode = if (isUnreleased) 0 else if (airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
+            val safeChapter = if (isUnreleased) 0 else item.chapter
+            val updatedItem = item.copy(
+                status = if (isUnreleased) "watchlist" else item.status,
+                episode = safeEpisode,
+                chapter = safeChapter,
+                watchCount = if (isUnreleased) 0 else item.watchCount,
+                updatedAt = now
+            )
             dao.upsertItem(updatedItem)
             if (previous != null) {
                 val sameUnitFamily = previous.isMovie == updatedItem.isMovie &&
@@ -635,6 +695,21 @@ class NovaRepository(
     ): MediaItemEntity? {
         val item = dao.getItemById(itemId) ?: return null
         val now = NovaTextUtils.utcNowMs()
+
+        if (TrackingEngine.isUnreleased(item.airingStatus, item.isOngoing, item.airedCount, item.primaryTotal)) {
+            val sanitized = item.copy(
+                status = "watchlist",
+                episode = 0,
+                chapter = 0,
+                watchCount = 0,
+                holdReason = "",
+                updatedAt = now
+            )
+            if (sanitized != item) {
+                dao.updateItem(sanitized)
+            }
+            return sanitized
+        }
 
         if (item.isMovie) {
             val totalRuntime = item.runtimeMin.takeIf { it > 0 }
@@ -685,7 +760,8 @@ class NovaRepository(
             airedCount = item.airedCount,
             nextAiringEp = item.nextAiringEp,
             total = item.primaryTotal,
-            isOngoing = item.isOngoing
+            isOngoing = item.isOngoing,
+            airingStatus = item.airingStatus
         )
         val result = TrackingEngine.step(
             currentStatus = item.status,
@@ -764,12 +840,33 @@ class NovaRepository(
         var outcome: StatusUpdateOutcome = StatusUpdateOutcome.NotFound
         db.withTransaction {
             val item = dao.getItemById(itemId) ?: return@withTransaction
-            val (effectiveStatus, blockedOngoing) = TrackingEngine.enforceStatusTransition(
+            val isUnreleased = TrackingEngine.isUnreleased(
+                airingStatus = item.airingStatus,
+                isOngoing = item.isOngoing,
+                airedCount = item.airedCount,
+                total = item.primaryTotal
+            )
+            val (effectiveStatus, blocked) = TrackingEngine.enforceStatusTransition(
                 mediaType = item.mediaType,
                 requestedStatus = status,
-                isOngoing = item.isOngoing
+                isOngoing = item.isOngoing,
+                isUnreleased = isUnreleased
             )
-            if (blockedOngoing) {
+            if (blocked && isUnreleased) {
+                dao.updateItem(
+                    item.copy(
+                        status = "watchlist",
+                        episode = 0,
+                        chapter = 0,
+                        watchCount = 0,
+                        holdReason = "",
+                        updatedAt = now
+                    )
+                )
+                outcome = StatusUpdateOutcome.BlockedUnreleased("watchlist", item.mediaType)
+                return@withTransaction
+            }
+            if (blocked) {
                 dao.updateItem(item.copy(status = effectiveStatus, holdReason = "", updatedAt = now))
                 outcome = StatusUpdateOutcome.BlockedOngoing(effectiveStatus, item.mediaType)
                 return@withTransaction

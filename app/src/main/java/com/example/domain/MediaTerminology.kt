@@ -102,4 +102,16 @@ object MediaTerminology {
 
     fun toastOngoingCannotComplete(mediaType: String?): String =
         "This title is still ongoing. Kept in ${activeStatusVerb(mediaType)}."
+
+    fun isUnreleasedStatus(airingStatus: String?): Boolean {
+        val norm = airingStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return norm in setOf("upcoming", "not_yet_released", "unreleased", "not yet released")
+    }
+
+    fun toastNotReleased(mediaType: String?, isSeason: Boolean = false): String = when {
+        isSeason && !isReading(mediaType) && !isMovie(mediaType) -> "This season hasn't aired yet."
+        isReading(mediaType) -> "This title hasn't released yet."
+        isMovie(mediaType) -> "This movie hasn't released yet."
+        else -> "This title hasn't aired yet."
+    }
 }

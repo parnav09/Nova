@@ -130,9 +130,15 @@ object FranchiseTimelineResolver {
         val prevIsSingleCour = prev.totalEpisodes != null && prev.totalEpisodes in 1..13
         val gapMonths = approxMonthsBetween(prev.releaseDate, next.releaseDate)
         if (prevIsSingleCour && gapMonths != null && gapMonths in 0..9) return true
-        // Explicit "continuation" / "second half" keyword in title or alt titles
+        // Explicit "continuation" / "second half" / Japanese "kouhen" keyword in title or alt titles
         val allText = (listOf(next.title) + next.altTitles).joinToString(" ").lowercase()
-        return allText.contains("second half") || allText.contains("2nd half") || allText.contains("cour 2")
+        return allText.contains("second half") ||
+            allText.contains("2nd half") ||
+            allText.contains("cour 2") ||
+            allText.contains("2nd cour") ||
+            allText.contains("kouhen") ||
+            allText.contains("kōhen") ||
+            allText.contains("後編")
     }
 
     fun resolve(
@@ -213,11 +219,18 @@ object FranchiseTimelineResolver {
                     }
                     // True new season with explicit higher season number (e.g. "Season 4")
                     explicitSeason != null && explicitSeason > currentSeason -> {
-                        currentSeason = explicitSeason
-                        currentPart = explicitPart ?: 1
-                        currentSeason to currentPart
+                        // Never jump straight to e.g. "S4 P2" when no S4 P1 exists!
+                        if (explicitPart != null && explicitPart >= 2 && currentSeason > 0) {
+                            val resolvedPart = if (explicitPart > currentPart) explicitPart else currentPart + 1
+                            currentPart = resolvedPart
+                            currentSeason to resolvedPart
+                        } else {
+                            currentSeason = explicitSeason
+                            currentPart = 1
+                            currentSeason to 1
+                        }
                     }
-                    // Implicit split-cour continuation (shared arc subtitle or sequel airing shortly after a 1-cour season)
+                    // Implicit split-cour continuation (shared arc subtitle, Kouhen, or sequel airing shortly after a 1-cour season)
                     explicitSeason == null && prev != null && isImplicitSplitCourContinuation(prev, s) -> {
                         val nextPt = currentPart + 1
                         currentPart = nextPt
@@ -226,26 +239,49 @@ object FranchiseTimelineResolver {
                     // True new season without explicit number -> strictly increment (e.g. S3 -> S4)
                     else -> {
                         currentSeason += 1
-                        currentPart = explicitPart ?: 1
-                        currentSeason to currentPart
+                        currentPart = 1
+                        currentSeason to 1
                     }
                 }
 
-                // Final uniqueness guarantee: never emit duplicate labels side by side
-                var finalPart = assignedPart
+                prevEntry = s
+                Triple(s, Pair(assignedSeason, assignedPart), explicitPart)
+            }
+
+            // Post-pass invariant: NEVER emit S{N} P2+ when no S{N} (part 1) exists in the list.
+            val partOneSeasons = labeledEntries
+                .filter { it.second.second == 1 }
+                .map { it.second.first }
+                .toSet()
+            val maxPartBySeason = mutableMapOf<Int, Int>()
+            val normalizedEntries = labeledEntries.map { (s, seasonAndPart, explicitPart) ->
+                var (assignedSeason, finalPart) = seasonAndPart
+                if (finalPart >= 2 && assignedSeason !in partOneSeasons) {
+                    val prevSeason = assignedSeason - 1
+                    if ((explicitPart != null && explicitPart >= 2) && prevSeason in maxPartBySeason) {
+                        assignedSeason = prevSeason
+                        finalPart = (maxPartBySeason[prevSeason] ?: 1) + 1
+                    } else {
+                        finalPart = 1
+                    }
+                }
+                val prevMax = maxPartBySeason[assignedSeason] ?: 0
+                if (finalPart <= prevMax) {
+                    finalPart = prevMax + 1
+                }
+                maxPartBySeason[assignedSeason] = finalPart
                 var label = if (finalPart >= 2) "S$assignedSeason P$finalPart" else "S$assignedSeason"
                 while (label in usedLabels) {
                     finalPart += 1
                     label = "S$assignedSeason P$finalPart"
                 }
+                maxPartBySeason[assignedSeason] = maxOf(maxPartBySeason[assignedSeason] ?: 0, finalPart)
                 usedLabels.add(label)
                 distinctSeasonTotal.add(assignedSeason)
-                prevEntry = s
                 Triple(s, Pair(assignedSeason, finalPart), label)
             }
-
             val seasonCount = distinctSeasonTotal.size
-            labeledEntries.map { (s, seasonAndPart, label) ->
+            normalizedEntries.map { (s, seasonAndPart, label) ->
                 val (assignedSeason, finalPart) = seasonAndPart
                 val isCurrent = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId) == currentKey
                 val upcoming = isUpcoming(s)

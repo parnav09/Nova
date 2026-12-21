@@ -557,10 +557,10 @@ object FranchiseSeasonEngine {
     )
 
     private val wordPartRegexes: List<Pair<Regex, Int>> = listOf(
-        Regex("(?i)\\b(?:part|pt\\.?|cour|half)\\s+(?:two|second)\\b|\\bsecond\\s+(?:part|cour|half)\\b") to 2,
+        Regex("(?i)\\b(?:part|pt\\.?|cour|half)\\s+(?:two|second)\\b|\\bsecond\\s+(?:part|cour|half)\\b|\\b(?:kouhen|kōhen)\\b|後編") to 2,
         Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:three|third)\\b|\\bthird\\s+(?:part|cour)\\b") to 3,
         Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:four|fourth)\\b|\\bfourth\\s+(?:part|cour)\\b") to 4,
-        Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:one|first)\\b|\\bfirst\\s+(?:part|cour|half)\\b") to 1
+        Regex("(?i)\\b(?:part|pt\\.?|cour)\\s+(?:one|first)\\b|\\bfirst\\s+(?:part|cour|half)\\b|\\b(?:zenpen|zēnpen)\\b|前編") to 1
     )
 
     private val romanPartRegex = Regex("(?i)\\b(?:part|pt\\.?)\\s*[\\-:]?\\s*(II|III|IV|V|VI)\\b")
@@ -975,8 +975,20 @@ object TrackingEngine {
         return nextAiringEp?.takeIf { it > 1 }?.minus(1)
     }
 
+    /** True when a title or season has not started airing/releasing yet. */
+    fun isUnreleased(
+        airingStatus: String?,
+        isOngoing: Boolean = false,
+        airedCount: Int? = null,
+        total: Int? = null
+    ): Boolean {
+        if (MediaTerminology.isUnreleasedStatus(airingStatus)) return true
+        return isOngoing && airedCount != null && airedCount == 0 && (total == null || total == 0)
+    }
+
     /**
-     * Single unified progress cap across ALL non-movie media types:
+     * Single unified progress cap across ALL media types:
+     *   - Unreleased/Upcoming (ALL media types including movies): strictly 0
      *   - Ongoing video (anime/series/K-Drama): airedCount OR (nextAiringEp - 1) OR total
      *   - Ongoing reading (manga/manhwa/novel): airedCount (released chapters) OR total
      *   - Finished non-movie: finite total if known
@@ -988,8 +1000,10 @@ object TrackingEngine {
         airedCount: Int?,
         nextAiringEp: Int?,
         total: Int?,
-        isOngoing: Boolean
+        isOngoing: Boolean,
+        airingStatus: String? = null
     ): Int? {
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return 0
         if (MediaTerminology.isMovie(mediaType)) return null
         if (isOngoing) {
             if (MediaTerminology.isReading(mediaType)) {
@@ -1011,7 +1025,7 @@ object TrackingEngine {
             targetProgress > currentProgress
     }
 
-    /** Clamps persisted progress against known ceilings (movie runtime, ongoing aired/released, or finished total). */
+    /** Clamps persisted progress against known ceilings (unreleased -> 0, movie runtime, ongoing aired/released, or finished total). */
     fun sanitizeSavedProgress(
         mediaType: String,
         progress: Int,
@@ -1019,12 +1033,14 @@ object TrackingEngine {
         nextAiringEp: Int?,
         total: Int?,
         runtimeMin: Int?,
-        isOngoing: Boolean
+        isOngoing: Boolean,
+        airingStatus: String? = null
     ): Int {
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return 0
         if (MediaTerminology.isMovie(mediaType)) {
             return ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(progress, runtimeMin)
         }
-        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing)
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus)
         return if (cap != null) progress.coerceIn(0, cap) else progress.coerceIn(0, ONGOING_MAX)
     }
 
@@ -1046,9 +1062,11 @@ object TrackingEngine {
         airedCount: Int?,
         nextAiringEp: Int?,
         total: Int?,
-        isOngoing: Boolean
+        isOngoing: Boolean,
+        airingStatus: String? = null
     ): Boolean {
-        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing) ?: return false
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return true
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus) ?: return false
         return progress >= cap
     }
 
@@ -1081,16 +1099,22 @@ object TrackingEngine {
     }
 
     /**
-     * Authoritative guard: ongoing non-movie titles can never be marked "completed".
-     * Returns (effectiveStatus, wasBlockedOngoing).
+     * Authoritative guard:
+     * - Unreleased/Upcoming titles (ALL media types) only allow "watchlist" (Plan).
+     * - Ongoing non-movie titles can never be marked "completed".
+     * Returns (effectiveStatus, wasBlocked).
      */
     fun enforceStatusTransition(
         mediaType: String,
         requestedStatus: String,
-        isOngoing: Boolean
+        isOngoing: Boolean,
+        isUnreleased: Boolean = false
     ): Pair<String, Boolean> {
         val normType = mediaType.lowercase(Locale.ROOT)
         val normStatus = requestedStatus.lowercase(Locale.ROOT)
+        if (isUnreleased) {
+            return "watchlist" to (normStatus != "watchlist")
+        }
         return if (normType != "movie" && isOngoing && normStatus == "completed") {
             "watching" to true
         } else {

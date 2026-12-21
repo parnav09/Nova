@@ -737,17 +737,28 @@ private fun StackDrawerItemRow(
     onOpenMiniPad: () -> Unit
 ) {
     val accent = statusAccentColor(item.status)
+    val isUnreleased = TrackingEngine.isUnreleased(
+        airingStatus = item.airingStatus,
+        isOngoing = item.isOngoing,
+        airedCount = item.airedCount,
+        total = item.primaryTotal
+    )
+    val safeEpisode = if (isUnreleased) 0 else item.episode
+    val safeChapter = if (isUnreleased) 0 else item.chapter
+    val safeWatchedMin = if (isUnreleased) 0 else item.watchedMinutes
+    val safeWatchCount = if (isUnreleased) 0 else item.watchCount
+    val safePrimary = if (isUnreleased) 0 else item.primaryProgress
     val counterText = TrackingEngine.formatCardCounter(
         mediaType = item.mediaType,
         season = item.season,
-        episode = item.episode,
+        episode = safeEpisode,
         totalEpisodes = item.totalEpisodes,
-        chapter = item.chapter,
+        chapter = safeChapter,
         volume = item.volume,
         totalChapters = item.totalChapters,
-        watchCount = item.watchCount,
-        status = item.status,
-        watchedMinutes = item.watchedMinutes,
+        watchCount = safeWatchCount,
+        status = if (isUnreleased) "watchlist" else item.status,
+        watchedMinutes = safeWatchedMin,
         runtimeMin = item.runtimeMin
     )
     val effectiveAiredCount = TrackingEngine.effectiveProgressCap(
@@ -755,18 +766,23 @@ private fun StackDrawerItemRow(
         airedCount = item.airedCount,
         nextAiringEp = item.nextAiringEp,
         total = item.primaryTotal,
-        isOngoing = item.isOngoing
-    )
-    val timeLeftText = TrackingEngine.formatTimeLeftLine(
-        mediaType = item.mediaType,
-        progress = item.primaryProgress,
-        total = item.primaryTotal,
-        airedCount = effectiveAiredCount ?: item.airedCount,
         isOngoing = item.isOngoing,
-        runtimeMin = item.runtimeMin,
-        runtimeSource = item.runtimeSource,
-        status = item.status
+        airingStatus = item.airingStatus
     )
+    val timeLeftText = if (isUnreleased) {
+        "Upcoming · Not released"
+    } else {
+        TrackingEngine.formatTimeLeftLine(
+            mediaType = item.mediaType,
+            progress = safePrimary,
+            total = item.primaryTotal,
+            airedCount = effectiveAiredCount ?: item.airedCount,
+            isOngoing = item.isOngoing,
+            runtimeMin = item.runtimeMin,
+            runtimeSource = item.runtimeSource,
+            status = item.status
+        )
+    }
     val typeLabel = when {
         item.isMovie && item.source.equals("anilist", ignoreCase = true) -> "Anime Movie"
         item.isMovie -> "Movie"
@@ -775,30 +791,31 @@ private fun StackDrawerItemRow(
         else -> "Anime"
     }
     val total = item.primaryTotal
-    val progressFraction = if (total != null && total > 0) {
-        (item.primaryProgress.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val progressFraction = if (!isUnreleased && total != null && total > 0) {
+        (safePrimary.toFloat() / total.toFloat()).coerceIn(0f, 1f)
     } else null
-    val isCompletedOrCap = if (item.isMovie) {
+    val isCompletedOrCap = !isUnreleased && if (item.isMovie) {
         item.status.equals("completed", ignoreCase = true) ||
-            (item.runtimeMin > 0 && item.watchedMinutes >= item.runtimeMin)
+            (item.runtimeMin > 0 && safeWatchedMin >= item.runtimeMin)
     } else {
-        TrackingEngine.isAtCompletionCap(item.status, item.primaryProgress, item.primaryTotal, item.isOngoing)
+        TrackingEngine.isAtCompletionCap(item.status, safePrimary, item.primaryTotal, item.isOngoing)
     }
-    val atAiredLimit = !item.isMovie &&
+    val atAiredLimit = isUnreleased || (!item.isMovie &&
         TrackingEngine.isAtProgressCap(
             mediaType = item.mediaType,
-            progress = item.primaryProgress,
+            progress = safePrimary,
             airedCount = item.airedCount,
             nextAiringEp = item.nextAiringEp,
             total = item.primaryTotal,
-            isOngoing = item.isOngoing
-        )
-    val isFinalStep = if (item.isMovie) {
-        item.runtimeMin > 0 && !isCompletedOrCap && (item.watchedMinutes + 15) >= item.runtimeMin
+            isOngoing = item.isOngoing,
+            airingStatus = item.airingStatus
+        ))
+    val isFinalStep = if (isUnreleased) false else if (item.isMovie) {
+        item.runtimeMin > 0 && !isCompletedOrCap && (safeWatchedMin + 15) >= item.runtimeMin
     } else {
-        !item.isOngoing && total != null && total > 0 && !isCompletedOrCap && (item.primaryProgress + 1) >= total
+        !item.isOngoing && total != null && total > 0 && !isCompletedOrCap && (safePrimary + 1) >= total
     }
-    val canDecrement = if (item.isMovie) item.watchedMinutes > 0 || item.status.equals("completed", ignoreCase = true) else item.primaryProgress > 0
+    val canDecrement = !isUnreleased && if (item.isMovie) safeWatchedMin > 0 || item.status.equals("completed", ignoreCase = true) else safePrimary > 0
 
     Surface(
         modifier = Modifier
@@ -958,6 +975,7 @@ private fun StackDrawerItemRow(
                                 accent = accent,
                                 testTag = "stack_increment_${item.id}",
                                 contentDescriptionText = when {
+                                    isUnreleased -> "${item.title} hasn't released yet"
                                     atAiredLimit -> "All caught up on ${item.title}"
                                     item.isMovie -> "Add 15 minutes to ${item.title}"
                                     else -> "Add one to ${item.title}"
