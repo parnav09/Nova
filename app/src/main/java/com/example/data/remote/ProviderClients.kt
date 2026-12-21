@@ -2,8 +2,12 @@ package com.example.data.remote
 
 import android.util.Log
 import com.example.BuildConfig
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.FranchiseGraphEdge
+import com.example.domain.FranchiseGraphNode
 import com.example.domain.FranchiseSeasonEngine
+import com.example.domain.FranchiseTimelineResolver
 import com.example.domain.NovaTextUtils
 import com.example.domain.TmdbEndpoints
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -48,6 +53,7 @@ class AniListClient(
     private val endpoint = "https://graphql.anilist.co"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
+    private val franchiseNodeCache = ConcurrentHashMap<Int, FranchiseGraphNode>()
 
     suspend fun fetchDiscovery(
         mediaType: String, // "ANIME" or "MANGA"
@@ -73,6 +79,7 @@ class AniListClient(
                   type
                   format
                   title { romaji english native }
+                  synonyms
                   coverImage { large extraLarge color }
                   bannerImage
                   averageScore
@@ -115,6 +122,7 @@ class AniListClient(
                   type
                   format
                   title { romaji english native }
+                  synonyms
                   coverImage { large extraLarge color }
                   bannerImage
                   averageScore
@@ -153,6 +161,7 @@ class AniListClient(
                 type
                 format
                 title { romaji english native }
+                synonyms
                 coverImage { large extraLarge color }
                 bannerImage
                 averageScore
@@ -183,6 +192,7 @@ class AniListClient(
                       type
                       format
                       title { romaji english native }
+                      synonyms
                       coverImage { large extraLarge color }
                       bannerImage
                       averageScore
@@ -200,7 +210,7 @@ class AniListClient(
             }
         """.trimIndent()
         val variables = JSONObject().apply { put("id", idInt) }
-        return executeGraphQl(query, variables) { data ->
+        val baseParsed = executeGraphQl(query, variables) { data ->
             val m = data.optJSONObject("Media")
                 ?: throw IllegalStateException("Media not found")
             val summary = parseMediaItem(m)
@@ -231,84 +241,210 @@ class AniListClient(
                 }
             }
 
-            val relations = mutableListOf<UnifiedRelation>()
-            val seasonCandidates = mutableListOf<UnifiedMediaSummary>()
-            if (summary.mediaType == "anime") {
-                seasonCandidates.add(summary)
-            }
+            val directEdges = mutableListOf<FranchiseGraphEdge>()
+            val nonFranchiseRelations = mutableListOf<UnifiedRelation>()
+            val initialPriorityFrontier = mutableListOf<Int>()
+            val initialSideFrontier = mutableListOf<Int>()
+            val seenIds = mutableSetOf(idInt)
+
             m.optJSONObject("relations")?.optJSONArray("edges")?.let { edges ->
                 for (i in 0 until edges.length()) {
                     val edge = edges.optJSONObject(i) ?: continue
-                    val relType = edge.optString("relationType", "OTHER")
+                    val relType = edge.optString("relationType", "OTHER").uppercase().trim()
                     if (relType == "CHARACTER" || relType == "OTHER") continue
                     val node = edge.optJSONObject("node") ?: continue
                     val relSummary = parseMediaItem(node)
-                    relations.add(UnifiedRelation(relType, relSummary))
-                    if (
-                        relType in setOf("PREQUEL", "SEQUEL") &&
-                        relSummary.mediaType == "anime" &&
-                        relSummary.providerFormat in setOf("TV", "TV_SHORT", "ONA", null)
+                    val targetId = relSummary.providerId.toIntOrNull()
+                    val targetKey = CanonicalMediaMatcher.canonicalKey(relSummary.source, relSummary.providerId)
+
+                    if (relType in FranchiseTimelineResolver.TRAVERSED_RELATIONS &&
+                        FranchiseTimelineResolver.isValidTimelineEntry(relSummary)
                     ) {
-                        seasonCandidates.add(relSummary)
+                        directEdges.add(FranchiseGraphEdge(relType, targetKey, relSummary))
+                        if (targetId != null && seenIds.add(targetId)) {
+                            if (relType == "PREQUEL" || relType == "SEQUEL") {
+                                initialPriorityFrontier.add(targetId)
+                            } else {
+                                initialSideFrontier.add(targetId)
+                            }
+                        }
+                    } else if (relType in setOf("ADAPTATION", "PARENT", "SPIN_OFF")) {
+                        nonFranchiseRelations.add(UnifiedRelation(relType, relSummary))
                     }
                 }
             }
+            val initialFrontier = initialPriorityFrontier + initialSideFrontier
 
-            val seasons = buildSeasonChain(summary, seasonCandidates)
-            val enrichedSummary = if (seasons.size > 1) {
-                summary.copy(
-                    seasonCount = seasons.size,
-                    isMultiSeason = true,
-                    seasonNumber = seasons.firstOrNull { it.isCurrent }?.seasonNumber ?: summary.seasonNumber
-                )
-            } else summary
-
-            UnifiedMediaDetails(
-                summary = enrichedSummary,
-                hook = NovaTextUtils.buildHook(fullSynopsis),
+            val rootNode = FranchiseGraphNode(summary = summary, edges = directEdges)
+            BaseDetailPayload(
+                summary = summary,
                 fullSynopsis = fullSynopsis,
-                totalSeasons = seasons.size.takeIf { it > 1 },
                 airedCount = airedCount,
                 cast = cast,
-                relations = relations,
-                seasons = seasons
+                rootNode = rootNode,
+                initialFrontier = initialFrontier,
+                nonFranchiseRelations = nonFranchiseRelations
             )
         }
-    }
 
-    private fun buildSeasonChain(
-        current: UnifiedMediaSummary,
-        candidates: List<UnifiedMediaSummary>
-    ): List<UnifiedSeasonInfo> {
-        val unique = candidates.distinctBy { it.providerId }
-        if (unique.size <= 1) return emptyList()
-        val sorted = unique.sortedWith(
-            compareBy<UnifiedMediaSummary>(
-                { it.releaseDate.ifBlank { "9999-99-99" } },
-                { it.seasonNumber ?: 99 },
-                { it.providerId.toIntOrNull() ?: Int.MAX_VALUE }
+        val payload = when (baseParsed) {
+            is ProviderResult.Success -> baseParsed.data
+            is ProviderResult.Error -> return baseParsed
+        }
+
+        // Cache root node and run suspend multi-hop BFS across PREQUEL/SEQUEL/SIDE_STORY links
+        val rootKey = CanonicalMediaMatcher.canonicalKey(payload.summary.source, payload.summary.providerId)
+        val graph = LinkedHashMap<String, FranchiseGraphNode>()
+        franchiseNodeCache[idInt] = payload.rootNode
+        graph[rootKey] = payload.rootNode
+
+        if (payload.summary.mediaType == "anime" ||
+            (payload.summary.mediaType == "movie" && payload.summary.source == "anilist")
+        ) {
+            val maxNodes = 36
+            val maxDepth = 10
+            val discoveredIds = mutableSetOf(idInt)
+            val pendingBfsNodes = ArrayDeque<Pair<Int, Int>>()
+            payload.initialFrontier.forEach { targetId ->
+                if (discoveredIds.add(targetId)) pendingBfsNodes.addLast(targetId to 1)
+            }
+
+            while (pendingBfsNodes.isNotEmpty() && graph.size < maxNodes) {
+                val (nodeId, depth) = pendingBfsNodes.removeFirst()
+                val cachedNode = franchiseNodeCache[nodeId] ?: fetchFranchiseGraphNode(nodeId) ?: continue
+                franchiseNodeCache[nodeId] = cachedNode
+                val nodeKey = CanonicalMediaMatcher.canonicalKey(cachedNode.summary.source, cachedNode.summary.providerId)
+                graph[nodeKey] = cachedNode
+
+                if (depth >= maxDepth) continue
+                for (edge in cachedNode.edges) {
+                    val target = edge.targetSummary ?: continue
+                    val nextId = target.providerId.toIntOrNull() ?: continue
+                    if (edge.relationType in FranchiseTimelineResolver.TRAVERSED_RELATIONS &&
+                        FranchiseTimelineResolver.isValidTimelineEntry(target) &&
+                        discoveredIds.add(nextId) &&
+                        discoveredIds.size <= maxNodes
+                    ) {
+                        // Always traverse PREQUEL/SEQUEL spine first so S1 is never starved by side stories
+                        if (edge.relationType == "PREQUEL" || edge.relationType == "SEQUEL") {
+                            pendingBfsNodes.addFirst(nextId to (depth + 1))
+                        } else {
+                            pendingBfsNodes.addLast(nextId to (depth + 1))
+                        }
+                    }
+                }
+            }
+        }
+
+        val resolvedTimeline = FranchiseTimelineResolver.resolve(
+            currentSummary = payload.summary,
+            graph = graph,
+            directOtherRelations = payload.nonFranchiseRelations
+        )
+        val seasons = resolvedTimeline.seasons
+        val enrichedSummary = if (seasons.size > 1) {
+            payload.summary.copy(
+                seasonCount = seasons.size,
+                isMultiSeason = true,
+                seasonNumber = seasons.firstOrNull { it.isCurrent }?.seasonNumber ?: payload.summary.seasonNumber
+            )
+        } else payload.summary
+
+        return ProviderResult.Success(
+            UnifiedMediaDetails(
+                summary = enrichedSummary,
+                hook = NovaTextUtils.buildHook(payload.fullSynopsis),
+                fullSynopsis = payload.fullSynopsis,
+                totalSeasons = seasons.size.takeIf { it > 1 },
+                airedCount = payload.airedCount,
+                cast = payload.cast,
+                relations = if (resolvedTimeline.timeline.size > 1) resolvedTimeline.timeline else payload.nonFranchiseRelations,
+                seasons = seasons
             )
         )
-        return sorted.mapIndexed { idx, s ->
-            val explicitSeason = s.seasonNumber ?: (idx + 1)
-            val isUpcoming = FranchiseSeasonEngine.isUpcomingSeasonTitle(s.title, s.airingStatus) && s.airingStatus == "upcoming"
-            UnifiedSeasonInfo(
-                seasonNumber = explicitSeason,
-                title = s.title,
-                episodeCount = s.totalEpisodes,
-                providerId = s.providerId,
-                source = s.source,
-                airingStatus = s.airingStatus,
-                posterUrl = s.posterUrl,
-                year = s.releaseDate.take(4),
-                isUpcoming = isUpcoming,
-                isCurrent = s.providerId == current.providerId,
-                summary = s.copy(
-                    seasonNumber = explicitSeason,
-                    seasonCount = sorted.size,
-                    isMultiSeason = true
-                )
-            )
+    }
+
+    private data class BaseDetailPayload(
+        val summary: UnifiedMediaSummary,
+        val fullSynopsis: String,
+        val airedCount: Int?,
+        val cast: List<UnifiedCastMember>,
+        val rootNode: FranchiseGraphNode,
+        val initialFrontier: List<Int>,
+        val nonFranchiseRelations: List<UnifiedRelation>
+    )
+
+    /** Lightweight GraphQL query for multi-hop franchise BFS traversal (cached in memory per session). */
+    private suspend fun fetchFranchiseGraphNode(idInt: Int): FranchiseGraphNode? {
+        val query = """
+            query (${"$"}id: Int) {
+              Media(id: ${"$"}id) {
+                id
+                type
+                format
+                title { romaji english native }
+                synonyms
+                coverImage { large extraLarge color }
+                bannerImage
+                averageScore
+                episodes
+                chapters
+                duration
+                status
+                countryOfOrigin
+                genres
+                startDate { year month day }
+                relations {
+                  edges {
+                    relationType(version: 2)
+                    node {
+                      id
+                      type
+                      format
+                      title { romaji english native }
+                      synonyms
+                      coverImage { large extraLarge color }
+                      bannerImage
+                      averageScore
+                      episodes
+                      chapters
+                      duration
+                      status
+                      countryOfOrigin
+                      genres
+                      startDate { year month day }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = JSONObject().apply { put("id", idInt) }
+        return when (val res = executeGraphQl(query, variables) { data ->
+            val m = data.optJSONObject("Media") ?: return@executeGraphQl null
+            val nodeSummary = parseMediaItem(m)
+            val edges = mutableListOf<FranchiseGraphEdge>()
+            m.optJSONObject("relations")?.optJSONArray("edges")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val edge = arr.optJSONObject(i) ?: continue
+                    val relType = edge.optString("relationType", "OTHER").uppercase().trim()
+                    if (relType !in FranchiseTimelineResolver.TRAVERSED_RELATIONS) continue
+                    val relNode = edge.optJSONObject("node") ?: continue
+                    val relSummary = parseMediaItem(relNode)
+                    if (!FranchiseTimelineResolver.isValidTimelineEntry(relSummary)) continue
+                    edges.add(
+                        FranchiseGraphEdge(
+                            relationType = relType,
+                            targetCanonicalKey = CanonicalMediaMatcher.canonicalKey(relSummary.source, relSummary.providerId),
+                            targetSummary = relSummary
+                        )
+                    )
+                }
+            }
+            FranchiseGraphNode(summary = nodeSummary, edges = edges)
+        }) {
+            is ProviderResult.Success -> res.data
+            is ProviderResult.Error -> null
         }
     }
 
@@ -379,7 +515,15 @@ class AniListClient(
         val native = titleObj?.optString("native")?.takeIf { it.isNotBlank() && it != "null" }
         val rawDisplay = english ?: romaji ?: native ?: "Untitled"
         val displayTitle = NovaTextUtils.sanitizePlainText(rawDisplay)
-        val alts = listOfNotNull(romaji, native, english).filter { it != rawDisplay }.distinct()
+        val synonyms = mutableListOf<String>()
+        m.optJSONArray("synonyms")?.let { arr ->
+            for (s in 0 until arr.length()) {
+                arr.optString(s)?.takeIf { it.isNotBlank() && it != "null" }?.let { synonyms.add(NovaTextUtils.sanitizePlainText(it)) }
+            }
+        }
+        val alts = (listOfNotNull(romaji, native, english) + synonyms)
+            .filter { it.isNotBlank() && it != rawDisplay }
+            .distinct()
 
         val typeStr = if (m.isNull("type")) "" else m.optString("type", "").takeIf { !it.equals("null", ignoreCase = true) }.orEmpty().trim().uppercase()
         val formatStr = if (m.isNull("format")) "" else m.optString("format", "").takeIf { !it.equals("null", ignoreCase = true) }.orEmpty().trim().uppercase()
@@ -897,7 +1041,28 @@ class TmdbClient(
                                 }
                             }
                         }
-                        val regularSeasons = seasons.filter { it.seasonNumber > 0 }.ifEmpty { seasons }
+                        val usedLabels = mutableSetOf<String>()
+                        val regularSeasons = seasons
+                            .filter { it.seasonNumber > 0 }
+                            .ifEmpty { seasons }
+                            .sortedWith(
+                                compareBy<UnifiedSeasonInfo>(
+                                    { if (it.isUpcoming) 1 else 0 },
+                                    { it.year.ifBlank { "9999" } },
+                                    { it.seasonNumber }
+                                )
+                            )
+                            .map { s ->
+                                val part = FranchiseSeasonEngine.extractPartNumber(s.title)
+                                var assignedPart = part ?: 1
+                                var label = if (assignedPart >= 2) "S${s.seasonNumber} P$assignedPart" else "S${s.seasonNumber}"
+                                while (label in usedLabels) {
+                                    assignedPart += 1
+                                    label = "S${s.seasonNumber} P$assignedPart"
+                                }
+                                usedLabels.add(label)
+                                s.copy(partNumber = assignedPart.takeIf { it >= 2 }, label = label)
+                            }
                         val resolvedMediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
                             source = "tmdb",
                             rawType = pathType,

@@ -71,7 +71,9 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
+import com.example.domain.FranchiseTimelineResolver
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
 import com.example.domain.TrackingEngine
@@ -321,7 +323,37 @@ fun DetailsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("YOUR PROGRESS", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text("YOUR PROGRESS", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = CompletedMint.copy(alpha = 0.16f),
+                                            border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.5f))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = CompletedMint,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Text(
+                                                    "In Vault",
+                                                    color = CompletedMint,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
                                     Surface(
                                         onClick = {
                                             haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
@@ -492,8 +524,17 @@ fun DetailsScreen(
                         SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
                     }
 
-                    // Multi-Season Selector (shows all seasons including upcoming)
+                    // Multi-Season Selector (shows full unified chain from S1 with unique split-cour labels)
                     if (remoteDetails != null && remoteDetails.seasons.size > 1) {
+                        val distinctSeasonCount = remember(remoteDetails.seasons) {
+                            remoteDetails.seasons.map { it.seasonNumber }.toSet().size
+                        }
+                        val totalParts = remoteDetails.seasons.size
+                        val seasonCountLabel = if (distinctSeasonCount < totalParts) {
+                            "$distinctSeasonCount seasons · $totalParts parts"
+                        } else {
+                            "$totalParts seasons"
+                        }
                         SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(
@@ -502,10 +543,10 @@ fun DetailsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text("SEASONS", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
-                                    Text("${remoteDetails.seasons.size} total", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(seasonCountLabel, color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(remoteDetails.seasons, key = { "${it.source}_${it.providerId}_${it.seasonNumber}" }) { season ->
+                                    items(remoteDetails.seasons, key = { "${it.source}_${it.providerId}_${it.label}" }) { season ->
                                         val isActive = season.isCurrent
                                         val bg = when {
                                             isActive -> FrostCyan.copy(alpha = 0.2f)
@@ -541,7 +582,7 @@ fun DetailsScreen(
                                                 verticalArrangement = Arrangement.Center
                                             ) {
                                                 Text(
-                                                    text = "S${season.seasonNumber}",
+                                                    text = season.label,
                                                     color = if (isActive) FrostCyan else PureWhite,
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold,
@@ -605,8 +646,18 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Relations & Suggested Path (Blueprint 10.3, D-48)
+                    // Unified Franchise Timeline / Suggested Path (identical across every season in the franchise)
                     if (remoteDetails != null && remoteDetails.relations.isNotEmpty()) {
+                        val currentKey = (remoteDetails.summary.takeIf { it.providerId.isNotBlank() } ?: fallbackSummary)
+                            ?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                        val mainTimelineItems = remember(remoteDetails.relations) {
+                            remoteDetails.relations.filter { FranchiseTimelineResolver.isMainSeason(it.summary) }
+                        }
+                        val extraTimelineItems = remember(remoteDetails.relations) {
+                            remoteDetails.relations.filter { !FranchiseTimelineResolver.isMainSeason(it.summary) }
+                        }
+                        val hasSplitGroups = mainTimelineItems.isNotEmpty() && extraTimelineItems.isNotEmpty()
+
                         SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(
@@ -616,7 +667,14 @@ fun DetailsScreen(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Icon(Icons.Rounded.Link, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(18.dp))
-                                        Text("Suggested Path", color = PureWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                        Column {
+                                            Text("Franchise Timeline", color = PureWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                            Text(
+                                                "${remoteDetails.relations.size} entries in watch order",
+                                                color = TextTertiary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
                                     }
                                     Surface(
                                         onClick = {
@@ -636,32 +694,97 @@ fun DetailsScreen(
                                         }
                                     }
                                 }
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    items(remoteDetails.relations) { rel ->
-                                        Column(
-                                            modifier = Modifier
-                                                .width(104.dp)
-                                                .clickable { onOpenRelation(rel.summary) },
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            NovaPosterImage(
-                                                title = rel.summary.title,
-                                                posterUrlOrPath = rel.summary.posterUrl,
-                                                accentHexA = rel.summary.accentHex,
-                                                accentHexB = null,
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                            Text(
-                                                rel.relationType.replace("_", " "),
-                                                color = FrostCyan,
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1
-                                            )
-                                            Text(rel.summary.title, color = TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+                                @Composable
+                                fun TimelineCardRow(itemsList: List<com.example.data.remote.UnifiedRelation>) {
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        items(
+                                            items = itemsList,
+                                            key = { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }
+                                        ) { rel ->
+                                            val relKey = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
+                                            val isCurrent = currentKey != null && relKey == currentKey
+                                            Column(
+                                                modifier = Modifier
+                                                    .width(106.dp)
+                                                    .clickable(enabled = !isCurrent) { onOpenRelation(rel.summary) },
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .then(
+                                                            if (isCurrent) Modifier.border(2.dp, FrostCyan, RoundedCornerShape(12.dp))
+                                                            else Modifier
+                                                        )
+                                                ) {
+                                                    NovaPosterImage(
+                                                        title = rel.summary.title,
+                                                        posterUrlOrPath = rel.summary.posterUrl,
+                                                        accentHexA = rel.summary.accentHex,
+                                                        accentHexB = null,
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                    if (isCurrent) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = FrostCyan,
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopStart)
+                                                                .padding(6.dp)
+                                                        ) {
+                                                            Text(
+                                                                "NOW",
+                                                                color = VoidBlack,
+                                                                fontSize = 8.sp,
+                                                                fontWeight = FontWeight.ExtraBold,
+                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Text(
+                                                    rel.relationType.replace("_", " "),
+                                                    color = if (isCurrent) FrostCyan else TextSecondary,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1
+                                                )
+                                                Text(
+                                                    rel.summary.title,
+                                                    color = if (isCurrent) PureWhite else TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
+                                }
+
+                                if (hasSplitGroups) {
+                                    Text(
+                                        "MAIN SEASONS (${mainTimelineItems.size})",
+                                        color = TextTertiary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.2.sp
+                                    )
+                                    TimelineCardRow(mainTimelineItems)
+                                    Text(
+                                        "MOVIES, OVAS & SPECIALS (${extraTimelineItems.size})",
+                                        color = TextTertiary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.2.sp,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                    TimelineCardRow(extraTimelineItems)
+                                } else {
+                                    TimelineCardRow(remoteDetails.relations)
                                 }
                             }
                         }

@@ -28,6 +28,7 @@ import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
 import com.example.domain.ActiveStackKey
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FuzzySearchEngine
 import com.example.domain.HomeStackEntry
@@ -434,9 +435,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openDetailsForSummary(summary: UnifiedMediaSummary) {
-        val existing = activeItems.value.firstOrNull {
-            it.source == summary.source && it.providerId == summary.providerId
-        }
+        val existing = CanonicalMediaMatcher.findMatch(activeItems.value, summary)
         _backStack.value = _backStack.value + SubRoute.Details(itemId = existing?.id, summary = summary)
         fetchRemoteDetails(summary.source, summary.providerId, summary.mediaType)
     }
@@ -450,9 +449,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 is ProviderResult.Success -> {
                     _detailRemoteData.value = res.data
                     // Self-heal any tracked Vault item whose saved type or runtime disagreed with the API
-                    activeItems.value.firstOrNull {
-                        it.source == source && it.providerId == providerId
-                    }?.let { tracked ->
+                    CanonicalMediaMatcher.findMatch(
+                        activeItems = activeItems.value,
+                        summary = res.data.summary
+                    )?.let { tracked ->
                         repo.syncItemFromProviderSummary(tracked.id, res.data.summary)
                     }
                 }
@@ -1254,7 +1254,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val deduped = AniListClient.annotateMultiSeason(pool.distinctBy { "${it.source}:${it.providerId}" })
+        val deduped = AniListClient.annotateMultiSeason(
+            pool.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        )
         val scored = deduped.map { item ->
             val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
                 source = item.source,
@@ -1309,9 +1311,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun quickAddFromUniverse(summary: UnifiedMediaSummary) {
         if (!actionMutex.tryAcquire()) return
-        val existing = activeItems.value.firstOrNull {
-            it.source == summary.source && it.providerId == summary.providerId
-        }
+        val existing = CanonicalMediaMatcher.findMatch(activeItems.value, summary)
         if (existing != null) {
             showToast("Already in your Vault", actionLabel = "Open", accent = WatchlistGold) {
                 openDetailsForItem(existing.id)

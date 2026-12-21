@@ -44,7 +44,9 @@ data class UnifiedSeasonInfo(
     val year: String = "",
     val isUpcoming: Boolean = false,
     val isCurrent: Boolean = false,
-    val summary: UnifiedMediaSummary? = null
+    val summary: UnifiedMediaSummary? = null,
+    val partNumber: Int? = null,
+    val label: String = if (partNumber != null && partNumber >= 2) "S$seasonNumber P$partNumber" else "S$seasonNumber"
 )
 
 data class UnifiedSection(

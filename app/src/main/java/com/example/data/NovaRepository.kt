@@ -22,6 +22,7 @@ import com.example.data.remote.ProviderResult
 import com.example.data.remote.TmdbClient
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
 import com.example.domain.PosterUrlUpgrader
@@ -286,25 +287,36 @@ class NovaRepository(
 
     /** Add or deduplicate a provider/custom item (Blueprint 3.5, D-01..D-03, Ghost Memory). */
     suspend fun addItem(item: MediaItemEntity, tagNames: List<String> = emptyList()): AddItemOutcome {
-        if (item.providerId.isNotBlank()) {
-            dao.findActiveByProvider(item.source, item.providerId)?.let { return AddItemOutcome.Duplicate(it) }
-            dao.findTrashedByProvider(item.source, item.providerId)?.let { return AddItemOutcome.InTrash(it) }
+        val normSource = item.source.lowercase().trim()
+        val normProviderId = item.providerId.trim()
+        val canonicalItem = item.copy(source = normSource, providerId = normProviderId)
+        if (normProviderId.isNotBlank()) {
+            dao.findActiveByProvider(normSource, normProviderId)?.let { return AddItemOutcome.Duplicate(it) }
+            dao.findTrashedByProvider(normSource, normProviderId)?.let { return AddItemOutcome.InTrash(it) }
+            val activeAll = dao.getAllActiveItems()
+            CanonicalMediaMatcher.findMatch(
+                activeItems = activeAll,
+                source = normSource,
+                providerId = normProviderId,
+                title = canonicalItem.title,
+                mediaType = canonicalItem.mediaType
+            )?.let { return AddItemOutcome.Duplicate(it) }
         }
-        dao.findActiveByNormalizedTitle(item.titleNorm, item.mediaType)?.let { return AddItemOutcome.Duplicate(it) }
+        dao.findActiveByNormalizedTitle(canonicalItem.titleNorm, canonicalItem.mediaType)?.let { return AddItemOutcome.Duplicate(it) }
 
-        val ghostKey = "${item.source}:${item.providerId}"
-        val restoredItem = if (item.providerId.isNotBlank()) {
+        val ghostKey = CanonicalMediaMatcher.canonicalKey(normSource, normProviderId)
+        val restoredItem = if (normProviderId.isNotBlank()) {
             val ghost = dao.getGhostMemory(ghostKey)
-            if (ghost != null && item.primaryProgress == 0) {
-                item.copy(
+            if (ghost != null && canonicalItem.primaryProgress == 0) {
+                canonicalItem.copy(
                     status = ghost.status,
                     season = ghost.season,
                     episode = ghost.episode,
                     chapter = ghost.chapter,
                     volume = ghost.volume
                 )
-            } else item
-        } else item
+            } else canonicalItem
+        } else canonicalItem
 
         val normalizedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
             source = restoredItem.source,

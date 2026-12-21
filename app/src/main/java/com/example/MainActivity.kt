@@ -97,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.NovaTab
 import com.example.ui.NovaViewModel
 import com.example.ui.SubRoute
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.HomeStackEngine
 import com.example.ui.design.MiniPadDialog
 import com.example.ui.design.NovaImagePipeline
@@ -348,20 +349,37 @@ fun NovaApp(viewModel: NovaViewModel) {
             ) { route ->
                 when (route) {
                     null -> {}
-                    is SubRoute.Details -> DetailsScreen(
-                        localItem = route.itemId?.let { id -> activeItems.firstOrNull { it.id == id } },
-                        fallbackSummary = route.summary,
-                        remoteDetails = detailRemote,
-                        isLoadingRemote = detailLoading,
-                        stats = vaultStats,
-                        onBack = { viewModel.handleBack() },
-                        onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
-                        onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
-                        onStepProgress = viewModel::stepItemProgress,
-                        onOpenNotes = { id, t, lim -> viewModel.pushRoute(SubRoute.Notes(id, t, lim)) },
-                        onOpenRelation = viewModel::openDetailsForSummary,
-                        onAddSuggestedPath = viewModel::addSuggestedPath
-                    )
+                    is SubRoute.Details -> {
+                        val matchingRemoteSummary = detailRemote?.summary?.takeIf { remoteSum ->
+                            val routeSum = route.summary
+                            if (routeSum != null) {
+                                CanonicalMediaMatcher.canonicalKey(remoteSum.source, remoteSum.providerId) ==
+                                    CanonicalMediaMatcher.canonicalKey(routeSum.source, routeSum.providerId)
+                            } else {
+                                true
+                            }
+                        }
+                        val resolvedLocalItem = route.itemId?.let { id ->
+                            activeItems.firstOrNull { it.id == id }
+                        } ?: CanonicalMediaMatcher.findMatch(
+                            activeItems = activeItems,
+                            summary = route.summary ?: matchingRemoteSummary
+                        )
+                        DetailsScreen(
+                            localItem = resolvedLocalItem,
+                            fallbackSummary = route.summary,
+                            remoteDetails = detailRemote,
+                            isLoadingRemote = detailLoading,
+                            stats = vaultStats,
+                            onBack = { viewModel.handleBack() },
+                            onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
+                            onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
+                            onStepProgress = viewModel::stepItemProgress,
+                            onOpenNotes = { id, t, lim -> viewModel.pushRoute(SubRoute.Notes(id, t, lim)) },
+                            onOpenRelation = viewModel::openDetailsForSummary,
+                            onAddSuggestedPath = viewModel::addSuggestedPath
+                        )
+                    }
                     is SubRoute.Notes -> {
                         val notes by viewModel.repo.observeNotes(route.itemId).collectAsStateWithLifecycle(initialValue = emptyList())
                         SecretNotesScreen(

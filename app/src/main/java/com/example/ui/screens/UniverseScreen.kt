@@ -90,6 +90,7 @@ import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.TrendingLoopBuffer
 import com.example.ui.UniverseState
@@ -137,7 +138,7 @@ fun UniverseScreen(
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
     val listState = rememberLazyListState()
-    val vaultMap = vaultItems.associateBy { "${it.source}:${it.providerId}" }
+    val vaultMap = remember(vaultItems) { CanonicalMediaMatcher.buildVaultMap(vaultItems) }
     val categories = listOf(
         "all" to "All",
         "movies" to "Movies",
@@ -317,8 +318,9 @@ fun UniverseScreen(
                             )
                         }
                     } else {
-                        items(state.searchResults, key = { "${it.source}:${it.providerId}" }) { item ->
-                            val inVault = vaultMap["${item.source}:${item.providerId}"]
+                        items(state.searchResults, key = { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }) { item ->
+                            val inVault = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
+                                ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
                             SpatialGlassSurface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -571,7 +573,8 @@ fun UniverseScreen(
                                 val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
                                 val scale = lerp(0.84f, 1.0f, (1f - pageOffset.coerceIn(0f, 1f)))
                                 val alpha = lerp(0.58f, 1.0f, (1f - pageOffset.coerceIn(0f, 1f)))
-                                val inVault = vaultMap["${item.source}:${item.providerId}"]
+                                val inVault = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
+                                    ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
 
                                 UniversePosterCard(
                                     summary = item,
@@ -634,7 +637,8 @@ fun UniverseScreen(
                                 showLoopProgress = section.id == rails.firstOrNull()?.id,
                                 onOpen = onOpenSummary,
                                 onQuickAdd = { item ->
-                                    val existing = vaultMap["${item.source}:${item.providerId}"]
+                                    val existing = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
+                                        ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
                                     if (existing == null && item.mediaType == "movie") {
                                         haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                     } else {
@@ -653,7 +657,8 @@ fun UniverseScreen(
                                 showLoopProgress = true,
                                 onOpen = onOpenSummary,
                                 onQuickAdd = { item ->
-                                    val existing = vaultMap["${item.source}:${item.providerId}"]
+                                    val existing = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
+                                        ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
                                     if (existing == null && item.mediaType == "movie") {
                                         haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                     } else {
@@ -819,7 +824,7 @@ private fun InfiniteLoopPosterRail(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     UniversePosterCard(
                         summary = item,
-                        inVaultItem = vaultMap["${item.source}:${item.providerId}"],
+                        inVaultItem = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)],
                         onOpen = { onOpen(item) },
                         onQuickAdd = { onQuickAdd(item) },
                         allowNetworkLoad = allowLoad,

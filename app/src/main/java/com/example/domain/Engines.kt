@@ -220,26 +220,178 @@ object TodayWatchTimeEngine {
 
 /**
  * Pure Fuzzy Search Engine (Blueprint 3.3, 3.4):
+ * - Built-in anime/media acronym & alias dictionary ("jjk" -> "Jujutsu Kaisen", "aot" -> "Attack on Titan", etc.)
+ * - Generated initials/acronyms from multi-word titles (e.g. "Jujutsu Kaisen" -> "jk" / "jjk")
  * - Space-, hyphen-, colon-, punctuation-, accent-, and case-insensitive matching
- *   so "BlueLock", "blue-lock", and "Blue Lock" return identical complete matches.
- * - Typo tolerance (Levenshtein + transposition + token/prefix overlap)
- *   so "Jujitsu Kaisen", "Bluelok", and "Attak on Titan" resolve accurately.
+ * - Typo tolerance (Levenshtein + transposition + token/prefix/sliding-window overlap)
  */
 object FuzzySearchEngine {
+    /** Built-in shortcuts mapped to canonical display titles (keys must be compact lowercase). */
+    private val ALIAS_DICTIONARY: Map<String, List<String>> = mapOf(
+        "jjk" to listOf("Jujutsu Kaisen"),
+        "jk" to listOf("Jujutsu Kaisen"),
+        "jjk0" to listOf("Jujutsu Kaisen 0"),
+        "aot" to listOf("Attack on Titan"),
+        "snk" to listOf("Attack on Titan", "Shingeki no Kyojin"),
+        "op" to listOf("One Piece"),
+        "ds" to listOf("Demon Slayer"),
+        "kny" to listOf("Demon Slayer", "Kimetsu no Yaiba"),
+        "mha" to listOf("My Hero Academia"),
+        "bnha" to listOf("My Hero Academia", "Boku no Hero Academia"),
+        "hxh" to listOf("Hunter x Hunter"),
+        "fmab" to listOf("Fullmetal Alchemist: Brotherhood"),
+        "fma" to listOf("Fullmetal Alchemist"),
+        "opm" to listOf("One Punch Man"),
+        "csm" to listOf("Chainsaw Man"),
+        "sao" to listOf("Sword Art Online"),
+        "jjba" to listOf("JoJo's Bizarre Adventure"),
+        "jojo" to listOf("JoJo's Bizarre Adventure"),
+        "sl" to listOf("Solo Leveling"),
+        "orv" to listOf("Omniscient Reader's Viewpoint"),
+        "tensura" to listOf("That Time I Got Reincarnated as a Slime"),
+        "slime" to listOf("That Time I Got Reincarnated as a Slime"),
+        "tg" to listOf("Tokyo Ghoul"),
+        "bc" to listOf("Black Clover"),
+        "drstone" to listOf("Dr. Stone"),
+        "dbz" to listOf("Dragon Ball Z"),
+        "dbs" to listOf("Dragon Ball Super"),
+        "db" to listOf("Dragon Ball"),
+        "mp100" to listOf("Mob Psycho 100"),
+        "mob" to listOf("Mob Psycho 100"),
+        "sxf" to listOf("Spy x Family"),
+        "bl" to listOf("Blue Lock"),
+        "rezero" to listOf("Re:ZERO -Starting Life in Another World-"),
+        "sg" to listOf("Steins;Gate"),
+        "steinsgate" to listOf("Steins;Gate"),
+        "vs" to listOf("Vinland Saga"),
+        "mt" to listOf("Mushoku Tensei"),
+        "cg" to listOf("Code Geass"),
+        "eva" to listOf("Neon Genesis Evangelion"),
+        "nge" to listOf("Neon Genesis Evangelion"),
+        "dn" to listOf("Death Note"),
+        "tbate" to listOf("The Beginning After the End"),
+        "lotm" to listOf("Lord of the Mysteries"),
+        "tpn" to listOf("The Promised Neverland"),
+        "ngnl" to listOf("No Game No Life"),
+        "bsd" to listOf("Bungo Stray Dogs"),
+        "tybw" to listOf("Bleach: Thousand-Year Blood War"),
+        "sd" to listOf("Sakamoto Days"),
+        "tr" to listOf("Tokyo Revengers"),
+        "jj" to listOf("Jujutsu Kaisen"),
+        "ttigraas" to listOf("That Time I Got Reincarnated as a Slime"),
+        "kaguya" to listOf("Kaguya-sama: Love is War"),
+        "danmachi" to listOf("Is It Wrong to Try to Pick Up Girls in a Dungeon?"),
+        "oregairu" to listOf("My Teen Romantic Comedy SNAFU"),
+        "konosuba" to listOf("KonoSuba"),
+        "frieren" to listOf("Frieren: Beyond Journey's End"),
+        "dandadan" to listOf("DAN DA DAN"),
+        "ddd" to listOf("DAN DA DAN"),
+        "gto" to listOf("Great Teacher Onizuka"),
+        "yyh" to listOf("Yu Yu Hakusho"),
+        "sbr" to listOf("Steel Ball Run", "JoJo's Bizarre Adventure"),
+        "khr" to listOf("Reborn!"),
+        "baki" to listOf("Baki"),
+        "oshinoko" to listOf("Oshi no Ko"),
+        "onk" to listOf("Oshi no Ko"),
+        "ss" to listOf("Shangri-La Frontier"),
+        "slf" to listOf("Shangri-La Frontier"),
+        "tqq" to listOf("The Quintessential Quintuplets"),
+        "aobuta" to listOf("Rascal Does Not Dream of Bunny Girl Senpai"),
+        "bgs" to listOf("Rascal Does Not Dream of Bunny Girl Senpai"),
+        "wistoria" to listOf("Wistoria: Wand and Sword"),
+        "k8" to listOf("Kaiju No. 8"),
+        "kn8" to listOf("Kaiju No. 8")
+    )
+
+    private val STOP_WORDS = setOf("the", "of", "on", "to", "a", "an", "in", "at", "for", "and", "no", "na", "ni")
+
     /** Strips accents, spaces, hyphens, colons, apostrophes, and punctuation for exact compound matching. */
     fun compactKey(raw: String): String {
         val decomposed = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
-        return decomposed.replace(Regex("[\\s\\-_:'\".,!?/&()\\[\\]{}·•]+"), "")
+        return decomposed.replace(Regex("[\\s\\-_:'\".,!?/&()\\[\\]{};·•]+"), "")
     }
 
-    /** Generates alternate spaced search strings for no-space/camelCase queries (e.g. "BlueLock" -> "Blue Lock"). */
+    /** Resolves known acronym/alias shortcuts to canonical titles (empty if none). */
+    fun resolveAliases(query: String): List<String> {
+        val key = compactKey(query)
+        if (key.isEmpty()) return emptyList()
+        ALIAS_DICTIONARY[key]?.let { return it }
+        // Support trailing season digits on shortcuts like "jjk2" -> "Jujutsu Kaisen 2" or "aot s4"
+        val match = Regex("^([a-z]+)(\\d{1,2})$").matchEntire(key)
+        if (match != null) {
+            val base = match.groupValues[1]
+            val num = match.groupValues[2]
+            ALIAS_DICTIONARY[base]?.let { bases ->
+                return bases.map { "$it $num" }
+            }
+        }
+        return emptyList()
+    }
+
+    /**
+     * Generates acronyms/initials from a multi-word title:
+     * - Standard word initials ("Attack on Titan" -> "aot", "One Piece" -> "op")
+     * - Without stop words ("Shingeki no Kyojin" -> "snk" & "sk")
+     * - Syllable/doubled initials for iconic 2-word titles ("Jujutsu Kaisen" -> "jk" & "jjk")
+     */
+    fun generateAcronyms(title: String): Set<String> {
+        val cleaned = Normalizer.normalize(title.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+            .replace(Regex("['\".,!?():;\\[\\]{}·•]+"), " ")
+            .replace(Regex("[\\-_/:]+"), " ")
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size < 2) return emptySet()
+
+        val result = linkedSetOf<String>()
+        // All word initials (skip trailing numeric season markers separately)
+        val fullInitials = words.joinToString("") { it.first().toString() }
+        if (fullInitials.length in 2..10) result.add(fullInitials)
+
+        val coreWords = words.filter { it !in STOP_WORDS }
+        if (coreWords.size >= 2) {
+            val coreInitials = coreWords.joinToString("") { it.first().toString() }
+            if (coreInitials.length in 2..10) result.add(coreInitials)
+        }
+
+        // Preserve leading words before colon/subtitle (e.g. "Fullmetal Alchemist: Brotherhood" -> "fa", "fab")
+        val beforeColon = title.substringBefore(':').trim()
+        if (beforeColon != title && beforeColon.isNotBlank()) {
+            val subWords = beforeColon.lowercase(Locale.ROOT)
+                .replace(Regex("[^a-z0-9\\s]+"), " ")
+                .split(Regex("\\s+"))
+                .filter { it.isNotBlank() }
+            if (subWords.size >= 2) {
+                val subInit = subWords.joinToString("") { it.first().toString() }
+                if (subInit.length in 2..8) result.add(subInit)
+            }
+        }
+
+        // Handle repeated-consonant anime titles like "Jujutsu Kaisen" -> "jjk"
+        val firstWord = words[0]
+        if (words.size == 2 && firstWord.length >= 4 && firstWord[0] == firstWord[2]) {
+            result.add("${firstWord[0]}${firstWord[2]}${words[1][0]}")
+        }
+        return result
+    }
+
+    /**
+     * Generates expanded search strings for API calls and local matching:
+     * - Known alias/acronym expansions are placed FIRST so API queries for "JJK" hit "Jujutsu Kaisen".
+     * - CamelCase/punctuation splits and compound suffixes follow as secondary variants.
+     */
     fun expandSearchQueries(query: String): List<String> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
-        val variants = linkedSetOf(trimmed)
+        val variants = linkedSetOf<String>()
 
-        // CamelCase / PascalCase split: "BlueLock" -> "Blue Lock", "AttackOnTitan" -> "Attack On Titan"
+        // 1. Dictionary aliases come FIRST so TMDB/AniList receive the canonical title immediately
+        resolveAliases(trimmed).forEach { variants.add(it) }
+
+        // 2. Always keep the user's original query
+        variants.add(trimmed)
+
+        // 3. CamelCase / PascalCase split: "BlueLock" -> "Blue Lock", "AttackOnTitan" -> "Attack On Titan"
         val camelSplit = trimmed
             .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
             .replace(Regex("([A-Z]+)([A-Z][a-z])"), "$1 $2")
@@ -247,11 +399,11 @@ object FuzzySearchEngine {
             .trim()
         if (camelSplit.isNotEmpty()) variants.add(camelSplit)
 
-        // Replace hyphens/underscores/colons with spaces
+        // 4. Replace hyphens/underscores/colons with spaces
         val punctSplit = trimmed.replace(Regex("[\\-_.:]+"), " ").replace(Regex("\\s+"), " ").trim()
         if (punctSplit.isNotEmpty()) variants.add(punctSplit)
 
-        // Lowercase compound fallback for popular glued anime words
+        // 5. Lowercase compound fallback for popular glued anime words
         if (!trimmed.contains(' ') && trimmed.length >= 6) {
             val lower = trimmed.lowercase(Locale.ROOT)
             val knownSuffixes = listOf(
@@ -260,7 +412,8 @@ object FuzzySearchEngine {
                 "online", "family", "bizarre", "adventure", "academia", "exorcist",
                 "alchemist", "hunter", "bleach", "chainsaw", "man", "leveling", "frieren",
                 "dandadan", "mob", "psycho", "vinland", "berserk", "kingdom", "haikyuu",
-                "gintama", "monster", "naruto", "boruto", "drstone", "stone", "punchman"
+                "gintama", "monster", "naruto", "boruto", "stone", "punchman", "revengers",
+                "neverland", "geass", "evangelion"
             )
             for (suffix in knownSuffixes) {
                 if (lower.endsWith(suffix) && lower.length > suffix.length + 1) {
@@ -280,6 +433,7 @@ object FuzzySearchEngine {
         val qCompact = compactKey(query)
         if (q.isEmpty() || qCompact.isEmpty()) return 100
         val qTokens = q.split(Regex("[\\s\\-_:'\".,!?/&()]+")).filter { it.length >= 2 }
+        val aliasKeys = resolveAliases(query).map(::compactKey).filter { it.isNotEmpty() }.toSet()
 
         val candidates = (listOf(title) + altTitles).filter { it.isNotBlank() }
         var best = 0
@@ -288,8 +442,12 @@ object FuzzySearchEngine {
             val cCompact = compactKey(rawCandidate)
             if (candidate.isEmpty() || cCompact.isEmpty()) continue
 
+            val acronyms = generateAcronyms(rawCandidate)
             val candidateScore = when {
                 cCompact == qCompact || candidate == q -> 100
+                aliasKeys.any { cCompact == it } -> 99
+                qCompact in acronyms -> 96
+                aliasKeys.any { cCompact.startsWith(it) || (it.length >= 5 && cCompact.contains(it)) } -> 93
                 cCompact.startsWith(qCompact) -> 94
                 candidate.startsWith(q) -> 92
                 cCompact.contains(qCompact) -> 86
@@ -320,7 +478,7 @@ object FuzzySearchEngine {
                         ((1f - wd.toFloat() / wMax) * 75f).roundToInt()
                     } ?: 0
 
-                    // Sliding window compact match for typos like "jujitsukaisen" inside longer title
+                    // Sliding window compact match for typos like "jujutsu kaise" or "jujitsukaisen"
                     val windowBest = if (qCompact.length >= 4 && cCompact.length > qCompact.length) {
                         val winLen = qCompact.length
                         var localMax = 0
@@ -385,14 +543,20 @@ object FuzzySearchEngine {
  * display accurate season numbers, season counts, and upcoming season indicators.
  */
 object FranchiseSeasonEngine {
+    // Strictly match explicit SEASON markers only (do NOT treat "Part 2" or "Cour 2" as a separate season!)
     private val seasonRegexes = listOf(
         Regex("(?i)\\bseason\\s*(\\d{1,2})\\b"),
         Regex("(?i)\\b(\\d{1,2})(?:st|nd|rd|th)\\s+season\\b"),
-        Regex("(?i)\\bs(\\d{1,2})\\b"),
-        Regex("(?i)\\bpart\\s*(\\d{1,2})\\b"),
-        Regex("(?i)\\bcour\\s*(\\d{1,2})\\b")
+        Regex("(?i)\\bs(\\d{1,2})(?:\\b|\\s)")
     )
 
+    private val partRegexes = listOf(
+        Regex("(?i)\\b(?:part|pt\\.?)\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\bcour\\s*(\\d{1,2})\\b"),
+        Regex("(?i)\\b(\\d{1,2})(?:st|nd|rd|th)\\s+(?:part|cour)\\b")
+    )
+
+    private val romanPartRegex = Regex("(?i)\\b(?:part|pt\\.?)\\s*(II|III|IV|V|VI)\\b")
     private val romanSeasonRegex = Regex("(?i)(?:^|[\\s:\\-])(II|III|IV|V|VI|VII|VIII|IX|X)(?:$|\\s|:|\\-)")
 
     private val stripSeasonSuffixRegex = Regex(
@@ -405,6 +569,12 @@ object FranchiseSeasonEngine {
             val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (num != null && num in 1..30) return num
         }
+        // Special anime convention: JoJo's Bizarre Adventure uses "Part N" for main seasons/parts
+        if (title.contains("jojo", ignoreCase = true)) {
+            extractPartNumber(title)?.let { return it }
+        }
+        // Avoid interpreting "... Part II" as Season 2
+        if (romanPartRegex.containsMatchIn(title)) return null
         val roman = romanSeasonRegex.find(title)?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
         return when (roman) {
             "II" -> 2
@@ -416,6 +586,24 @@ object FranchiseSeasonEngine {
             "VIII" -> 8
             "IX" -> 9
             "X" -> 10
+            else -> null
+        }
+    }
+
+    /** Extracts split-cour / part number (e.g., "Part 2", "Pt.2", "Cour 2", "2nd Cour", "Part II"). */
+    fun extractPartNumber(title: String): Int? {
+        for (regex in partRegexes) {
+            val match = regex.find(title)
+            val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (num != null && num in 1..12) return num
+        }
+        val roman = romanPartRegex.find(title)?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+        return when (roman) {
+            "II" -> 2
+            "III" -> 3
+            "IV" -> 4
+            "V" -> 5
+            "VI" -> 6
             else -> null
         }
     }
