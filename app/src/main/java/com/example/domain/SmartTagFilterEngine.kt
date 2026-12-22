@@ -38,16 +38,23 @@ object SmartTagFilterEngine {
         itemTags: List<ItemTagEntity>,
         selectedTagIds: Set<String>,
         mode: TagFilterMode,
-        sort: TagSortOption
+        sort: TagSortOption,
+        mediaTypeFilter: String? = null
     ): TagFilterResult {
+        val scopedItems = if (mediaTypeFilter.isNullOrBlank()) {
+            allItems
+        } else {
+            allItems.filter { it.mediaType.equals(mediaTypeFilter, ignoreCase = true) }
+        }
+
         val tagsByItem: Map<String, Set<String>> = itemTags
             .groupBy { it.itemId }
             .mapValues { (_, list) -> list.map { it.tagId }.toSet() }
 
-        val filtered = if (selectedTagIds.isEmpty()) {
-            emptyList()
-        } else {
-            allItems.filter { item ->
+        val filtered = when {
+            selectedTagIds.isEmpty() && !mediaTypeFilter.isNullOrBlank() -> scopedItems
+            selectedTagIds.isEmpty() -> emptyList()
+            else -> scopedItems.filter { item ->
                 val itemTagSet = tagsByItem[item.id].orEmpty()
                 if (mode == TagFilterMode.AND) {
                     selectedTagIds.all { it in itemTagSet }
@@ -68,12 +75,12 @@ object SmartTagFilterEngine {
 
         val dynamicCounts = allTags.associate { tag ->
             val count = when {
-                selectedTagIds.isEmpty() -> allItems.count { tag.id in tagsByItem[it.id].orEmpty() }
+                selectedTagIds.isEmpty() -> scopedItems.count { tag.id in tagsByItem[it.id].orEmpty() }
                 mode == TagFilterMode.AND -> {
                     val required = selectedTagIds + tag.id
-                    allItems.count { item -> required.all { it in tagsByItem[item.id].orEmpty() } }
+                    scopedItems.count { item -> required.all { it in tagsByItem[item.id].orEmpty() } }
                 }
-                else -> allItems.count { tag.id in tagsByItem[it.id].orEmpty() }
+                else -> scopedItems.count { tag.id in tagsByItem[it.id].orEmpty() }
             }
             tag.id to count
         }

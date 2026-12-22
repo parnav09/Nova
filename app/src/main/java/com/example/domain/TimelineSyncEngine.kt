@@ -83,7 +83,7 @@ object TimelineSyncEngine {
         return when {
             clean.isBlank() && isUpcoming -> "Upcoming · TBA"
             clean.isBlank() -> null
-            isUpcoming -> "Upcoming · ${clean.take(10)}"
+            isUpcoming -> "Upcoming · ${MediaTerminology.formatShortDate(clean) ?: clean.take(10)}"
             else -> clean.take(4)
         }
     }

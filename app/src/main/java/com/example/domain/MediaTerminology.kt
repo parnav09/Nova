@@ -105,7 +105,76 @@ object MediaTerminology {
 
     fun isUnreleasedStatus(airingStatus: String?): Boolean {
         val norm = airingStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return norm in setOf("upcoming", "not_yet_released", "unreleased", "not yet released")
+        return norm in setOf(
+            "upcoming",
+            "not_yet_released",
+            "unreleased",
+            "not yet released",
+            "tba",
+            "planned",
+            "in production",
+            "post production",
+            "rumored"
+        )
+    }
+
+    /** Current local calendar day in ISO YYYY-MM-DD format (API 24+ safe). */
+    fun todayIsoDate(nowMs: Long = System.currentTimeMillis()): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        return sdf.format(java.util.Date(nowMs))
+    }
+
+    /**
+     * Returns true when a provider/blueprint release date is strictly in the future
+     * relative to [todayIso] (supports YYYY-MM-DD, YYYY-MM, and YYYY).
+     */
+    fun isFutureReleaseDate(releaseDate: String?, todayIso: String = todayIsoDate()): Boolean {
+        val clean = releaseDate?.trim().orEmpty()
+        if (clean.isBlank() || todayIso.length < 10) return false
+        val todayPrefix = todayIso.take(10)
+        return when {
+            clean.matches(Regex("^\\d{4}-\\d{2}-\\d{2}.*$")) -> clean.take(10) > todayPrefix
+            clean.matches(Regex("^\\d{4}-\\d{2}$")) -> clean > todayPrefix.take(7)
+            clean.matches(Regex("^\\d{4}$")) -> clean > todayPrefix.take(4)
+            else -> false
+        }
+    }
+
+    /** Authoritative unreleased check combining explicit status flags and future release dates. */
+    fun isUnreleased(
+        airingStatus: String?,
+        releaseDate: String? = null,
+        todayIso: String = todayIsoDate()
+    ): Boolean = isUnreleasedStatus(airingStatus) || isFutureReleaseDate(releaseDate, todayIso)
+
+    private val shortMonths = arrayOf(
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    )
+
+    /** Formats ISO dates as "Dec 17, 2027", "Dec 2027", or "2027" with zero locale drift. */
+    fun formatShortDate(raw: String?): String? {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isBlank()) return null
+        val fullMatch = Regex("^(\\d{4})-(\\d{2})-(\\d{2})").find(clean)
+        if (fullMatch != null) {
+            val year = fullMatch.groupValues[1]
+            val month = fullMatch.groupValues[2].toIntOrNull()
+            val day = fullMatch.groupValues[3].toIntOrNull()
+            if (month != null && month in 1..12 && day != null && day in 1..31) {
+                return "${shortMonths[month - 1]} $day, $year"
+            }
+        }
+        val ymMatch = Regex("^(\\d{4})-(\\d{2})$").find(clean)
+        if (ymMatch != null) {
+            val year = ymMatch.groupValues[1]
+            val month = ymMatch.groupValues[2].toIntOrNull()
+            if (month != null && month in 1..12) {
+                return "${shortMonths[month - 1]} $year"
+            }
+        }
+        if (clean.matches(Regex("^\\d{4}$"))) return clean
+        return clean.take(10).ifBlank { null }
     }
 
     fun toastNotReleased(mediaType: String?, isSeason: Boolean = false): String = when {

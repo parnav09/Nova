@@ -173,7 +173,7 @@ object TodayWatchTimeEngine {
 
     const val DEFAULT_ANIME_RUNTIME_MIN = 24
     const val DEFAULT_SERIES_RUNTIME_MIN = 45
-    const val DEFAULT_MOVIE_RUNTIME_MIN = 90
+    const val DEFAULT_MOVIE_RUNTIME_MIN = 105
     const val DEFAULT_MANGA_RUNTIME_MIN = 10
 
     fun safeRuntimeMinutes(mediaType: String, runtimeMin: Int): Int {
@@ -756,7 +756,7 @@ object ContentClassifierAndRuntimeResolver {
         "documentary" to 50,
         "reality_talk" to 45,
         "miniseries" to 50,
-        "movie" to 105,
+        "movie" to TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN,
         "manga" to 10
     )
 
@@ -980,9 +980,11 @@ object TrackingEngine {
         airingStatus: String?,
         isOngoing: Boolean = false,
         airedCount: Int? = null,
-        total: Int? = null
+        total: Int? = null,
+        releaseDate: String? = null,
+        todayIso: String = MediaTerminology.todayIsoDate()
     ): Boolean {
-        if (MediaTerminology.isUnreleasedStatus(airingStatus)) return true
+        if (MediaTerminology.isUnreleased(airingStatus, releaseDate, todayIso)) return true
         return isOngoing && airedCount != null && airedCount == 0 && (total == null || total == 0)
     }
 
@@ -1001,9 +1003,11 @@ object TrackingEngine {
         nextAiringEp: Int?,
         total: Int?,
         isOngoing: Boolean,
-        airingStatus: String? = null
+        airingStatus: String? = null,
+        releaseDate: String? = null,
+        todayIso: String = MediaTerminology.todayIsoDate()
     ): Int? {
-        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return 0
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total, releaseDate, todayIso)) return 0
         if (MediaTerminology.isMovie(mediaType)) return null
         if (isOngoing) {
             if (MediaTerminology.isReading(mediaType)) {

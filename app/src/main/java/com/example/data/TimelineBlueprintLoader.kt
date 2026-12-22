@@ -173,6 +173,37 @@ class TimelineBlueprintLoader(
         }
     }
 
+    /**
+     * Fetches the pre-baked multi-user Discovery Bundle (1 edge-cached KV snapshot replacing
+     * 10-12 parallel Universe startup requests per user) using ETag conditional revalidation.
+     */
+    suspend fun fetchDiscoveryBundleIfProxyConfigured(
+        cachedEtag: String?
+    ): Pair<String, String?>? = withContext(Dispatchers.IO) {
+        val workerOrigin = TmdbEndpoints.workerOrigin ?: return@withContext null
+        val url = "$workerOrigin/nova/discovery/bundle"
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .apply {
+                    if (!cachedEtag.isNullOrBlank()) header("If-None-Match", cachedEtag)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.code == 304 || !res.isSuccessful) return@withContext null
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return@withContext null
+                body to res.header("ETag")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.d("NOVA_DISCOVERY", "Worker discovery bundle skipped: ${t.message}")
+            null
+        }
+    }
+
     fun updateMemoryCache(catalog: StoryBlueprintCatalog) {
         if (catalog.blueprints.isNotEmpty()) {
             memoryCatalog = catalog
@@ -189,9 +220,48 @@ class TimelineBlueprintLoader(
         const val CACHE_KEY_ETAG = "timeline_blueprints_etag_v2"
         const val CACHE_KEY_DIGEST_ETAG = "radar_digest_etag_v1"
         const val CACHE_KEY_DIGEST_VER = "radar_digest_version_v1"
+        const val CACHE_KEY_BUNDLE_ETAG = "discovery_bundle_etag_v1"
+        const val CACHE_KEY_BUNDLE_JSON = "discovery_bundle_json_v1"
         const val MANIFEST_TTL_MS = 24L * 60L * 60_000L
         const val TMDB_COLLECTION_TTL_MS = 7L * 24L * 60L * 60_000L
         const val LOGO_CACHE_TTL_MS = 30L * 24L * 60L * 60_000L
+
+        /** Parses compact edge-cached delta metadata updates from /nova/radar/digest.json. */
+        fun parseRadarDigestPatches(rawJson: String): List<RadarDigestPatch> = runCatching {
+            val root = org.json.JSONObject(rawJson)
+            val arr = root.optJSONArray("updatedItems") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val source = o.optString("source").trim().lowercase()
+                    val providerId = o.optString("providerId").trim()
+                    if (source.isBlank() || providerId.isBlank()) continue
+                    add(
+                        RadarDigestPatch(
+                            source = source,
+                            providerId = providerId,
+                            airingStatus = o.optString("airingStatus").takeIf { it.isNotBlank() && it != "null" },
+                            releaseDate = o.optString("releaseDate").takeIf { it.isNotBlank() && it != "null" },
+                            totalEpisodes = o.optInt("totalEpisodes", -1).takeIf { it > 0 },
+                            runtimeMin = o.optInt("runtimeMin", -1).takeIf { it > 0 },
+                            nextAiringAt = o.optLong("nextAiringAt", -1L).takeIf { it > 0L },
+                            nextAiringEp = o.optInt("nextAiringEp", -1).takeIf { it > 0 }
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 }
+
+data class RadarDigestPatch(
+    val source: String,
+    val providerId: String,
+    val airingStatus: String? = null,
+    val releaseDate: String? = null,
+    val totalEpisodes: Int? = null,
+    val runtimeMin: Int? = null,
+    val nextAiringAt: Long? = null,
+    val nextAiringEp: Int? = null
+)
 

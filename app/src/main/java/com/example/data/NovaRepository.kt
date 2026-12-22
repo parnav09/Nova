@@ -25,6 +25,7 @@ import com.example.data.remote.TmdbClient
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BlueprintCatalogParser
+import com.example.domain.CanonicalGenreNormalizer
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
@@ -59,7 +60,12 @@ sealed class StatusUpdateOutcome {
 }
 
 sealed class RestoreOutcome {
-    data class Restored(val mergedCount: Int, val addedCount: Int) : RestoreOutcome()
+    data class Restored(
+        val mergedCount: Int,
+        val addedCount: Int,
+        val isLegacyV1: Boolean = false,
+        val settingsApplied: Int = 0
+    ) : RestoreOutcome()
     data class Invalid(val message: String) : RestoreOutcome()
 }
 
@@ -104,37 +110,124 @@ class NovaRepository(
      * Silently detects iconic franchise emblems + studio/genre tags for every active Vault
      * item in the background (idempotent, zero UI blocking, zero noisy notices).
      */
-    private suspend fun backfillSmartTagsSilently() {
+    private suspend fun backfillSmartTagsSilently(catalog: StoryBlueprintCatalog? = null) {
         val items = dao.getAllActiveItems()
         for (item in items) {
-            attachSmartTagsSilently(item)
+            attachSmartTagsSilently(item, catalog)
         }
     }
 
-    suspend fun attachSmartTagsSilently(item: MediaItemEntity) {
-        val identity = SmartIdentityEngine.resolveForItem(item)
+    /**
+     * One-time idempotent migration that:
+     * 1. Removes auto-injected format tags (Cinema, Series, Anime, Manga) from the tag cloud.
+     * 2. Removes legacy hardcoded franchise nickname tags (e.g., Multiverse, Galactic, One Ring).
+     * 3. Splits compound genres (e.g., Sci-Fi & Fantasy -> Sci-Fi + Fantasy) and merges synonyms
+     *    (e.g., Science Fiction / Sci-fi -> Sci-Fi) while remapping all item_tags safely.
+     * 4. Re-attaches canonical normalized genres for active items without duplicating rows.
+     */
+    suspend fun normalizeLegacyTagsIfNeeded(
+        catalog: StoryBlueprintCatalog? = null,
+        force: Boolean = false
+    ) {
+        val currentVer = dao.getSetting(KEY_TAG_SCHEMA_VER)?.toIntOrNull() ?: 0
+        if (!force && currentVer >= TARGET_TAG_SCHEMA_VER) return
+
+        val now = NovaTextUtils.utcNowMs()
+        db.withTransaction {
+            val allTags = dao.getAllTags()
+            val canonicalTagByLower = allTags
+                .filterNot {
+                    CanonicalGenreNormalizer.isFormatTagName(it.name) ||
+                        CanonicalGenreNormalizer.isLegacyNicknameTag(it.name)
+                }
+                .associateBy { it.name.lowercase() }
+                .toMutableMap()
+
+            for (tag in allTags) {
+                val rawName = tag.name.trim()
+                if (CanonicalGenreNormalizer.isFormatTagName(rawName) ||
+                    CanonicalGenreNormalizer.isLegacyNicknameTag(rawName)
+                ) {
+                    dao.deleteItemTagsByTagId(tag.id)
+                    dao.deleteTagById(tag.id)
+                    canonicalTagByLower.remove(rawName.lowercase())
+                    continue
+                }
+
+                val expanded = CanonicalGenreNormalizer.expandAndNormalizeTagName(rawName, allowFormatNames = false)
+                if (expanded.isEmpty()) {
+                    dao.deleteItemTagsByTagId(tag.id)
+                    dao.deleteTagById(tag.id)
+                    continue
+                }
+
+                val exactSingleMatch = expanded.size == 1 && expanded.first() == rawName
+                if (exactSingleMatch) continue
+
+                val linkedItemIds = dao.getItemIdsForTag(tag.id)
+                for (targetName in expanded) {
+                    val keyLower = targetName.lowercase()
+                    val existing = canonicalTagByLower[keyLower] ?: dao.findTagByName(targetName)
+                    val targetTag = if (existing != null) {
+                        existing
+                    } else {
+                        val visual = SmartIdentityEngine.resolveTagVisual(targetName)
+                        TagEntity(
+                            id = UUID.randomUUID().toString(),
+                            name = targetName,
+                            colorHex = if (visual.isFranchiseTag) visual.accentHex else ChameleonColor.tagColorHex(targetName),
+                            createdAt = now
+                        ).also { dao.upsertTag(it) }
+                    }
+                    canonicalTagByLower[keyLower] = targetTag
+                    linkedItemIds.forEach { itemId ->
+                        if (targetTag.id != tag.id) {
+                            dao.attachTag(ItemTagEntity(itemId, targetTag.id))
+                        }
+                    }
+                }
+                val keptSelf = expanded.any { it.equals(rawName, ignoreCase = true) && canonicalTagByLower[it.lowercase()]?.id == tag.id }
+                if (!keptSelf) {
+                    dao.deleteItemTagsByTagId(tag.id)
+                    dao.deleteTagById(tag.id)
+                    canonicalTagByLower.remove(rawName.lowercase())
+                }
+            }
+
+            // Re-run canonical smart tagging so every title carries all normalized genres
+            backfillSmartTagsSilently(catalog)
+            dao.sweepOrphanTags()
+            dao.upsertSetting(SettingEntity(KEY_TAG_SCHEMA_VER, TARGET_TAG_SCHEMA_VER.toString()))
+        }
+    }
+
+    suspend fun attachSmartTagsSilently(
+        item: MediaItemEntity,
+        blueprintCatalog: StoryBlueprintCatalog? = null
+    ) {
+        val identity = SmartIdentityEngine.resolveForItem(item, blueprintCatalog)
         if (identity.autoTagNames.isEmpty()) return
         val existingIds = dao.getTagIdsForItem(item.id).toSet()
         val now = NovaTextUtils.utcNowMs()
         for (raw in identity.autoTagNames) {
-            val clean = NovaTextUtils.toTitleCaseTag(NovaTextUtils.sanitizePlainText(raw))
-            if (clean.isEmpty()) continue
-            val visual = SmartIdentityEngine.resolveTagVisual(clean)
-            val existingTag = dao.findTagByName(clean)
-            val tag = if (existingTag != null) {
-                if (visual.isFranchiseTag && existingTag.colorHex != visual.accentHex) {
-                    existingTag.copy(colorHex = visual.accentHex).also { dao.upsertTag(it) }
-                } else existingTag
-            } else {
-                TagEntity(
+            for (cleanRaw in CanonicalGenreNormalizer.expandAndNormalizeTagName(NovaTextUtils.sanitizePlainText(raw), allowFormatNames = false)) {
+                val clean = cleanRaw.trim()
+                if (clean.isEmpty() ||
+                    CanonicalGenreNormalizer.isFormatTagName(clean) ||
+                    CanonicalGenreNormalizer.isLegacyNicknameTag(clean)
+                ) continue
+                val visual = SmartIdentityEngine.resolveTagVisual(clean)
+                if (visual.isFranchiseTag) continue
+                val existingTag = dao.findTagByName(clean)
+                val tag = existingTag ?: TagEntity(
                     id = UUID.randomUUID().toString(),
                     name = clean,
-                    colorHex = visual.accentHex,
+                    colorHex = ChameleonColor.tagColorHex(clean),
                     createdAt = now
                 ).also { dao.upsertTag(it) }
-            }
-            if (tag.id !in existingIds) {
-                dao.attachTag(ItemTagEntity(item.id, tag.id))
+                if (tag.id !in existingIds) {
+                    dao.attachTag(ItemTagEntity(item.id, tag.id))
+                }
             }
         }
     }
@@ -1138,17 +1231,22 @@ class NovaRepository(
     suspend fun attachTagsByNames(itemId: String, rawNames: List<String>) {
         val now = NovaTextUtils.utcNowMs()
         for (raw in rawNames) {
-            val clean = NovaTextUtils.toTitleCaseTag(NovaTextUtils.sanitizePlainText(raw))
-            if (clean.isEmpty()) continue
-            val visual = SmartIdentityEngine.resolveTagVisual(clean)
-            val existing = dao.findTagByName(clean)
-            val tag = existing ?: TagEntity(
-                id = UUID.randomUUID().toString(),
-                name = clean,
-                colorHex = if (visual.isFranchiseTag) visual.accentHex else ChameleonColor.tagColorHex(clean),
-                createdAt = now
-            ).also { dao.upsertTag(it) }
-            dao.attachTag(ItemTagEntity(itemId, tag.id))
+            val expanded = CanonicalGenreNormalizer.expandAndNormalizeTagName(
+                NovaTextUtils.sanitizePlainText(raw),
+                allowFormatNames = false
+            )
+            for (clean in expanded) {
+                if (clean.isEmpty() || CanonicalGenreNormalizer.isLegacyNicknameTag(clean)) continue
+                val visual = SmartIdentityEngine.resolveTagVisual(clean)
+                val existing = dao.findTagByName(clean)
+                val tag = existing ?: TagEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = clean,
+                    colorHex = if (visual.isFranchiseTag) visual.accentHex else ChameleonColor.tagColorHex(clean),
+                    createdAt = now
+                ).also { dao.upsertTag(it) }
+                dao.attachTag(ItemTagEntity(itemId, tag.id))
+            }
         }
     }
 
@@ -1370,7 +1468,7 @@ class NovaRepository(
     suspend fun markHealthLogsRead() = dao.markAllLogsRead(NovaTextUtils.utcNowMs())
     suspend fun clearHealthLogs() = dao.clearAllLogs()
 
-    /** Export complete library as NOVA-Backup-YYYYMMDD.json content string. */
+    /** Export complete library as tamper-evident NOVA-VAULT-BACKUP-V2 JSON string. */
     suspend fun exportBackupJson(): String {
         return BackupEngine.serialize(
             items = dao.getAllItemsIncludingDeleted(),
@@ -1380,52 +1478,139 @@ class NovaRepository(
             notes = dao.getAllNotes(),
             progressLogs = dao.getAllProgressLogs(),
             ghostMemory = dao.getAllGhostMemory(),
-            settings = dao.getAllSettings()
+            settings = dao.getAllSettings(),
+            franchises = dao.getAllFranchises(),
+            radarStates = dao.getAllRadarStates(),
+            drafts = dao.getAllDrafts()
         )
     }
 
-    /** Atomic backup restore with pre-restore snapshot saved in settings. */
+    /**
+     * Atomic backup restore with pre-restore rollback snapshot saved internally in settings.
+     * Enforces strict NOVA v2 signature + SHA-256 verification (with authentic legacy v1 support),
+     * merges conflicts by id OR canonical source:providerId keeping newest progress, and remaps
+     * child tags/notes/links/logs/radar states onto surviving IDs.
+     */
     suspend fun restoreFromBackupJson(rawJson: String): RestoreOutcome {
         val parsed = BackupEngine.parseAndValidate(rawJson)
         if (parsed is BackupParseResult.Invalid) {
             logSystemHealth(
                 category = "import",
                 title = "Backup Restore Skipped",
-                humanText = "What happened: ${parsed.reason}. Your data is safe and unchanged. Next step: pick a valid NOVA backup file."
+                humanText = "What happened: ${parsed.reason}. Your data is safe and unchanged. Next step: pick a genuine, unmodified NOVA backup file."
             )
-            return RestoreOutcome.Invalid("This backup file is invalid or damaged. Nothing was changed.")
+            val userMsg = when (parsed.code) {
+                "tampered" -> "Backup checksum failed — this file was modified or corrupted. Nothing was changed."
+                "foreign" -> "This is not a genuine Anime Tracker Nova backup file. Nothing was changed."
+                "unsupported_version" -> "This backup was created by a newer version of NOVA. Nothing was changed."
+                else -> "This backup file is invalid or damaged. Nothing was changed."
+            }
+            return RestoreOutcome.Invalid(userMsg)
         }
 
         val payload = (parsed as BackupParseResult.Valid).payload
-        // Save rollback snapshot timestamp in settings (Blueprint 3.9 step 6)
+        // Save rollback snapshot internally (exportBackupJson excludes pre_restore_snapshot to prevent 2^N bloat)
         val snapshotJson = exportBackupJson()
         setSetting(KEY_PRE_RESTORE_SNAPSHOT, snapshotJson)
 
         var merged = 0
         var added = 0
+        var settingsApplied = 0
         db.withTransaction {
-            val currentMap = dao.getAllItemsIncludingDeleted().associateBy { it.id }
+            val currentItems = dao.getAllItemsIncludingDeleted()
+            val currentById = currentItems.associateBy { it.id }.toMutableMap()
+            val currentByCanonical = mutableMapOf<String, MediaItemEntity>()
+            currentItems.forEach { item ->
+                BackupEngine.canonicalProviderKey(item.source, item.providerId)?.let { key ->
+                    val prev = currentByCanonical[key]
+                    if (prev == null || item.lastProgressAt > prev.lastProgressAt) {
+                        currentByCanonical[key] = item
+                    }
+                }
+            }
+
+            val idRemap = mutableMapOf<String, String>()
             val mergedItems = payload.items.map { incoming ->
-                val existing = currentMap[incoming.id]
+                val canonicalKey = BackupEngine.canonicalProviderKey(incoming.source, incoming.providerId)
+                val existing = currentById[incoming.id] ?: canonicalKey?.let { currentByCanonical[it] }
                 if (existing != null) {
                     merged++
-                    BackupEngine.mergeItem(existing, incoming)
+                    val winner = BackupEngine.mergeItem(existing, incoming).copy(id = existing.id)
+                    idRemap[incoming.id] = existing.id
+                    currentById[existing.id] = winner
+                    canonicalKey?.let { currentByCanonical[it] = winner }
+                    winner
                 } else {
                     added++
+                    idRemap[incoming.id] = incoming.id
+                    currentById[incoming.id] = incoming
+                    canonicalKey?.let { currentByCanonical[it] = incoming }
                     incoming
                 }
             }
             dao.upsertItems(mergedItems)
+
             payload.tags.forEach { dao.upsertTag(it) }
-            payload.itemTags.forEach { dao.attachTag(it) }
-            payload.links.forEach { dao.upsertLink(it) }
-            payload.notes.forEach { dao.upsertNotePage(it) }
-            dao.insertProgressLogs(payload.progressLogs)
+            payload.itemTags.forEach { link ->
+                val mappedItemId = idRemap[link.itemId] ?: link.itemId
+                dao.attachTag(link.copy(itemId = mappedItemId))
+            }
+            payload.links.forEach { link ->
+                val mappedFrom = idRemap[link.fromItemId] ?: link.fromItemId
+                val mappedTo = idRemap[link.toItemId] ?: link.toItemId
+                dao.upsertLink(link.copy(fromItemId = mappedFrom, toItemId = mappedTo))
+            }
+
+            val existingNotesByKey = dao.getAllNotes().associateBy { "${it.itemId}:${it.pageIndex}" }
+            payload.notes.forEach { note ->
+                val mappedItemId = idRemap[note.itemId] ?: note.itemId
+                val key = "$mappedItemId:${note.pageIndex}"
+                val prev = existingNotesByKey[key]
+                if (prev == null || note.updatedAt >= prev.updatedAt) {
+                    val targetId = prev?.id ?: note.id
+                    dao.upsertNotePage(note.copy(id = targetId, itemId = mappedItemId))
+                }
+            }
+
+            val remappedLogs = payload.progressLogs.map { log ->
+                log.copy(itemId = idRemap[log.itemId] ?: log.itemId)
+            }
+            dao.insertProgressLogs(remappedLogs)
+
             payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
-            payload.settings.forEach { dao.upsertSetting(it) }
+            payload.franchises.forEach { dao.upsertFranchise(it) }
+
+            val existingRadarByItem = dao.getAllRadarStates().associateBy { it.itemId }
+            payload.radarStates.forEach { rs ->
+                val mappedItemId = idRemap[rs.itemId] ?: rs.itemId
+                val prev = existingRadarByItem[mappedItemId]
+                if (prev == null || rs.lastCheckedAt >= prev.lastCheckedAt) {
+                    dao.upsertRadarState(rs.copy(itemId = mappedItemId))
+                }
+            }
+
+            val existingDraftsByKey = dao.getAllDrafts().associateBy { it.key }
+            payload.drafts.forEach { draft ->
+                val prev = existingDraftsByKey[draft.key]
+                if (prev == null || draft.updatedAt >= prev.updatedAt) {
+                    dao.upsertDraft(draft)
+                }
+            }
+
+            payload.settings.forEach { s ->
+                if (BackupEngine.isExportableSettingKey(s.key)) {
+                    dao.upsertSetting(s)
+                    settingsApplied++
+                }
+            }
             dao.sweepOrphanTags()
         }
-        return RestoreOutcome.Restored(merged, added)
+        return RestoreOutcome.Restored(
+            mergedCount = merged,
+            addedCount = added,
+            isLegacyV1 = payload.isLegacyV1,
+            settingsApplied = settingsApplied
+        )
     }
 
     suspend fun loadBlueprintCatalog(loader: TimelineBlueprintLoader, allowRemoteSync: Boolean = true): StoryBlueprintCatalog {
@@ -1913,8 +2098,82 @@ class NovaRepository(
             }
         }
 
+        // Silently fix any saved unreleased title whose airingStatus was wrongly persisted as "finished"/"unknown"
+        val todayIso = com.example.domain.MediaTerminology.todayIsoDate(now)
+        val remainingActive = dao.getAllActiveItems()
+        for (item in remainingActive) {
+            val shouldBeUpcoming = com.example.domain.MediaTerminology.isFutureReleaseDate(item.releaseDate, todayIso)
+            if (shouldBeUpcoming && !com.example.domain.MediaTerminology.isUnreleasedStatus(item.airingStatus)) {
+                val untouched = item.watchCount == 0 && item.episode == 0 && item.chapter == 0
+                val nextStatus = if (untouched) "watchlist" else item.status
+                dao.updateItem(
+                    item.copy(
+                        airingStatus = "upcoming",
+                        status = nextStatus,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+
         dao.upsertSetting(SettingEntity(KEY_LAST_HEALED_CATALOG_VER, catalog.version.toString()))
         return hydratedTargets.distinct()
+    }
+
+    /**
+     * Applies compact edge-cached delta updates from /nova/radar/digest.json directly into
+     * matching Vault entries and returns canonical keys covered so background sync skips
+     * redundant per-title API calls.
+     */
+    suspend fun applyRadarDigestPatches(patches: List<RadarDigestPatch>): Set<String> {
+        if (patches.isEmpty()) return emptySet()
+        val now = NovaTextUtils.utcNowMs()
+        val todayIso = com.example.domain.MediaTerminology.todayIsoDate(now)
+        val patchMap = patches.associateBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        val active = dao.getAllActiveItems()
+        val coveredKeys = mutableSetOf<String>()
+
+        for (item in active) {
+            val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+            val patch = patchMap[cKey] ?: continue
+            coveredKeys.add(cKey)
+            val nextRelease = patch.releaseDate ?: item.releaseDate
+            val rawStatus = patch.airingStatus ?: item.airingStatus
+            val nextAiringStatus = if (com.example.domain.MediaTerminology.isFutureReleaseDate(nextRelease, todayIso)) {
+                "upcoming"
+            } else rawStatus
+            val nextRuntime = patch.runtimeMin?.takeIf { it > 0 } ?: item.runtimeMin
+            val nextRuntimeSource = if (patch.runtimeMin != null && patch.runtimeMin > 0 && item.runtimeSource != "user") {
+                "provider"
+            } else item.runtimeSource
+            val nextTotalEp = patch.totalEpisodes ?: item.totalEpisodes
+            val nextAiringAt = patch.nextAiringAt ?: item.nextAiringAt
+            val nextAiringEp = patch.nextAiringEp ?: item.nextAiringEp
+
+            val changed = nextRelease != item.releaseDate ||
+                nextAiringStatus != item.airingStatus ||
+                nextRuntime != item.runtimeMin ||
+                nextRuntimeSource != item.runtimeSource ||
+                nextTotalEp != item.totalEpisodes ||
+                nextAiringAt != item.nextAiringAt ||
+                nextAiringEp != item.nextAiringEp
+
+            if (changed) {
+                dao.updateItem(
+                    item.copy(
+                        releaseDate = nextRelease,
+                        airingStatus = nextAiringStatus,
+                        runtimeMin = nextRuntime,
+                        runtimeSource = nextRuntimeSource,
+                        totalEpisodes = nextTotalEp,
+                        nextAiringAt = nextAiringAt,
+                        nextAiringEp = nextAiringEp,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+        return coveredKeys
     }
 
     fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?): Int = when {
@@ -1954,6 +2213,8 @@ class NovaRepository(
         const val KEY_NOTIF_STATUS_DROPPED = "notif_status_dropped"
         const val KEY_NOTIF_TIMELINE_SAGAS = "notif_timeline_sagas"
         const val KEY_LAST_HEALED_CATALOG_VER = "last_healed_catalog_ver"
+        const val KEY_TAG_SCHEMA_VER = "tag_schema_ver"
+        const val TARGET_TAG_SCHEMA_VER = 2
         val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
 
         fun notifKeyForStatus(status: String): String = when (status.lowercase()) {

@@ -90,7 +90,7 @@ class TimelineAndTagsUnitTest {
     @Test
     fun timelineReleaseBadge_formatsUpcomingTbaAndDates() {
         assertEquals("Upcoming · TBA", TimelineSyncEngine.formatReleaseBadge("", isUpcoming = true))
-        assertEquals("Upcoming · 2026-12-18", TimelineSyncEngine.formatReleaseBadge("2026-12-18", isUpcoming = true))
+        assertEquals("Upcoming · Dec 18, 2026", TimelineSyncEngine.formatReleaseBadge("2026-12-18", isUpcoming = true))
         assertEquals("2023", TimelineSyncEngine.formatReleaseBadge("2023-10-05", isUpcoming = false))
     }
 

@@ -358,11 +358,13 @@ fun PlusBottomSheet(
         "upcoming"
     } else airingStatus
 
+    val effectiveReleaseDate = existingItem?.releaseDate?.takeIf { it.isNotBlank() } ?: prefill?.releaseDate
     val isUnreleased = TrackingEngine.isUnreleased(
         airingStatus = effectiveAiringStatus,
         isOngoing = if (mediaType == "movie") false else isOngoing,
         airedCount = if (mediaType == "series" && seasonBounds?.selectedSeasonIsUpcoming == true) null else airedCount,
-        total = if (mediaType == "manga") totalChapters else effectiveSeasonEpisodes
+        total = if (mediaType == "manga") totalChapters else effectiveSeasonEpisodes,
+        releaseDate = effectiveReleaseDate
     )
     val effectiveAiredCap = TrackingEngine.effectiveProgressCap(
         mediaType = mediaType,
@@ -370,7 +372,8 @@ fun PlusBottomSheet(
         nextAiringEp = if (mediaType == "series" && seasonBounds?.hasMultipleSeasons == true) null else existingItem?.nextAiringEp,
         total = if (mediaType == "manga") totalChapters else effectiveSeasonEpisodes,
         isOngoing = if (mediaType == "series" && seasonBounds?.selectedSeasonIsUpcoming == false && seasonBounds.selectedSeasonAiringStatus == "finished") false else isOngoing,
-        airingStatus = effectiveAiringStatus
+        airingStatus = effectiveAiringStatus,
+        releaseDate = effectiveReleaseDate
     )
 
     // Keep local season clamped strictly within real existing seasons
@@ -753,7 +756,7 @@ fun PlusBottomSheet(
                                             if (status !in listOf("watchlist", "watching", "completed")) {
                                                 status = "watchlist"
                                             }
-                                            val cap = runtimeOverride ?: providerRuntime ?: 105
+                                            val cap = runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
                                             watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, cap)
                                         }
                                     }
@@ -814,7 +817,7 @@ fun PlusBottomSheet(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             // Magnetic Liquid-Morph Status Track (Blueprint 3.5)
-                            val effectiveMovieRuntime = (runtimeOverride ?: providerRuntime ?: 105).coerceAtLeast(1)
+                            val effectiveMovieRuntime = (runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN).coerceAtLeast(1)
                             val hasValidProviderMovieRuntime = providerRuntime != null && providerRuntime!! > 0
                             val statusOptions = if (mediaType == "movie") {
                                 listOf("watchlist", "watching", "completed")
@@ -1383,10 +1386,10 @@ fun PlusBottomSheet(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
-                                        "manga" -> 10
-                                        "movie" -> 105
-                                        "series" -> 45
-                                        else -> 24
+                                        "manga" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_MANGA_RUNTIME_MIN
+                                        "movie" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
+                                        "series" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_SERIES_RUNTIME_MIN
+                                        else -> com.example.domain.TodayWatchTimeEngine.DEFAULT_ANIME_RUNTIME_MIN
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -1401,8 +1404,9 @@ fun PlusBottomSheet(
                                         )
                                         Text(
                                             text = when {
+                                                isUnreleased && runtimeOverride == null -> "Not yet announced — hidden until verified"
                                                 mediaType == "movie" && runtimeOverride != null -> "Custom total runtime"
-                                                mediaType == "movie" && !hasValidProviderMovieRuntime -> "Missing from API — set manually"
+                                                mediaType == "movie" && !hasValidProviderMovieRuntime -> "Missing from API — hidden until verified"
                                                 mediaType == "manga" && runtimeOverride != null -> "~$shownLen min per chapter · custom override"
                                                 mediaType == "manga" -> "~$shownLen min per chapter · auto-resolved"
                                                 runtimeOverride != null -> "~$shownLen min per episode · custom override"
@@ -1422,7 +1426,7 @@ fun PlusBottomSheet(
                                                     haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                                     runtimeOverride = null
                                                     allowMovieRuntimeEdit = false
-                                                    val resetCap = providerRuntime ?: 105
+                                                    val resetCap = providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
                                                     watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, resetCap)
                                                 },
                                                 modifier = Modifier.testTag("movie_runtime_reset_button")

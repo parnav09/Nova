@@ -549,7 +549,7 @@ private fun StoryNodeCard(
                             if (isNotEmpty()) append(" · ")
                             append(releaseBadge)
                         }
-                        if (node.isMovieOrSpecial && node.runtimeMin != null && node.runtimeMin > 0) {
+                        if (!node.isUpcoming && node.isMovieOrSpecial && node.runtimeMin != null && node.runtimeMin > 0) {
                             if (isNotEmpty()) append(" · ")
                             append("${node.runtimeMin}m")
                         }
@@ -636,8 +636,40 @@ private fun StoryNodeCard(
                 }
             }
 
-            // Crisp one-tap action row (48dp touch targets) for active or un-added breakpoints
-            if (!node.isUpcoming && !node.segmentCompleted && (onJumpToEnd != null || onMarkWatched != null)) {
+            if (node.isUpcoming) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = WatchlistGold.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.44f)),
+                        modifier = Modifier.testTag("timeline_upcoming_pill_${node.providerId}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Unreleased title",
+                                tint = WatchlistGold,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "UPCOMING",
+                                color = WatchlistGold,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp
+                            )
+                        }
+                    }
+                }
+            } else if (!node.segmentCompleted && (onJumpToEnd != null || onMarkWatched != null)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

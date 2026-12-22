@@ -185,56 +185,16 @@ fun NovaApp(viewModel: NovaViewModel) {
     val showSplash by viewModel.showSplash.collectAsStateWithLifecycle()
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
     val backStack by viewModel.backStack.collectAsStateWithLifecycle()
-    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
-    val trashItems by viewModel.trashItems.collectAsStateWithLifecycle()
-    val tags by viewModel.tags.collectAsStateWithLifecycle()
-    val itemTags by viewModel.itemTags.collectAsStateWithLifecycle()
-    val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
-    val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
-    val homeFilter by viewModel.homeFilter.collectAsStateWithLifecycle()
-    val universeState by viewModel.universeState.collectAsStateWithLifecycle()
     val plusSheet by viewModel.plusSheet.collectAsStateWithLifecycle()
-    val providerSearchResults by viewModel.providerSearchResults.collectAsStateWithLifecycle()
     val miniPad by viewModel.miniPad.collectAsStateWithLifecycle()
-    val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
-    val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
-    val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
-    val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
-    val hardware by viewModel.hardwareSnapshot.collectAsStateWithLifecycle()
-    val tierPref by viewModel.tierPref.collectAsStateWithLifecycle()
-    val hapticsEnabled by viewModel.hapticsEnabled.collectAsStateWithLifecycle()
-    val toastSpeed by viewModel.toastSpeed.collectAsStateWithLifecycle()
-    val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
-    val autoPauseOn by viewModel.autoPauseOn.collectAsStateWithLifecycle()
-    val notifOn by viewModel.notifOn.collectAsStateWithLifecycle()
-    val statusNotifPrefs by viewModel.statusNotifPrefs.collectAsStateWithLifecycle()
-    val radarLastRunAt by viewModel.radarLastRunAt.collectAsStateWithLifecycle()
-    val timelineSagaNotifOn by viewModel.timelineSagaNotifOn.collectAsStateWithLifecycle()
-    val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
-    val searchDebugSnapshot by viewModel.searchDebugSnapshot.collectAsStateWithLifecycle()
-    val showBacklog by viewModel.showBacklog.collectAsStateWithLifecycle()
-    val notesCapacityMode by viewModel.notesCapacityMode.collectAsStateWithLifecycle()
-    val displayName by viewModel.displayName.collectAsStateWithLifecycle()
-    val lastBackupAt by viewModel.lastBackupAt.collectAsStateWithLifecycle()
-    val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
     val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
-    val lastActiveStackMeta by viewModel.lastActiveStackMeta.collectAsStateWithLifecycle()
-    val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
-    val timelineOrderMode by viewModel.timelineOrderMode.collectAsStateWithLifecycle()
-    val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
-    val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
-    val pendingTimelineFocusKey by viewModel.pendingTimelineFocusKey.collectAsStateWithLifecycle()
+    val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
+    val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
+    val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
 
-    val unreadHealthCount = systemLogs.count { it.readAt == null }
+    val unreadHealthCount = remember(systemLogs) { systemLogs.count { it.readAt == null } }
     val imeVisible = WindowInsets.isImeVisible
-    val activeStackItems = remember(activeItems, activeStackKey) {
-        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(activeItems, key) }.orEmpty()
-    }
-    LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
-        if (activeStackKey != null && activeStackItems.isEmpty()) {
-            viewModel.closeStackDrawer()
-        }
-    }
+
     LaunchedEffect(currentTab) {
         if (currentTab == NovaTab.TIMELINES) {
             viewModel.backfillMissingTimelineArtwork()
@@ -266,12 +226,12 @@ fun NovaApp(viewModel: NovaViewModel) {
                 .fillMaxSize()
                 .background(VoidBlack)
         ) {
-            // Live app layer stays mounted underneath for zero blank frame; settles subtly during Stage 4 dissolve
+            // Root GPU modal blur strictly limited to Apex Mode (API 31+); Adaptive & Eco-Vault stay cool & crisp
             val modalBackdropBlur by animateDpAsState(
                 targetValue = if (
                     plusSheet.isOpen &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    tierConfig.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT
+                    tierConfig.allowModalBackdropBlur
                 ) 12.dp else 0.dp,
                 animationSpec = tween(180),
                 label = "plus_modal_backdrop_blur"
@@ -286,248 +246,36 @@ fun NovaApp(viewModel: NovaViewModel) {
                     }
                     .then(if (modalBackdropBlur > 0.dp) Modifier.blur(modalBackdropBlur) else Modifier)
             ) {
-            // Root tab content with crisp GPU cross-fade + subtle directional ~10dp slide
+            // Root tab content — each tab host collects ONLY its own state slices for zero cross-tab recomposition
             AnimatedContent(
                 targetState = currentTab,
                 transitionSpec = {
-                    val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
-                    val fromIdx = tabOrder.indexOf(initialState)
-                    val toIdx = tabOrder.indexOf(targetState)
-                    val direction = if (toIdx >= fromIdx) 1 else -1
                     val enterSpec = tween<Float>(NovaTabEnterMs, easing = NovaTabEase)
-                    val slideEnterSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabEnterMs, easing = NovaTabEase)
-                    val slideExitSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabExitMs, easing = NovaTabEase)
-                    (fadeIn(enterSpec) + slideInHorizontally(slideEnterSpec) { full -> (direction * (full / 36)).coerceIn(-34, 34) }) togetherWith
-                        (fadeOut(tween(NovaTabExitMs, easing = NovaTabEase)) + slideOutHorizontally(slideExitSpec) { full -> (-direction * (full / 48)).coerceIn(-24, 24) })
+                    if (!tierConfig.allowTabSlide) {
+                        fadeIn(tween(tierConfig.morphDurationMs)) togetherWith fadeOut(tween(110))
+                    } else {
+                        val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
+                        val fromIdx = tabOrder.indexOf(initialState)
+                        val toIdx = tabOrder.indexOf(targetState)
+                        val direction = if (toIdx >= fromIdx) 1 else -1
+                        val slideEnterSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabEnterMs, easing = NovaTabEase)
+                        val slideExitSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabExitMs, easing = NovaTabEase)
+                        (fadeIn(enterSpec) + slideInHorizontally(slideEnterSpec) { full -> (direction * (full / 36)).coerceIn(-34, 34) }) togetherWith
+                            (fadeOut(tween(NovaTabExitMs, easing = NovaTabEase)) + slideOutHorizontally(slideExitSpec) { full -> (-direction * (full / 48)).coerceIn(-24, 24) })
+                    }
                 },
                 label = "tab_content"
             ) { tab ->
                 when (tab) {
-                    NovaTab.HOME -> HomeScreen(
-                        allItems = activeItems,
-                        filter = homeFilter,
-                        stats = vaultStats,
-                        remindersOn = remindersOn,
-                        dismissedReminders = dismissedReminders,
-                        onMediaTypeChange = viewModel::setHomeMediaType,
-                        onStatusChange = viewModel::setHomeStatus,
-                        onSearchChange = viewModel::setHomeSearch,
-                        onSortChange = viewModel::setHomeSort,
-                        onToggleReorder = viewModel::toggleReorderMode,
-                        onMoveOrder = viewModel::moveWatchlistItem,
-                        onOpenDetails = viewModel::openDetailsForItem,
-                        onOpenPlus = { viewModel.openPlusSheet() },
-                        onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
-                        onStepProgress = viewModel::stepItemProgress,
-                        onOpenMiniPad = viewModel::openMiniPad,
-                        onSetStatus = viewModel::setItemStatus,
-                        onTogglePin = viewModel::togglePinItem,
-                        onDeleteItem = viewModel::deleteItemWithUndo,
-                        onDismissReminder = viewModel::dismissReminderFor7Days,
-                        onGoToTimelines = { viewModel.selectTab(NovaTab.TIMELINES) },
-                        onGoToProfile = { viewModel.selectTab(NovaTab.PROFILE) },
-                        onOpenStack = viewModel::openStackDrawer,
-                        onResolveMissingArtwork = viewModel::resolveMissingArtwork
-                    )
-
-                    NovaTab.UNIVERSE -> UniverseScreen(
-                        state = universeState,
-                        vaultItems = activeItems,
-                        onSelectCategory = viewModel::setUniverseCategory,
-                        onSearchChange = viewModel::onUniverseSearchQueryChange,
-                        onSearchFocusChange = viewModel::setUniverseSearchFocused,
-                        onSubmitSearch = viewModel::submitUniverseSearch,
-                        onExitSearch = viewModel::exitUniverseSearch,
-                        onRemoveRecentSearch = viewModel::removeRecentSearch,
-                        onClearRecentSearches = viewModel::clearRecentSearches,
-                        onSelectGenre = viewModel::setUniverseGenre,
-                        onSelectYear = viewModel::setUniverseYearFilter,
-                        onSelectDiscoveryTag = viewModel::setUniverseDiscoveryTag,
-                        onClearSearchFilters = viewModel::clearUniverseSearchFilters,
-                        onRetrySearch = viewModel::retryUniverseSearch,
-                        onOpenSummary = viewModel::openUniverseSummaryAndReset,
-                        onAddFranchiseToTimeline = viewModel::addFranchiseToTimeline,
-                        onQuickAdd = viewModel::quickAddFromUniverse,
-                        onCreateCustom = { viewModel.openPlusSheet() },
-                        onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
-                        onLoadMoreSearch = viewModel::loadMoreSearchResults,
-                        onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
-                        onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }
-                    )
-
-                    NovaTab.TIMELINES -> TimelinesTagsScreen(
-                        allItems = activeItems,
-                        tags = tags,
-                        itemTags = itemTags,
-                        blueprintCatalog = blueprintCatalog,
-                        orderMode = timelineOrderMode,
-                        onOrderModeChange = viewModel::setTimelineOrderMode,
-                        pendingFocusFranchiseKey = pendingTimelineFocusKey,
-                        onConsumePendingFocus = viewModel::consumePendingTimelineFocus,
-                        globalSkipFiller = timelineSkipFiller,
-                        perFranchiseSkipFiller = timelineFillerOverrides,
-                        onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
-                        onOpenDetails = viewModel::openDetailsForItem,
-                        onOpenTimelineNode = viewModel::openTimelineNodeDetails,
-                        onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
-                        onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
-                        onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) },
-                        franchiseLogos = franchiseLogos
-                    )
-
-                    NovaTab.PROFILE -> ProfileScreen(
-                        displayName = displayName,
-                        items = activeItems,
-                        trashCount = trashItems.size,
-                        unreadHealthCount = unreadHealthCount,
-                        stats = vaultStats,
-                        hardware = hardware,
-                        tierPref = tierPref,
-                        activeTier = tierConfig.activeTier,
-                        hapticsEnabled = hapticsEnabled,
-                        toastSpeed = toastSpeed,
-                        remindersOn = remindersOn,
-                        autoPauseOn = autoPauseOn,
-                        notifOn = notifOn,
-                        showBacklog = showBacklog,
-                        notesCapacityMode = notesCapacityMode,
-                        lastBackupAt = lastBackupAt,
-                        onDisplayNameChange = viewModel::setDisplayName,
-                        onTierPrefChange = viewModel::setTierPreference,
-                        onHapticsChange = viewModel::setHapticsEnabled,
-                        onToastSpeedChange = viewModel::setToastSpeed,
-                        onRemindersChange = viewModel::setRemindersOn,
-                        onAutoPauseChange = viewModel::setAutoPauseOn,
-                        onNotifChange = viewModel::setNotifOn,
-                        onShowBacklogChange = viewModel::setShowBacklog,
-                        onNotesCapacityChange = viewModel::setNotesCapacityMode,
-                        onCreateBackup = viewModel::createBackupFile,
-                        onRestoreUri = viewModel::restoreFromUri,
-                        onForgetGhostMemory = viewModel::forgetGhostMemory,
-                        onClearCache = viewModel::clearEphemeralCache,
-                        onOpenTrash = { viewModel.pushRoute(SubRoute.Trash) },
-                        onOpenHealth = { viewModel.pushRoute(SubRoute.SystemHealth) },
-                        onOpenDataSources = { viewModel.pushRoute(SubRoute.DataSources) },
-                        onOpenDevLogs = { viewModel.pushRoute(SubRoute.DevLogs) },
-                        statusNotifPrefs = statusNotifPrefs,
-                        radarLastRunAt = radarLastRunAt,
-                        timelineSagaNotifOn = timelineSagaNotifOn,
-                        onStatusNotifChange = viewModel::setStatusNotifEnabled,
-                        onTimelineSagaNotifChange = viewModel::setTimelineSagaNotifOn,
-                        onCheckRadarNow = viewModel::runReleaseRadarCheckNow
-                    )
+                    NovaTab.HOME -> HomeTabHost(viewModel = viewModel)
+                    NovaTab.UNIVERSE -> UniverseTabHost(viewModel = viewModel)
+                    NovaTab.TIMELINES -> TimelinesTabHost(viewModel = viewModel)
+                    NovaTab.PROFILE -> ProfileTabHost(viewModel = viewModel, unreadHealthCount = unreadHealthCount)
                 }
             }
 
             // Sub-route Stack Overlay (Details, Notes, SuperTag, Trash, System Health, etc.)
-            AnimatedContent(
-                targetState = backStack.lastOrNull(),
-                transitionSpec = {
-                    val dur = tierConfig.heroTransitionMs
-                    if (targetState != null) {
-                        (fadeIn(tween(dur)) + scaleIn(initialScale = 0.97f, animationSpec = tween(dur))) togetherWith
-                            fadeOut(tween(dur / 2))
-                    } else {
-                        fadeIn(tween(140)) togetherWith
-                            (fadeOut(tween(160)) + scaleOut(targetScale = 0.97f, animationSpec = tween(160)))
-                    }
-                },
-                label = "subroute_overlay"
-            ) { route ->
-                when (route) {
-                    null -> {}
-                    is SubRoute.Details -> {
-                        val matchingRemoteSummary = detailRemote?.summary?.takeIf { remoteSum ->
-                            val routeSum = route.summary
-                            if (routeSum != null) {
-                                CanonicalMediaMatcher.canonicalKey(remoteSum.source, remoteSum.providerId) ==
-                                    CanonicalMediaMatcher.canonicalKey(routeSum.source, routeSum.providerId)
-                            } else {
-                                true
-                            }
-                        }
-                        val resolvedLocalItem = route.itemId?.let { id ->
-                            activeItems.firstOrNull { it.id == id }
-                        } ?: CanonicalMediaMatcher.findMatch(
-                            activeItems = activeItems,
-                            summary = route.summary ?: matchingRemoteSummary
-                        )
-                        DetailsScreen(
-                            localItem = resolvedLocalItem,
-                            fallbackSummary = route.summary,
-                            remoteDetails = detailRemote,
-                            isLoadingRemote = detailLoading,
-                            stats = vaultStats,
-                            allItems = activeItems,
-                            blueprintCatalog = blueprintCatalog,
-                            globalSkipFiller = timelineSkipFiller,
-                            perFranchiseSkipFiller = timelineFillerOverrides,
-                            onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
-                            onOpenTimelineNode = viewModel::openTimelineNodeDetails,
-                            onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
-                            onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
-                            onBack = { viewModel.handleBack() },
-                            onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
-                            onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
-                            onStepProgress = viewModel::stepItemProgress,
-                            onOpenNotes = { id, t, lim -> viewModel.pushRoute(SubRoute.Notes(id, t, lim)) },
-                            onOpenRelation = viewModel::openDetailsForSummary,
-                            onAddSuggestedPath = viewModel::addSuggestedPath
-                        )
-                    }
-                    is SubRoute.Notes -> {
-                        val notes by viewModel.repo.observeNotes(route.itemId).collectAsStateWithLifecycle(initialValue = emptyList())
-                        SecretNotesScreen(
-                            title = route.title,
-                            pageLimit = route.pageLimit,
-                            pages = notes,
-                            onSavePage = { pageIdx, txt ->
-                                viewModel.saveNotePage(route.itemId, pageIdx, txt)
-                            },
-                            onBack = { viewModel.handleBack() }
-                        )
-                    }
-                    is SubRoute.SuperTag -> {
-                        val superTag = tags.firstOrNull { it.id == route.tagId }
-                        val resolvedLogo = superTag?.let { t ->
-                            val low = t.name.lowercase()
-                            franchiseLogos[low] ?: blueprintCatalog.blueprints.firstOrNull {
-                                it.name.equals(t.name, ignoreCase = true) ||
-                                    it.key.equals(t.name, ignoreCase = true) ||
-                                    it.matchTitleKeywords.any { kw -> kw.equals(t.name, ignoreCase = true) }
-                            }?.let { bp -> bp.logoUrl ?: franchiseLogos[bp.key.lowercase()] }
-                        }
-                        SuperTagScreen(
-                            tag = superTag,
-                            allItems = activeItems,
-                            itemTags = itemTags,
-                            onOpenDetails = viewModel::openDetailsForItem,
-                            onBack = { viewModel.handleBack() },
-                            logoUrl = resolvedLogo
-                        )
-                    }
-                    SubRoute.Trash -> TrashScreen(
-                        trashItems = trashItems,
-                        onRestore = viewModel::restoreFromTrash,
-                        onDeleteForever = viewModel::deleteForever,
-                        onBack = { viewModel.handleBack() }
-                    )
-                    SubRoute.SystemHealth -> SystemHealthScreen(
-                        logs = systemLogs,
-                        onMarkRead = viewModel::markHealthLogsRead,
-                        onClearAll = viewModel::clearHealthLogs,
-                        onBack = { viewModel.handleBack() }
-                    )
-                    SubRoute.DataSources -> DataSourcesScreen(onBack = { viewModel.handleBack() })
-                    SubRoute.DevLogs -> DevLogsScreen(
-                        logs = systemLogs,
-                        onOpenDesignLab = { viewModel.pushRoute(SubRoute.DesignLab) },
-                        onBack = { viewModel.handleBack() },
-                        searchDebug = searchDebugSnapshot
-                    )
-                    SubRoute.DesignLab -> DesignLabScreen(onBack = { viewModel.handleBack() })
-                }
-            }
+            SubRouteOverlayHost(viewModel = viewModel, backStack = backStack)
 
             // Floating Onyx Island Bottom Navigation (5 items, Blueprint 3.1, hides on keyboard, sub-screens & open stack drawer)
             AnimatedVisibility(
@@ -550,44 +298,7 @@ fun NovaApp(viewModel: NovaViewModel) {
             } // Close blurred live-app layer so overlays/modals/toasts stay razor sharp above it!
 
             // Franchise Stack Drawer rendered strictly ABOVE FloatingOnyxIsland so bottom cards are never clipped
-            val drawerMeta = lastActiveStackMeta
-            if (drawerMeta != null) {
-                val view = LocalView.current
-                val haptics = rememberNovaHaptics()
-                FranchiseStackDrawer(
-                    visible = activeStackKey != null && activeStackItems.isNotEmpty(),
-                    franchiseName = drawerMeta.franchiseName,
-                    emblem = drawerMeta.emblem,
-                    accentHex = drawerMeta.accentHex,
-                    monogram = drawerMeta.monogram,
-                    status = activeStackKey?.status ?: drawerMeta.status,
-                    items = activeStackItems,
-                    onDismiss = {
-                        haptics.tick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
-                        viewModel.closeStackDrawer()
-                    },
-                    onOpenDetails = { id ->
-                        haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
-                        viewModel.closeStackDrawer()
-                        viewModel.openDetailsForItem(id)
-                    },
-                    onLongPressItem = { item ->
-                        haptics.thud(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
-                        viewModel.closeStackDrawer()
-                        viewModel.openPlusSheet(editingItemId = item.id)
-                    },
-                    onIncrement = { item -> viewModel.stepItemProgress(item, 1) },
-                    onDecrement = { item ->
-                        haptics.decrementTick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
-                        viewModel.stepItemProgress(item, -1)
-                    },
-                    onOpenMiniPad = { item ->
-                        haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
-                        viewModel.openMiniPad(item)
-                    },
-                    onResolveMissingArtwork = viewModel::resolveMissingArtwork
-                )
-            }
+            StackDrawerHost(viewModel = viewModel)
 
             // Toast Pill floating above Floating Onyx Island / Open Stack Drawer
             AnimatedVisibility(
@@ -607,32 +318,15 @@ fun NovaApp(viewModel: NovaViewModel) {
                 }
             }
 
-            // Plus Sheet Overlay with smooth scrim fade + spring sheet rise
+            // Plus Sheet Overlay (isolated state host)
             AnimatedVisibility(
                 visible = plusSheet.isOpen,
                 enter = fadeIn(tween(180)),
                 exit = fadeOut(tween(150))
             ) {
-                val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
-                PlusBottomSheet(
-                    state = plusSheet,
-                    existingItem = editingEntity,
-                    searchResults = providerSearchResults,
-                    onSearchQuery = viewModel::searchForPlusSheet,
-                    onImportGallery = viewModel::importGalleryPoster,
-                    onSaveDraft = viewModel::saveDraft,
-                    onDiscardDraft = viewModel::discardDraft,
-                    onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus ->
-                        viewModel.savePlusItem(
-                            editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
-                            rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
-                            provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus
-                        ) {}
-                    },
-                    onDismiss = viewModel::closePlusSheet,
-                    onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
-                    onRequestExtremeJumpConfirm = viewModel::requestExtremeJumpConfirm,
-                    remoteDetails = detailRemote,
+                PlusSheetHost(
+                    viewModel = viewModel,
+                    plusSheet = plusSheet,
                     sheetModifier = Modifier.animateEnterExit(
                         enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
                         exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })
@@ -937,4 +631,429 @@ private fun NavIslandItem(
             )
         }
     }
+}
+
+@Composable
+private fun HomeTabHost(viewModel: NovaViewModel) {
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+    val homeFilter by viewModel.homeFilter.collectAsStateWithLifecycle()
+    val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
+    val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
+    val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
+
+    HomeScreen(
+        allItems = activeItems,
+        filter = homeFilter,
+        stats = vaultStats,
+        remindersOn = remindersOn,
+        dismissedReminders = dismissedReminders,
+        onMediaTypeChange = viewModel::setHomeMediaType,
+        onStatusChange = viewModel::setHomeStatus,
+        onSearchChange = viewModel::setHomeSearch,
+        onSortChange = viewModel::setHomeSort,
+        onToggleReorder = viewModel::toggleReorderMode,
+        onMoveOrder = viewModel::moveWatchlistItem,
+        onOpenDetails = viewModel::openDetailsForItem,
+        onOpenPlus = { viewModel.openPlusSheet() },
+        onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
+        onStepProgress = viewModel::stepItemProgress,
+        onOpenMiniPad = viewModel::openMiniPad,
+        onSetStatus = viewModel::setItemStatus,
+        onTogglePin = viewModel::togglePinItem,
+        onDeleteItem = viewModel::deleteItemWithUndo,
+        onDismissReminder = viewModel::dismissReminderFor7Days,
+        onGoToTimelines = { viewModel.selectTab(NovaTab.TIMELINES) },
+        onGoToProfile = { viewModel.selectTab(NovaTab.PROFILE) },
+        onOpenStack = viewModel::openStackDrawer,
+        onResolveMissingArtwork = viewModel::resolveMissingArtwork
+    )
+}
+
+@Composable
+private fun UniverseTabHost(viewModel: NovaViewModel) {
+    val universeState by viewModel.universeState.collectAsStateWithLifecycle()
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+
+    UniverseScreen(
+        state = universeState,
+        vaultItems = activeItems,
+        onSelectCategory = viewModel::setUniverseCategory,
+        onSearchChange = viewModel::onUniverseSearchQueryChange,
+        onSearchFocusChange = viewModel::setUniverseSearchFocused,
+        onSubmitSearch = viewModel::submitUniverseSearch,
+        onExitSearch = viewModel::exitUniverseSearch,
+        onRemoveRecentSearch = viewModel::removeRecentSearch,
+        onClearRecentSearches = viewModel::clearRecentSearches,
+        onSelectGenre = viewModel::setUniverseGenre,
+        onSelectYear = viewModel::setUniverseYearFilter,
+        onSelectDiscoveryTag = viewModel::setUniverseDiscoveryTag,
+        onClearSearchFilters = viewModel::clearUniverseSearchFilters,
+        onRetrySearch = viewModel::retryUniverseSearch,
+        onOpenSummary = viewModel::openUniverseSummaryAndReset,
+        onAddFranchiseToTimeline = viewModel::addFranchiseToTimeline,
+        onQuickAdd = viewModel::quickAddFromUniverse,
+        onCreateCustom = { viewModel.openPlusSheet() },
+        onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
+        onLoadMoreSearch = viewModel::loadMoreSearchResults,
+        onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
+        onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }
+    )
+}
+
+@Composable
+private fun TimelinesTabHost(viewModel: NovaViewModel) {
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+    val tags by viewModel.tags.collectAsStateWithLifecycle()
+    val itemTags by viewModel.itemTags.collectAsStateWithLifecycle()
+    val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+    val timelineOrderMode by viewModel.timelineOrderMode.collectAsStateWithLifecycle()
+    val pendingTimelineFocusKey by viewModel.pendingTimelineFocusKey.collectAsStateWithLifecycle()
+    val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
+    val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+    val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
+
+    TimelinesTagsScreen(
+        allItems = activeItems,
+        tags = tags,
+        itemTags = itemTags,
+        blueprintCatalog = blueprintCatalog,
+        orderMode = timelineOrderMode,
+        onOrderModeChange = viewModel::setTimelineOrderMode,
+        pendingFocusFranchiseKey = pendingTimelineFocusKey,
+        onConsumePendingFocus = viewModel::consumePendingTimelineFocus,
+        globalSkipFiller = timelineSkipFiller,
+        perFranchiseSkipFiller = timelineFillerOverrides,
+        onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
+        onOpenDetails = viewModel::openDetailsForItem,
+        onOpenTimelineNode = viewModel::openTimelineNodeDetails,
+        onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+        onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
+        onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) },
+        onOpenTimelineByKey = viewModel::openTimelineByKey,
+        franchiseLogos = franchiseLogos
+    )
+}
+
+@Composable
+private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
+    val tierConfig = LocalNovaTier.current
+    val displayName by viewModel.displayName.collectAsStateWithLifecycle()
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+    val trashItems by viewModel.trashItems.collectAsStateWithLifecycle()
+    val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
+    val hardware by viewModel.hardwareSnapshot.collectAsStateWithLifecycle()
+    val tierPref by viewModel.tierPref.collectAsStateWithLifecycle()
+    val hapticsEnabled by viewModel.hapticsEnabled.collectAsStateWithLifecycle()
+    val toastSpeed by viewModel.toastSpeed.collectAsStateWithLifecycle()
+    val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
+    val autoPauseOn by viewModel.autoPauseOn.collectAsStateWithLifecycle()
+    val notifOn by viewModel.notifOn.collectAsStateWithLifecycle()
+    val showBacklog by viewModel.showBacklog.collectAsStateWithLifecycle()
+    val notesCapacityMode by viewModel.notesCapacityMode.collectAsStateWithLifecycle()
+    val lastBackupAt by viewModel.lastBackupAt.collectAsStateWithLifecycle()
+    val statusNotifPrefs by viewModel.statusNotifPrefs.collectAsStateWithLifecycle()
+    val radarLastRunAt by viewModel.radarLastRunAt.collectAsStateWithLifecycle()
+    val timelineSagaNotifOn by viewModel.timelineSagaNotifOn.collectAsStateWithLifecycle()
+
+    ProfileScreen(
+        displayName = displayName,
+        items = activeItems,
+        trashCount = trashItems.size,
+        unreadHealthCount = unreadHealthCount,
+        stats = vaultStats,
+        hardware = hardware,
+        tierPref = tierPref,
+        activeTier = tierConfig.activeTier,
+        hapticsEnabled = hapticsEnabled,
+        toastSpeed = toastSpeed,
+        remindersOn = remindersOn,
+        autoPauseOn = autoPauseOn,
+        notifOn = notifOn,
+        showBacklog = showBacklog,
+        notesCapacityMode = notesCapacityMode,
+        lastBackupAt = lastBackupAt,
+        onDisplayNameChange = viewModel::setDisplayName,
+        onTierPrefChange = viewModel::setTierPreference,
+        onHapticsChange = viewModel::setHapticsEnabled,
+        onToastSpeedChange = viewModel::setToastSpeed,
+        onRemindersChange = viewModel::setRemindersOn,
+        onAutoPauseChange = viewModel::setAutoPauseOn,
+        onNotifChange = viewModel::setNotifOn,
+        onShowBacklogChange = viewModel::setShowBacklog,
+        onNotesCapacityChange = viewModel::setNotesCapacityMode,
+        onCreateBackup = viewModel::createBackupFile,
+        onRestoreUri = viewModel::restoreFromUri,
+        onForgetGhostMemory = viewModel::forgetGhostMemory,
+        onClearCache = viewModel::clearEphemeralCache,
+        onOpenTrash = { viewModel.pushRoute(SubRoute.Trash) },
+        onOpenHealth = { viewModel.pushRoute(SubRoute.SystemHealth) },
+        onOpenDataSources = { viewModel.pushRoute(SubRoute.DataSources) },
+        onOpenDevLogs = { viewModel.pushRoute(SubRoute.DevLogs) },
+        statusNotifPrefs = statusNotifPrefs,
+        radarLastRunAt = radarLastRunAt,
+        timelineSagaNotifOn = timelineSagaNotifOn,
+        onStatusNotifChange = viewModel::setStatusNotifEnabled,
+        onTimelineSagaNotifChange = viewModel::setTimelineSagaNotifOn,
+        onCheckRadarNow = viewModel::runReleaseRadarCheckNow
+    )
+}
+
+@Composable
+private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRoute>) {
+    val tierConfig = LocalNovaTier.current
+    AnimatedContent(
+        targetState = backStack.lastOrNull(),
+        transitionSpec = {
+            val dur = tierConfig.heroTransitionMs
+            if (targetState != null) {
+                (fadeIn(tween(dur)) + scaleIn(initialScale = 0.97f, animationSpec = tween(dur))) togetherWith
+                    fadeOut(tween(dur / 2))
+            } else {
+                fadeIn(tween(140)) togetherWith
+                    (fadeOut(tween(160)) + scaleOut(targetScale = 0.97f, animationSpec = tween(160)))
+            }
+        },
+        label = "subroute_overlay"
+    ) { route ->
+        when (route) {
+            null -> {}
+            is SubRoute.Details -> {
+                val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+                val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
+                val detailLoading by viewModel.detailLoading.collectAsStateWithLifecycle()
+                val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
+                val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+                val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
+                val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+                val matchingRemoteSummary = detailRemote?.summary?.takeIf { remoteSum ->
+                    val routeSum = route.summary
+                    if (routeSum != null) {
+                        CanonicalMediaMatcher.canonicalKey(remoteSum.source, remoteSum.providerId) ==
+                            CanonicalMediaMatcher.canonicalKey(routeSum.source, routeSum.providerId)
+                    } else {
+                        true
+                    }
+                }
+                val resolvedLocalItem = route.itemId?.let { id ->
+                    activeItems.firstOrNull { it.id == id }
+                } ?: CanonicalMediaMatcher.findMatch(
+                    activeItems = activeItems,
+                    summary = route.summary ?: matchingRemoteSummary
+                )
+                DetailsScreen(
+                    localItem = resolvedLocalItem,
+                    fallbackSummary = route.summary,
+                    remoteDetails = detailRemote,
+                    isLoadingRemote = detailLoading,
+                    stats = vaultStats,
+                    allItems = activeItems,
+                    blueprintCatalog = blueprintCatalog,
+                    globalSkipFiller = timelineSkipFiller,
+                    perFranchiseSkipFiller = timelineFillerOverrides,
+                    onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
+                    onOpenTimelineNode = viewModel::openTimelineNodeDetails,
+                    onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+                    onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
+                    onBack = { viewModel.handleBack() },
+                    onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
+                    onEditItem = { id -> viewModel.openPlusSheet(editingItemId = id) },
+                    onStepProgress = viewModel::stepItemProgress,
+                    onOpenNotes = { id, t, lim -> viewModel.pushRoute(SubRoute.Notes(id, t, lim)) },
+                    onOpenRelation = viewModel::openDetailsForSummary,
+                    onAddSuggestedPath = viewModel::addSuggestedPath
+                )
+            }
+            is SubRoute.Notes -> {
+                val notes by viewModel.repo.observeNotes(route.itemId).collectAsStateWithLifecycle(initialValue = emptyList())
+                SecretNotesScreen(
+                    title = route.title,
+                    pageLimit = route.pageLimit,
+                    pages = notes,
+                    onSavePage = { pageIdx, txt ->
+                        viewModel.saveNotePage(route.itemId, pageIdx, txt)
+                    },
+                    onBack = { viewModel.handleBack() }
+                )
+            }
+            is SubRoute.SuperTag -> {
+                val tags by viewModel.tags.collectAsStateWithLifecycle()
+                val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+                val itemTags by viewModel.itemTags.collectAsStateWithLifecycle()
+                val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
+                val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+
+                if (route.tagId.startsWith("franchise:")) {
+                    val fKey = route.tagId.removePrefix("franchise:")
+                    val hub = remember(activeItems, tags, itemTags, blueprintCatalog, fKey) {
+                        com.example.domain.FranchiseTagHubBuilder.build(
+                            allItems = activeItems,
+                            allTags = tags,
+                            itemTags = itemTags,
+                            blueprintCatalog = blueprintCatalog
+                        ).franchiseHubs.firstOrNull { it.franchiseKey == fKey }
+                    }
+                    val resolvedLogo = hub?.let { h ->
+                        h.blueprint?.logoUrl?.takeIf { it.isNotBlank() }
+                            ?: franchiseLogos[h.franchiseKey.lowercase()]
+                            ?: franchiseLogos[h.franchiseName.lowercase()]
+                            ?: h.blueprint?.let { franchiseLogos[it.name.lowercase()] ?: franchiseLogos[it.key.lowercase()] }
+                    }
+                    SuperTagScreen(
+                        tag = hub?.let {
+                            com.example.data.local.TagEntity(
+                                id = route.tagId,
+                                name = it.franchiseName,
+                                colorHex = it.accentHex,
+                                createdAt = 0L
+                            )
+                        },
+                        allItems = activeItems,
+                        itemTags = itemTags,
+                        onOpenDetails = viewModel::openDetailsForItem,
+                        onBack = { viewModel.handleBack() },
+                        logoUrl = resolvedLogo,
+                        overrideItems = hub?.items
+                    )
+                } else {
+                    val superTag = tags.firstOrNull { it.id == route.tagId }
+                    val resolvedLogo = superTag?.let { t ->
+                        val low = t.name.lowercase()
+                        franchiseLogos[low] ?: blueprintCatalog.blueprints.firstOrNull {
+                            it.name.equals(t.name, ignoreCase = true) ||
+                                it.key.equals(t.name, ignoreCase = true) ||
+                                it.matchTitleKeywords.any { kw -> kw.equals(t.name, ignoreCase = true) }
+                        }?.let { bp -> bp.logoUrl ?: franchiseLogos[bp.key.lowercase()] }
+                    }
+                    SuperTagScreen(
+                        tag = superTag,
+                        allItems = activeItems,
+                        itemTags = itemTags,
+                        onOpenDetails = viewModel::openDetailsForItem,
+                        onBack = { viewModel.handleBack() },
+                        logoUrl = resolvedLogo
+                    )
+                }
+            }
+            SubRoute.Trash -> {
+                val trashItems by viewModel.trashItems.collectAsStateWithLifecycle()
+                TrashScreen(
+                    trashItems = trashItems,
+                    onRestore = viewModel::restoreFromTrash,
+                    onDeleteForever = viewModel::deleteForever,
+                    onBack = { viewModel.handleBack() }
+                )
+            }
+            SubRoute.SystemHealth -> {
+                val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
+                SystemHealthScreen(
+                    logs = systemLogs,
+                    onMarkRead = viewModel::markHealthLogsRead,
+                    onClearAll = viewModel::clearHealthLogs,
+                    onBack = { viewModel.handleBack() }
+                )
+            }
+            SubRoute.DataSources -> DataSourcesScreen(onBack = { viewModel.handleBack() })
+            SubRoute.DevLogs -> {
+                val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
+                val searchDebugSnapshot by viewModel.searchDebugSnapshot.collectAsStateWithLifecycle()
+                DevLogsScreen(
+                    logs = systemLogs,
+                    onOpenDesignLab = { viewModel.pushRoute(SubRoute.DesignLab) },
+                    onBack = { viewModel.handleBack() },
+                    searchDebug = searchDebugSnapshot
+                )
+            }
+            SubRoute.DesignLab -> DesignLabScreen(onBack = { viewModel.handleBack() })
+        }
+    }
+}
+
+@Composable
+private fun StackDrawerHost(viewModel: NovaViewModel) {
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+    val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
+    val lastActiveStackMeta by viewModel.lastActiveStackMeta.collectAsStateWithLifecycle()
+    val tierConfig = LocalNovaTier.current
+
+    val activeStackItems = remember(activeItems, activeStackKey) {
+        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(activeItems, key) }.orEmpty()
+    }
+    LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
+        if (activeStackKey != null && activeStackItems.isEmpty()) {
+            viewModel.closeStackDrawer()
+        }
+    }
+
+    val drawerMeta = lastActiveStackMeta
+    if (drawerMeta != null) {
+        val view = LocalView.current
+        val haptics = rememberNovaHaptics()
+        FranchiseStackDrawer(
+            visible = activeStackKey != null && activeStackItems.isNotEmpty(),
+            franchiseName = drawerMeta.franchiseName,
+            emblem = drawerMeta.emblem,
+            accentHex = drawerMeta.accentHex,
+            monogram = drawerMeta.monogram,
+            status = activeStackKey?.status ?: drawerMeta.status,
+            items = activeStackItems,
+            onDismiss = {
+                haptics.tick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                viewModel.closeStackDrawer()
+            },
+            onOpenDetails = { id ->
+                haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                viewModel.closeStackDrawer()
+                viewModel.openDetailsForItem(id)
+            },
+            onLongPressItem = { item ->
+                haptics.thud(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                viewModel.closeStackDrawer()
+                viewModel.openPlusSheet(editingItemId = item.id)
+            },
+            onIncrement = { item -> viewModel.stepItemProgress(item, 1) },
+            onDecrement = { item ->
+                haptics.decrementTick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                viewModel.stepItemProgress(item, -1)
+            },
+            onOpenMiniPad = { item ->
+                haptics.selection(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
+                viewModel.openMiniPad(item)
+            },
+            onResolveMissingArtwork = viewModel::resolveMissingArtwork
+        )
+    }
+}
+
+@Composable
+private fun PlusSheetHost(
+    viewModel: NovaViewModel,
+    plusSheet: com.example.ui.PlusSheetState,
+    sheetModifier: Modifier
+) {
+    val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+    val providerSearchResults by viewModel.providerSearchResults.collectAsStateWithLifecycle()
+    val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
+    val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
+
+    PlusBottomSheet(
+        state = plusSheet,
+        existingItem = editingEntity,
+        searchResults = providerSearchResults,
+        onSearchQuery = viewModel::searchForPlusSheet,
+        onImportGallery = viewModel::importGalleryPoster,
+        onSaveDraft = viewModel::saveDraft,
+        onDiscardDraft = viewModel::discardDraft,
+        onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus ->
+            viewModel.savePlusItem(
+                editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
+                rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
+                provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus
+            ) {}
+        },
+        onDismiss = viewModel::closePlusSheet,
+        onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
+        onRequestExtremeJumpConfirm = viewModel::requestExtremeJumpConfirm,
+        remoteDetails = detailRemote,
+        sheetModifier = sheetModifier
+    )
 }

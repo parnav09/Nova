@@ -1,0 +1,1205 @@
+package com.example.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.LocalOffer
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.local.ItemTagEntity
+import com.example.data.local.MediaItemEntity
+import com.example.data.local.TagEntity
+import com.example.domain.CanonicalGenreNormalizer
+import com.example.domain.FranchiseTagHub
+import com.example.domain.FranchiseTagHubBuilder
+import com.example.domain.SmartTagFilterEngine
+import com.example.domain.StoryBlueprintCatalog
+import com.example.domain.TagFilterMode
+import com.example.domain.TagSortOption
+import com.example.domain.TagVisualMeta
+import com.example.ui.design.ChameleonColor
+import com.example.ui.design.FranchiseLogoBadge
+import com.example.ui.design.NovaEmblemBadge
+import com.example.ui.design.NovaPosterImage
+import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.theme.FrostCyan
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.LocalNovaTier
+import com.example.ui.theme.OnyxRaised
+import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PureWhite
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TagsHubSection(
+    allItems: List<MediaItemEntity>,
+    tags: List<TagEntity>,
+    itemTags: List<ItemTagEntity>,
+    blueprintCatalog: StoryBlueprintCatalog,
+    franchiseLogos: Map<String, String>,
+    onOpenDetails: (String) -> Unit,
+    onOpenSuperTag: (String) -> Unit,
+    onOpenTimelineByKey: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+
+    // Inline Franchise Hub expansion & scoped controls
+    var expandedFranchiseKey by remember { mutableStateOf<String?>(null) }
+    var hubSelectedFormat by remember { mutableStateOf<String?>(null) }
+    var hubSelectedTagIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var hubFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
+    var hubSortOption by remember { mutableStateOf(TagSortOption.RECENT) }
+    var hubShowAllMatches by remember { mutableStateOf(false) }
+
+    // Personal Vault (default) vs Show All toggle + independent Format/Tag controls
+    var globalScopeAll by remember { mutableStateOf(false) }
+    var globalSelectedFormat by remember { mutableStateOf<String?>(null) }
+    var globalSelectedTagIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var globalFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
+    var globalSortOption by remember { mutableStateOf(TagSortOption.RECENT) }
+
+    val model = remember(allItems, tags, itemTags, blueprintCatalog) {
+        FranchiseTagHubBuilder.build(
+            allItems = allItems,
+            allTags = tags,
+            itemTags = itemTags,
+            blueprintCatalog = blueprintCatalog
+        )
+    }
+
+    val globalScopeItems = remember(allItems, model.personalItems, globalScopeAll) {
+        if (globalScopeAll) allItems.filter { it.status != "dropped" } else model.personalItems.filter { it.status != "dropped" }
+    }
+    val globalFormatCounts = remember(globalScopeItems) {
+        FranchiseTagHubBuilder.formatCountsForScope(globalScopeItems)
+    }
+    val globalTagEntities = remember(model.studioGenreCustomTags) {
+        model.studioGenreCustomTags.map { it.first }
+    }
+    val globalFilterResult = remember(
+        globalScopeItems,
+        globalTagEntities,
+        itemTags,
+        globalSelectedTagIds,
+        globalFilterMode,
+        globalSortOption,
+        globalSelectedFormat
+    ) {
+        SmartTagFilterEngine.filterAndSort(
+            allItems = globalScopeItems,
+            allTags = globalTagEntities,
+            itemTags = itemTags,
+            selectedTagIds = globalSelectedTagIds,
+            mode = globalFilterMode,
+            sort = globalSortOption,
+            mediaTypeFilter = globalSelectedFormat
+        )
+    }
+
+    // Only show tags that exist inside the current scope (or are currently selected)
+    val visibleGlobalTags = remember(model.studioGenreCustomTags, globalFilterResult.dynamicCountsByTagId, globalSelectedTagIds) {
+        model.studioGenreCustomTags
+            .filter { (tag, _) -> (globalFilterResult.dynamicCountsByTagId[tag.id] ?: 0) > 0 || tag.id in globalSelectedTagIds }
+            .sortedWith(
+                compareByDescending<Pair<TagEntity, TagVisualMeta>> { globalFilterResult.dynamicCountsByTagId[it.first.id] ?: 0 }
+                    .thenBy { it.first.name.lowercase() }
+            )
+    }
+
+    if (allItems.isEmpty()) {
+        Column(
+            modifier = modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                Icons.Rounded.LocalOffer,
+                contentDescription = null,
+                tint = FrostCyan.copy(alpha = 0.6f),
+                modifier = Modifier.size(44.dp)
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "No tags yet",
+                fontFamily = OutfitFontFamily,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                color = PureWhite
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Add any franchise timeline, anime, movie, or series to unlock smart Franchise Hubs and clean genre filtering.",
+                color = TextSecondary,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 24.dp)
+            )
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 124.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. FRANCHISES & EMBLEMS — Dynamic Blueprint-Matched Hubs with Inline Expansion
+        if (model.franchiseHubs.isNotEmpty()) {
+            item(key = "section_franchises_header") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "FRANCHISES & EMBLEMS",
+                        color = FrostCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp
+                    )
+                    Text(
+                        text = "${model.franchiseHubs.size} ${if (model.franchiseHubs.size == 1) "hub" else "hubs"}",
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            items(model.franchiseHubs, key = { "hub_${it.franchiseKey}" }) { hub ->
+                val isExpanded = expandedFranchiseKey == hub.franchiseKey
+                val hubAccent = ChameleonColor.parseHexOrNull(hub.accentHex) ?: FrostCyan
+                val resolvedLogo = hub.blueprint?.logoUrl?.takeIf { it.isNotBlank() }
+                    ?: franchiseLogos[hub.franchiseKey.lowercase()]
+                    ?: franchiseLogos[hub.franchiseName.lowercase()]
+                    ?: hub.blueprint?.let { franchiseLogos[it.name.lowercase()] ?: franchiseLogos[it.key.lowercase()] }
+
+                FranchiseHubInlineCard(
+                    hub = hub,
+                    logoUrl = resolvedLogo,
+                    accentColor = hubAccent,
+                    isExpanded = isExpanded,
+                    itemTags = itemTags,
+                    selectedFormat = if (isExpanded) hubSelectedFormat else null,
+                    selectedTagIds = if (isExpanded) hubSelectedTagIds else emptySet(),
+                    filterMode = hubFilterMode,
+                    sortOption = hubSortOption,
+                    showAllMatches = hubShowAllMatches,
+                    onToggleExpand = {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        if (isExpanded) {
+                            expandedFranchiseKey = null
+                        } else {
+                            expandedFranchiseKey = hub.franchiseKey
+                            hubSelectedFormat = null
+                            hubSelectedTagIds = emptySet()
+                            hubShowAllMatches = false
+                        }
+                    },
+                    onSelectFormat = { fmt ->
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        hubSelectedFormat = if (hubSelectedFormat == fmt) null else fmt
+                    },
+                    onToggleTag = { tid ->
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        hubSelectedTagIds = if (tid in hubSelectedTagIds) hubSelectedTagIds - tid else hubSelectedTagIds + tid
+                    },
+                    onModeChange = { m ->
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        hubFilterMode = m
+                    },
+                    onCycleSort = {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        hubSortOption = hubSortOption.next()
+                    },
+                    onClearFilters = {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        hubSelectedFormat = null
+                        hubSelectedTagIds = emptySet()
+                    },
+                    onToggleShowAllMatches = {
+                        hubShowAllMatches = !hubShowAllMatches
+                    },
+                    onOpenTimeline = {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        onOpenTimelineByKey(hub.franchiseKey)
+                    },
+                    onOpenOverview = {
+                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                        onOpenSuperTag("franchise:${hub.franchiseKey}")
+                    },
+                    onOpenDetails = onOpenDetails
+                )
+            }
+        }
+
+        // 2. PERSONAL VAULT / ALL VAULT TITLES — Separated cleanly with toggle
+        item(key = "section_personal_header") {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (globalScopeAll) "ALL VAULT TITLES" else "PERSONAL VAULT",
+                        color = FrostCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp
+                    )
+                    Text(
+                        text = "${globalScopeItems.size} ${if (globalScopeItems.size == 1) "title" else "titles"}",
+                        color = TextTertiary,
+                        fontSize = 11.sp
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = OnyxRaised,
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.testTag("tags_scope_toggle")
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        listOf(false to "Personal", true to "Show All").forEach { (isAll, label) ->
+                            val active = globalScopeAll == isAll
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    globalScopeAll = isAll
+                                    if (!isAll) {
+                                        // Clear selections that no longer exist in Personal scope gracefully
+                                        globalSelectedFormat = globalSelectedFormat?.takeIf { it in globalFormatCounts }
+                                    }
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (active) FrostCyan.copy(alpha = 0.22f) else Color.Transparent,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag(if (isAll) "tags_scope_all" else "tags_scope_personal")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) PureWhite else TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dedicated FORMATS row above genres (Cinema, Series, Anime, Manga)
+        if (globalFormatCounts.isNotEmpty()) {
+            item(key = "personal_formats_row") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "FORMATS",
+                        color = TextTertiary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp
+                    )
+                    FormatFilterRow(
+                        formatCounts = globalFormatCounts,
+                        totalCount = globalScopeItems.size,
+                        selectedFormat = globalSelectedFormat,
+                        accentColor = FrostCyan,
+                        tagPrefix = "global_format",
+                        onSelectFormat = { fmt ->
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            globalSelectedFormat = fmt
+                        }
+                    )
+                }
+            }
+        }
+
+        // Filter Bar for AND / OR / Sort / Clear
+        item(key = "personal_filter_bar") {
+            TagFilterControlBar(
+                matchCount = globalFilterResult.matchingItems.size,
+                selectedCount = globalSelectedTagIds.size + if (globalSelectedFormat != null) 1 else 0,
+                hasSelection = globalSelectedTagIds.isNotEmpty() || globalSelectedFormat != null,
+                filterMode = globalFilterMode,
+                sortOption = globalSortOption,
+                accentColor = FrostCyan,
+                tagPrefix = "tags",
+                onModeChange = { m ->
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    globalFilterMode = m
+                },
+                onCycleSort = {
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    globalSortOption = globalSortOption.next()
+                },
+                onClear = {
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    globalSelectedFormat = null
+                    globalSelectedTagIds = emptySet()
+                }
+            )
+        }
+
+        // STUDIOS, GENRES & CUSTOM cloud (deduplicated canonical genres + studios + user tags)
+        item(key = "section_genres_header") {
+            Text(
+                text = "STUDIOS, GENRES & CUSTOM",
+                color = TextTertiary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.4.sp
+            )
+        }
+
+        if (visibleGlobalTags.isEmpty()) {
+            item(key = "personal_tags_empty") {
+                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = if (globalScopeAll) "No genre or custom tags yet" else "No standalone Vault tags yet",
+                            color = PureWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (globalScopeAll) {
+                                "Add titles from Search to populate canonical genres."
+                            } else {
+                                "Your titles belong to Franchise Hubs above. Toggle Show All to browse every tag together."
+                            },
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        } else {
+            item(key = "personal_tags_cloud") {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    visibleGlobalTags.forEach { (tag, visual) ->
+                        val tagColor = ChameleonColor.parseHexOrNull(tag.colorHex)
+                            ?: ChameleonColor.parseHexOrNull(visual.accentHex)
+                            ?: FrostCyan
+                        val selected = tag.id in globalSelectedTagIds
+                        val count = globalFilterResult.dynamicCountsByTagId[tag.id] ?: 0
+                        val dimmed = globalSelectedTagIds.isNotEmpty() && !selected && count == 0 && globalFilterMode == TagFilterMode.AND
+                        TagChipPill(
+                            label = tag.name,
+                            count = count,
+                            accentColor = tagColor,
+                            selected = selected,
+                            dimmed = dimmed,
+                            visual = visual,
+                            testTagId = "tag_chip_${tag.id}",
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                globalSelectedTagIds = if (selected) globalSelectedTagIds - tag.id else globalSelectedTagIds + tag.id
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Filtered results for Personal Vault / Show All
+        if (globalSelectedTagIds.isNotEmpty() || globalSelectedFormat != null) {
+            val matching = globalFilterResult.matchingItems
+            val singleSelectedTag = if (globalSelectedTagIds.size == 1 && globalSelectedFormat == null) {
+                globalTagEntities.firstOrNull { it.id == globalSelectedTagIds.first() }
+            } else null
+
+            item(key = "personal_results_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = singleSelectedTag?.name
+                                ?: globalSelectedFormat?.let { CanonicalGenreNormalizer.formatLabelFor(it) }
+                                ?: "Combined Filter (${globalFilterMode.label})",
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 17.sp,
+                            color = PureWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val typeBreakdown = globalFilterResult.countByMediaType.entries.joinToString(" · ") { (t, c) ->
+                            "${CanonicalGenreNormalizer.formatLabelFor(t)} $c"
+                        }
+                        if (typeBreakdown.isNotBlank()) {
+                            Text(typeBreakdown, color = TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                    if (singleSelectedTag != null) {
+                        Surface(
+                            onClick = { onOpenSuperTag(singleSelectedTag.id) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = FrostCyan.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("open_super_tag_button")
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                                Text("Open Super Tag", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (matching.isEmpty()) {
+                item(key = "personal_results_empty") {
+                    EmptyFilterRecoveryCard(
+                        onSwitchToOr = { globalFilterMode = TagFilterMode.OR },
+                        onClear = {
+                            globalSelectedFormat = null
+                            globalSelectedTagIds = emptySet()
+                        }
+                    )
+                }
+            } else {
+                items(matching, key = { "personal_match_${it.id}" }) { item ->
+                    CompactTagResultCard(item = item, onOpenDetails = onOpenDetails)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FranchiseHubInlineCard(
+    hub: FranchiseTagHub,
+    logoUrl: String?,
+    accentColor: Color,
+    isExpanded: Boolean,
+    itemTags: List<ItemTagEntity>,
+    selectedFormat: String?,
+    selectedTagIds: Set<String>,
+    filterMode: TagFilterMode,
+    sortOption: TagSortOption,
+    showAllMatches: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelectFormat: (String?) -> Unit,
+    onToggleTag: (String) -> Unit,
+    onModeChange: (TagFilterMode) -> Unit,
+    onCycleSort: () -> Unit,
+    onClearFilters: () -> Unit,
+    onToggleShowAllMatches: () -> Unit,
+    onOpenTimeline: () -> Unit,
+    onOpenOverview: () -> Unit,
+    onOpenDetails: (String) -> Unit
+) {
+    val tier = LocalNovaTier.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = if (tier.allowTabSlide) tier.motionSpec() else tween(120),
+        label = "hub_chevron_${hub.franchiseKey}"
+    )
+    val formatSummary = remember(hub.formatCounts) {
+        hub.formatCounts.entries.joinToString(" · ") { (fmt, count) ->
+            "${count} ${CanonicalGenreNormalizer.formatLabelFor(fmt)}"
+        }
+    }
+    val progressFraction = if (hub.totalCount > 0) hub.completedCount.toFloat() / hub.totalCount.toFloat() else 0f
+
+    val hubTagEntities = remember(hub.subTags) { hub.subTags.map { it.first } }
+    val hubResult = remember(
+        hub.items,
+        hubTagEntities,
+        itemTags,
+        selectedTagIds,
+        filterMode,
+        sortOption,
+        selectedFormat,
+        isExpanded
+    ) {
+        if (!isExpanded) null
+        else SmartTagFilterEngine.filterAndSort(
+            allItems = hub.items,
+            allTags = hubTagEntities,
+            itemTags = itemTags,
+            selectedTagIds = selectedTagIds,
+            mode = filterMode,
+            sort = sortOption,
+            mediaTypeFilter = selectedFormat
+        )
+    }
+
+    SpatialGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("franchise_hub_${hub.franchiseKey}"),
+        shape = RoundedCornerShape(20.dp),
+        auroraAccent = if (isExpanded || tier.allowAuroraGlow) accentColor else null
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Hub header row (48.dp+ touch target)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (!logoUrl.isNullOrBlank()) {
+                    FranchiseLogoBadge(
+                        franchiseName = hub.franchiseName,
+                        logoUrl = logoUrl,
+                        emblem = hub.emblem,
+                        monogram = hub.monogram,
+                        accentColor = accentColor,
+                        height = 34.dp
+                    )
+                } else {
+                    NovaEmblemBadge(
+                        emblem = hub.emblem,
+                        monogram = hub.monogram,
+                        accentColor = accentColor,
+                        size = 40.dp,
+                        circular = true
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = hub.franchiseName,
+                        fontFamily = OutfitFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = PureWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = buildString {
+                            if (formatSummary.isNotBlank()) append(formatSummary)
+                            append(" · ${hub.completedCount}/${hub.totalCount} done")
+                        },
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = accentColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f))
+                ) {
+                    Text(
+                        text = "${hub.totalCount}",
+                        color = PureWhite,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = if (isExpanded) "Collapse ${hub.franchiseName}" else "Expand ${hub.franchiseName}",
+                    tint = if (isExpanded) accentColor else TextSecondary,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .rotate(chevronRotation)
+                )
+            }
+
+            // Subtle franchise completion bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .height(2.5.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(GlassFillBright.copy(alpha = 0.45f))
+            ) {
+                if (progressFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressFraction.coerceIn(0f, 1f))
+                            .height(2.5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(accentColor)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(if (isExpanded) 12.dp else 10.dp))
+
+            // Inline Expanded Glass Hub Panel
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = if (tier.allowTabSlide) fadeIn(tier.motionSpec()) + expandVertically(tier.motionSpec()) else fadeIn(tween(140)),
+                exit = if (tier.allowTabSlide) fadeOut(tween(120)) + shrinkVertically(tween(160)) else fadeOut(tween(100))
+            ) {
+                val res = hubResult
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Quick hub shortcuts
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = onOpenTimeline,
+                            shape = RoundedCornerShape(999.dp),
+                            color = accentColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .weight(1f)
+                                .testTag("hub_open_timeline_${hub.franchiseKey}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(Icons.Rounded.Timeline, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open Timeline", color = PureWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+                        Surface(
+                            onClick = onOpenOverview,
+                            shape = RoundedCornerShape(999.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .weight(1f)
+                                .testTag("hub_open_overview_${hub.franchiseKey}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Full Overview", color = TextPrimaryOrWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    // Scoped Format Row
+                    if (hub.formatCounts.size >= 1) {
+                        FormatFilterRow(
+                            formatCounts = hub.formatCounts,
+                            totalCount = hub.totalCount,
+                            selectedFormat = selectedFormat,
+                            accentColor = accentColor,
+                            tagPrefix = "hub_${hub.franchiseKey}_format",
+                            onSelectFormat = onSelectFormat
+                        )
+                    }
+
+                    // Scoped Sub-Tags cloud
+                    if (hub.subTags.isNotEmpty() && res != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "SUB-TAGS IN ${hub.franchiseName.uppercase()}",
+                                color = accentColor,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.2.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                hub.subTags.forEach { (tag, visual) ->
+                                    val count = res.dynamicCountsByTagId[tag.id] ?: 0
+                                    val selected = tag.id in selectedTagIds
+                                    val dimmed = selectedTagIds.isNotEmpty() && !selected && count == 0 && filterMode == TagFilterMode.AND
+                                    val tagColor = ChameleonColor.parseHexOrNull(tag.colorHex) ?: accentColor
+                                    TagChipPill(
+                                        label = tag.name,
+                                        count = count,
+                                        accentColor = tagColor,
+                                        selected = selected,
+                                        dimmed = dimmed,
+                                        visual = visual,
+                                        testTagId = "hub_tag_${hub.franchiseKey}_${tag.id}",
+                                        onClick = { onToggleTag(tag.id) }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No genre tags synced for this franchise yet.",
+                            color = TextTertiary,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    // Scoped AND / OR / Sort / Clear bar
+                    val displayList = if (selectedTagIds.isNotEmpty() || selectedFormat != null) {
+                        res?.matchingItems.orEmpty()
+                    } else {
+                        hub.items
+                    }
+                    TagFilterControlBar(
+                        matchCount = displayList.size,
+                        selectedCount = selectedTagIds.size + if (selectedFormat != null) 1 else 0,
+                        hasSelection = selectedTagIds.isNotEmpty() || selectedFormat != null,
+                        filterMode = filterMode,
+                        sortOption = sortOption,
+                        accentColor = accentColor,
+                        tagPrefix = "hub_${hub.franchiseKey}",
+                        onModeChange = onModeChange,
+                        onCycleSort = onCycleSort,
+                        onClear = onClearFilters
+                    )
+
+                    if (displayList.isEmpty()) {
+                        EmptyFilterRecoveryCard(
+                            onSwitchToOr = { onModeChange(TagFilterMode.OR) },
+                            onClear = onClearFilters
+                        )
+                    } else {
+                        val previewLimit = 8
+                        val shown = if (showAllMatches || displayList.size <= previewLimit) displayList else displayList.take(previewLimit)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            shown.forEach { item ->
+                                CompactTagResultCard(item = item, onOpenDetails = onOpenDetails)
+                            }
+                            if (displayList.size > previewLimit) {
+                                Surface(
+                                    onClick = onToggleShowAllMatches,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = OnyxRaised,
+                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = if (showAllMatches) "Show fewer" else "Show all ${displayList.size} titles",
+                                            color = accentColor,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val TextPrimaryOrWhite = Color(0xFFEAEFF7)
+
+@Composable
+private fun FormatFilterRow(
+    formatCounts: Map<String, Int>,
+    totalCount: Int,
+    selectedFormat: String?,
+    accentColor: Color,
+    tagPrefix: String,
+    onSelectFormat: (String?) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val allActive = selectedFormat == null
+        Surface(
+            onClick = { onSelectFormat(null) },
+            shape = RoundedCornerShape(999.dp),
+            color = if (allActive) accentColor.copy(alpha = 0.22f) else OnyxRaised,
+            border = BorderStroke(1.dp, if (allActive) accentColor else GlassBorder),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag("${tagPrefix}_all")
+        ) {
+            Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    text = "All · $totalCount",
+                    color = if (allActive) PureWhite else TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (allActive) FontWeight.Bold else FontWeight.SemiBold
+                )
+            }
+        }
+        formatCounts.forEach { (fmt, count) ->
+            val active = selectedFormat.equals(fmt, ignoreCase = true)
+            Surface(
+                onClick = { onSelectFormat(if (active) null else fmt) },
+                shape = RoundedCornerShape(999.dp),
+                color = if (active) accentColor.copy(alpha = 0.22f) else OnyxRaised,
+                border = BorderStroke(1.dp, if (active) accentColor else GlassBorder),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("${tagPrefix}_$fmt")
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "${CanonicalGenreNormalizer.formatLabelFor(fmt)} · $count",
+                        color = if (active) PureWhite else TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TagFilterControlBar(
+    matchCount: Int,
+    selectedCount: Int,
+    hasSelection: Boolean,
+    filterMode: TagFilterMode,
+    sortOption: TagSortOption,
+    accentColor: Color,
+    tagPrefix: String,
+    onModeChange: (TagFilterMode) -> Unit,
+    onCycleSort: () -> Unit,
+    onClear: () -> Unit
+) {
+    SpatialGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("${tagPrefix}_filter_bar"),
+        shape = RoundedCornerShape(16.dp),
+        auroraAccent = if (hasSelection) accentColor else null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (hasSelection) accentColor else TextTertiary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = if (hasSelection) {
+                            "$matchCount ${if (matchCount == 1) "match" else "matches"} · $selectedCount active"
+                        } else {
+                            "Combine genres with AND / OR"
+                        },
+                        color = if (hasSelection) PureWhite else TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (hasSelection) {
+                    Surface(
+                        onClick = onClear,
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("${tagPrefix}_filter_clear")
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                            Text("Clear", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(TagFilterMode.AND, TagFilterMode.OR).forEach { m ->
+                    val active = filterMode == m
+                    Surface(
+                        onClick = { onModeChange(m) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (active) accentColor.copy(alpha = 0.2f) else OnyxRaised,
+                        border = BorderStroke(1.dp, if (active) accentColor else GlassBorder),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("${tagPrefix}_mode_${m.name.lowercase()}")
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = m.label,
+                                color = if (active) accentColor else TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    onClick = onCycleSort,
+                    shape = RoundedCornerShape(999.dp),
+                    color = OnyxRaised,
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("${tagPrefix}_sort_cycle")
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Sort: ${sortOption.label}",
+                            color = PureWhite,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TagChipPill(
+    label: String,
+    count: Int,
+    accentColor: Color,
+    selected: Boolean,
+    dimmed: Boolean,
+    visual: TagVisualMeta,
+    testTagId: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) accentColor.copy(alpha = 0.25f) else OnyxRaised,
+        border = BorderStroke(
+            1.dp,
+            if (selected) accentColor else accentColor.copy(alpha = if (dimmed) 0.16f else 0.36f)
+        ),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .testTag(testTagId)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 8.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            NovaEmblemBadge(
+                emblem = visual.emblem,
+                monogram = visual.monogram,
+                accentColor = accentColor,
+                size = 24.dp,
+                circular = true
+            )
+            Text(
+                text = "$label · $count",
+                color = when {
+                    selected -> PureWhite
+                    dimmed -> TextTertiary
+                    else -> TextPrimaryOrWhite
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactTagResultCard(
+    item: MediaItemEntity,
+    onOpenDetails: (String) -> Unit
+) {
+    SpatialGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenDetails(item.id) }
+            .testTag("tag_result_${item.id}"),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            NovaPosterImage(
+                title = item.title,
+                posterUrlOrPath = item.posterUrl,
+                accentHexA = item.accentA,
+                accentHexB = item.accentB,
+                shape = RoundedCornerShape(9.dp),
+                modifier = Modifier.width(40.dp)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    item.title,
+                    color = PureWhite,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${CanonicalGenreNormalizer.formatLabelFor(item.mediaType)} · ${item.status.replaceFirstChar { it.uppercase() }}",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyFilterRecoveryCard(
+    onSwitchToOr: () -> Unit,
+    onClear: () -> Unit
+) {
+    SpatialGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "No titles match all selected filters",
+                color = PureWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    onClick = onSwitchToOr,
+                    shape = RoundedCornerShape(999.dp),
+                    color = FrostCyan.copy(alpha = 0.18f),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                        Text("Try Any (OR)", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Surface(
+                    onClick = onClear,
+                    shape = RoundedCornerShape(999.dp),
+                    color = GlassFillBright,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                        Text("Clear", color = PureWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -50,12 +50,18 @@ class ReleaseRadarWorker(
             val loader = com.example.data.TimelineBlueprintLoader(applicationContext)
             val digestEtag = dao.getSetting(com.example.data.TimelineBlueprintLoader.CACHE_KEY_DIGEST_ETAG)
             val digestVer = dao.getSetting(com.example.data.TimelineBlueprintLoader.CACHE_KEY_DIGEST_VER)?.toIntOrNull() ?: 0
+            val coveredByDigest = mutableSetOf<String>()
             runCatching {
                 val digestResult = loader.fetchRadarDigestIfProxyConfigured(digestVer, digestEtag)
                 if (digestResult != null) {
                     val (body, newEtag) = digestResult
                     val json = org.json.JSONObject(body)
                     val nextVer = json.optInt("version", digestVer)
+                    val patches = com.example.data.TimelineBlueprintLoader.parseRadarDigestPatches(body)
+                    if (patches.isNotEmpty()) {
+                        coveredByDigest.addAll(repo.applyRadarDigestPatches(patches))
+                        Log.i(TAG, "Applied ${coveredByDigest.size} delta updates from edge radar digest")
+                    }
                     if (nextVer > digestVer) {
                         repo.setSetting(com.example.data.TimelineBlueprintLoader.CACHE_KEY_DIGEST_VER, nextVer.toString())
                     }
@@ -66,7 +72,7 @@ class ReleaseRadarWorker(
             }
 
             // Step 2: Version-merged catalog sync, automatic self-healing of bad/replaced IDs,
-            // and silent auto-append of new phases/sagas/movies as Plan
+            // future-date unreleased correction, and silent auto-append of new phases/sagas/movies as Plan
             runCatching {
                 val catalog = repo.loadBlueprintCatalog(loader, allowRemoteSync = true)
                 val healedIds = repo.reconcileAndHealTimelinesFromCatalog(catalog)
@@ -81,8 +87,11 @@ class ReleaseRadarWorker(
                 }
             }
 
-            // Step 3: Gentle per-item fallback checks for tracked titles not yet covered by digest
-            val allItems = dao.getAllActiveItems()
+            // Step 3: Gentle per-item fallback checks ONLY for tracked titles not yet covered by edge digest
+            val allItems = dao.getAllActiveItems().filterNot { item ->
+                val cKey = com.example.domain.CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                !forceCheckAll && cKey in coveredByDigest
+            }
             val radarByItemId = allItems.mapNotNull { item ->
                 dao.getRadarState(item.id)?.let { item.id to it }
             }.toMap()
@@ -213,12 +222,15 @@ class ReleaseRadarWorker(
                 .setRequiredNetworkType(NetworkType.UNMETERED)
                 .setRequiresBatteryNotLow(true)
                 .build()
+            // Deterministic per-device jitter (0-90 min) so simultaneous friend devices never spike together
+            val jitterMinutes = computeDeviceJitterMinutes(context)
             val request = PeriodicWorkRequestBuilder<ReleaseRadarWorker>(
                 repeatInterval = 12L,
                 repeatIntervalTimeUnit = TimeUnit.HOURS,
                 flexTimeInterval = 2L,
                 flexTimeIntervalUnit = TimeUnit.HOURS
             )
+                .setInitialDelay(jitterMinutes, TimeUnit.MINUTES)
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.MINUTES)
                 .build()
@@ -230,6 +242,16 @@ class ReleaseRadarWorker(
                     request
                 )
             }
+        }
+
+        internal fun computeDeviceJitterMinutes(context: Context): Long {
+            val prefs = context.getSharedPreferences("nova_sync_meta", Context.MODE_PRIVATE)
+            val seed = prefs.getString("device_jitter_seed", null) ?: run {
+                val created = java.util.UUID.randomUUID().toString()
+                prefs.edit().putString("device_jitter_seed", created).apply()
+                created
+            }
+            return (seed.hashCode().toLong() and 0x7FFFFFFFL) % 90L
         }
 
         fun enqueueCheckNow(context: Context) {

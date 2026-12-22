@@ -181,13 +181,17 @@ fun SuperTagScreen(
     itemTags: List<ItemTagEntity>,
     onOpenDetails: (String) -> Unit,
     onBack: () -> Unit,
-    logoUrl: String? = null
+    logoUrl: String? = null,
+    overrideItems: List<MediaItemEntity>? = null
 ) {
-    val linkedIds = remember(tag?.id, itemTags) {
-        if (tag == null) emptySet() else itemTags.filter { it.tagId == tag.id }.map { it.itemId }.toSet()
+    val linkedIds = remember(tag?.id, itemTags, overrideItems) {
+        if (overrideItems != null || tag == null) emptySet()
+        else itemTags.filter { it.tagId == tag.id }.map { it.itemId }.toSet()
     }
-    val matching = remember(allItems, linkedIds) { allItems.filter { it.id in linkedIds } }
-    val grouped = remember(matching) { matching.groupBy { it.mediaType } }
+    val matching = remember(allItems, linkedIds, overrideItems) {
+        overrideItems ?: allItems.filter { it.id in linkedIds }
+    }
+    val grouped = remember(matching) { matching.groupBy { it.mediaType.lowercase() } }
 
     Column(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
         SubScreenHeader(tag?.name ?: "Super Tag", onBack)
@@ -198,7 +202,7 @@ fun SuperTagScreen(
             item {
                 val summaryLine = grouped.entries.joinToString(" · ") { (type, list) ->
                     val done = list.count { it.status == "completed" }
-                    "${type.replaceFirstChar { it.uppercase() }} $done/${list.size}"
+                    "${com.example.domain.CanonicalGenreNormalizer.formatLabelFor(type)} $done/${list.size}"
                 }
                 val visual = tag?.let { SmartIdentityEngine.resolveTagVisual(it.name) }
                 val tagAccent = tag?.let { ChameleonColor.parseHexOrNull(it.colorHex) }
@@ -221,7 +225,13 @@ fun SuperTagScreen(
                             )
                         }
                         Column {
-                            Text("FRANCHISE OVERVIEW", color = tagAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                            Text(
+                                if (overrideItems != null) "FRANCHISE OVERVIEW" else "TAG OVERVIEW",
+                                color = tagAccent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp
+                            )
                             Spacer(Modifier.height(6.dp))
                             Text(summaryLine.ifBlank { "No linked items" }, color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         }
@@ -230,7 +240,13 @@ fun SuperTagScreen(
             }
             grouped.forEach { (type, list) ->
                 item {
-                    Text(type.replaceFirstChar { it.uppercase() }, fontFamily = OutfitFontFamily, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = PureWhite)
+                    Text(
+                        com.example.domain.CanonicalGenreNormalizer.formatLabelFor(type),
+                        fontFamily = OutfitFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        color = PureWhite
+                    )
                 }
                 items(list, key = { it.id }) { item ->
                     SpatialGlassSurface(

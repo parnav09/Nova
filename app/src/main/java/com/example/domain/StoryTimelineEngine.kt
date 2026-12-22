@@ -40,9 +40,25 @@ object StoryTimelineEngine {
         }
     }
 
-    private fun isUpcomingStatus(status: String?): Boolean =
-        status.equals("upcoming", ignoreCase = true) ||
-            status.equals("not_yet_released", ignoreCase = true)
+    private fun isUpcomingNode(status: String?, releaseDate: String?): Boolean =
+        MediaTerminology.isUnreleased(status, releaseDate)
+
+    private fun verifiedRuntimeOrNull(
+        isUpcoming: Boolean,
+        liveRuntime: Int?,
+        localItem: MediaItemEntity?,
+        blueprintRuntime: Int? = null
+    ): Int? {
+        if (isUpcoming) return null
+        val liveOk = liveRuntime?.takeIf { it > 0 }
+        if (liveOk != null) return liveOk
+        val localOk = localItem?.takeIf {
+            it.runtimeSource.equals("provider", ignoreCase = true) ||
+                it.runtimeSource.equals("user", ignoreCase = true)
+        }?.runtimeMin?.takeIf { it > 0 }
+        if (localOk != null) return localOk
+        return blueprintRuntime?.takeIf { it > 0 }
+    }
 
     private fun formatBadgeFor(format: String, mediaType: String): String {
         val fmt = format.uppercase(Locale.ROOT).trim()
@@ -190,7 +206,10 @@ object StoryTimelineEngine {
                         posterUrl = item.posterUrl,
                         accentHex = item.accentA,
                         totalEpisodes = item.totalEpisodes,
-                        runtimeMin = item.runtimeMin,
+                        runtimeMin = item.runtimeMin.takeIf {
+                            item.runtimeSource.equals("provider", ignoreCase = true) ||
+                                item.runtimeSource.equals("user", ignoreCase = true)
+                        },
                         providerFormat = if (item.isMovie) "MOVIE" else if (item.mediaType == "series") "TV" else "TV",
                         airingStatus = item.airingStatus,
                         releaseDate = item.releaseDate,
@@ -272,7 +291,8 @@ object StoryTimelineEngine {
                     compareBy<BlueprintNode>(
                         {
                             val live = liveByKey[it.canonicalKey]
-                            if (isUpcomingStatus(live?.airingStatus)) 1 else 0
+                            val rel = live?.releaseDate?.takeIf { d -> d.isNotBlank() } ?: it.releaseDate
+                            if (isUpcomingNode(live?.airingStatus, rel)) 1 else 0
                         },
                         {
                             val live = liveByKey[it.canonicalKey]
@@ -366,8 +386,8 @@ object StoryTimelineEngine {
             ?: bn.releaseDate
         val resolvedStatus = live?.airingStatus?.takeIf { it != "unknown" }
             ?: local?.airingStatus?.takeIf { it != "unknown" }
-            ?: "finished"
-        val upcoming = isUpcomingStatus(resolvedStatus)
+            ?: if (MediaTerminology.isFutureReleaseDate(resolvedRelease)) "upcoming" else "finished"
+        val upcoming = isUpcomingNode(resolvedStatus, resolvedRelease)
         val totalEp = live?.totalEpisodes ?: local?.totalEpisodes ?: bn.totalEpisodes
         val epStart = if (useFullSeriesBounds) null else bn.episodeStart
         val epEnd = if (useFullSeriesBounds) null else bn.episodeEnd
@@ -415,7 +435,7 @@ object StoryTimelineEngine {
             episodeStart = epStart,
             episodeEnd = epEnd,
             totalEpisodes = totalEp,
-            runtimeMin = live?.runtimeMin ?: local?.runtimeMin ?: bn.runtimeMin,
+            runtimeMin = verifiedRuntimeOrNull(upcoming, live?.runtimeMin, local, bn.runtimeMin),
             canonClass = bn.canonClass,
             isBreakpoint = if (useFullSeriesBounds) false else bn.isBreakpoint,
             breakpointNote = if (useFullSeriesBounds) null else bn.breakpointNote,
@@ -455,7 +475,7 @@ object StoryTimelineEngine {
         val sorted = if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
             distinct.sortedWith(
                 compareBy<Pair<UnifiedMediaSummary, String>>(
-                    { if (isUpcomingStatus(it.first.airingStatus)) 1 else 0 },
+                    { if (isUpcomingNode(it.first.airingStatus, it.first.releaseDate)) 1 else 0 },
                     { sortableReleaseDate(it.first.releaseDate) },
                     { it.first.title.lowercase(Locale.ROOT) }
                 )
@@ -464,7 +484,7 @@ object StoryTimelineEngine {
             // My Order fallback for uncurated titles: mainline spine first chronologically, side entries placed chronologically alongside
             distinct.sortedWith(
                 compareBy<Pair<UnifiedMediaSummary, String>>(
-                    { if (isUpcomingStatus(it.first.airingStatus)) 1 else 0 },
+                    { if (isUpcomingNode(it.first.airingStatus, it.first.releaseDate)) 1 else 0 },
                     { sortableReleaseDate(it.first.releaseDate) },
                     { it.first.seasonNumber ?: 99 },
                     { it.first.title.lowercase(Locale.ROOT) }
@@ -475,7 +495,7 @@ object StoryTimelineEngine {
         val nodes = sorted.mapIndexed { idx, (s, relHint) ->
             val key = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId)
             val local = vaultByKey[key]
-            val upcoming = isUpcomingStatus(s.airingStatus)
+            val upcoming = isUpcomingNode(s.airingStatus, s.releaseDate)
             val isMovie = s.mediaType.equals("movie", ignoreCase = true) || s.providerFormat.equals("MOVIE", ignoreCase = true)
             val completed = when {
                 upcoming || local == null -> false
@@ -497,7 +517,7 @@ object StoryTimelineEngine {
                 posterUrl = s.posterUrl ?: local?.posterUrl,
                 accentHex = s.accentHex ?: local?.accentA,
                 totalEpisodes = s.totalEpisodes ?: local?.totalEpisodes,
-                runtimeMin = s.runtimeMin ?: local?.runtimeMin,
+                runtimeMin = verifiedRuntimeOrNull(upcoming, s.runtimeMin, local),
                 canonClass = StoryCanonClass.CANON,
                 isBreakpoint = false,
                 isUpcoming = upcoming,

@@ -179,24 +179,42 @@ object SmartIdentityEngine {
             listOf("stranger things")),
         EmblemRule("breakingbad", "Breaking Bad", "Heisenberg", EmblemKind.ATOM_RING, "#35C8FF",
             listOf("breaking bad", "better call saul")),
-        EmblemRule("marvel", "Marvel", "Multiverse", EmblemKind.DELTA_SHIELD, "#FF4252",
-            listOf("avengers", "spider-man", "spiderman", "iron man", "guardians of the galaxy", "loki", "deadpool", "x-men")),
-        EmblemRule("starwars", "Star Wars", "Galactic", EmblemKind.STAR_FIVE, "#4DE3FF",
-            listOf("star wars", "mandalorian", "andor", "ahsoka")),
-        EmblemRule("lotr", "Middle-earth", "One Ring", EmblemKind.CROWN_CREST, "#F5C451",
+        EmblemRule("marvel", "Marvel Cinematic Universe", "Marvel Cinematic Universe", EmblemKind.DELTA_SHIELD, "#FF4252",
+            listOf("avengers", "spider-man", "spiderman", "iron man", "guardians of the galaxy", "loki", "deadpool", "x-men", "visionquest", "thunderbolts", "captain america", "black panther", "doctor strange", "thor", "ant-man", "wanda", "hawkeye", "moon knight", "she-hulk", "daredevil", "agatha", "fantastic four", "shang-chi", "eternals", "marvel")),
+        EmblemRule("mcu", "Marvel Cinematic Universe", "Marvel Cinematic Universe", EmblemKind.DELTA_SHIELD, "#FF4252",
+            listOf("mcu")),
+        EmblemRule("dc", "DC Universe", "DC Universe", EmblemKind.BOLT_SHIELD, "#4DE3FF",
+            listOf("batman", "superman", "wonder woman", "aquaman", "justice league", "peacemaker", "suicide squad", "shazam", "black adam", "green lantern", "supergirl", "creature commandos", "penguin")),
+        EmblemRule("johnwick", "John Wick", "John Wick", EmblemKind.BLADE_CRESCENT, "#D99B43",
+            listOf("john wick", "continental", "ballerina")),
+        EmblemRule("harrypotter", "Wizarding World", "Wizarding World", EmblemKind.LOTUS_STAR, "#F5C451",
+            listOf("harry potter", "fantastic beasts", "hogwarts", "wizarding world")),
+        EmblemRule("starwars", "Star Wars", "Star Wars", EmblemKind.STAR_FIVE, "#4DE3FF",
+            listOf("star wars", "mandalorian", "andor", "ahsoka", "obi-wan", "boba fett", "clone wars", "bad batch", "acolyte", "skeleton crew")),
+        EmblemRule("lotr", "Middle-earth", "Middle-earth", EmblemKind.CROWN_CREST, "#F5C451",
             listOf("lord of the rings", "the hobbit", "rings of power")),
-        EmblemRule("ghibli", "Studio Ghibli", "Ghibli", EmblemKind.LEAF_SWIRL, "#6CE0A0",
+        EmblemRule("ghibli", "Studio Ghibli", "Studio Ghibli", EmblemKind.LEAF_SWIRL, "#6CE0A0",
             listOf("spirited away", "princess mononoke", "totoro", "howl's moving castle", "kiki's delivery", "boy and the heron")),
-        EmblemRule("dune", "Dune", "Arrakis", EmblemKind.SUN_FLAME, "#E89B4D",
+        EmblemRule("dune", "Dune", "Dune", EmblemKind.SUN_FLAME, "#E89B4D",
             listOf("dune"))
     )
 
     private val ruleByTagLower: Map<String, EmblemRule> by lazy {
-        rules.associateBy { it.tagLabel.lowercase(Locale.ROOT) }
+        val map = LinkedHashMap<String, EmblemRule>()
+        rules.forEach { rule ->
+            map.putIfAbsent(rule.tagLabel.lowercase(Locale.ROOT), rule)
+            map.putIfAbsent(rule.franchiseName.lowercase(Locale.ROOT), rule)
+        }
+        map
     }
 
     private val ruleByFranchiseLower: Map<String, EmblemRule> by lazy {
-        rules.associateBy { it.canonicalKey.lowercase(Locale.ROOT) }
+        val map = LinkedHashMap<String, EmblemRule>()
+        rules.forEach { rule ->
+            map.putIfAbsent(rule.canonicalKey.lowercase(Locale.ROOT), rule)
+            map.putIfAbsent(FuzzySearchEngine.compactKey(rule.franchiseName), rule)
+        }
+        map
     }
 
     private val notableStudios = setOf(
@@ -206,7 +224,10 @@ object SmartIdentityEngine {
         "david production", "jcstaff", "j.c.staff", "studio bind", "white fox", "kinema citrus"
     )
 
-    fun resolveForItem(item: MediaItemEntity): SmartIdentity {
+    fun resolveForItem(
+        item: MediaItemEntity,
+        blueprintCatalog: StoryBlueprintCatalog? = null
+    ): SmartIdentity {
         val alts = parseJsonList(item.altTitlesJson)
         val genres = parseJsonList(item.genresJson)
         return resolve(
@@ -214,7 +235,11 @@ object SmartIdentityEngine {
             altTitles = alts,
             studio = item.studio,
             genres = genres,
-            mediaType = item.mediaType
+            mediaType = item.mediaType,
+            blueprintCatalog = blueprintCatalog,
+            source = item.source,
+            providerId = item.providerId,
+            franchiseId = item.franchiseId
         )
     }
 
@@ -223,14 +248,28 @@ object SmartIdentityEngine {
         altTitles: List<String> = emptyList(),
         studio: String = "",
         genres: List<String> = emptyList(),
-        mediaType: String = "anime"
+        mediaType: String = "anime",
+        blueprintCatalog: StoryBlueprintCatalog? = null,
+        source: String = "",
+        providerId: String = "",
+        franchiseId: String? = null
     ): SmartIdentity {
         val candidates = (listOf(title) + altTitles).filter { it.isNotBlank() }
         val normalizedPool = candidates.map { it.lowercase(Locale.ROOT) }
         val compactPool = candidates.map { FuzzySearchEngine.compactKey(it) }
         val studioLower = studio.trim().lowercase(Locale.ROOT)
 
-        val matchedRule = rules.firstOrNull { rule ->
+        val matchedBlueprint = blueprintCatalog?.findForProvider(
+            source = source,
+            providerId = providerId,
+            franchiseKey = franchiseId,
+            title = title
+        )
+
+        val matchedRule = (matchedBlueprint?.let { bp ->
+            ruleByFranchiseLower[bp.key.lowercase(Locale.ROOT)]
+                ?: ruleByTagLower[bp.name.lowercase(Locale.ROOT)]
+        }) ?: rules.firstOrNull { rule ->
             rule.aliases.any { alias ->
                 val aLower = alias.lowercase(Locale.ROOT)
                 val aCompact = FuzzySearchEngine.compactKey(alias)
@@ -240,61 +279,46 @@ object SmartIdentityEngine {
             }
         }
 
+        // Canonical, compound-split, format-free genres (e.g. "Sci-Fi & Fantasy" -> ["Sci-Fi", "Fantasy"])
+        val canonicalGenres = CanonicalGenreNormalizer.normalizeGenres(genres, maxCount = 4)
+
         val autoTags = linkedSetOf<String>()
-        if (matchedRule != null) {
-            autoTags.add(matchedRule.tagLabel)
-            // Add concise studio tag if notable (max 1) so franchises stay richly browsable
-            if (studio.isNotBlank() && isNotableStudio(studio)) {
-                autoTags.add(NovaTextUtils.toTitleCaseTag(studio))
-            }
-            // Add 1 signature primary genre tag so users can cross-filter by mood
-            genres.firstOrNull { it.isNotBlank() && it.length <= 18 }?.let { g ->
-                autoTags.add(NovaTextUtils.toTitleCaseTag(g))
-            }
+        if (studio.isNotBlank() && isNotableStudio(studio)) {
+            autoTags.add(NovaTextUtils.toTitleCaseTag(studio))
+        }
+        canonicalGenres.forEach { autoTags.add(it) }
+
+        if (matchedBlueprint != null || matchedRule != null) {
+            val officialName = matchedBlueprint?.name ?: matchedRule!!.franchiseName
+            val canonicalKey = matchedBlueprint?.key ?: matchedRule!!.canonicalKey
+            val emblem = matchedRule?.emblem ?: EmblemKind.MONOGRAM
+            val accentHex = matchedRule?.accentHex ?: deterministicAccentHex(canonicalKey)
             return SmartIdentity(
-                franchiseKey = matchedRule.canonicalKey,
-                franchiseName = matchedRule.franchiseName,
-                primaryTagName = matchedRule.tagLabel,
-                emblem = matchedRule.emblem,
-                accentHex = matchedRule.accentHex,
-                monogram = buildMonogram(matchedRule.franchiseName),
+                franchiseKey = canonicalKey,
+                franchiseName = officialName,
+                primaryTagName = officialName,
+                emblem = emblem,
+                accentHex = accentHex,
+                monogram = buildMonogram(officialName),
                 isCuratedFranchise = true,
-                autoTagNames = autoTags.take(3)
+                autoTagNames = autoTags.take(5)
             )
         }
 
-        // Clean fallback for lesser-known / new titles: never blank, never noisy!
+        // Clean fallback for standalone / indie titles: never dump format tags or nicknames!
         val cleanFranchise = cleanFranchiseDisplayName(title)
         val key = FranchiseSeasonEngine.franchiseKey(cleanFranchise).ifBlank { "other" }
         val colorHex = deterministicAccentHex(key)
 
-        // Prioritize studio tag if notable, plus up to 2 clean genres (or media type fallback)
-        if (studio.isNotBlank() && isNotableStudio(studio)) {
-            autoTags.add(NovaTextUtils.toTitleCaseTag(studio))
-        }
-        genres.filter { it.isNotBlank() && it.length <= 18 }
-            .take(if (autoTags.isEmpty()) 2 else 1)
-            .forEach { autoTags.add(NovaTextUtils.toTitleCaseTag(it)) }
-        if (autoTags.isEmpty()) {
-            autoTags.add(
-                when (mediaType.lowercase(Locale.ROOT)) {
-                    "movie" -> "Cinema"
-                    "manga" -> "Manga"
-                    "series" -> "Series"
-                    else -> "Anime"
-                }
-            )
-        }
-
         return SmartIdentity(
             franchiseKey = key,
             franchiseName = cleanFranchise,
-            primaryTagName = autoTags.first(),
+            primaryTagName = autoTags.firstOrNull() ?: cleanFranchise,
             emblem = EmblemKind.MONOGRAM,
             accentHex = colorHex,
             monogram = buildMonogram(cleanFranchise),
             isCuratedFranchise = false,
-            autoTagNames = autoTags.take(2)
+            autoTagNames = autoTags.take(4)
         )
     }
 
@@ -476,6 +500,12 @@ object TmdbEndpoints {
     val isUsingProxy: Boolean
         get() = !apiBaseUrl.startsWith("https://api.themoviedb.org") ||
             !imageBaseUrl.startsWith("https://image.tmdb.org")
+
+    val workerOrigin: String?
+        get() = if (!isUsingProxy) null else Regex("^(https?://[^/]+)").find(apiBaseUrl)?.groupValues?.getOrNull(1)
+
+    val aniListProxyUrl: String?
+        get() = workerOrigin?.let { "$it/nova/anilist" }
 
     internal fun sanitizeBaseUrl(raw: String?, fallback: String): String {
         val cleaned = raw.orEmpty()

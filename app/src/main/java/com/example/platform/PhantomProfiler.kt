@@ -61,10 +61,11 @@ object PhantomProfiler {
             (caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
 
         val maxRefreshHz = runCatching {
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            @Suppress("DEPRECATION")
-            val display: Display? = wm?.defaultDisplay
-            display?.supportedModes?.maxOfOrNull { it.refreshRate.toInt() } ?: 60
+            val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+            val display: Display? = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            display?.supportedModes?.maxOfOrNull { it.refreshRate.toInt() }
+                ?: display?.refreshRate?.toInt()
+                ?: 60
         }.getOrDefault(60)
 
         val reducedMotion = runCatching {
@@ -83,12 +84,14 @@ object PhantomProfiler {
             listOf(PerformanceTier.ADAPTIVE, PerformanceTier.ECO_VAULT)
         }
 
-        val recommended = when {
-            powerSave || (batteryPercent < 20 && !isCharging) -> PerformanceTier.ECO_VAULT
-            isLowRam || memoryGb < 3.2f -> PerformanceTier.ECO_VAULT
-            memoryGb >= 5.5f -> PerformanceTier.APEX
-            else -> PerformanceTier.ADAPTIVE
-        }
+        val recommended = recommendTier(
+            memoryGb = memoryGb,
+            isLowRam = isLowRam,
+            isPowerSaveMode = powerSave,
+            batteryPercent = batteryPercent,
+            isCharging = isCharging,
+            maxRefreshHz = maxRefreshHz
+        )
 
         return HardwareSnapshot(
             memoryGb = memoryGb,
@@ -103,6 +106,22 @@ object PhantomProfiler {
             allowedTiers = allowed,
             autoRecommendedTier = recommended
         )
+    }
+
+    /** Pure Auto-mode tier resolver factoring in refresh rate (up to 144Hz), RAM, and battery. */
+    fun recommendTier(
+        memoryGb: Float,
+        isLowRam: Boolean,
+        isPowerSaveMode: Boolean,
+        batteryPercent: Int,
+        isCharging: Boolean,
+        maxRefreshHz: Int
+    ): PerformanceTier = when {
+        isPowerSaveMode || (batteryPercent < 20 && !isCharging) -> PerformanceTier.ECO_VAULT
+        isLowRam || memoryGb < 3.2f -> PerformanceTier.ECO_VAULT
+        maxRefreshHz >= 90 && memoryGb >= 3.8f -> PerformanceTier.APEX
+        memoryGb >= 5.5f -> PerformanceTier.APEX
+        else -> PerformanceTier.ADAPTIVE
     }
 
     /** Hardware veto: manual preference can never exceed what the profiler allows (Blueprint 2.7). */

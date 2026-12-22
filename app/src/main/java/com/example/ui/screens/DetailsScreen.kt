@@ -266,11 +266,15 @@ fun DetailsScreen(
     val runtimeMin = localItem?.runtimeMin ?: activeRemote?.summary?.runtimeMin ?: 24
     val runtimeSource = localItem?.runtimeSource ?: if (activeRemote?.summary?.runtimeMin != null) "provider" else "estimated"
 
+    val resolvedReleaseDate = activeRemote?.summary?.releaseDate?.takeIf { it.isNotBlank() }
+        ?: localItem?.releaseDate?.takeIf { it.isNotBlank() }
+        ?: fallbackSummary?.releaseDate
     val isUnreleased = TrackingEngine.isUnreleased(
         airingStatus = airingStatus,
         isOngoing = localItem?.isOngoing ?: false,
         airedCount = airedCount,
-        total = totalEpisodes ?: totalChapters
+        total = totalEpisodes ?: totalChapters,
+        releaseDate = resolvedReleaseDate
     )
     val isSeasonContext = !isMovie && !MediaTerminology.isReading(mediaType) && (
         (activeRemote?.seasons?.size ?: 0) > 1 ||
@@ -518,11 +522,15 @@ fun DetailsScreen(
                                     val movieWatched = displayMovieWatched.coerceIn(0, movieTotal)
                                     val movieLeft = (movieTotal - movieWatched).coerceAtLeast(0)
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        StatMini("Watched", "${movieWatched}m")
-                                        StatMini("Total", if (isUnreleased) "TBA" else "${movieTotal}m")
+                                        StatMini("Watched", if (isUnreleased) "0m" else "${movieWatched}m")
+                                        StatMini("Total", if (isUnreleased || runtimeSource == "estimated") "TBA" else "${movieTotal}m")
                                         StatMini(
                                             if (isUnreleased) "Status" else "Time Left",
-                                            if (isUnreleased) "Upcoming" else NovaTextUtils.formatMinutes(movieLeft, runtimeSource == "estimated")
+                                            when {
+                                                isUnreleased -> "Upcoming"
+                                                runtimeSource == "estimated" -> "—"
+                                                else -> NovaTextUtils.formatMinutes(movieLeft, false)
+                                            }
                                         )
                                     }
                                 } else {
@@ -638,7 +646,11 @@ fun DetailsScreen(
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text("INFO", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                StatMini("Runtime", NovaTextUtils.formatMinutes(runtimeMin, runtimeSource == "estimated"))
+                                if (!isUnreleased && runtimeSource != "estimated") {
+                                    StatMini("Runtime", NovaTextUtils.formatMinutes(runtimeMin, false))
+                                } else {
+                                    StatMini("Runtime", "TBA")
+                                }
                                 if (!isMovie) {
                                     val countText = (totalEpisodes ?: totalChapters)?.takeIf { it > 0 }?.toString() ?: "TBA"
                                     StatMini("Count", if (isUnreleased && (totalEpisodes ?: totalChapters ?: 0) <= 0) "TBA" else countText)

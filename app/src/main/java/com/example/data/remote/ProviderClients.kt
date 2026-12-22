@@ -84,7 +84,10 @@ class AniListClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
     private val franchiseNodeCache = ConcurrentHashMap<Int, FranchiseGraphNode>()
+    private val etagBodyCache = ConcurrentHashMap<String, Pair<String, String>>() // cacheKey -> (etag, rawDataJson)
+    private val negativeCache = ConcurrentHashMap<String, Long>() // cacheKey -> expiresAtMs
     @Volatile private var cooldownUntilMs: Long = 0L
+    @Volatile private var proxyBypassUntilMs: Long = 0L
 
     fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < cooldownUntilMs
 
@@ -585,13 +588,27 @@ class AniListClient(
             put("variables", variables)
         }.toString()
 
-        if (isCoolingDown()) {
+        val now = System.currentTimeMillis()
+        val cacheKey = EdgeQueryNormalizer.hashGraphQl(query, variables)
+        negativeCache[cacheKey]?.let { expires ->
+            if (now < expires) {
+                return@withContext ProviderResult.Error("not_found", "Cached empty AniList response", 404)
+            } else {
+                negativeCache.remove(cacheKey)
+            }
+        }
+
+        if (isCoolingDown(now)) {
             return@withContext ProviderResult.Error(
                 "api_limit",
-                "AniList resting (${cooldownRemainingSeconds()}s)",
+                "AniList resting (${cooldownRemainingSeconds(now)}s)",
                 429
             )
         }
+
+        val proxyUrl = TmdbEndpoints.aniListProxyUrl?.takeIf { now >= proxyBypassUntilMs }
+        val activeUrl = proxyUrl ?: endpoint
+        val useProxy = proxyUrl != null
 
         val backoff = longArrayOf(0L, 900L, 2000L)
         var lastError: ProviderResult.Error? = null
@@ -600,19 +617,40 @@ class AniListClient(
             if (backoff[attempt] > 0) delay(backoff[attempt])
             rateLimiter.awaitSlot()
             try {
+                val targetUrl = if (attempt == 0 && useProxy) activeUrl else if (!useProxy) endpoint else endpoint
+                val cachedEntry = if (targetUrl == proxyUrl) etagBodyCache[cacheKey] else null
                 val request = Request.Builder()
-                    .url(endpoint)
+                    .url(targetUrl)
                     .post(payload.toRequestBody(jsonMediaType))
                     .header("Accept", "application/json")
                     .header("Content-Type", "application/json")
+                    .apply {
+                        if (targetUrl == proxyUrl) {
+                            header("X-Nova-Cache-Key", cacheKey)
+                            if (cachedEntry != null) header("If-None-Match", cachedEntry.first)
+                        }
+                    }
                     .build()
                 httpClient.newCall(request).awaitResponse().use { response ->
                     val code = response.code
+                    if (code == 304 && cachedEntry != null) {
+                        return@withContext ProviderResult.Success(parser(JSONObject(cachedEntry.second)))
+                    }
+                    if (targetUrl == proxyUrl && (code == 404 || code == 405 || code == 501 || code in 502..504)) {
+                        // Worker v2 /nova/anilist route not deployed yet — bypass silently for 5 min and use direct AniList
+                        proxyBypassUntilMs = System.currentTimeMillis() + 5L * 60_000L
+                        Log.d("NOVA_ANILIST", "Worker AniList proxy unavailable ($code); falling back directly")
+                        return@use
+                    }
                     if (code == 429) {
                         val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 4L
                         val cooldownMs = (retryAfter * 1000L).coerceIn(3000L, 30000L)
                         cooldownUntilMs = System.currentTimeMillis() + cooldownMs
                         return@withContext ProviderResult.Error("api_limit", "AniList rate limit reached", code)
+                    }
+                    if (code == 404) {
+                        negativeCache[cacheKey] = System.currentTimeMillis() + 180_000L
+                        return@withContext ProviderResult.Error("not_found", "AniList entry not found", code)
                     }
                     if (!response.isSuccessful) {
                         lastError = ProviderResult.Error("sync", "AniList HTTP $code", code)
@@ -622,11 +660,20 @@ class AniListClient(
                     val root = JSONObject(body)
                     val data = root.optJSONObject("data")
                         ?: return@withContext ProviderResult.Error("anomaly", "Empty AniList response", code)
+                    response.header("ETag")?.takeIf { it.isNotBlank() && targetUrl == proxyUrl }?.let { etag ->
+                        if (etagBodyCache.size > 120) etagBodyCache.clear()
+                        etagBodyCache[cacheKey] = etag to data.toString()
+                    }
                     return@withContext ProviderResult.Success(parser(data))
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (io: IOException) {
+                if (useProxy && attempt == 0) {
+                    proxyBypassUntilMs = System.currentTimeMillis() + 2L * 60_000L
+                    lastError = ProviderResult.Error("network", "Proxy timeout; retrying direct")
+                    continue
+                }
                 lastError = ProviderResult.Error("network", "Offline or timeout reaching AniList")
                 if (attempt >= 1) break // Fast fail on real offline for 3s first-paint rule
             } catch (t: Throwable) {
@@ -802,6 +849,8 @@ class TmdbClient(
     private val httpClient: OkHttpClient = AniListClient.defaultHttpClient()
 ) {
     @Volatile private var cooldownUntilMs: Long = 0L
+    private val listEtagCache = ConcurrentHashMap<String, Pair<String, List<UnifiedMediaSummary>>>()
+    private val listNegativeCache = ConcurrentHashMap<String, Long>()
 
     fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < cooldownUntilMs
 
@@ -1499,8 +1548,14 @@ class TmdbClient(
         excludeJpAnimatedTv: Boolean = true,
         excludeJpAnimatedMovies: Boolean = false
     ): ProviderResult<List<UnifiedMediaSummary>> = withContext(Dispatchers.IO) {
-        if (isCoolingDown()) {
-            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+        val cacheKey = "$pathWithQuery|${forcedType.orEmpty()}|$posterWidth|$excludeJpAnimatedTv|$excludeJpAnimatedMovies"
+        val now = System.currentTimeMillis()
+        listNegativeCache[cacheKey]?.let { expires ->
+            if (now < expires) return@withContext ProviderResult.Success(emptyList())
+            listNegativeCache.remove(cacheKey)
+        }
+        if (isCoolingDown(now)) {
+            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds(now)}s)", 429)
         }
         val backoff = longArrayOf(0L, 650L, 1600L)
         var lastError: ProviderResult.Error? = null
@@ -1509,8 +1564,14 @@ class TmdbClient(
             if (backoff[attempt] > 0) delay(backoff[attempt])
             rateLimiter.awaitSlot()
             try {
-                val request = buildRequest(pathWithQuery)
+                val cachedEntry = listEtagCache[cacheKey]
+                val request = buildRequest(pathWithQuery).let { base ->
+                    if (cachedEntry != null) base.newBuilder().header("If-None-Match", cachedEntry.first).build() else base
+                }
                 httpClient.newCall(request).awaitResponse().use { res ->
+                    if (res.code == 304 && cachedEntry != null) {
+                        return@withContext ProviderResult.Success(cachedEntry.second)
+                    }
                     if (res.code == 401 || res.code == 403) {
                         val msg = "TMDB rejected API key (HTTP ${res.code}) on $pathWithQuery"
                         Log.e(logTag, msg)
@@ -1522,11 +1583,16 @@ class TmdbClient(
                         Log.w(logTag, "TMDB 429 rate limited on $pathWithQuery")
                         return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", res.code)
                     }
+                    if (res.code == 404) {
+                        listNegativeCache[cacheKey] = System.currentTimeMillis() + 180_000L
+                        return@withContext ProviderResult.Success(emptyList())
+                    }
                     if (!res.isSuccessful) {
                         Log.e(logTag, "TMDB HTTP ${res.code} on $pathWithQuery")
                         lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
                         return@use
                     }
+                    val responseEtag = res.header("ETag")?.takeIf { it.isNotBlank() }
                     val root = JSONObject(res.body?.string().orEmpty())
                     val results = root.optJSONArray("results") ?: JSONArray()
                     val list = mutableListOf<UnifiedMediaSummary>()
@@ -1576,6 +1642,10 @@ class TmdbClient(
                             )
                         )
                     }
+                    if (responseEtag != null) {
+                        if (listEtagCache.size > 120) listEtagCache.clear()
+                        listEtagCache[cacheKey] = responseEtag to list
+                    }
                     Log.d(logTag, "TMDB OK ${list.size} items from $pathWithQuery")
                     return@withContext ProviderResult.Success(list)
                 }
@@ -1618,5 +1688,66 @@ class TmdbClient(
         10765 -> "Sci-Fi & Fantasy"
         10768 -> "War & Politics"
         else -> null
+    }
+}
+
+/**
+ * Canonical GraphQL & query normalizer so equivalent requests from different users
+ * (e.g. "one piece", "One  Piece", reordered JSON keys) collapse into a single edge cache key.
+ */
+object EdgeQueryNormalizer {
+    fun canonicalizeGraphQl(query: String, variables: JSONObject): String {
+        val compactQuery = query.replace(Regex("\\s+"), " ").trim()
+        val sortedVars = canonicalJson(variables)
+        return "$compactQuery|$sortedVars"
+    }
+
+    fun hashGraphQl(query: String, variables: JSONObject): String {
+        val input = canonicalizeGraphQl(query, variables)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(32)
+        for (i in 0 until 16) {
+            sb.append(String.format("%02x", digest[i]))
+        }
+        return sb.toString()
+    }
+
+    private fun canonicalJson(obj: JSONObject): String {
+        val keys = obj.keys().asSequence().toList().sorted()
+        return buildString {
+            append('{')
+            keys.forEachIndexed { idx, key ->
+                if (idx > 0) append(',')
+                append('"').append(key).append('"').append(':')
+                val v = obj.opt(key)
+                when (v) {
+                    is JSONObject -> append(canonicalJson(v))
+                    is JSONArray -> append(canonicalArray(v))
+                    is String -> append('"').append(v.trim().replace(Regex("\\s+"), " ").lowercase()).append('"')
+                    null -> append("null")
+                    else -> append(v.toString())
+                }
+            }
+            append('}')
+        }
+    }
+
+    private fun canonicalArray(arr: JSONArray): String {
+        return buildString {
+            append('[')
+            for (i in 0 until arr.length()) {
+                if (i > 0) append(',')
+                val v = arr.opt(i)
+                when (v) {
+                    is JSONObject -> append(canonicalJson(v))
+                    is JSONArray -> append(canonicalArray(v))
+                    is String -> append('"').append(v.trim().replace(Regex("\\s+"), " ").lowercase()).append('"')
+                    null -> append("null")
+                    else -> append(v.toString())
+                }
+            }
+            append(']')
+        }
     }
 }

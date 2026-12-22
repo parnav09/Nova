@@ -40,19 +40,20 @@ class SmartIdentityAndTimelineUnitTest {
     fun smartIdentity_detectsIconicFranchiseEmblems() {
         val naruto = SmartIdentityEngine.resolve(title = "Naruto Shippuden", studio = "Studio Pierrot", genres = listOf("Action"))
         assertEquals("naruto", naruto.franchiseKey)
-        assertEquals("Hidden Leaf", naruto.primaryTagName)
+        assertEquals("Naruto", naruto.primaryTagName)
         assertEquals(EmblemKind.LEAF_SWIRL, naruto.emblem)
         assertTrue(naruto.isCuratedFranchise)
-        assertTrue(naruto.autoTagNames.contains("Hidden Leaf"))
+        assertTrue(naruto.autoTagNames.contains("Action"))
+        assertFalse(naruto.autoTagNames.contains("Hidden Leaf"))
 
         val onePiece = SmartIdentityEngine.resolve(title = "One Piece Film: Red", genres = listOf("Adventure"))
         assertEquals("onepiece", onePiece.franchiseKey)
-        assertEquals("Straw Hat", onePiece.primaryTagName)
+        assertEquals("One Piece", onePiece.primaryTagName)
         assertEquals(EmblemKind.STRAW_HAT, onePiece.emblem)
 
         val aot = SmartIdentityEngine.resolve(title = "Shingeki no Kyojin", studio = "MAPPA")
         assertEquals("attackontitan", aot.franchiseKey)
-        assertEquals("Scout Wings", aot.emblemTagNameCompat())
+        assertEquals("Attack on Titan", aot.emblemTagNameCompat())
         assertEquals(EmblemKind.WINGS, aot.emblem)
 
         val jjk = SmartIdentityEngine.resolve(title = "Jujutsu Kaisen 0", mediaType = "movie")

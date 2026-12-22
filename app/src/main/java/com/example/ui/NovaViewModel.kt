@@ -37,6 +37,7 @@ import com.example.domain.MediaTerminology
 import com.example.domain.NovaTextUtils
 import com.example.domain.SearchMemoryCache
 import com.example.domain.SearchRanker
+import com.example.domain.SmartIdentityEngine
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.data.TimelineBlueprintLoader
@@ -426,8 +427,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Backfills missing posters for any already-saved items visible in Timelines. */
+    /** Backfills missing posters for any already-saved items visible in Timelines (skipped in Eco-Vault / metered). */
     fun backfillMissingTimelineArtwork() {
+        if (!tierConfig.value.allowIdleBackfill) return
         val missingIds = activeItems.value
             .filter {
                 it.source.lowercase() in setOf("tmdb", "anilist") &&
@@ -435,10 +437,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     it.posterUrl.isNullOrBlank() &&
                     checkedArtworkIds.add(it.id)
             }
-            .take(18)
+            .take(if (tierConfig.value.activeTier == PerformanceTier.APEX) 18 else 8)
             .map { it.id }
         if (missingIds.isNotEmpty()) {
-            hydrateItemsArtworkAndSeasons(missingIds)
+            artworkBackfillJob?.cancel()
+            artworkBackfillJob = viewModelScope.launch {
+                hydrateItemsArtworkAndSeasons(missingIds)
+            }
         }
     }
 
@@ -457,6 +462,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private var universeSearchJob: Job? = null
     private var universeLocalFilterJob: Job? = null
+    private var universeDiscoveryJob: Job? = null
+    private var detailFetchJob: Job? = null
+    private var artworkBackfillJob: Job? = null
     private var plusSearchJob: Job? = null
     private val searchMemoryCache = SearchMemoryCache()
     private val searchRequestSeq = AtomicLong(0L)
@@ -502,31 +510,36 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             reducedMotion = hw.reducedMotion,
             hapticsEnabled = haptics,
             isMeteredOrSlow = hw.isMetered,
-            hasActiveOverlay = sheet.isOpen
+            hasActiveOverlay = sheet.isOpen,
+            maxRefreshHz = hw.maxRefreshHz
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NovaTierConfig())
+
+    private suspend fun hydrateSavedSettingsFromRepo() {
+        _tierPref.value = TierPreference.fromKey(repo.getSetting(NovaRepository.KEY_TIER_PREF, "auto"))
+        _hapticsEnabled.value = repo.getSetting(NovaRepository.KEY_HAPTICS_ON, "true").toBooleanStrictOrNull() ?: true
+        _toastSpeed.value = ToastSpeed.fromKey(repo.getSetting(NovaRepository.KEY_TOAST_SPEED, "normal"))
+        _remindersOn.value = repo.getSetting(NovaRepository.KEY_REMINDERS_ON, "true").toBooleanStrictOrNull() ?: true
+        _autoPauseOn.value = repo.getSetting(NovaRepository.KEY_AUTOPAUSE_ON, "true").toBooleanStrictOrNull() ?: true
+        _notifOn.value = repo.getSetting(NovaRepository.KEY_NOTIF_ON, "false").toBooleanStrictOrNull() ?: false
+        _timelineSagaNotifOn.value = repo.getTimelineSagaNotifEnabled()
+        _statusNotifPrefs.value = repo.getAllStatusNotifPrefs()
+        _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
+        _showBacklog.value = repo.getSetting(NovaRepository.KEY_SHOW_BACKLOG, "true").toBooleanStrictOrNull() ?: true
+        _notesCapacityMode.value = repo.getSetting(NovaRepository.KEY_NOTES_CAPACITY, "auto")
+        _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
+        _lastBackupAt.value = repo.getSetting(NovaRepository.KEY_LAST_BACKUP_AT, "").toLongOrNull()
+        _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
+        _timelineSkipFiller.value = repo.getTimelineSkipFiller()
+        _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
+        val savedRecents = repo.getRecentSearches()
+        _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
+    }
 
     init {
         viewModelScope.launch {
             // Hydrate saved settings silently
-            _tierPref.value = TierPreference.fromKey(repo.getSetting(NovaRepository.KEY_TIER_PREF, "auto"))
-            _hapticsEnabled.value = repo.getSetting(NovaRepository.KEY_HAPTICS_ON, "true").toBooleanStrictOrNull() ?: true
-            _toastSpeed.value = ToastSpeed.fromKey(repo.getSetting(NovaRepository.KEY_TOAST_SPEED, "normal"))
-            _remindersOn.value = repo.getSetting(NovaRepository.KEY_REMINDERS_ON, "true").toBooleanStrictOrNull() ?: true
-            _autoPauseOn.value = repo.getSetting(NovaRepository.KEY_AUTOPAUSE_ON, "true").toBooleanStrictOrNull() ?: true
-            _notifOn.value = repo.getSetting(NovaRepository.KEY_NOTIF_ON, "false").toBooleanStrictOrNull() ?: false
-            _timelineSagaNotifOn.value = repo.getTimelineSagaNotifEnabled()
-            _statusNotifPrefs.value = repo.getAllStatusNotifPrefs()
-            _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
-            _showBacklog.value = repo.getSetting(NovaRepository.KEY_SHOW_BACKLOG, "true").toBooleanStrictOrNull() ?: true
-            _notesCapacityMode.value = repo.getSetting(NovaRepository.KEY_NOTES_CAPACITY, "auto")
-            _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
-            _lastBackupAt.value = repo.getSetting(NovaRepository.KEY_LAST_BACKUP_AT, "").toLongOrNull()
-            _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
-            _timelineSkipFiller.value = repo.getTimelineSkipFiller()
-            _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
-            val savedRecents = repo.getRecentSearches()
-            _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
+            hydrateSavedSettingsFromRepo()
 
             // Schedule battery-friendly 12-hour unmetered Wi-Fi Release Radar (no foreground service)
             com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
@@ -549,6 +562,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     // Silently auto-append newly added phases/sagas/movies for already-tracked Timelines
                     runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
+                    runCatching { repo.normalizeLegacyTagsIfNeeded(effectiveCatalog) }
                     ensureFranchiseLogosLoaded(effectiveCatalog)
                 }
             }
@@ -583,7 +597,25 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Navigation & Back Policy (Blueprint 3.1) ---
     fun selectTab(tab: NovaTab) {
+        val previousTab = _currentTab.value
         _backStack.value = emptyList()
+        detailFetchJob?.cancel()
+        detailFetchJob = null
+        // Strict active-tab isolation: pause/cancel outgoing tab background jobs immediately
+        if (previousTab != tab) {
+            if (previousTab == NovaTab.UNIVERSE) {
+                universeSearchJob?.cancel()
+                universeLocalFilterJob?.cancel()
+                universeDiscoveryJob?.cancel()
+            }
+            if (previousTab == NovaTab.TIMELINES) {
+                artworkBackfillJob?.cancel()
+            }
+            if (tierConfig.value.trimMemoryOnTabSwitch) {
+                // Eco-Vault: release off-screen RAM bitmaps while keeping the 150MB disk cache warm
+                runCatching { coil.Coil.imageLoader(getApplication()).memoryCache?.clear() }
+            }
+        }
         _currentTab.value = tab
         if (tab == NovaTab.UNIVERSE && _universeState.value.trending.isEmpty() && !_universeState.value.isLoading) {
             loadUniverseDiscovery(_universeState.value.selectedCategory, resetPage = true)
@@ -596,6 +628,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         if (item != null && item.providerId.isNotBlank() && item.source != "custom") {
             fetchRemoteDetails(item.source, item.providerId, item.mediaType)
         } else {
+            detailFetchJob?.cancel()
             _detailRemoteData.value = null
             _detailLoading.value = false
         }
@@ -608,9 +641,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun fetchRemoteDetails(source: String, providerId: String, mediaType: String) {
+        detailFetchJob?.cancel()
         _detailLoading.value = true
         _detailRemoteData.value = null
-        viewModelScope.launch {
+        detailFetchJob = viewModelScope.launch {
             val width = tierConfig.value.posterDetailWidth
             when (val res = repo.loadDetailsWithCache(source, providerId, mediaType, width)) {
                 is ProviderResult.Success -> {
@@ -1242,8 +1276,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             isLoadingMore = !resetPage,
             tmdbConfigured = tmdbReady
         )
-        viewModelScope.launch {
-            val width = maxOf(tierConfig.value.posterCardWidth, 780)
+        universeDiscoveryJob?.cancel()
+        universeDiscoveryJob = viewModelScope.launch {
+            val width = tierConfig.value.posterCardWidth
             val results = mutableListOf<UnifiedMediaSummary>()
             var upcomingList = if (resetPage) emptyList() else _universeState.value.upcoming
             val newSections = mutableListOf<UnifiedSection>()
@@ -3000,6 +3035,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            // Also resolve logos for non-blueprint multi-entry Franchise Hubs with TMDB entries
+            val nonBpGroups = items
+                .filter { it.status != "dropped" && it.source.equals("tmdb", ignoreCase = true) }
+                .groupBy { SmartIdentityEngine.resolveForItem(it, catalog).franchiseKey }
+                .filter { (key, list) -> list.size >= 2 && currentMap[key.lowercase()].isNullOrBlank() }
+            for ((groupKey, list) in nonBpGroups) {
+                val keyLow = groupKey.lowercase()
+                val sample = list.first()
+                val officialName = SmartIdentityEngine.resolveForItem(sample, catalog).franchiseName
+                val url = runCatching { repo.loadFranchiseLogoCached(keyLow, null, sample) }.getOrNull()
+                if (!url.isNullOrBlank()) {
+                    currentMap[keyLow] = url
+                    currentMap[officialName.lowercase()] = url
+                    changed = true
+                }
+            }
             if (changed) _franchiseLogos.value = currentMap
         }
     }
@@ -3090,10 +3141,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             when (val res = repo.restoreFromBackupJson(raw)) {
-                is RestoreOutcome.Restored -> showToast(
-                    "Restored ${res.addedCount} added, ${res.mergedCount} merged",
-                    accent = CompletedMint
-                )
+                is RestoreOutcome.Restored -> {
+                    hydrateSavedSettingsFromRepo()
+                    refreshHardwareSnapshot()
+                    com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+                    launch(Dispatchers.IO) {
+                        runCatching { repo.normalizeLegacyTagsIfNeeded(_blueprintCatalog.value, force = res.isLegacyV1) }
+                        ensureFranchiseLogosLoaded(_blueprintCatalog.value)
+                    }
+                    val prefix = if (res.isLegacyV1) "Migrated v1 backup:" else "Restored:"
+                    val settingsNote = if (res.settingsApplied > 0) " • settings applied" else ""
+                    showToast(
+                        "$prefix ${res.addedCount} added, ${res.mergedCount} merged$settingsNote",
+                        accent = CompletedMint
+                    )
+                }
                 is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
             }
         }

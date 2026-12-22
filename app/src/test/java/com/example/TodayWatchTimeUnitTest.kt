@@ -92,7 +92,7 @@ class TodayWatchTimeUnitTest {
     fun missingRuntime_usesSensibleDefaults() {
         assertEquals(24, TodayWatchTimeEngine.safeRuntimeMinutes("anime", 0))
         assertEquals(45, TodayWatchTimeEngine.safeRuntimeMinutes("series", -5))
-        assertEquals(90, TodayWatchTimeEngine.safeRuntimeMinutes("movie", 0))
+        assertEquals(TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN, TodayWatchTimeEngine.safeRuntimeMinutes("movie", 0))
         assertEquals(10, TodayWatchTimeEngine.safeRuntimeMinutes("manga", 0))
         assertEquals(52, TodayWatchTimeEngine.safeRuntimeMinutes("series", 52))
 

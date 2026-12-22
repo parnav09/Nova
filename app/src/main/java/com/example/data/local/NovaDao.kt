@@ -89,6 +89,15 @@ interface NovaDao {
     @Query("DELETE FROM item_tags WHERE item_id = :itemId AND tag_id = :tagId")
     suspend fun detachTag(itemId: String, tagId: String)
 
+    @Query("SELECT item_id FROM item_tags WHERE tag_id = :tagId")
+    suspend fun getItemIdsForTag(tagId: String): List<String>
+
+    @Query("DELETE FROM item_tags WHERE tag_id = :tagId")
+    suspend fun deleteItemTagsByTagId(tagId: String)
+
+    @Query("DELETE FROM tags WHERE id = :tagId")
+    suspend fun deleteTagById(tagId: String)
+
     @Query("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM item_tags)")
     suspend fun sweepOrphanTags()
 
@@ -148,6 +157,9 @@ interface NovaDao {
     suspend fun clearAllGhostMemory()
 
     // --- Drafts ---
+    @Query("SELECT * FROM drafts")
+    suspend fun getAllDrafts(): List<DraftEntity>
+
     @Query("SELECT * FROM drafts WHERE key = :key LIMIT 1")
     suspend fun getDraft(key: String): DraftEntity?
 
@@ -189,7 +201,17 @@ interface NovaDao {
     @Query("DELETE FROM system_logs")
     suspend fun clearAllLogs()
 
+    // --- Franchises ---
+    @Query("SELECT * FROM franchises")
+    suspend fun getAllFranchises(): List<FranchiseEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFranchise(franchise: FranchiseEntity)
+
     // --- Radar ---
+    @Query("SELECT * FROM radar_state")
+    suspend fun getAllRadarStates(): List<RadarStateEntity>
+
     @Query("SELECT * FROM radar_state WHERE item_id = :itemId LIMIT 1")
     suspend fun getRadarState(itemId: String): RadarStateEntity?
 

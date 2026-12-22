@@ -741,7 +741,8 @@ private fun StackDrawerItemRow(
         airingStatus = item.airingStatus,
         isOngoing = item.isOngoing,
         airedCount = item.airedCount,
-        total = item.primaryTotal
+        total = item.primaryTotal,
+        releaseDate = item.releaseDate
     )
     val safeEpisode = if (isUnreleased) 0 else item.episode
     val safeChapter = if (isUnreleased) 0 else item.chapter
@@ -767,7 +768,8 @@ private fun StackDrawerItemRow(
         nextAiringEp = item.nextAiringEp,
         total = item.primaryTotal,
         isOngoing = item.isOngoing,
-        airingStatus = item.airingStatus
+        airingStatus = item.airingStatus,
+        releaseDate = item.releaseDate
     )
     val timeLeftText = if (isUnreleased) {
         "Upcoming · Not released"

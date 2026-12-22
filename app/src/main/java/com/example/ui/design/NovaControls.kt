@@ -1385,13 +1385,7 @@ fun NovaPosterImage(
                 .scale(Scale.FILL)
                 .precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
                 // Instant snap on cache hits so fast scroll up/down never flashes blank
-                .crossfade(
-                    if (isCached) 0 else when (tier.activeTier) {
-                        com.example.ui.theme.PerformanceTier.APEX -> 140
-                        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 100
-                        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 0
-                    }
-                )
+                .crossfade(if (isCached) 0 else tier.posterCrossfadeMs)
                 .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
                 .setParameter("retryAttempt", retryAttempt, memoryCacheKey = null)
                 .build()

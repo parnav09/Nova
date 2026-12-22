@@ -61,7 +61,8 @@ data class NovaTierConfig(
     val reducedMotion: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val isMeteredOrSlow: Boolean = false,
-    val hasActiveOverlay: Boolean = false
+    val hasActiveOverlay: Boolean = false,
+    val maxRefreshHz: Int = 60
 ) {
     val effectiveMotionTier: PerformanceTier
         get() = if (reducedMotion) PerformanceTier.ECO_VAULT else activeTier
@@ -69,11 +70,34 @@ data class NovaTierConfig(
     val allowLiveGlass: Boolean
         get() = activeTier == PerformanceTier.APEX && !hasActiveOverlay
 
+    /** Root GPU modal blur strictly limited to Apex Mode to keep Adaptive & Eco-Vault silky cool. */
+    val allowModalBackdropBlur: Boolean
+        get() = activeTier == PerformanceTier.APEX && !reducedMotion
+
     val allowAuroraGlow: Boolean
         get() = activeTier != PerformanceTier.ECO_VAULT && !reducedMotion
 
     val allowParallax: Boolean
         get() = effectiveMotionTier == PerformanceTier.APEX
+
+    val allowTabSlide: Boolean
+        get() = effectiveMotionTier != PerformanceTier.ECO_VAULT
+
+    val allowIdleBackfill: Boolean
+        get() = activeTier != PerformanceTier.ECO_VAULT && !isMeteredOrSlow
+
+    val allowPrefetch: Boolean
+        get() = activeTier == PerformanceTier.APEX && !isMeteredOrSlow
+
+    val trimMemoryOnTabSwitch: Boolean
+        get() = activeTier == PerformanceTier.ECO_VAULT
+
+    val posterCrossfadeMs: Int
+        get() = when (effectiveMotionTier) {
+            PerformanceTier.APEX -> 140
+            PerformanceTier.ADAPTIVE -> 90
+            PerformanceTier.ECO_VAULT -> 0
+        }
 
     val posterCardWidth: Int
         get() = when {

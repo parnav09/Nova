@@ -813,7 +813,8 @@ fun HomeScreen(
                                 airingStatus = item.airingStatus,
                                 isOngoing = item.isOngoing,
                                 airedCount = item.airedCount,
-                                total = item.primaryTotal
+                                total = item.primaryTotal,
+                                releaseDate = item.releaseDate
                             )
                             listOf("watching", "completed", "onhold").forEach { st ->
                                 val isBlockedStatus = isItemUnreleased || (st == "completed" && item.isOngoing && !item.isMovie)
@@ -1013,7 +1014,8 @@ private fun VaultBentoCard(
         airingStatus = item.airingStatus,
         isOngoing = item.isOngoing,
         airedCount = item.airedCount,
-        total = item.primaryTotal
+        total = item.primaryTotal,
+        releaseDate = item.releaseDate
     )
     val safeDisplayEpisode = if (isUnreleased) 0 else item.episode
     val safeDisplayChapter = if (isUnreleased) 0 else item.chapter
@@ -1039,7 +1041,8 @@ private fun VaultBentoCard(
         nextAiringEp = item.nextAiringEp,
         total = item.primaryTotal,
         isOngoing = item.isOngoing,
-        airingStatus = item.airingStatus
+        airingStatus = item.airingStatus,
+        releaseDate = item.releaseDate
     )
     val timeLeftText = if (isUnreleased) {
         "Upcoming · Not released"
