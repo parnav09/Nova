@@ -133,20 +133,22 @@ class NovaRepository(
         if (!force && currentVer >= TARGET_TAG_SCHEMA_VER) return
 
         val now = NovaTextUtils.utcNowMs()
+        val userTagNamesLower = getUserCreatedTagNamesLower()
         db.withTransaction {
             val allTags = dao.getAllTags()
             val canonicalTagByLower = allTags
                 .filterNot {
                     CanonicalGenreNormalizer.isFormatTagName(it.name) ||
-                        CanonicalGenreNormalizer.isLegacyNicknameTag(it.name)
+                        (CanonicalGenreNormalizer.isLegacyNicknameTag(it.name) && it.name.lowercase() !in userTagNamesLower)
                 }
                 .associateBy { it.name.lowercase() }
                 .toMutableMap()
 
             for (tag in allTags) {
                 val rawName = tag.name.trim()
+                val isUserTag = rawName.lowercase() in userTagNamesLower
                 if (CanonicalGenreNormalizer.isFormatTagName(rawName) ||
-                    CanonicalGenreNormalizer.isLegacyNicknameTag(rawName)
+                    (CanonicalGenreNormalizer.isLegacyNicknameTag(rawName) && !isUserTag)
                 ) {
                     dao.deleteItemTagsByTagId(tag.id)
                     dao.deleteTagById(tag.id)
@@ -1228,16 +1230,39 @@ class NovaRepository(
         )
     }
 
-    suspend fun attachTagsByNames(itemId: String, rawNames: List<String>) {
+    suspend fun getUserCreatedTagNamesLower(): Set<String> {
+        val raw = dao.getSetting(KEY_USER_TAG_NAMES) ?: return emptySet()
+        return parseJsonStringList(raw).map { it.trim().lowercase() }.toSet()
+    }
+
+    private suspend fun recordUserCreatedTagNames(names: Collection<String>) {
+        if (names.isEmpty()) return
+        val existing = getUserCreatedTagNamesLower().toMutableSet()
+        var changed = false
+        for (name in names) {
+            val low = name.trim().lowercase()
+            if (low.isNotEmpty() && existing.add(low)) changed = true
+        }
+        if (changed) {
+            val arr = JSONArray()
+            existing.sorted().forEach { arr.put(it) }
+            dao.upsertSetting(SettingEntity(KEY_USER_TAG_NAMES, arr.toString()))
+        }
+    }
+
+    suspend fun attachTagsByNames(itemId: String, rawNames: List<String>, isUserCreated: Boolean = true) {
         val now = NovaTextUtils.utcNowMs()
+        val recordedUserNames = mutableListOf<String>()
         for (raw in rawNames) {
             val expanded = CanonicalGenreNormalizer.expandAndNormalizeTagName(
                 NovaTextUtils.sanitizePlainText(raw),
                 allowFormatNames = false
             )
             for (clean in expanded) {
-                if (clean.isEmpty() || CanonicalGenreNormalizer.isLegacyNicknameTag(clean)) continue
+                if (clean.isEmpty()) continue
+                if (!isUserCreated && CanonicalGenreNormalizer.isLegacyNicknameTag(clean)) continue
                 val visual = SmartIdentityEngine.resolveTagVisual(clean)
+                if (!isUserCreated && visual.isFranchiseTag) continue
                 val existing = dao.findTagByName(clean)
                 val tag = existing ?: TagEntity(
                     id = UUID.randomUUID().toString(),
@@ -1246,8 +1271,57 @@ class NovaRepository(
                     createdAt = now
                 ).also { dao.upsertTag(it) }
                 dao.attachTag(ItemTagEntity(itemId, tag.id))
+                if (isUserCreated) recordedUserNames.add(clean)
             }
         }
+        if (recordedUserNames.isNotEmpty()) recordUserCreatedTagNames(recordedUserNames)
+    }
+
+    suspend fun renameTag(tagId: String, newRawName: String): Boolean {
+        val clean = CanonicalGenreNormalizer.expandAndNormalizeTagName(
+            NovaTextUtils.sanitizePlainText(newRawName),
+            allowFormatNames = false
+        ).firstOrNull()?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        return db.withTransaction {
+            val all = dao.getAllTags()
+            val target = all.firstOrNull { it.id == tagId } ?: return@withTransaction false
+            val collision = all.firstOrNull { it.id != tagId && it.name.equals(clean, ignoreCase = true) }
+            if (collision != null) {
+                // Safe merge into existing tag with same name
+                val linkedItems = dao.getItemIdsForTag(tagId)
+                linkedItems.forEach { itemId -> dao.attachTag(ItemTagEntity(itemId, collision.id)) }
+                dao.deleteItemTagsByTagId(tagId)
+                dao.deleteTagById(tagId)
+            } else {
+                dao.upsertTag(target.copy(name = clean))
+            }
+            recordUserCreatedTagNames(listOf(clean))
+            true
+        }
+    }
+
+    suspend fun deleteTagCompletely(tagId: String): Boolean {
+        return db.withTransaction {
+            dao.deleteItemTagsByTagId(tagId)
+            dao.deleteTagById(tagId)
+            true
+        }
+    }
+
+    suspend fun mergeTagInto(sourceTagId: String, destinationTagId: String): Boolean {
+        if (sourceTagId == destinationTagId) return false
+        return db.withTransaction {
+            val linkedItems = dao.getItemIdsForTag(sourceTagId)
+            linkedItems.forEach { itemId -> dao.attachTag(ItemTagEntity(itemId, destinationTagId)) }
+            dao.deleteItemTagsByTagId(sourceTagId)
+            dao.deleteTagById(sourceTagId)
+            true
+        }
+    }
+
+    suspend fun detachTagFromItem(itemId: String, tagId: String) {
+        dao.detachTag(itemId, tagId)
     }
 
     suspend fun saveNotePage(itemId: String, pageIndex: Int, text: String) {
@@ -1528,6 +1602,7 @@ class NovaRepository(
             val currentItems = dao.getAllItemsIncludingDeleted()
             val currentById = currentItems.associateBy { it.id }.toMutableMap()
             val currentByCanonical = mutableMapOf<String, MediaItemEntity>()
+            val currentByCustom = mutableMapOf<String, MediaItemEntity>()
             currentItems.forEach { item ->
                 BackupEngine.canonicalProviderKey(item.source, item.providerId)?.let { key ->
                     val prev = currentByCanonical[key]
@@ -1535,33 +1610,63 @@ class NovaRepository(
                         currentByCanonical[key] = item
                     }
                 }
+                BackupEngine.canonicalCustomKey(item.source, item.titleNorm, item.mediaType)?.let { cKey ->
+                    val prev = currentByCustom[cKey]
+                    if (prev == null || item.lastProgressAt > prev.lastProgressAt) {
+                        currentByCustom[cKey] = item
+                    }
+                }
             }
 
             val idRemap = mutableMapOf<String, String>()
             val mergedItems = payload.items.map { incoming ->
                 val canonicalKey = BackupEngine.canonicalProviderKey(incoming.source, incoming.providerId)
-                val existing = currentById[incoming.id] ?: canonicalKey?.let { currentByCanonical[it] }
+                val customKey = BackupEngine.canonicalCustomKey(incoming.source, incoming.titleNorm, incoming.mediaType)
+                val existing = currentById[incoming.id]
+                    ?: canonicalKey?.let { currentByCanonical[it] }
+                    ?: customKey?.let { currentByCustom[it] }
                 if (existing != null) {
                     merged++
                     val winner = BackupEngine.mergeItem(existing, incoming).copy(id = existing.id)
                     idRemap[incoming.id] = existing.id
                     currentById[existing.id] = winner
                     canonicalKey?.let { currentByCanonical[it] = winner }
+                    customKey?.let { currentByCustom[it] = winner }
                     winner
                 } else {
                     added++
                     idRemap[incoming.id] = incoming.id
                     currentById[incoming.id] = incoming
                     canonicalKey?.let { currentByCanonical[it] = incoming }
+                    customKey?.let { currentByCustom[it] = incoming }
                     incoming
                 }
             }
             dao.upsertItems(mergedItems)
 
-            payload.tags.forEach { dao.upsertTag(it) }
+            // CRITICAL: Remap tags by case-insensitive name so UNIQUE(name) never deletes an existing tag row
+            // and silently orphans existing item_tags pointing to its UUID.
+            val existingTagsByLower = dao.getAllTags()
+                .associateBy { it.name.trim().lowercase() }
+                .toMutableMap()
+            val tagIdRemap = mutableMapOf<String, String>()
+            payload.tags.forEach { incomingTag ->
+                val nameKey = incomingTag.name.trim().lowercase()
+                val existingTag = existingTagsByLower[nameKey]
+                if (existingTag != null) {
+                    tagIdRemap[incomingTag.id] = existingTag.id
+                } else {
+                    dao.upsertTag(incomingTag)
+                    existingTagsByLower[nameKey] = incomingTag
+                    tagIdRemap[incomingTag.id] = incomingTag.id
+                }
+            }
             payload.itemTags.forEach { link ->
                 val mappedItemId = idRemap[link.itemId] ?: link.itemId
-                dao.attachTag(link.copy(itemId = mappedItemId))
+                val mappedTagId = tagIdRemap[link.tagId] ?: link.tagId
+                if (mappedItemId in currentById) {
+                    dao.attachTag(ItemTagEntity(mappedItemId, mappedTagId))
+                }
             }
             payload.links.forEach { link ->
                 val mappedFrom = idRemap[link.fromItemId] ?: link.fromItemId
@@ -1606,7 +1711,15 @@ class NovaRepository(
             }
 
             payload.settings.forEach { s ->
-                if (BackupEngine.isExportableSettingKey(s.key)) {
+                if (!BackupEngine.isExportableSettingKey(s.key)) return@forEach
+                if (s.key == KEY_LAST_BACKUP_AT) {
+                    val currentTs = dao.getSetting(KEY_LAST_BACKUP_AT)?.toLongOrNull() ?: 0L
+                    val incomingTs = s.value.toLongOrNull() ?: 0L
+                    if (incomingTs >= currentTs) {
+                        dao.upsertSetting(s)
+                        settingsApplied++
+                    }
+                } else {
                     dao.upsertSetting(s)
                     settingsApplied++
                 }
@@ -1618,6 +1731,54 @@ class NovaRepository(
             addedCount = added,
             isLegacyV1 = payload.isLegacyV1,
             settingsApplied = settingsApplied
+        )
+    }
+
+    suspend fun hasPreRestoreSnapshot(): Boolean =
+        !dao.getSetting(KEY_PRE_RESTORE_SNAPSHOT).isNullOrBlank()
+
+    suspend fun undoLastRestore(): RestoreOutcome {
+        val snapshot = dao.getSetting(KEY_PRE_RESTORE_SNAPSHOT)
+            ?: return RestoreOutcome.Invalid("No previous restore snapshot available.")
+        val parsed = BackupEngine.parseAndValidate(snapshot)
+        if (parsed !is BackupParseResult.Valid) {
+            return RestoreOutcome.Invalid("Previous snapshot is unavailable or invalid.")
+        }
+        val payload = parsed.payload
+        db.withTransaction {
+            val allCurrent = dao.getAllItemsIncludingDeleted()
+            allCurrent.forEach {
+                dao.clearTagsForItem(it.id)
+                dao.deleteNotesForItem(it.id)
+                dao.deleteLinksForItem(it.id)
+                dao.deleteRadarState(it.id)
+                dao.hardDeleteItem(it.id)
+            }
+            dao.getAllTags().forEach {
+                dao.deleteItemTagsByTagId(it.id)
+                dao.deleteTagById(it.id)
+            }
+            dao.upsertItems(payload.items)
+            payload.tags.forEach { dao.upsertTag(it) }
+            payload.itemTags.forEach { dao.attachTag(it) }
+            payload.links.forEach { dao.upsertLink(it) }
+            payload.notes.forEach { dao.upsertNotePage(it) }
+            dao.insertProgressLogs(payload.progressLogs)
+            dao.clearAllGhostMemory()
+            payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
+            payload.franchises.forEach { dao.upsertFranchise(it) }
+            payload.radarStates.forEach { dao.upsertRadarState(it) }
+            payload.drafts.forEach { dao.upsertDraft(it) }
+            payload.settings.forEach {
+                if (BackupEngine.isExportableSettingKey(it.key)) dao.upsertSetting(it)
+            }
+            dao.upsertSetting(SettingEntity(KEY_PRE_RESTORE_SNAPSHOT, ""))
+        }
+        return RestoreOutcome.Restored(
+            mergedCount = 0,
+            addedCount = payload.items.size,
+            isLegacyV1 = false,
+            settingsApplied = payload.settings.size
         )
     }
 
@@ -2222,6 +2383,7 @@ class NovaRepository(
         const val KEY_NOTIF_TIMELINE_SAGAS = "notif_timeline_sagas"
         const val KEY_LAST_HEALED_CATALOG_VER = "last_healed_catalog_ver"
         const val KEY_TAG_SCHEMA_VER = "tag_schema_ver"
+        const val KEY_USER_TAG_NAMES = "user_created_tag_names_json"
         const val TARGET_TAG_SCHEMA_VER = 2
         val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
 

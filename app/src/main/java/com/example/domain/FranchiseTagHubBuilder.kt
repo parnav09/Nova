@@ -18,7 +18,8 @@ data class FranchiseTagHub(
     val completedCount: Int,
     val watchingCount: Int,
     val formatCounts: Map<String, Int>,
-    val subTags: List<Pair<TagEntity, TagVisualMeta>>
+    val subTags: List<Pair<TagEntity, TagVisualMeta>>,
+    val subTagCounts: Map<String, Int> = emptyMap()
 )
 
 data class TagsScreenModel(
@@ -43,17 +44,19 @@ object FranchiseTagHubBuilder {
         allItems: List<MediaItemEntity>,
         allTags: List<TagEntity>,
         itemTags: List<ItemTagEntity>,
-        blueprintCatalog: StoryBlueprintCatalog
+        blueprintCatalog: StoryBlueprintCatalog,
+        userCreatedTagNamesLower: Set<String> = emptySet()
     ): TagsScreenModel {
         val eligibleItems = allItems.filter { it.status != "dropped" }
         val visualByTagId = allTags.associate { it.id to SmartIdentityEngine.resolveTagVisual(it.name) }
 
-        // Clean reusable tag pool (no format labels, no legacy auto-nicknames, no franchise hub duplicates)
+        // Clean reusable tag pool (no format labels, no legacy auto-nicknames unless user-created, no franchise hub duplicates)
         val cleanTags = allTags.filter { tag ->
             val visual = visualByTagId[tag.id]
+            val isUserTag = tag.name.trim().lowercase(Locale.ROOT) in userCreatedTagNamesLower
             !CanonicalGenreNormalizer.isFormatTagName(tag.name) &&
-                !CanonicalGenreNormalizer.isLegacyNicknameTag(tag.name) &&
-                visual?.isFranchiseTag != true &&
+                (!CanonicalGenreNormalizer.isLegacyNicknameTag(tag.name) || isUserTag) &&
+                (visual?.isFranchiseTag != true || isUserTag) &&
                 blueprintCatalog.blueprints.none { bp ->
                     bp.name.equals(tag.name, ignoreCase = true) || bp.key.equals(tag.name, ignoreCase = true)
                 }
@@ -148,7 +151,8 @@ object FranchiseTagHubBuilder {
                     completedCount = items.count { it.status == "completed" },
                     watchingCount = items.count { it.status == "watching" },
                     formatCounts = orderedFormats,
-                    subTags = subTags
+                    subTags = subTags,
+                    subTagCounts = subTagCounts
                 )
             )
         }
@@ -159,14 +163,32 @@ object FranchiseTagHubBuilder {
                 .thenBy { it.franchiseName.lowercase(Locale.ROOT) }
         )
 
-        val personalItems = allItems.filter { it.id !in franchiseItemIds }
+        // Prevent dropped franchise items from leaking back into Personal Vault
+        val activeHubKeys = sortedHubs.map { it.franchiseKey }.toSet()
+        val allFranchiseItemIds = HashSet<String>(franchiseItemIds)
+        for (item in allItems) {
+            if (item.id in allFranchiseItemIds) continue
+            val baseIdentity = SmartIdentityEngine.resolveForItem(item, blueprintCatalog)
+            val bp = blueprintCatalog.findForProvider(
+                source = item.source,
+                providerId = item.providerId,
+                franchiseKey = baseIdentity.franchiseKey,
+                title = item.title
+            )
+            val key = bp?.key ?: baseIdentity.franchiseKey
+            if (bp != null || key in activeHubKeys) {
+                allFranchiseItemIds.add(item.id)
+            }
+        }
+
+        val personalItems = allItems.filter { it.id !in allFranchiseItemIds }
         val cleanTagPairs = cleanTags
             .map { it to (visualByTagId[it.id] ?: SmartIdentityEngine.resolveTagVisual(it.name)) }
             .sortedBy { it.first.name.lowercase(Locale.ROOT) }
 
         return TagsScreenModel(
             franchiseHubs = sortedHubs,
-            franchiseItemIds = franchiseItemIds,
+            franchiseItemIds = allFranchiseItemIds,
             personalItems = personalItems,
             studioGenreCustomTags = cleanTagPairs
         )

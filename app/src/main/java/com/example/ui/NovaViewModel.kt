@@ -79,7 +79,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,6 +298,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     val systemLogs: StateFlow<List<SystemLogEntity>> = repo.systemLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val unreadHealthCount: StateFlow<Int> = repo.systemLogs
+        .map { logs -> logs.count { it.readAt == null } }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    private val _hasPreRestoreSnapshot = MutableStateFlow(false)
+    val hasPreRestoreSnapshot: StateFlow<Boolean> = _hasPreRestoreSnapshot.asStateFlow()
+
+    private val _userCreatedTagNamesLower = MutableStateFlow<Set<String>>(emptySet())
+    val userCreatedTagNamesLower: StateFlow<Set<String>> = _userCreatedTagNamesLower.asStateFlow()
+
     private val localDayKeyFlow: Flow<String> = flow {
         while (true) {
             val now = NovaTextUtils.utcNowMs()
@@ -361,6 +375,103 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             recentUnits14Days = recentUnits
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+
+    /**
+     * Off-main-thread shared TagsScreenModel so TagsHubSection & SuperTag reuse one computed model
+     * without running FranchiseTagHubBuilder synchronously during composition.
+     */
+    val tagsScreenModel: StateFlow<com.example.domain.TagsScreenModel> = combine(
+        activeItems,
+        tags,
+        itemTags,
+        _blueprintCatalog,
+        _userCreatedTagNamesLower
+    ) { items, allTags, allItemTags, catalog, userTags ->
+        com.example.domain.FranchiseTagHubBuilder.build(
+            allItems = items,
+            allTags = allTags,
+            itemTags = allItemTags,
+            blueprintCatalog = catalog,
+            userCreatedTagNamesLower = userTags
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            com.example.domain.TagsScreenModel(emptyList(), emptySet(), emptyList(), emptyList())
+        )
+
+    private fun computeScopedStats(
+        scopedItems: List<MediaItemEntity>,
+        allLogs: List<ProgressLogEntity>,
+        todayDayKey: String
+    ): VaultStats {
+        val allowedIds = scopedItems.map { it.id }.toSet()
+        val filteredLogs = allLogs.filter { it.itemId in allowedIds }
+        val now = NovaTextUtils.utcNowMs()
+        val fourteenDaysAgo = now - 14L * 86_400_000L
+        var totalWatch = 0
+        var totalRead = 0
+        var recentCount = 0
+        var recentUnits = 0
+        for (log in filteredLogs) {
+            val mins = log.delta * log.runtimeMin
+            if (log.mediaType == "manga") totalRead += mins else totalWatch += mins
+            if (log.delta > 0 && log.atUtc >= fourteenDaysAgo) {
+                recentCount++
+                recentUnits += log.delta
+            }
+        }
+        val todayWatch = TodayWatchTimeEngine.computeTodayWatchMinutes(
+            logs = filteredLogs.map {
+                WatchTimeLogEntry(it.mediaType, it.delta, it.runtimeMin, it.kind, it.atUtc)
+            },
+            todayDayKey = todayDayKey
+        )
+        val backlog = scopedItems.filter { it.status == "watching" || it.status == "watchlist" }
+            .sumOf { item ->
+                when {
+                    item.mediaType == "manga" -> 0
+                    item.isMovie -> (item.runtimeMin - item.watchedMinutes).coerceAtLeast(0)
+                    else -> {
+                        val left = com.example.domain.TrackingEngine.remainingCount(
+                            item.primaryProgress, item.primaryTotal, item.airedCount, item.isOngoing
+                        ) ?: 0
+                        left * item.runtimeMin
+                    }
+                }
+            }
+        return VaultStats(
+            totalWatchMinutes = totalWatch.coerceAtLeast(0),
+            todayWatchMinutes = todayWatch,
+            totalReadingMinutes = totalRead.coerceAtLeast(0),
+            backlogMinutes = backlog.coerceAtLeast(0),
+            recentEntries14Days = recentCount,
+            recentUnits14Days = recentUnits
+        )
+    }
+
+    val personalVaultStats: StateFlow<VaultStats> = combine(
+        tagsScreenModel,
+        progressLogs,
+        localDayKeyFlow
+    ) { model, logs, dayKey ->
+        computeScopedStats(model.personalItems, logs, dayKey)
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+
+    val franchiseVaultStats: StateFlow<VaultStats> = combine(
+        activeItems,
+        tagsScreenModel,
+        progressLogs,
+        localDayKeyFlow
+    ) { items, model, logs, dayKey ->
+        computeScopedStats(items.filter { it.id in model.franchiseItemIds }, logs, dayKey)
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
 
     // --- UI States ---
     private val _homeFilter = MutableStateFlow(HomeFilterState())
@@ -471,6 +582,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private var detailFetchJob: Job? = null
     private var artworkBackfillJob: Job? = null
     private var plusSearchJob: Job? = null
+    private var offlineEvictJob: Job? = null
     private val searchMemoryCache = SearchMemoryCache()
     private val searchRequestSeq = AtomicLong(0L)
     private val localFilterSeq = AtomicLong(0L)
@@ -542,6 +654,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
         _timelineSkipFiller.value = repo.getTimelineSkipFiller()
         _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
+        _hasPreRestoreSnapshot.value = repo.hasPreRestoreSnapshot()
+        _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
         val savedRecents = repo.getRecentSearches()
         _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
     }
@@ -577,22 +691,34 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Reactive online/offline watcher: evict ONLY ephemeral Universe browse cache when offline;
-            // auto-refresh active Universe tab smoothly when back online. Never touches Vault/Timelines/Tags/Backups!
+            // Reactive online/offline watcher with 3s grace debounce so brief elevator/Wi-Fi blips
+            // don't wipe Universe; reconnect refreshes ONLY when Universe is the active tab.
             launch {
                 com.example.platform.ConnectivityObserver.observeOnline(getApplication())
                     .collect { isOnline ->
                         val prev = lastObservedOnline
                         lastObservedOnline = isOnline
                         if (!isOnline) {
-                            evictEphemeralUniverseCacheOnOffline()
-                        } else if (prev == false) {
-                            val activeCat = _universeState.value.selectedCategory
-                            _universeState.value = _universeState.value.copy(
-                                isOffline = false,
-                                offlineClearedNotice = false
-                            )
-                            loadUniverseDiscovery(activeCat, resetPage = true, forceRefresh = true)
+                            offlineEvictJob?.cancel()
+                            offlineEvictJob = launch {
+                                delay(3_000L)
+                                if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(getApplication())) {
+                                    evictEphemeralUniverseCacheOnOffline()
+                                }
+                            }
+                        } else {
+                            offlineEvictJob?.cancel()
+                            offlineEvictJob = null
+                            if (prev == false) {
+                                _universeState.value = _universeState.value.copy(
+                                    isOffline = false,
+                                    offlineClearedNotice = false
+                                )
+                                if (_currentTab.value == NovaTab.UNIVERSE) {
+                                    val activeCat = _universeState.value.selectedCategory
+                                    loadUniverseDiscovery(activeCat, resetPage = true, forceRefresh = true)
+                                }
+                            }
                         }
                     }
             }
@@ -637,6 +763,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 universeSearchJob?.cancel()
                 universeLocalFilterJob?.cancel()
                 universeDiscoveryJob?.cancel()
+                universeWaveJob?.cancel()
             }
             if (previousTab == NovaTab.TIMELINES) {
                 artworkBackfillJob?.cancel()
@@ -2331,7 +2458,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val cleanQuery = intent.cleanQuery
         val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
         val requestId = searchRequestSeq.incrementAndGet()
-        val posterWidth = maxOf(tierConfig.value.posterCardWidth, 780)
+        val posterWidth = tierConfig.value.posterCardWidth
         // Blueprint 3.4: consistent 300 ms debounce with immediate cancellation of stale jobs
         val debounceMs = if (forceRefresh) 0L else UniversalSearchEngine.DEBOUNCE_MS
 
@@ -3361,11 +3488,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             fetchedAnimeForQueryKey = ""
             fetchedMangaForQueryKey = ""
             fetchedTmdbForQueryKey = ""
-            com.example.ui.design.NovaImageCache.clear()
+            com.example.ui.design.NovaImagePipeline.clearCachesSafely(getApplication())
             checkedArtworkIds.clear()
-            getApplication<Application>().cacheDir.deleteRecursively()
+            // Never wipe backups/ or Coil's active disk-cache directory out from under it
+            getApplication<Application>().cacheDir.listFiles()?.forEach { child ->
+                if (child.name != "backups" && child.name != "nova_image_cache") {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
             withContext(Dispatchers.Main) {
-                showToast("Cache cleared", accent = CompletedMint)
+                showToast("Cache cleared (backups preserved)", accent = CompletedMint)
             }
         }
     }
@@ -3380,7 +3512,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun createBackupFile(): File = withContext(Dispatchers.IO) {
         val json = repo.exportBackupJson()
-        val dir = File(getApplication<Application>().cacheDir, "backups").apply { mkdirs() }
+        val dir = File(getApplication<Application>().filesDir, "backups").apply { mkdirs() }
         val fileName = "NOVA-Backup-${NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs())}.json"
         val out = File(dir, fileName)
         out.writeText(json, Charsets.UTF_8)
@@ -3421,6 +3553,47 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
+            }
+        }
+    }
+
+    fun undoLastRestore() {
+        viewModelScope.launch {
+            when (val res = repo.undoLastRestore()) {
+                is RestoreOutcome.Restored -> {
+                    hydrateSavedSettingsFromRepo()
+                    refreshHardwareSnapshot()
+                    showToast("Reverted to pre-restore Vault (${res.addedCount} titles)", accent = CompletedMint)
+                }
+                is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
+            }
+        }
+    }
+
+    fun renameTag(tagId: String, newName: String) {
+        viewModelScope.launch {
+            val ok = repo.renameTag(tagId, newName)
+            if (ok) {
+                _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
+                showToast("Tag updated", accent = CompletedMint)
+            } else {
+                showToast("Enter a valid tag name", accent = WatchlistGold)
+            }
+        }
+    }
+
+    fun mergeTagInto(sourceTagId: String, destinationTagId: String, destinationName: String) {
+        viewModelScope.launch {
+            if (repo.mergeTagInto(sourceTagId, destinationTagId)) {
+                showToast("Merged into $destinationName", accent = CompletedMint)
+            }
+        }
+    }
+
+    fun deleteTagCompletely(tagId: String, tagName: String) {
+        viewModelScope.launch {
+            if (repo.deleteTagCompletely(tagId)) {
+                showToast("Deleted tag $tagName", accent = FrostCyan)
             }
         }
     }

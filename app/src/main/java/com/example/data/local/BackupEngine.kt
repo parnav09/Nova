@@ -60,6 +60,7 @@ object BackupEngine {
     private val EXCLUDED_SETTING_PREFIXES = listOf(
         "quarantine_",
         "radar_fp:",
+        "timeline_recheck:",
         "timeline_blueprints_",
         "radar_digest_",
         "discovery_bundle_",
@@ -77,6 +78,18 @@ object BackupEngine {
         val cleanId = providerId.trim()
         if (cleanId.isEmpty() || cleanSource == "custom") return null
         return "$cleanSource:$cleanId"
+    }
+
+    fun canonicalCustomKey(source: String, titleNorm: String, mediaType: String): String? {
+        if (!source.equals("custom", ignoreCase = true)) return null
+        val norm = titleNorm.trim().lowercase()
+        if (norm.isEmpty()) return null
+        return "custom:${mediaType.trim().lowercase()}:$norm"
+    }
+
+    private fun cleanFloatDouble(value: Float?): Any {
+        if (value == null || !value.isFinite()) return JSONObject.NULL
+        return kotlin.math.round(value.toDouble() * 100.0) / 100.0
     }
 
     fun serialize(
@@ -134,7 +147,7 @@ object BackupEngine {
                     put("airingStatus", item.airingStatus)
                     put("hook", item.hook)
                     put("synopsis", item.synopsis)
-                    put("publicRating", item.publicRating?.toDouble() ?: JSONObject.NULL)
+                    put("publicRating", cleanFloatDouble(item.publicRating))
                     put("posterUrl", item.posterUrl ?: JSONObject.NULL)
                     put("backdropUrl", item.backdropUrl ?: JSONObject.NULL)
                     put("posterKind", item.posterKind)
@@ -145,7 +158,7 @@ object BackupEngine {
                     put("franchiseId", item.franchiseId ?: JSONObject.NULL)
                     put("pinned", item.pinned)
                     put("sortOrder", item.sortOrder)
-                    put("userRating", item.userRating?.toDouble() ?: JSONObject.NULL)
+                    put("userRating", cleanFloatDouble(item.userRating))
                     put("notesPageLimit", item.notesPageLimit)
                     put("createdAt", item.createdAt)
                     put("updatedAt", item.updatedAt)

@@ -11,7 +11,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -19,9 +20,22 @@ import java.util.concurrent.TimeUnit
  * quickly up/down or switching tabs never drops visible posters back to blank placeholders.
  */
 object NovaImageCache {
-    private val loadedUrls = ConcurrentHashMap<String, Boolean>()
-    private val failedUrls = ConcurrentHashMap<String, Long>()
+    private const val MAX_LOADED_ENTRIES = 1200
+    private const val MAX_FAILED_ENTRIES = 300
     private const val FAIL_COOLDOWN_MS = 20_000L
+
+    private val loadedUrls: MutableMap<String, Boolean> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+                size > MAX_LOADED_ENTRIES
+        }
+    )
+    private val failedUrls: MutableMap<String, Long> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > MAX_FAILED_ENTRIES
+        }
+    )
 
     fun markLoaded(url: String?) {
         if (!url.isNullOrBlank()) {
@@ -77,9 +91,9 @@ private class ImageRetryInterceptor(
                 }
                 val retryAfterSec = response.header("Retry-After")?.toLongOrNull()
                 val sleepMs = if (code == 429 && retryAfterSec != null) {
-                    (retryAfterSec * 1000L).coerceIn(350L, 2500L)
+                    (retryAfterSec * 1000L).coerceIn(200L, 1200L)
                 } else {
-                    if (attempt == 0) 450L else 1100L
+                    if (attempt == 0) 250L else 600L
                 }
                 response.close()
                 Log.w("NOVA_IMG", "Retrying image (${code}) attempt=${attempt + 1}/$maxRetries: ${request.url}")
@@ -90,7 +104,7 @@ private class ImageRetryInterceptor(
                     Log.w("NOVA_IMG", "Image load failed after $maxRetries retries: ${request.url} (${io.message})")
                     throw io
                 }
-                val sleepMs = if (attempt == 0) 400L else 1000L
+                val sleepMs = if (attempt == 0) 220L else 550L
                 Log.w("NOVA_IMG", "Retrying image (IO: ${io.message}) attempt=${attempt + 1}/$maxRetries: ${request.url}")
                 Thread.sleep(sleepMs)
             }
@@ -138,6 +152,17 @@ object NovaImagePipeline {
 
             Coil.setImageLoader(loader)
             installed = true
+        }
+    }
+
+    /** Safely clears Coil memory + disk cache without deleting unrelated files such as backups/. */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun clearCachesSafely(context: Context) {
+        NovaImageCache.clear()
+        runCatching {
+            val loader = Coil.imageLoader(context.applicationContext)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
         }
     }
 }

@@ -142,6 +142,11 @@ fun ProfileScreen(
     onStatusNotifChange: (String, Boolean) -> Unit = { _, _ -> },
     onTimelineSagaNotifChange: (Boolean) -> Unit = {},
     onCheckRadarNow: () -> Unit = {},
+    personalStats: VaultStats = stats,
+    franchiseStats: VaultStats = VaultStats(),
+    franchiseItemIds: Set<String> = emptySet(),
+    hasPreRestoreSnapshot: Boolean = false,
+    onUndoLastRestore: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -152,7 +157,9 @@ fun ProfileScreen(
     var editingName by remember { mutableStateOf(false) }
     var nameDraft by remember(displayName) { mutableStateOf(displayName) }
     var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var confirmUndoRestore by remember { mutableStateOf(false) }
     var backupBusy by remember { mutableStateOf(false) }
+    var statsScope by remember { mutableStateOf("all") } // "all", "personal", "franchise"
 
     val usedBytes = remember { PhantomProfiler.getUsedAppStorageBytes(context) }
     val availBytes = remember { PhantomProfiler.getAvailableStorageBytes(context) }
@@ -210,48 +217,92 @@ fun ProfileScreen(
                         }
                     }
 
+                    val scopedItems = remember(items, franchiseItemIds, statsScope) {
+                        when (statsScope) {
+                            "personal" -> items.filter { it.id !in franchiseItemIds }
+                            "franchise" -> items.filter { it.id in franchiseItemIds }
+                            else -> items
+                        }
+                    }
+                    val activeStats = when (statsScope) {
+                        "personal" -> personalStats
+                        "franchise" -> franchiseStats
+                        else -> stats
+                    }
+                    if (franchiseItemIds.isNotEmpty()) {
+                        com.example.ui.design.SlidingSegmentedControl(
+                            options = listOf(
+                                "all" to "All (${items.size})",
+                                "personal" to "Personal (${items.count { it.id !in franchiseItemIds }})",
+                                "franchise" to "Franchises (${items.count { it.id in franchiseItemIds }})"
+                            ),
+                            selected = statsScope,
+                            onSelect = { key ->
+                                haptics.selection(view, hapticsEnabled, activeTier)
+                                statsScope = key
+                            },
+                            compact = true,
+                            tagPrefix = "profile_stats_scope"
+                        )
+                    }
                     var showExactHours by remember { mutableStateOf(false) }
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showExactHours = !showExactHours }
+                            .heightIn(min = 48.dp)
+                            .clickable {
+                                haptics.tick(view, hapticsEnabled, activeTier)
+                                showExactHours = !showExactHours
+                            }
                             .testTag("profile_stats_duration_row"),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        ProfileStat(
-                            "Watch Time",
-                            if (showExactHours) NovaTextUtils.formatExactHours(stats.totalWatchMinutes)
-                            else NovaTextUtils.formatMinutes(stats.totalWatchMinutes)
-                        )
-                        ProfileStat(
-                            "Today",
-                            if (showExactHours) NovaTextUtils.formatExactHours(stats.todayWatchMinutes)
-                            else NovaTextUtils.formatMinutes(stats.todayWatchMinutes)
-                        )
-                        ProfileStat(
-                            "Reading",
-                            if (showExactHours) NovaTextUtils.formatExactHours(stats.totalReadingMinutes)
-                            else NovaTextUtils.formatMinutes(stats.totalReadingMinutes)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            ProfileStat(
+                                "Watch Time",
+                                if (showExactHours) NovaTextUtils.formatExactHours(activeStats.totalWatchMinutes)
+                                else NovaTextUtils.formatMinutes(activeStats.totalWatchMinutes)
+                            )
+                            ProfileStat(
+                                "Today",
+                                if (showExactHours) NovaTextUtils.formatExactHours(activeStats.todayWatchMinutes)
+                                else NovaTextUtils.formatMinutes(activeStats.todayWatchMinutes)
+                            )
+                            ProfileStat(
+                                "Reading",
+                                if (showExactHours) NovaTextUtils.formatExactHours(activeStats.totalReadingMinutes)
+                                else NovaTextUtils.formatMinutes(activeStats.totalReadingMinutes)
+                            )
+                        }
+                        Text(
+                            text = if (showExactHours) "Showing exact hours · Tap to auto-scale" else "Tap totals for exact hours",
+                            color = TextTertiary,
+                            fontSize = 10.sp
                         )
                     }
                     if (showBacklog) {
                         val backlogText = if (showExactHours) {
-                            "about ${NovaTextUtils.formatExactHours(stats.backlogMinutes)}"
+                            "about ${NovaTextUtils.formatExactHours(activeStats.backlogMinutes)}"
                         } else {
-                            NovaTextUtils.formatMinutes(stats.backlogMinutes, true)
+                            NovaTextUtils.formatMinutes(activeStats.backlogMinutes, true)
                         }
                         Text(
                             text = "Backlog: $backlogText across Watching & Watchlist",
                             color = TextSecondary,
                             fontSize = 12.sp,
-                            modifier = Modifier.clickable { showExactHours = !showExactHours }
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { showExactHours = !showExactHours }
                         )
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Watching ${items.count { it.status == "watching" }}", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Plan ${items.count { it.status == "watchlist" }}", color = WatchlistGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Done ${items.count { it.status == "completed" }}", color = CompletedMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Hold ${items.count { it.status == "onhold" }}", color = OnHoldAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Watching ${scopedItems.count { it.status == "watching" }}", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Plan ${scopedItems.count { it.status == "watchlist" }}", color = WatchlistGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Done ${scopedItems.count { it.status == "completed" }}", color = CompletedMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Hold ${scopedItems.count { it.status == "onhold" }}", color = OnHoldAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -475,6 +526,54 @@ fun ProfileScreen(
                             Text("Restore", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         }
                     }
+                }
+                if (hasPreRestoreSnapshot) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        onClick = { confirmUndoRestore = true },
+                        shape = RoundedCornerShape(999.dp),
+                        color = WatchlistGold.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("undo_last_restore_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Undo Last Restore",
+                                color = WatchlistGold,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+                if (confirmUndoRestore) {
+                    AlertDialog(
+                        onDismissRequest = { confirmUndoRestore = false },
+                        containerColor = Color(0xF011121A),
+                        titleContentColor = PureWhite,
+                        textContentColor = TextSecondary,
+                        title = { Text("Revert last restore?", fontWeight = FontWeight.Bold) },
+                        text = { Text("This restores your Vault, tags, notes, and settings from right before your most recent backup import.") },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { confirmUndoRestore = false },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Cancel", color = FrostCyan) }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    confirmUndoRestore = false
+                                    onUndoLastRestore()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = WatchlistGold, contentColor = VoidBlack),
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Revert", fontWeight = FontWeight.Bold) }
+                        }
+                    )
                 }
             }
         }

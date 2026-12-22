@@ -84,8 +84,14 @@ class AniListClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
     private val franchiseNodeCache = ConcurrentHashMap<Int, FranchiseGraphNode>()
-    private val etagBodyCache = ConcurrentHashMap<String, Pair<String, String>>() // cacheKey -> (etag, rawDataJson)
+    private val etagBodyCache: MutableMap<String, Pair<String, String>> = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, Pair<String, String>>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, String>>?): Boolean =
+                size > 180
+        }
+    )
     private val negativeCache = ConcurrentHashMap<String, Long>() // cacheKey -> expiresAtMs
+    private val proxyConsecutiveFailures = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var cooldownUntilMs: Long = 0L
     @Volatile private var proxyBypassUntilMs: Long = 0L
 
@@ -634,12 +640,18 @@ class AniListClient(
                 httpClient.newCall(request).awaitResponse().use { response ->
                     val code = response.code
                     if (code == 304 && cachedEntry != null) {
+                        proxyConsecutiveFailures.set(0)
                         return@withContext ProviderResult.Success(parser(JSONObject(cachedEntry.second)))
                     }
                     if (targetUrl == proxyUrl && (code == 404 || code == 405 || code == 501 || code in 502..504)) {
-                        // Worker v2 /nova/anilist route not deployed yet — bypass silently for 5 min and use direct AniList
-                        proxyBypassUntilMs = System.currentTimeMillis() + 5L * 60_000L
-                        Log.d("NOVA_ANILIST", "Worker AniList proxy unavailable ($code); falling back directly")
+                        // Require 2 consecutive proxy failures (or explicit 404/405/501) before a short 60s bypass
+                        val hardMissing = code == 404 || code == 405 || code == 501
+                        val strikes = proxyConsecutiveFailures.incrementAndGet()
+                        if (hardMissing || strikes >= 2) {
+                            proxyBypassUntilMs = System.currentTimeMillis() + if (hardMissing) 5L * 60_000L else 60_000L
+                            proxyConsecutiveFailures.set(0)
+                        }
+                        Log.d("NOVA_ANILIST", "Worker AniList proxy unavailable ($code, strikes=$strikes); falling back directly")
                         return@use
                     }
                     if (code == 429) {
@@ -660,9 +672,11 @@ class AniListClient(
                     val root = JSONObject(body)
                     val data = root.optJSONObject("data")
                         ?: return@withContext ProviderResult.Error("anomaly", "Empty AniList response", code)
-                    response.header("ETag")?.takeIf { it.isNotBlank() && targetUrl == proxyUrl }?.let { etag ->
-                        if (etagBodyCache.size > 120) etagBodyCache.clear()
-                        etagBodyCache[cacheKey] = etag to data.toString()
+                    if (targetUrl == proxyUrl) {
+                        proxyConsecutiveFailures.set(0)
+                        response.header("ETag")?.takeIf { it.isNotBlank() }?.let { etag ->
+                            etagBodyCache[cacheKey] = etag to data.toString()
+                        }
                     }
                     return@withContext ProviderResult.Success(parser(data))
                 }
@@ -922,11 +936,17 @@ class TmdbClient(
         if (path.isNullOrBlank() || path == "null") return null
         val normalizedPath = if (path.startsWith("/")) path else "/$path"
         val safeW = if (isBackdrop) {
-            if (width >= 1400) "original" else "w1280"
+            when {
+                width >= 1400 -> "original"
+                width >= 640 -> "w1280"
+                else -> "w780"
+            }
         } else {
             when {
                 width >= 1200 -> "original"
-                else -> "w780"
+                width >= 620 -> "w780"
+                width >= 400 -> "w500"
+                else -> "w342"
             }
         }
         return "$imageBaseUrl/$safeW$normalizedPath"

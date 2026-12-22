@@ -188,11 +188,10 @@ fun NovaApp(viewModel: NovaViewModel) {
     val plusSheet by viewModel.plusSheet.collectAsStateWithLifecycle()
     val miniPad by viewModel.miniPad.collectAsStateWithLifecycle()
     val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
-    val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
+    val unreadHealthCount by viewModel.unreadHealthCount.collectAsStateWithLifecycle()
     val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
     val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
 
-    val unreadHealthCount = remember(systemLogs) { systemLogs.count { it.readAt == null } }
     val imeVisible = WindowInsets.isImeVisible
 
     LaunchedEffect(currentTab) {
@@ -502,7 +501,7 @@ private fun FloatingOnyxIsland(
                     if (currentTab != NovaTab.HOME) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                     onSelectTab(NovaTab.HOME)
                 },
-                onCenterMeasured = { itemCenters[NovaTab.HOME] = it },
+                onCenterMeasured = { if (itemCenters[NovaTab.HOME] != it) itemCenters[NovaTab.HOME] = it },
                 testTag = "nav_home"
             )
             NavIslandItem(
@@ -513,7 +512,7 @@ private fun FloatingOnyxIsland(
                     if (currentTab != NovaTab.UNIVERSE) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                     onSelectTab(NovaTab.UNIVERSE)
                 },
-                onCenterMeasured = { itemCenters[NovaTab.UNIVERSE] = it },
+                onCenterMeasured = { if (itemCenters[NovaTab.UNIVERSE] != it) itemCenters[NovaTab.UNIVERSE] = it },
                 testTag = "nav_universe"
             )
 
@@ -549,7 +548,7 @@ private fun FloatingOnyxIsland(
                     if (currentTab != NovaTab.TIMELINES) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                     onSelectTab(NovaTab.TIMELINES)
                 },
-                onCenterMeasured = { itemCenters[NovaTab.TIMELINES] = it },
+                onCenterMeasured = { if (itemCenters[NovaTab.TIMELINES] != it) itemCenters[NovaTab.TIMELINES] = it },
                 testTag = "nav_timelines"
             )
             NavIslandItem(
@@ -561,7 +560,7 @@ private fun FloatingOnyxIsland(
                     if (currentTab != NovaTab.PROFILE) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                     onSelectTab(NovaTab.PROFILE)
                 },
-                onCenterMeasured = { itemCenters[NovaTab.PROFILE] = it },
+                onCenterMeasured = { if (itemCenters[NovaTab.PROFILE] != it) itemCenters[NovaTab.PROFILE] = it },
                 testTag = "nav_profile"
             )
         }
@@ -713,6 +712,8 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
     val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
     val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
+    val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
+    val userCreatedTagNamesLower by viewModel.userCreatedTagNamesLower.collectAsStateWithLifecycle()
 
     TimelinesTagsScreen(
         allItems = activeItems,
@@ -732,7 +733,12 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
         onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) },
         onOpenTimelineByKey = viewModel::openTimelineByKey,
-        franchiseLogos = franchiseLogos
+        franchiseLogos = franchiseLogos,
+        precomputedTagsModel = tagsScreenModel,
+        userCreatedTagNamesLower = userCreatedTagNamesLower,
+        onRenameTag = viewModel::renameTag,
+        onMergeTag = viewModel::mergeTagInto,
+        onDeleteTag = viewModel::deleteTagCompletely
     )
 }
 
@@ -756,6 +762,10 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val statusNotifPrefs by viewModel.statusNotifPrefs.collectAsStateWithLifecycle()
     val radarLastRunAt by viewModel.radarLastRunAt.collectAsStateWithLifecycle()
     val timelineSagaNotifOn by viewModel.timelineSagaNotifOn.collectAsStateWithLifecycle()
+    val personalVaultStats by viewModel.personalVaultStats.collectAsStateWithLifecycle()
+    val franchiseVaultStats by viewModel.franchiseVaultStats.collectAsStateWithLifecycle()
+    val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
+    val hasPreRestoreSnapshot by viewModel.hasPreRestoreSnapshot.collectAsStateWithLifecycle()
 
     ProfileScreen(
         displayName = displayName,
@@ -796,7 +806,12 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         timelineSagaNotifOn = timelineSagaNotifOn,
         onStatusNotifChange = viewModel::setStatusNotifEnabled,
         onTimelineSagaNotifChange = viewModel::setTimelineSagaNotifOn,
-        onCheckRadarNow = viewModel::runReleaseRadarCheckNow
+        onCheckRadarNow = viewModel::runReleaseRadarCheckNow,
+        personalStats = personalVaultStats,
+        franchiseStats = franchiseVaultStats,
+        franchiseItemIds = tagsScreenModel.franchiseItemIds,
+        hasPreRestoreSnapshot = hasPreRestoreSnapshot,
+        onUndoLastRestore = viewModel::undoLastRestore
     )
 }
 
@@ -886,13 +901,9 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
 
                 if (route.tagId.startsWith("franchise:")) {
                     val fKey = route.tagId.removePrefix("franchise:")
-                    val hub = remember(activeItems, tags, itemTags, blueprintCatalog, fKey) {
-                        com.example.domain.FranchiseTagHubBuilder.build(
-                            allItems = activeItems,
-                            allTags = tags,
-                            itemTags = itemTags,
-                            blueprintCatalog = blueprintCatalog
-                        ).franchiseHubs.firstOrNull { it.franchiseKey == fKey }
+                    val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
+                    val hub = remember(tagsScreenModel, fKey) {
+                        tagsScreenModel.franchiseHubs.firstOrNull { it.franchiseKey == fKey }
                     }
                     val resolvedLogo = hub?.let { h ->
                         h.blueprint?.logoUrl?.takeIf { it.isNotBlank() }

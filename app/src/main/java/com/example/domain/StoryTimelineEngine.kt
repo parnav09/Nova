@@ -193,20 +193,21 @@ object StoryTimelineEngine {
         val eligible = allItems.filter { it.status != "dropped" }
         if (eligible.isEmpty()) return emptyList()
 
-        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey
+        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey (with catalog!)
         val grouped = eligible.groupBy { item ->
+            val identity = SmartIdentityEngine.resolveForItem(item, catalog)
             val bp = catalog.findForProvider(
                 source = item.source,
                 providerId = item.providerId,
-                franchiseKey = SmartIdentityEngine.resolveForItem(item).franchiseKey,
+                franchiseKey = identity.franchiseKey,
                 title = item.title
             )
-            bp?.key ?: SmartIdentityEngine.resolveForItem(item).franchiseKey
+            bp?.key ?: identity.franchiseKey
         }
 
         val hubs = grouped.map { (groupKey, items) ->
             val lead = items.first()
-            val identity = SmartIdentityEngine.resolveForItem(lead)
+            val identity = SmartIdentityEngine.resolveForItem(lead, catalog)
             val blueprint = catalog.blueprints.firstOrNull { it.key == groupKey }
             val skipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
             val canonMode = CanonMode.fromSkipFiller(skipFiller)

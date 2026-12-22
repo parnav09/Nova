@@ -109,7 +109,8 @@ class ReleaseRadarWorker(
                     val (updatedRec, alertPlan) = com.example.domain.TimelineRecheckScheduler.evaluateTimelineChangeAlert(
                         hub = hub,
                         previous = prevRec,
-                        nowMs = now
+                        nowMs = now,
+                        deviceJitterSeed = getDeviceJitterSeed(applicationContext)
                     )
                     repo.setSetting(recKey, updatedRec.toJson())
                     if (alertPlan != null &&
@@ -279,13 +280,17 @@ class ReleaseRadarWorker(
             }
         }
 
-        internal fun computeDeviceJitterMinutes(context: Context): Long {
+        internal fun getDeviceJitterSeed(context: Context): String {
             val prefs = context.getSharedPreferences("nova_sync_meta", Context.MODE_PRIVATE)
-            val seed = prefs.getString("device_jitter_seed", null) ?: run {
+            return prefs.getString("device_jitter_seed", null) ?: run {
                 val created = java.util.UUID.randomUUID().toString()
                 prefs.edit().putString("device_jitter_seed", created).apply()
                 created
             }
+        }
+
+        internal fun computeDeviceJitterMinutes(context: Context): Long {
+            val seed = getDeviceJitterSeed(context)
             return (seed.hashCode().toLong() and 0x7FFFFFFFL) % 90L
         }
 

@@ -8,8 +8,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,14 +33,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MergeType
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.LocalOffer
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -66,12 +78,14 @@ import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.TagFilterMode
 import com.example.domain.TagSortOption
 import com.example.domain.TagVisualMeta
+import com.example.domain.TagsScreenModel
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
@@ -81,6 +95,7 @@ import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.VoidBlack
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,6 +108,11 @@ fun TagsHubSection(
     onOpenDetails: (String) -> Unit,
     onOpenSuperTag: (String) -> Unit,
     onOpenTimelineByKey: (String) -> Unit,
+    precomputedModel: TagsScreenModel? = null,
+    userCreatedTagNamesLower: Set<String> = emptySet(),
+    onRenameTag: (String, String) -> Unit = { _, _ -> },
+    onMergeTag: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteTag: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -114,12 +134,17 @@ fun TagsHubSection(
     var globalFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
     var globalSortOption by remember { mutableStateOf(TagSortOption.RECENT) }
 
-    val model = remember(allItems, tags, itemTags, blueprintCatalog) {
+    // Obsidian Glass Tag Manager modal state
+    var managingTagId by remember { mutableStateOf<String?>(null) }
+    var showTagManagerPicker by remember { mutableStateOf(false) }
+
+    val model = precomputedModel ?: remember(allItems, tags, itemTags, blueprintCatalog, userCreatedTagNamesLower) {
         FranchiseTagHubBuilder.build(
             allItems = allItems,
             allTags = tags,
             itemTags = itemTags,
-            blueprintCatalog = blueprintCatalog
+            blueprintCatalog = blueprintCatalog,
+            userCreatedTagNamesLower = userCreatedTagNamesLower
         )
     }
 
@@ -180,13 +205,15 @@ fun TagsHubSection(
                 fontFamily = OutfitFontFamily,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
-                color = PureWhite
+                color = PureWhite,
+                textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 "Add any franchise timeline, anime, movie, or series to unlock smart Franchise Hubs and clean genre filtering.",
                 color = TextSecondary,
                 fontSize = 13.sp,
+                textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 24.dp)
             )
         }
@@ -286,7 +313,11 @@ fun TagsHubSection(
                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                         onOpenSuperTag("franchise:${hub.franchiseKey}")
                     },
-                    onOpenDetails = onOpenDetails
+                    onOpenDetails = onOpenDetails,
+                    onLongPressTag = { tid ->
+                        haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                        managingTagId = tid
+                    }
                 )
             }
         }
@@ -409,13 +440,52 @@ fun TagsHubSection(
 
         // STUDIOS, GENRES & CUSTOM cloud (deduplicated canonical genres + studios + user tags)
         item(key = "section_genres_header") {
-            Text(
-                text = "STUDIOS, GENRES & CUSTOM",
-                color = TextTertiary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.4.sp
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "STUDIOS, GENRES & CUSTOM",
+                    color = TextTertiary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp
+                )
+                if (model.studioGenreCustomTags.isNotEmpty()) {
+                    Surface(
+                        onClick = {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            showTagManagerPicker = true
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("tags_manage_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Manage tags",
+                                tint = FrostCyan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Manage",
+                                color = PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (visibleGlobalTags.isEmpty()) {
@@ -432,7 +502,8 @@ fun TagsHubSection(
                             text = if (globalScopeAll) "No genre or custom tags yet" else "No standalone Vault tags yet",
                             color = PureWhite,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
                         )
                         Text(
                             text = if (globalScopeAll) {
@@ -441,7 +512,8 @@ fun TagsHubSection(
                                 "Your titles belong to Franchise Hubs above. Toggle Show All to browse every tag together."
                             },
                             color = TextSecondary,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -470,6 +542,10 @@ fun TagsHubSection(
                             onClick = {
                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                 globalSelectedTagIds = if (selected) globalSelectedTagIds - tag.id else globalSelectedTagIds + tag.id
+                            },
+                            onLongClick = {
+                                haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                                managingTagId = tag.id
                             }
                         )
                     }
@@ -543,6 +619,106 @@ fun TagsHubSection(
             }
         }
     }
+
+    // Tag picker dialog triggered by "Manage" pill
+    if (showTagManagerPicker) {
+        AlertDialog(
+            onDismissRequest = { showTagManagerPicker = false },
+            containerColor = Color(0xF511121A),
+            titleContentColor = PureWhite,
+            textContentColor = TextSecondary,
+            title = {
+                Text(
+                    "Manage Tags",
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = PureWhite
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Tap any tag to rename, merge into another tag, or delete. Tip: long-press any tag pill for quick editing.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        model.studioGenreCustomTags.forEach { (tag, visual) ->
+                            val c = ChameleonColor.parseHexOrNull(tag.colorHex)
+                                ?: ChameleonColor.parseHexOrNull(visual.accentHex)
+                                ?: FrostCyan
+                            Surface(
+                                onClick = {
+                                    showTagManagerPicker = false
+                                    managingTagId = tag.id
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = OnyxRaised,
+                                border = BorderStroke(1.dp, c.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("manage_pick_tag_${tag.id}")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = tag.name,
+                                        color = PureWhite,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showTagManagerPicker = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Close", color = FrostCyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // Tag Editor Dialog (Rename / Merge / Delete)
+    val managedTag = managingTagId?.let { tid -> tags.firstOrNull { it.id == tid } }
+    if (managedTag != null) {
+        val otherTags = remember(model.studioGenreCustomTags, managedTag.id) {
+            model.studioGenreCustomTags.map { it.first }.filter { it.id != managedTag.id }
+        }
+        TagManagerDialog(
+            tag = managedTag,
+            otherTags = otherTags,
+            onDismiss = { managingTagId = null },
+            onRename = { newName ->
+                onRenameTag(managedTag.id, newName)
+                managingTagId = null
+            },
+            onMergeInto = { dest ->
+                onMergeTag(managedTag.id, dest.id, dest.name)
+                globalSelectedTagIds = globalSelectedTagIds - managedTag.id
+                hubSelectedTagIds = hubSelectedTagIds - managedTag.id
+                managingTagId = null
+            },
+            onDelete = {
+                onDeleteTag(managedTag.id, managedTag.name)
+                globalSelectedTagIds = globalSelectedTagIds - managedTag.id
+                hubSelectedTagIds = hubSelectedTagIds - managedTag.id
+                managingTagId = null
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -567,7 +743,8 @@ private fun FranchiseHubInlineCard(
     onToggleShowAllMatches: () -> Unit,
     onOpenTimeline: () -> Unit,
     onOpenOverview: () -> Unit,
-    onOpenDetails: (String) -> Unit
+    onOpenDetails: (String) -> Unit,
+    onLongPressTag: (String) -> Unit = {}
 ) {
     val tier = LocalNovaTier.current
     val chevronRotation by animateFloatAsState(
@@ -610,7 +787,7 @@ private fun FranchiseHubInlineCard(
             .fillMaxWidth()
             .testTag("franchise_hub_${hub.franchiseKey}"),
         shape = RoundedCornerShape(20.dp),
-        auroraAccent = if (isExpanded || tier.allowAuroraGlow) accentColor else null
+        auroraAccent = if (tier.allowAuroraGlow) accentColor else null
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Hub header row (48.dp+ touch target)
@@ -762,7 +939,7 @@ private fun FranchiseHubInlineCard(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
-                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(15.dp))
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Full Overview", color = TextPrimaryOrWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
@@ -810,7 +987,8 @@ private fun FranchiseHubInlineCard(
                                         dimmed = dimmed,
                                         visual = visual,
                                         testTagId = "hub_tag_${hub.franchiseKey}_${tag.id}",
-                                        onClick = { onToggleTag(tag.id) }
+                                        onClick = { onToggleTag(tag.id) },
+                                        onLongClick = { onLongPressTag(tag.id) }
                                     )
                                 }
                             }
@@ -1063,6 +1241,7 @@ private fun TagFilterControlBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TagChipPill(
     label: String,
@@ -1072,11 +1251,12 @@ private fun TagChipPill(
     dimmed: Boolean,
     visual: TagVisualMeta,
     testTagId: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
+    val shape = RoundedCornerShape(999.dp)
     Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
+        shape = shape,
         color = if (selected) accentColor.copy(alpha = 0.25f) else OnyxRaised,
         border = BorderStroke(
             1.dp,
@@ -1084,6 +1264,11 @@ private fun TagChipPill(
         ),
         modifier = Modifier
             .heightIn(min = 48.dp)
+            .clip(shape)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .testTag(testTagId)
     ) {
         Row(
@@ -1110,6 +1295,165 @@ private fun TagChipPill(
             )
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TagManagerDialog(
+    tag: TagEntity,
+    otherTags: List<TagEntity>,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit,
+    onMergeInto: (TagEntity) -> Unit,
+    onDelete: () -> Unit
+) {
+    var draftName by remember(tag.id) { mutableStateOf(tag.name) }
+    var showMergeTargets by remember(tag.id) { mutableStateOf(false) }
+    var confirmDelete by remember(tag.id) { mutableStateOf(false) }
+    val cleanDraft = draftName.trim()
+    val canRename = cleanDraft.isNotEmpty() && cleanDraft != tag.name
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xF511121A),
+        titleContentColor = PureWhite,
+        textContentColor = TextSecondary,
+        title = {
+            Text(
+                text = "Edit \"${tag.name}\"",
+                fontFamily = OutfitFontFamily,
+                fontWeight = FontWeight.Bold,
+                color = PureWhite,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = draftName,
+                    onValueChange = { draftName = it },
+                    label = { Text("Tag name", color = TextSecondary) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = FrostCyan,
+                        unfocusedBorderColor = GlassBorder,
+                        focusedTextColor = PureWhite,
+                        unfocusedTextColor = PureWhite,
+                        cursorColor = FrostCyan
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tag_manager_rename_input")
+                )
+
+                if (otherTags.isNotEmpty()) {
+                    Surface(
+                        onClick = { showMergeTargets = !showMergeTargets },
+                        shape = RoundedCornerShape(12.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("tag_manager_merge_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.MergeType, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(18.dp))
+                            Text("Merge into another tag", color = PureWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    if (showMergeTargets) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            otherTags.forEach { dest ->
+                                Surface(
+                                    onClick = { onMergeInto(dest) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = FrostCyan.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("tag_manager_merge_dest_${dest.id}")
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                        Text(dest.name, color = PureWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!confirmDelete) {
+                    Surface(
+                        onClick = { confirmDelete = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = AlertDotRed.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, AlertDotRed.copy(alpha = 0.42f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("tag_manager_delete_trigger")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = AlertDotRed, modifier = Modifier.size(18.dp))
+                            Text("Delete tag from all titles", color = AlertDotRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = onDelete,
+                        shape = RoundedCornerShape(12.dp),
+                        color = AlertDotRed,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("tag_manager_delete_confirm")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text("Confirm Delete \"${tag.name}\"", color = PureWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Text("Cancel", color = TextSecondary, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onRename(cleanDraft) },
+                enabled = canRename,
+                colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("tag_manager_save_rename")
+            ) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
@@ -1176,7 +1520,8 @@ private fun EmptyFilterRecoveryCard(
                 "No titles match all selected filters",
                 color = PureWhite,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Surface(

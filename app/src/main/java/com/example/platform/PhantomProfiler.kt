@@ -120,7 +120,7 @@ object PhantomProfiler {
         isPowerSaveMode || (batteryPercent < 20 && !isCharging) -> PerformanceTier.ECO_VAULT
         isLowRam || memoryGb < 3.2f -> PerformanceTier.ECO_VAULT
         maxRefreshHz >= 90 && memoryGb >= 3.8f -> PerformanceTier.APEX
-        memoryGb >= 5.5f -> PerformanceTier.APEX
+        memoryGb >= 7.5f -> PerformanceTier.APEX
         else -> PerformanceTier.ADAPTIVE
     }
 

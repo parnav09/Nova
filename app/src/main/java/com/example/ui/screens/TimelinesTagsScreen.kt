@@ -129,6 +129,11 @@ fun TimelinesTagsScreen(
     onOpenSuperTag: (String) -> Unit,
     onOpenTimelineByKey: (String) -> Unit = {},
     franchiseLogos: Map<String, String> = emptyMap(),
+    precomputedTagsModel: com.example.domain.TagsScreenModel? = null,
+    userCreatedTagNamesLower: Set<String> = emptySet(),
+    onRenameTag: (String, String) -> Unit = { _, _ -> },
+    onMergeTag: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteTag: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -401,9 +406,22 @@ fun TimelinesTagsScreen(
                 ) {
                     Icon(Icons.Rounded.Schedule, contentDescription = null, tint = FrostCyan.copy(alpha = 0.6f), modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(12.dp))
-                    Text(emptyTitle, fontFamily = OutfitFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PureWhite)
+                    Text(
+                        emptyTitle,
+                        fontFamily = OutfitFontFamily,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PureWhite,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
                     Spacer(Modifier.height(6.dp))
-                    Text(emptySub, color = TextSecondary, fontSize = 13.sp)
+                    Text(
+                        emptySub,
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 24.dp)
+                    )
                 }
             } else {
                 LazyColumn(
@@ -543,6 +561,7 @@ fun TimelinesTagsScreen(
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
                                                 .clickable(enabled = hub.exactDurationTooltip.isNotBlank()) {
                                                     haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                     expandedDurationKeys[hub.franchiseKey] = !showExact
@@ -601,11 +620,18 @@ fun TimelinesTagsScreen(
                                         }
                                         AnimatedVisibility(visible = showExact && hub.exactDurationTooltip.isNotBlank()) {
                                             Text(
-                                                text = "Exact: ${hub.exactDurationTooltip}",
+                                                text = "Exact: ${hub.exactDurationTooltip} · Tap to collapse",
                                                 color = TextTertiary,
                                                 fontSize = 10.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (!showExact && hub.exactDurationTooltip.isNotBlank()) {
+                                            Text(
+                                                text = "Tap time pills for exact hours",
+                                                color = TextTertiary.copy(alpha = 0.72f),
+                                                fontSize = 9.sp
                                             )
                                         }
                                     }
@@ -713,6 +739,11 @@ fun TimelinesTagsScreen(
                 itemTags = itemTags,
                 blueprintCatalog = blueprintCatalog,
                 franchiseLogos = franchiseLogos,
+                precomputedModel = precomputedTagsModel,
+                userCreatedTagNamesLower = userCreatedTagNamesLower,
+                onRenameTag = onRenameTag,
+                onMergeTag = onMergeTag,
+                onDeleteTag = onDeleteTag,
                 onOpenDetails = onOpenDetails,
                 onOpenSuperTag = onOpenSuperTag,
                 onOpenTimelineByKey = { key ->

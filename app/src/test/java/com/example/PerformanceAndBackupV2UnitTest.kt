@@ -53,11 +53,23 @@ class PerformanceAndBackupV2UnitTest {
                 maxRefreshHz = 60
             )
         )
-        // 60Hz high-RAM (>=5.5GB) -> Apex Mode
+        // 60Hz 6GB stays ADAPTIVE (tightened threshold avoids thermal strain on mid-range SoCs)
+        assertEquals(
+            PerformanceTier.ADAPTIVE,
+            PhantomProfiler.recommendTier(
+                memoryGb = 6.0f,
+                isLowRam = false,
+                isPowerSaveMode = false,
+                batteryPercent = 75,
+                isCharging = false,
+                maxRefreshHz = 60
+            )
+        )
+        // 60Hz high-RAM (>=7.5GB) -> Apex Mode
         assertEquals(
             PerformanceTier.APEX,
             PhantomProfiler.recommendTier(
-                memoryGb = 6.0f,
+                memoryGb = 8.0f,
                 isLowRam = false,
                 isPowerSaveMode = false,
                 batteryPercent = 75,

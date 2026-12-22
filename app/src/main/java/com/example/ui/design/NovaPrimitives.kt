@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -285,7 +286,11 @@ fun PulsingLiveDot(
 ) {
     val tier = LocalNovaTier.current
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val alpha = if (lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && !tier.reducedMotion) {
+    val alpha = if (
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+        !tier.reducedMotion &&
+        tier.activeTier != PerformanceTier.ECO_VAULT
+    ) {
         val transition = rememberInfiniteTransition(label = "live_dot")
         val a by transition.animateFloat(
             initialValue = 0.35f,
@@ -375,7 +380,9 @@ fun NovaToastPill(
                     onClick = onActionClick,
                     shape = RoundedCornerShape(999.dp),
                     color = toast.accent.copy(alpha = 0.16f),
-                    modifier = Modifier.testTag("toast_action_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("toast_action_button")
                 ) {
                     Box(
                         modifier = Modifier

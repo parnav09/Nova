@@ -114,11 +114,13 @@ object TimelineRecheckScheduler {
     fun evaluateTimelineChangeAlert(
         hub: EnrichedTimelineHub,
         previous: TimelineRecheckRecord?,
-        nowMs: Long
+        nowMs: Long,
+        deviceJitterSeed: String = ""
     ): Pair<TimelineRecheckRecord, TimelineAppendPlan?> {
         val newStatus = if (hub.isCompletedTimeline) "completed" else "watching"
         val newSig = computeNodeSignature(hub.timeline.nodes)
-        val nextDue = computeNextDueAtMs(hub.isCompletedTimeline, nowMs, hub.franchiseKey)
+        val combinedSeed = if (deviceJitterSeed.isBlank()) hub.franchiseKey else "$deviceJitterSeed:${hub.franchiseKey}"
+        val nextDue = computeNextDueAtMs(hub.isCompletedTimeline, nowMs, combinedSeed)
 
         if (previous == null || previous.lastNodeSignature.isBlank()) {
             val initial = TimelineRecheckRecord(
@@ -133,11 +135,13 @@ object TimelineRecheckScheduler {
         }
 
         val sigChanged = newSig != previous.lastNodeSignature
-        val reopenedFromCompleted = previous.lastKnownStatus == "completed" && !hub.isCompletedTimeline
+        // Only treat Completed -> Watching as a release reopen when timeline nodes/dates actually changed.
+        // Manual episode unchecks must NEVER fire a fake "new release reopened your Timeline" alert.
+        val reopenedFromCompleted = sigChanged && previous.lastKnownStatus == "completed" && !hub.isCompletedTimeline
         val fp = "${hub.franchiseKey}:$newStatus:$newSig"
         val alreadyNotified = fp == previous.lastNotifiedFingerprint
 
-        val alert: TimelineAppendPlan? = if ((sigChanged || reopenedFromCompleted) && !alreadyNotified) {
+        val alert: TimelineAppendPlan? = if (sigChanged && !alreadyNotified) {
             val upcomingNode = hub.timeline.nodes.lastOrNull { it.isUpcoming }
             val (title, body) = when {
                 reopenedFromCompleted -> {

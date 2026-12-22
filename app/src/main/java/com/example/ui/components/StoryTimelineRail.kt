@@ -209,13 +209,21 @@ fun StoryTimelineRail(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
-    val pulseTransition = rememberInfiniteTransition(label = "up_next_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(950), RepeatMode.Reverse),
-        label = "up_next_alpha"
-    )
+    val shouldPulse = timeline.upNextNodeIndex != null &&
+        !tier.reducedMotion &&
+        tier.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT
+    val pulseAlpha = if (shouldPulse) {
+        val pulseTransition = rememberInfiniteTransition(label = "up_next_pulse")
+        val a by pulseTransition.animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(950), RepeatMode.Reverse),
+            label = "up_next_alpha"
+        )
+        a
+    } else {
+        0.9f
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),

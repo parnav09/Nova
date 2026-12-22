@@ -553,9 +553,18 @@ object PosterUrlUpgrader {
         val targetBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
 
         val desired = if (isBackdrop) {
-            if (targetWidthPx >= 1080) "original" else "w1280"
+            when {
+                targetWidthPx >= 1080 -> "original"
+                targetWidthPx >= 640 -> "w1280"
+                else -> "w780"
+            }
         } else {
-            if (targetWidthPx >= 960) "original" else "w780"
+            when {
+                targetWidthPx >= 960 -> "original"
+                targetWidthPx >= 620 -> "w780"
+                targetWidthPx >= 400 -> "w500"
+                else -> "w342"
+            }
         }
 
         val finalSize = when {

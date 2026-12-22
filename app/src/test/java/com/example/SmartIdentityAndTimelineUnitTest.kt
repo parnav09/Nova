@@ -120,7 +120,8 @@ class SmartIdentityAndTimelineUnitTest {
     @Test
     fun posterUrlUpgrader_upgradesTmdbAndAniListWithoutDowngrading() {
         val lowPoster = "https://image.tmdb.org/t/p/w185/abc.jpg"
-        assertEquals("https://image.tmdb.org/t/p/w780/abc.jpg", PosterUrlUpgrader.upgradeForWidth(lowPoster, 500, isBackdrop = false))
+        assertEquals("https://image.tmdb.org/t/p/w342/abc.jpg", PosterUrlUpgrader.upgradeForWidth(lowPoster, 342, isBackdrop = false))
+        assertEquals("https://image.tmdb.org/t/p/w500/abc.jpg", PosterUrlUpgrader.upgradeForWidth(lowPoster, 500, isBackdrop = false))
         assertEquals("https://image.tmdb.org/t/p/w780/abc.jpg", PosterUrlUpgrader.upgradeForWidth(lowPoster, 780, isBackdrop = false))
         assertEquals("https://image.tmdb.org/t/p/original/abc.jpg", PosterUrlUpgrader.upgradeForWidth(lowPoster, 1080, isBackdrop = false))
 

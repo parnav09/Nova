@@ -89,7 +89,6 @@ object CanonicalGenreNormalizer {
         "scifi" to "Sci-Fi",
         "science fiction" to "Sci-Fi",
         "speculative fiction" to "Sci-Fi",
-        "sci-fi/fantasy" to "Sci-Fi",
         "action" to "Action",
         "adventure" to "Adventure",
         "fantasy" to "Fantasy",
