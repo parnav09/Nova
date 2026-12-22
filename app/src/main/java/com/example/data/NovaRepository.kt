@@ -234,6 +234,41 @@ class NovaRepository(
         remoteDetails: UnifiedMediaDetails? = null
     ): MediaItemEntity? {
         val existing = dao.getItemById(itemId) ?: return null
+        val existingAltsForCheck = parseJsonStringList(existing.altTitlesJson)
+        val identityCheck = com.example.domain.IdentityIntegrityGate.verifyProviderMatch(
+            expectedTitle = existing.title,
+            expectedMediaType = existing.mediaType,
+            expectedReleaseDate = existing.releaseDate,
+            expectedAltTitles = existingAltsForCheck,
+            candidate = summary
+        )
+        val cKey = CanonicalMediaMatcher.canonicalKey(existing.source, existing.providerId)
+        val qSettingKey = com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + cKey
+        if (!identityCheck.isVerified) {
+            val now = NovaTextUtils.utcNowMs()
+            val prevRecord = com.example.domain.QuarantineRecord.fromJson(dao.getSetting(qSettingKey))
+            val catalogVer = dao.getSetting(KEY_LAST_HEALED_CATALOG_VER)?.toIntOrNull() ?: 1
+            val nextRecord = com.example.domain.QuarantineRecord(
+                canonicalKey = cKey,
+                expectedTitle = existing.title,
+                receivedTitle = summary.title,
+                reason = identityCheck.reason?.name ?: "MISMATCH",
+                detectedAtMs = prevRecord?.detectedAtMs ?: now,
+                catalogVersion = catalogVer,
+                recheckAttempts = prevRecord?.recheckAttempts ?: 0,
+                lastRecheckAtMs = now
+            )
+            dao.upsertSetting(SettingEntity(qSettingKey, nextRecord.toJson()))
+            logSystemHealth(
+                category = "integrity",
+                title = "Blocked Wrong Title Match",
+                humanText = "Blocked '${summary.title}' from overwriting '${existing.title}' ($cKey). Overwrite quarantined for automatic background re-check.",
+                rawDetails = identityCheck.detail
+            )
+            return existing
+        } else if (dao.getSetting(qSettingKey) != null) {
+            dao.upsertSetting(SettingEntity(qSettingKey, ""))
+        }
         val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
             source = summary.source,
             rawType = summary.mediaType,
@@ -1395,38 +1430,43 @@ class NovaRepository(
 
     suspend fun loadBlueprintCatalog(loader: TimelineBlueprintLoader, allowRemoteSync: Boolean = true): StoryBlueprintCatalog {
         val now = NovaTextUtils.utcNowMs()
-        val cachedRow = dao.getMetaCache(TimelineBlueprintLoader.CACHE_KEY_MANIFEST)
-        if (cachedRow != null && cachedRow.json.isNotBlank()) {
-            val cachedCatalog = BlueprintCatalogParser.parseCatalog(cachedRow.json)
-            if (cachedCatalog.blueprints.isNotEmpty()) {
-                loader.updateMemoryCache(cachedCatalog)
-                if (!allowRemoteSync || cachedRow.expiresAt > now) return cachedCatalog
-            }
-        }
         val bundled = loader.loadBundled()
-        if (allowRemoteSync) {
-            singleFlight.run("blueprint_manifest_sync") {
-                val cachedEtag = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_ETAG)
-                val synced = loader.fetchRemoteManifestIfProxyConfigured(cachedEtag)
-                if (synced != null) {
-                    val (json, etag) = synced
-                    dao.upsertMetaCache(
-                        MetaCacheEntity(
-                            key = TimelineBlueprintLoader.CACHE_KEY_MANIFEST,
-                            json = json,
-                            fetchedAt = now,
-                            expiresAt = now + TimelineBlueprintLoader.MANIFEST_TTL_MS
-                        )
-                    )
-                    if (!etag.isNullOrBlank()) {
-                        dao.upsertSetting(SettingEntity(TimelineBlueprintLoader.CACHE_KEY_ETAG, etag))
-                    }
-                    return@run BlueprintCatalogParser.parseCatalog(json)
-                }
-                bundled
-            }.let { return it }
+        val cachedRow = dao.getMetaCache(TimelineBlueprintLoader.CACHE_KEY_MANIFEST)
+        val cachedCatalog = if (cachedRow != null && cachedRow.json.isNotBlank()) {
+            BlueprintCatalogParser.parseCatalog(cachedRow.json)
+        } else {
+            StoryBlueprintCatalog()
         }
-        return bundled
+        val mergedLocal = StoryBlueprintCatalog.mergeCatalogs(bundled, cachedCatalog)
+        loader.updateMemoryCache(mergedLocal)
+
+        val cacheFresh = cachedRow != null && cachedRow.expiresAt > now && cachedCatalog.version >= bundled.version
+        if (!allowRemoteSync || cacheFresh) {
+            return mergedLocal
+        }
+        return singleFlight.run("blueprint_manifest_sync") {
+            val cachedEtag = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_ETAG)
+            val synced = loader.fetchRemoteManifestIfProxyConfigured(cachedEtag)
+            if (synced != null) {
+                val (json, etag) = synced
+                val remoteCatalog = BlueprintCatalogParser.parseCatalog(json)
+                val mergedRemote = StoryBlueprintCatalog.mergeCatalogs(bundled, remoteCatalog)
+                dao.upsertMetaCache(
+                    MetaCacheEntity(
+                        key = TimelineBlueprintLoader.CACHE_KEY_MANIFEST,
+                        json = json,
+                        fetchedAt = now,
+                        expiresAt = now + TimelineBlueprintLoader.MANIFEST_TTL_MS
+                    )
+                )
+                if (!etag.isNullOrBlank()) {
+                    dao.upsertSetting(SettingEntity(TimelineBlueprintLoader.CACHE_KEY_ETAG, etag))
+                }
+                loader.updateMemoryCache(mergedRemote)
+                return@run mergedRemote
+            }
+            mergedLocal
+        }
     }
 
     suspend fun loadTmdbCollectionCached(collectionId: String, posterWidth: Int = 780): List<UnifiedMediaSummary> {
@@ -1519,7 +1559,11 @@ class NovaRepository(
      */
     suspend fun resolveFallbackArtwork(item: MediaItemEntity): Boolean {
         if (!tmdb.isConfigured) return false
-        val found = tmdb.fetchFallbackArtwork(item.title, item.isMovie) ?: return false
+        val found = tmdb.fetchFallbackArtwork(
+            title = item.title,
+            isMovie = item.isMovie,
+            expectedReleaseDate = item.releaseDate
+        ) ?: return false
         val (poster, backdrop) = found
         if (poster.isNullOrBlank()) return false
         val now = NovaTextUtils.utcNowMs()
@@ -1709,6 +1753,170 @@ class NovaRepository(
         return appliedPlans
     }
 
+    /**
+     * Global, idempotent background self-healing Timeline reconciler (phones & tablets).
+     * 1. Applies every declared idCorrection (e.g., tmdb:213305 -> tmdb:213375 VisionQuest,
+     *    tmdb:1228246 -> tmdb:1228710 The Mandalorian and Grogu): removes the wrong linked entry,
+     *    migrates compatible user notes/tags/links, inserts the verified replacement node, and
+     *    returns IDs needing silent poster/season hydration.
+     * 2. Re-checks quarantined mismatches ONCE per catalog revision / 24h cooldown and blocks
+     *    overwrites if still invalid.
+     */
+    suspend fun reconcileAndHealTimelinesFromCatalog(catalog: StoryBlueprintCatalog): List<String> {
+        if (catalog.blueprints.isEmpty()) return emptyList()
+        val now = NovaTextUtils.utcNowMs()
+        val hydratedTargets = mutableListOf<String>()
+
+        for (bp in catalog.blueprints) {
+            if (bp.idCorrections.isEmpty()) continue
+            val allRows = dao.getAllItemsIncludingDeleted()
+            val active = allRows.filter { it.deletedAt == null }
+            val trashedKeys = allRows
+                .filter { it.deletedAt != null && it.providerId.isNotBlank() }
+                .map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                .toSet()
+
+            for (corr in bp.idCorrections) {
+                val wrongItem = active.firstOrNull {
+                    CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) == corr.normalizedWrongKey
+                } ?: continue
+
+                val rightNode = bp.nodes.firstOrNull { it.canonicalKey == corr.normalizedRightKey } ?: continue
+                val existingRight = active.firstOrNull {
+                    CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) == corr.normalizedRightKey
+                }
+
+                val existingLinks = dao.getAllLinks().filter {
+                    it.fromItemId == wrongItem.id || it.toItemId == wrongItem.id
+                }
+                val oldTagIds = dao.getTagIdsForItem(wrongItem.id)
+                val oldNotes = dao.getAllNotes().filter { it.itemId == wrongItem.id }
+
+                val replacementId: String? = when {
+                    existingRight != null -> {
+                        // Migrate tags & notes only if destination is empty
+                        oldTagIds.forEach { tid -> dao.attachTag(ItemTagEntity(existingRight.id, tid)) }
+                        val rightHasNotes = dao.getAllNotes().any { it.itemId == existingRight.id }
+                        if (!rightHasNotes && oldNotes.isNotEmpty()) {
+                            oldNotes.forEach { n ->
+                                dao.upsertNotePage(n.copy(id = "${existingRight.id}_p${n.pageIndex}", itemId = existingRight.id))
+                            }
+                        }
+                        existingRight.id
+                    }
+                    corr.normalizedRightKey in trashedKeys -> null
+                    else -> {
+                        val summary = UnifiedMediaSummary(
+                            source = rightNode.source,
+                            providerId = rightNode.providerId,
+                            mediaType = rightNode.mediaType,
+                            title = rightNode.title,
+                            posterUrl = rightNode.posterUrl,
+                            totalEpisodes = rightNode.totalEpisodes,
+                            runtimeMin = rightNode.runtimeMin,
+                            providerFormat = rightNode.format,
+                            releaseDate = rightNode.releaseDate,
+                            franchiseKey = bp.key
+                        )
+                        val preservedStatus = if (wrongItem.title.equals(corr.wrongTitle, ignoreCase = true)) {
+                            "watchlist" // Do not carry watch progress from an unrelated documentary
+                        } else {
+                            wrongItem.status
+                        }
+                        when (val outcome = addFromSummary(summary, status = preservedStatus)) {
+                            is AddItemOutcome.Added -> {
+                                val added = outcome.item
+                                if (wrongItem.pinned) {
+                                    dao.updateItem(added.copy(pinned = true, updatedAt = now))
+                                }
+                                oldTagIds.forEach { tid -> dao.attachTag(ItemTagEntity(added.id, tid)) }
+                                added.id
+                            }
+                            is AddItemOutcome.Duplicate -> outcome.existing.id
+                            is AddItemOutcome.InTrash -> null
+                        }
+                    }
+                }
+
+                // Re-wire neighbors around the verified replacement node
+                if (replacementId != null) {
+                    existingLinks.forEach { link ->
+                        val nextFrom = if (link.fromItemId == wrongItem.id) replacementId else link.fromItemId
+                        val nextTo = if (link.toItemId == wrongItem.id) replacementId else link.toItemId
+                        if (nextFrom != nextTo) {
+                            dao.upsertLink(
+                                ItemLinkEntity(
+                                    id = "${nextFrom}_${nextTo}_${link.relation}",
+                                    fromItemId = nextFrom,
+                                    toItemId = nextTo,
+                                    relation = link.relation,
+                                    createdAt = link.createdAt
+                                )
+                            )
+                        }
+                    }
+                    hydratedTargets.add(replacementId)
+                }
+
+                // Cleanly unlink & remove the wrong entry so it disappears immediately from Timeline & Vault
+                dao.deleteLinksForItem(wrongItem.id)
+                dao.clearTagsForItem(wrongItem.id)
+                dao.deleteNotesForItem(wrongItem.id)
+                dao.deleteRadarState(wrongItem.id)
+                dao.hardDeleteItem(wrongItem.id)
+                dao.upsertSetting(SettingEntity(com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + corr.normalizedWrongKey, ""))
+
+                logSystemHealth(
+                    category = "integrity",
+                    title = "Timeline Auto-Repaired",
+                    humanText = "Replaced '${wrongItem.title}' (${corr.normalizedWrongKey}) with verified '${rightNode.title}' (${corr.normalizedRightKey}) in your ${bp.name} Timeline.",
+                    rawDetails = corr.reason.ifBlank { "Catalog v${catalog.version} idCorrection" }
+                )
+            }
+        }
+
+        // Single-attempt background re-check for any quarantined items past cooldown or on new catalog revision
+        val activeNow = dao.getAllActiveItems()
+        var rechecksDone = 0
+        for (item in activeNow) {
+            if (rechecksDone >= 3) break // Gentle API budget per sync pass
+            val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+            val qKey = com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + cKey
+            val record = com.example.domain.QuarantineRecord.fromJson(dao.getSetting(qKey)) ?: continue
+            if (!record.shouldRecheck(now, catalog.version)) continue
+            rechecksDone++
+            when (val res = loadDetailsWithCache(item.source, item.providerId, item.mediaType, width = 780)) {
+                is ProviderResult.Success -> {
+                    val check = com.example.domain.IdentityIntegrityGate.verifyProviderMatch(
+                        expectedTitle = item.title,
+                        expectedMediaType = item.mediaType,
+                        expectedReleaseDate = item.releaseDate,
+                        expectedAltTitles = parseJsonStringList(item.altTitlesJson),
+                        candidate = res.data.summary
+                    )
+                    if (check.isVerified) {
+                        dao.upsertSetting(SettingEntity(qKey, ""))
+                        syncItemFromProviderSummary(item.id, res.data.summary, res.data.airedCount, res.data)
+                        hydratedTargets.add(item.id)
+                    } else {
+                        val updated = record.copy(
+                            catalogVersion = catalog.version,
+                            recheckAttempts = record.recheckAttempts + 1,
+                            lastRecheckAtMs = now
+                        )
+                        dao.upsertSetting(SettingEntity(qKey, updated.toJson()))
+                    }
+                }
+                is ProviderResult.Error -> {
+                    // Network error doesn't burn the recheck attempt
+                }
+            }
+        }
+
+        dao.upsertSetting(SettingEntity(KEY_LAST_HEALED_CATALOG_VER, catalog.version.toString()))
+        return hydratedTargets.distinct()
+    }
+
     fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?): Int = when {
         mediaType.equals("movie", ignoreCase = true) -> 2
         totalEpisodes == null || totalEpisodes <= 30 -> 5
@@ -1745,6 +1953,7 @@ class NovaRepository(
         const val KEY_NOTIF_STATUS_COMPLETED = "notif_status_completed"
         const val KEY_NOTIF_STATUS_DROPPED = "notif_status_dropped"
         const val KEY_NOTIF_TIMELINE_SAGAS = "notif_timeline_sagas"
+        const val KEY_LAST_HEALED_CATALOG_VER = "last_healed_catalog_ver"
         val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
 
         fun notifKeyForStatus(status: String): String = when (status.lowercase()) {

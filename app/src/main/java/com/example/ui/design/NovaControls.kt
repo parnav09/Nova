@@ -105,6 +105,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
@@ -1186,6 +1187,77 @@ private val PosterCrispnessColorFilter: ColorFilter by lazy {
         )
     )
     ColorFilter.colorMatrix(matrix)
+}
+
+/**
+ * Zero-subcomposition compact poster thumbnail for high-velocity glass lists (Universal Search).
+ * Avoids nested BoxWithConstraints + SubcomposeAsyncImage passes and skips regex emblem lookups
+ * whenever a poster URL is present — preserving identical obsidian glass styling at 60-120Hz.
+ */
+@Composable
+fun NovaCompactPosterThumb(
+    title: String,
+    posterUrlOrPath: String?,
+    accentHex: String?,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(10.dp),
+    targetWidthPx: Int = 180,
+    targetHeightPx: Int = 270
+) {
+    val context = LocalContext.current
+    val tier = LocalNovaTier.current
+    val fallbackAccent = remember(title, accentHex) {
+        ChameleonColor.parseHexOrNull(accentHex)?.let { ChameleonColor.calmAurora(it) }
+            ?: ChameleonColor.deterministicPair(title).first
+    }
+    val upgradedUrl = remember(posterUrlOrPath, targetWidthPx) {
+        if (!posterUrlOrPath.isNullOrBlank() && (posterUrlOrPath.startsWith("http://") || posterUrlOrPath.startsWith("https://"))) {
+            PosterUrlUpgrader.upgradeForWidth(posterUrlOrPath, targetWidthPx, isBackdrop = false)
+        } else {
+            posterUrlOrPath
+        }
+    }
+    val imageRequest = remember(upgradedUrl, targetWidthPx, targetHeightPx, tier.activeTier) {
+        if (upgradedUrl.isNullOrBlank()) null
+        else ImageRequest.Builder(context)
+            .data(if (upgradedUrl.startsWith("http://") || upgradedUrl.startsWith("https://")) upgradedUrl else File(upgradedUrl))
+            .memoryCacheKey("$upgradedUrl@${PosterUrlUpgrader.cacheSizeBucket(targetWidthPx)}")
+            .diskCacheKey(upgradedUrl)
+            .size(targetWidthPx, targetHeightPx)
+            .scale(Scale.FILL)
+            .precision(Precision.INEXACT)
+            .crossfade(if (tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT) 0 else 90)
+            .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
+            .build()
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xFF141824), fallbackAccent.copy(alpha = 0.22f), Color(0xFF07090F))
+                )
+            )
+            .border(1.dp, GlassBorder, shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (imageRequest != null) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = title.trim().take(2).uppercase(),
+                fontFamily = OutfitFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = PureWhite.copy(alpha = 0.72f)
+            )
+        }
+    }
 }
 
 @Composable

@@ -585,7 +585,7 @@ fun SearchRichPosterRow(
     val resolvedType = remember(item.source, item.mediaType, item.providerFormat, item.runtimeMin) {
         UniversalSearchEngine.resolveMediaType(item)
     }
-    val isKDrama = remember(item) { UniversalSearchEngine.isKDrama(item) }
+    val isKDrama = remember(resolvedType, item.originCountry, item.genres) { UniversalSearchEngine.isKDrama(item) }
     val year = remember(item.releaseDate) { UniversalSearchEngine.extractYear(item.releaseDate) }
     val highlightedTitle = remember(item.title, query) {
         buildHighlightedTitle(item.title, query)
@@ -619,14 +619,13 @@ fun SearchRichPosterRow(
                 .padding(start = 10.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            NovaPosterImage(
+            com.example.ui.design.NovaCompactPosterThumb(
                 title = item.title,
                 posterUrlOrPath = item.posterUrl,
-                accentHexA = item.accentHex,
-                accentHexB = null,
+                accentHex = item.accentHex,
                 shape = RoundedCornerShape(10.dp),
-                targetWidthPx = 220,
-                targetHeightPx = 330,
+                targetWidthPx = 180,
+                targetHeightPx = 270,
                 modifier = Modifier
                     .width(52.dp)
                     .aspectRatio(2f / 3f)

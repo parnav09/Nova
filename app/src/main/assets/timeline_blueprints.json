@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "blueprints": [
     {
       "key": "naruto",
@@ -170,7 +170,10 @@
       "key": "mcu",
       "name": "Marvel Cinematic Universe",
       "scope": "tmdb",
-      "version": 2,
+      "version": 3,
+      "idCorrections": [
+        { "wrongKey": "tmdb:213305", "rightKey": "tmdb:213375", "wrongTitle": "Libby, Are You Home Yet?", "rightTitle": "VisionQuest", "reason": "Corrected single-digit TMDB TV ID typo" }
+      ],
       "matchKeys": ["tmdb:1726", "tmdb:24428", "tmdb:299536", "tmdb:299534", "tmdb:84958", "tmdb:85271", "tmdb:634649", "tmdb:533535"],
       "matchCollections": ["86311", "131295", "131292", "131296", "284433", "422834", "531241", "529892"],
       "matchTitles": ["Avengers", "Iron Man", "Captain America", "Thor:", "Guardians of the Galaxy", "WandaVision", "Loki", "Spider-Man: Homecoming", "Spider-Man: Far From Home", "Spider-Man: No Way Home", "Doctor Strange", "Black Panther", "Ant-Man", "Deadpool & Wolverine"],
@@ -221,7 +224,7 @@
         { "source": "tmdb", "id": "617126", "mediaType": "movie", "title": "The Fantastic Four: First Steps", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2025-07-25", "runtimeMin": 115, "canon": "canon", "breakpoint": true, "note": "Opens Phase 6" },
         { "source": "tmdb", "id": "198102", "mediaType": "series", "title": "Wonder Man", "format": "TV", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-01-27", "totalEp": 8, "canon": "canon" },
         { "source": "tmdb", "id": "969681", "mediaType": "movie", "title": "Spider-Man: Brand New Day", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-07-31", "canon": "canon" },
-        { "source": "tmdb", "id": "213305", "mediaType": "series", "title": "Vision Quest", "format": "TV", "phase": "Multiverse Saga · Phase 6", "releaseDate": "", "canon": "canon", "note": "Upcoming · TBA" },
+        { "source": "tmdb", "id": "213375", "mediaType": "series", "title": "VisionQuest", "format": "TV", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-10-13", "totalEp": 8, "canon": "canon", "note": "Phase 6 Disney+ series" },
         { "source": "tmdb", "id": "1003596", "mediaType": "movie", "title": "Avengers: Doomsday", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-12-18", "canon": "canon", "breakpoint": true, "note": "Phase 6 Avengers event" },
         { "source": "tmdb", "id": "1003598", "mediaType": "movie", "title": "Avengers: Secret Wars", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2027-12-17", "canon": "canon", "breakpoint": true, "note": "Multiverse Saga finale" }
       ]
@@ -230,6 +233,10 @@
       "key": "starwars",
       "name": "Star Wars",
       "scope": "tmdb",
+      "version": 2,
+      "idCorrections": [
+        { "wrongKey": "tmdb:1228246", "rightKey": "tmdb:1228710", "wrongTitle": "Five Nights at Freddy's 2", "rightTitle": "The Mandalorian and Grogu", "reason": "Corrected wrong TMDB movie ID" }
+      ],
       "matchKeys": ["tmdb:11", "tmdb:1891", "tmdb:1892", "tmdb:1893", "tmdb:82856", "tmdb:83867"],
       "matchCollections": ["10"],
       "matchTitles": ["Star Wars", "The Mandalorian", "Andor", "Ahsoka", "Rogue One", "Obi-Wan Kenobi"],
@@ -249,7 +256,7 @@
         { "source": "tmdb", "id": "140607", "mediaType": "movie", "title": "Star Wars: The Force Awakens", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2015-12-18", "runtimeMin": 138, "canon": "canon" },
         { "source": "tmdb", "id": "181808", "mediaType": "movie", "title": "Star Wars: The Last Jedi", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2017-12-15", "runtimeMin": 152, "canon": "canon" },
         { "source": "tmdb", "id": "181812", "mediaType": "movie", "title": "Star Wars: The Rise of Skywalker", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2019-12-20", "runtimeMin": 142, "canon": "canon" },
-        { "source": "tmdb", "id": "1228246", "mediaType": "movie", "title": "The Mandalorian and Grogu", "format": "MOVIE", "phase": "The New Republic", "releaseDate": "2026-05-22", "canon": "canon", "note": "Continues The Mandalorian story on the big screen" }
+        { "source": "tmdb", "id": "1228710", "mediaType": "movie", "title": "The Mandalorian and Grogu", "format": "MOVIE", "phase": "The New Republic", "releaseDate": "2026-05-22", "canon": "canon", "note": "Continues The Mandalorian story on the big screen" }
       ]
     },
     {

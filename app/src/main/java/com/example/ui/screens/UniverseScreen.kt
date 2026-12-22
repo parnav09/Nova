@@ -165,6 +165,15 @@ fun UniverseScreen(
     val listState = rememberLazyListState()
     val searchListState = rememberLazyListState()
     val vaultMap = remember(vaultItems) { CanonicalMediaMatcher.buildVaultMap(vaultItems) }
+    val vaultTitleMap = remember(vaultItems) {
+        val map = HashMap<String, MediaItemEntity>(vaultItems.size * 2)
+        for (v in vaultItems) {
+            val fam = if (v.mediaType == "movie") "movie" else if (v.mediaType == "manga") "manga" else "show"
+            val tk = CanonicalMediaMatcher.titleKey(v.title)
+            if (tk.isNotEmpty()) map.putIfAbsent("$fam:$tk", v)
+        }
+        map
+    }
     val categories = UniversalSearchEngine.CATEGORY_CHIPS
     val hasActiveFacets = state.selectedGenre != null || state.selectedYearFilter != null || state.activeDiscoveryTag != null
 
@@ -541,7 +550,8 @@ fun UniverseScreen(
                                     key = { "main_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
                                 ) { item ->
                                     val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                                    val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                    val fam = if (item.mediaType == "movie") "movie" else if (item.mediaType == "manga") "manga" else "show"
+                                    val inVault = vaultMap[cKey] ?: vaultTitleMap["$fam:${CanonicalMediaMatcher.titleKey(item.title)}"]
                                     SearchRichPosterRow(
                                         item = item,
                                         query = state.searchQuery,
@@ -600,7 +610,8 @@ fun UniverseScreen(
                                     key = { "movie_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
                                 ) { item ->
                                     val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                                    val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                    val fam = if (item.mediaType == "movie") "movie" else if (item.mediaType == "manga") "manga" else "show"
+                                    val inVault = vaultMap[cKey] ?: vaultTitleMap["$fam:${CanonicalMediaMatcher.titleKey(item.title)}"]
                                     SearchRichPosterRow(
                                         item = item,
                                         query = state.searchQuery,
@@ -660,7 +671,8 @@ fun UniverseScreen(
                                         key = { "extra_${CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)}" }
                                     ) { item ->
                                         val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                                        val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
+                                        val fam = if (item.mediaType == "movie") "movie" else if (item.mediaType == "manga") "manga" else "show"
+                                        val inVault = vaultMap[cKey] ?: vaultTitleMap["$fam:${CanonicalMediaMatcher.titleKey(item.title)}"]
                                         SearchRichPosterRow(
                                             item = item,
                                             query = state.searchQuery,

@@ -1024,22 +1024,37 @@ class TmdbClient(
      * Cross-API poster/backdrop recovery lookup for AniList entries missing artwork.
      * Tries the exact title first, then the stripped franchise base title if needed.
      */
-    suspend fun fetchFallbackArtwork(title: String, isMovie: Boolean): Pair<String?, String?>? {
+    suspend fun fetchFallbackArtwork(
+        title: String,
+        isMovie: Boolean,
+        expectedReleaseDate: String = ""
+    ): Pair<String?, String?>? {
         if (!isConfigured || title.isBlank()) return null
         val candidates = linkedSetOf(title.trim())
         val baseTitle = title.substringBefore(":").substringBefore(" - ").trim()
         if (baseTitle.length >= 3 && !baseTitle.equals(title.trim(), ignoreCase = true)) {
             candidates.add(baseTitle)
         }
-        val preferredType = if (isMovie) "movie" else "tv"
+        val expectedMediaType = if (isMovie) "movie" else "series"
         for (query in candidates) {
-            val res = search(query, posterWidth = 780, page = 1)
+            val res = if (isMovie) {
+                searchMovies(query, posterWidth = 780, page = 1)
+            } else {
+                searchTv(query, posterWidth = 780, page = 1)
+            }
             if (res is ProviderResult.Success && res.data.isNotEmpty()) {
-                val best = res.data.firstOrNull { !it.posterUrl.isNullOrBlank() && it.mediaType == preferredType }
-                    ?: res.data.firstOrNull { !it.posterUrl.isNullOrBlank() }
-                if (best != null && !best.posterUrl.isNullOrBlank()) {
-                    Log.d(logTag, "Cross-API artwork fallback matched '$title' -> '${best.title}' (${best.posterUrl})")
-                    return best.posterUrl to best.backdropUrl
+                val verifiedBest = res.data.firstOrNull { cand ->
+                    !cand.posterUrl.isNullOrBlank() &&
+                        com.example.domain.IdentityIntegrityGate.verifyFallbackArtwork(
+                            expectedTitle = title,
+                            expectedMediaType = expectedMediaType,
+                            expectedReleaseDate = expectedReleaseDate,
+                            candidate = cand
+                        ).isVerified
+                }
+                if (verifiedBest != null && !verifiedBest.posterUrl.isNullOrBlank()) {
+                    Log.d(logTag, "Verified artwork fallback '$title' -> '${verifiedBest.title}'")
+                    return verifiedBest.posterUrl to verifiedBest.backdropUrl
                 }
             }
         }

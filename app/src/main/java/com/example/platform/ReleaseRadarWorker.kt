@@ -65,9 +65,14 @@ class ReleaseRadarWorker(
                 }
             }
 
-            // Step 2: Sync curated franchise blueprints and silently auto-append new phases/sagas/movies as Plan
+            // Step 2: Version-merged catalog sync, automatic self-healing of bad/replaced IDs,
+            // and silent auto-append of new phases/sagas/movies as Plan
             runCatching {
                 val catalog = repo.loadBlueprintCatalog(loader, allowRemoteSync = true)
+                val healedIds = repo.reconcileAndHealTimelinesFromCatalog(catalog)
+                if (healedIds.isNotEmpty()) {
+                    Log.i(TAG, "Self-healed ${healedIds.size} Timeline entries automatically")
+                }
                 val appliedPlans = repo.syncSavedTimelinesFromCatalog(catalog)
                 if (masterNotifOn && timelineSagaNotifOn && appliedPlans.isNotEmpty()) {
                     appliedPlans.forEach { plan ->

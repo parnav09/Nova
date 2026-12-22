@@ -66,6 +66,17 @@ data class BlueprintNode(
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
 }
 
+data class BlueprintIdCorrection(
+    val wrongKey: String,
+    val rightKey: String,
+    val wrongTitle: String = "",
+    val rightTitle: String = "",
+    val reason: String = ""
+) {
+    val normalizedWrongKey: String get() = wrongKey.trim().lowercase(Locale.ROOT)
+    val normalizedRightKey: String get() = rightKey.trim().lowercase(Locale.ROOT)
+}
+
 data class StoryOrderBlueprint(
     val key: String,
     val name: String,
@@ -75,6 +86,7 @@ data class StoryOrderBlueprint(
     val matchCollectionIds: Set<String> = emptySet(),
     val matchTitleKeywords: List<String> = emptyList(),
     val nodes: List<BlueprintNode> = emptyList(),
+    val idCorrections: List<BlueprintIdCorrection> = emptyList(),
     /** Map of canonical key ("anilist:20") -> compact filler episode ranges. */
     val fillerRangesByKey: Map<String, List<EpisodeRange>> = emptyMap(),
     val fillerSummaryNote: String? = null,
@@ -99,9 +111,20 @@ data class StoryOrderBlueprint(
         if (normF.isNotEmpty() && normF == key.lowercase(Locale.ROOT)) return true
         val normTitle = FuzzySearchEngine.compactKey(title)
         if (normTitle.length < 3) return false
+        val titleWords = title.lowercase(Locale.ROOT)
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotBlank() }
         return matchTitleKeywords.any { kw ->
             val compactKw = FuzzySearchEngine.compactKey(kw)
-            compactKw.length >= 3 && (normTitle == compactKw || normTitle.startsWith(compactKw) || normTitle.contains(compactKw))
+            if (compactKw.length < 3) return@any false
+            if (normTitle == compactKw || normTitle.startsWith(compactKw)) return@any true
+            val kwWords = kw.lowercase(Locale.ROOT)
+                .split(Regex("[^a-z0-9]+"))
+                .filter { it.isNotBlank() }
+            if (kwWords.isEmpty()) return@any false
+            kwWords.size <= titleWords.size && (0..(titleWords.size - kwWords.size)).any { start ->
+                titleWords.subList(start, start + kwWords.size) == kwWords
+            }
         }
     }
 }
@@ -202,6 +225,60 @@ data class StoryBlueprintCatalog(
 
         fun stripRegionalSearchNoise(raw: String): String =
             raw.replace(REGIONAL_NOISE_REGEX, " ").replace(Regex("\\s+"), " ").trim()
+
+        /**
+         * Version-merges the bundled catalog with a cached or remote Worker manifest so that:
+         * - An older cached manifest NEVER hides newer bundled phases or ID fixes (e.g., MCU Phase 6).
+         * - A newer remote Worker manifest seamlessly upgrades individual franchises & aliases.
+         * - Known idCorrections from both sources are always preserved.
+         */
+        fun mergeCatalogs(
+            bundled: StoryBlueprintCatalog,
+            other: StoryBlueprintCatalog
+        ): StoryBlueprintCatalog {
+            if (other.blueprints.isEmpty() && other.aliases.isEmpty()) return bundled
+            if (bundled.blueprints.isEmpty() && bundled.aliases.isEmpty()) return other
+
+            val bundledByKey = bundled.blueprints.associateBy { it.key.lowercase(Locale.ROOT) }
+            val otherByKey = other.blueprints.associateBy { it.key.lowercase(Locale.ROOT) }
+            val allKeys = (bundledByKey.keys + otherByKey.keys).toSet()
+
+            val mergedBlueprints = allKeys.mapNotNull { k ->
+                val b = bundledByKey[k]
+                val o = otherByKey[k]
+                when {
+                    b == null -> o
+                    o == null -> b
+                    else -> {
+                        val useOther = o.nodes.isNotEmpty() && (o.version > b.version || (o.version == b.version && other.version > bundled.version))
+                        val winner = if (useOther) o else b
+                        val loser = if (useOther) b else o
+                        val mergedCorrections = (winner.idCorrections + loser.idCorrections)
+                            .distinctBy { "${it.normalizedWrongKey}->${it.normalizedRightKey}" }
+                        // Never allow a superseded wrong key back in via stale loser nodes
+                        val wrongKeys = mergedCorrections.map { it.normalizedWrongKey }.toSet()
+                        val cleanNodes = winner.nodes.filter { it.canonicalKey !in wrongKeys }
+                        val cleanMatchKeys = winner.matchProviderKeys.filter { it.lowercase(Locale.ROOT) !in wrongKeys }.toSet()
+                        winner.copy(
+                            nodes = cleanNodes,
+                            matchProviderKeys = cleanMatchKeys,
+                            idCorrections = mergedCorrections,
+                            logoUrl = winner.logoUrl ?: loser.logoUrl,
+                            accentHex = winner.accentHex ?: loser.accentHex
+                        )
+                    }
+                }
+            }
+
+            val mergedAliases = (bundled.aliases + other.aliases)
+                .distinctBy { "${it.universeKey.orEmpty().lowercase(Locale.ROOT)}_${it.query.lowercase(Locale.ROOT)}" }
+
+            return StoryBlueprintCatalog(
+                version = maxOf(bundled.version, other.version),
+                blueprints = mergedBlueprints,
+                aliases = mergedAliases
+            )
+        }
     }
 }
 
@@ -373,6 +450,24 @@ object BlueprintCatalogParser {
                     }
                 }
 
+                val correctionsArr = obj.optJSONArray("idCorrections") ?: JSONArray()
+                val corrections = mutableListOf<BlueprintIdCorrection>()
+                for (c in 0 until correctionsArr.length()) {
+                    val co = correctionsArr.optJSONObject(c) ?: continue
+                    val wrongKey = co.optString("wrongKey").trim().lowercase(Locale.ROOT)
+                    val rightKey = co.optString("rightKey").trim().lowercase(Locale.ROOT)
+                    if (wrongKey.isEmpty() || rightKey.isEmpty() || wrongKey == rightKey) continue
+                    corrections.add(
+                        BlueprintIdCorrection(
+                            wrongKey = wrongKey,
+                            rightKey = rightKey,
+                            wrongTitle = co.optString("wrongTitle", "").trim(),
+                            rightTitle = co.optString("rightTitle", "").trim(),
+                            reason = co.optString("reason", "").trim()
+                        )
+                    )
+                }
+
                 list.add(
                     StoryOrderBlueprint(
                         key = key,
@@ -383,6 +478,7 @@ object BlueprintCatalogParser {
                         matchCollectionIds = matchCols,
                         matchTitleKeywords = matchTitles,
                         nodes = nodes,
+                        idCorrections = corrections,
                         fillerRangesByKey = fillerMap,
                         fillerSummaryNote = obj.optString("fillerNote", "").takeIf { it.isNotBlank() && it != "null" },
                         logoUrl = obj.optString("logoUrl", "").takeIf { it.isNotBlank() && it != "null" },

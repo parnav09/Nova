@@ -456,9 +456,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     val providerSearchResults: StateFlow<List<UnifiedMediaSummary>> = _providerSearchResults.asStateFlow()
 
     private var universeSearchJob: Job? = null
+    private var universeLocalFilterJob: Job? = null
     private var plusSearchJob: Job? = null
     private val searchMemoryCache = SearchMemoryCache()
     private val searchRequestSeq = AtomicLong(0L)
+    private val localFilterSeq = AtomicLong(0L)
+    @Volatile private var cachedVaultSummaries: List<UnifiedMediaSummary> = emptyList()
+    @Volatile private var cachedVaultSignature: Int = 0
+    @Volatile private var cachedLocalCorpus: List<UnifiedMediaSummary> = emptyList()
+    @Volatile private var cachedLocalCorpusSignature: Int = 0
     private var rawSearchPool: List<UnifiedMediaSummary> = emptyList()
     private var rawSearchPoolQueryKey: String = ""
     private var fetchedAnimeForQueryKey: String = ""
@@ -535,6 +541,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val effectiveCatalog = if (synced.blueprints.isNotEmpty()) synced else bundled
                 if (effectiveCatalog.blueprints.isNotEmpty()) {
                     _blueprintCatalog.value = effectiveCatalog
+                    // Automatic self-healing: swap any corrected IDs (e.g. 213305 -> 213375 VisionQuest)
+                    val healedIds = runCatching { repo.reconcileAndHealTimelinesFromCatalog(effectiveCatalog) }
+                        .getOrDefault(emptyList())
+                    if (healedIds.isNotEmpty()) {
+                        hydrateItemsArtworkAndSeasons(healedIds)
+                    }
                     // Silently auto-append newly added phases/sagas/movies for already-tracked Timelines
                     runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
                     ensureFranchiseLogosLoaded(effectiveCatalog)
@@ -1597,45 +1609,67 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun collectLocalUniversePool(): List<UnifiedMediaSummary> = buildList {
+    private fun collectLocalUniversePool(): List<UnifiedMediaSummary> {
+        val vaultSnapshot = activeItems.value
+        val vSig = 31 * vaultSnapshot.size + vaultSnapshot.fold(0) { acc, it -> acc xor it.id.hashCode() xor (it.updatedAt.toInt()) }
+        val vaultSummaries = if (vSig == cachedVaultSignature && cachedVaultSummaries.isNotEmpty() == vaultSnapshot.any { it.providerId.isNotBlank() }) {
+            cachedVaultSummaries
+        } else {
+            val built = buildList(vaultSnapshot.size) {
+                for (v in vaultSnapshot) {
+                    if (v.providerId.isBlank()) continue
+                    add(
+                        UnifiedMediaSummary(
+                            source = v.source,
+                            providerId = v.providerId,
+                            mediaType = v.mediaType,
+                            title = v.title,
+                            posterUrl = v.posterUrl,
+                            backdropUrl = v.backdropUrl,
+                            accentHex = v.accentA,
+                            publicRating = v.publicRating,
+                            totalEpisodes = v.totalEpisodes,
+                            totalChapters = v.totalChapters,
+                            runtimeMin = v.runtimeMin.takeIf { it > 0 },
+                            originCountry = v.originCountry.takeIf { it.isNotBlank() },
+                            genres = runCatching {
+                                val arr = org.json.JSONArray(v.genresJson)
+                                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                            }.getOrDefault(emptyList()),
+                            airingStatus = v.airingStatus,
+                            isOngoing = v.isOngoing,
+                            releaseDate = v.releaseDate,
+                            synopsis = v.synopsis,
+                            studio = v.studio
+                        )
+                    )
+                }
+            }
+            cachedVaultSignature = vSig
+            cachedVaultSummaries = built
+            built
+        }
+
         val u = _universeState.value
-        addAll(u.trending)
-        addAll(u.upcoming)
-        u.sections.forEach { addAll(it.items) }
-        universeSessionCache.values.forEach { cached ->
-            addAll(cached.trending)
-            addAll(cached.upcoming)
-            cached.sections.forEach { addAll(it.items) }
+        val cSig = 31 * (31 * (31 * vSig + u.trending.size) + u.sections.size) + universeSessionCache.size * 17 + u.upcoming.size
+        if (cSig == cachedLocalCorpusSignature && cachedLocalCorpus.isNotEmpty()) {
+            return cachedLocalCorpus
         }
-        for (v in activeItems.value) {
-            if (v.providerId.isBlank()) continue
-            add(
-                UnifiedMediaSummary(
-                    source = v.source,
-                    providerId = v.providerId,
-                    mediaType = v.mediaType,
-                    title = v.title,
-                    posterUrl = v.posterUrl,
-                    backdropUrl = v.backdropUrl,
-                    accentHex = v.accentA,
-                    publicRating = v.publicRating,
-                    totalEpisodes = v.totalEpisodes,
-                    totalChapters = v.totalChapters,
-                    runtimeMin = v.runtimeMin.takeIf { it > 0 },
-                    originCountry = v.originCountry.takeIf { it.isNotBlank() },
-                    genres = runCatching {
-                        val arr = org.json.JSONArray(v.genresJson)
-                        List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
-                    }.getOrDefault(emptyList()),
-                    airingStatus = v.airingStatus,
-                    isOngoing = v.isOngoing,
-                    releaseDate = v.releaseDate,
-                    synopsis = v.synopsis,
-                    studio = v.studio
-                )
-            )
-        }
-    }.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        val combined = buildList {
+            addAll(u.trending)
+            addAll(u.upcoming)
+            u.sections.forEach { addAll(it.items) }
+            universeSessionCache.values.forEach { cached ->
+                addAll(cached.trending)
+                addAll(cached.upcoming)
+                cached.sections.forEach { addAll(it.items) }
+            }
+            addAll(vaultSummaries)
+        }.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        cachedLocalCorpusSignature = cSig
+        cachedLocalCorpus = combined
+        return combined
+    }
 
     private fun reapplyUniverseSearchFilters(
         poolOverride: List<UnifiedMediaSummary>? = null,
@@ -1648,57 +1682,73 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val u = _universeState.value
         val activeQuery = (queryOverride ?: u.searchQuery).trim()
-        val corpus = collectLocalUniversePool()
-        val sourcePool = when {
-            poolOverride != null -> poolOverride
-            activeQuery.length >= 2 && rawSearchPoolQueryKey == UniversalSearchEngine.cacheKeyFor(activeQuery) && rawSearchPool.isNotEmpty() ->
-                (rawSearchPool + corpus)
-            activeQuery.isEmpty() -> corpus
-            else -> corpus
-        }
-        val processed = UniversalSearchEngine.processAndFilter(
-            rawPool = sourcePool,
-            query = activeQuery,
-            selectedCategory = u.selectedCategory,
-            selectedGenre = u.selectedGenre,
-            selectedYear = u.selectedYearFilter,
-            discoveryTag = u.activeDiscoveryTag,
-            vaultItems = activeItems.value,
-            didYouMeanCorpus = corpus,
-            catalog = _blueprintCatalog.value
-        )
-        if (activeQuery.length >= 2) {
-            _searchDebugSnapshot.value = processed.debugSnapshot
-        }
-        val grouped = if (activeQuery.isNotEmpty() || u.selectedGenre != null || u.selectedYearFilter != null || u.activeDiscoveryTag != null) {
-            SearchTierGrouper.group(
-                query = activeQuery,
-                rankedItems = processed.items,
-                catalog = _blueprintCatalog.value,
-                vaultItems = activeItems.value,
-                selectedCategory = u.selectedCategory
-            )
-        } else {
-            GroupedSearchResults()
-        }
+        val selectedCategory = u.selectedCategory
+        val selectedGenre = u.selectedGenre
+        val selectedYear = u.selectedYearFilter
+        val activeDiscoveryTag = u.activeDiscoveryTag
+        val catalogSnapshot = _blueprintCatalog.value
+        val vaultSnapshot = activeItems.value
+        val rawPoolSnapshot = rawSearchPool
+        val rawPoolKeySnapshot = rawSearchPoolQueryKey
         val activeKey = UniversalSearchEngine.cacheKeyFor(activeQuery)
-        val resetLimit = activeKey != lastSearchLimitQueryKey
-        if (resetLimit) {
-            lastSearchLimitQueryKey = activeKey
+        val seq = localFilterSeq.incrementAndGet()
+
+        universeLocalFilterJob?.cancel()
+        universeLocalFilterJob = viewModelScope.launch(Dispatchers.Default) {
+            val corpus = collectLocalUniversePool()
+            if (localFilterSeq.get() != seq) return@launch
+            val sourcePool = when {
+                poolOverride != null -> poolOverride
+                activeQuery.length >= 2 && rawPoolKeySnapshot == activeKey && rawPoolSnapshot.isNotEmpty() ->
+                    (rawPoolSnapshot + corpus)
+                else -> corpus
+            }
+            val processed = UniversalSearchEngine.processAndFilter(
+                rawPool = sourcePool,
+                query = activeQuery,
+                selectedCategory = selectedCategory,
+                selectedGenre = selectedGenre,
+                selectedYear = selectedYear,
+                discoveryTag = activeDiscoveryTag,
+                vaultItems = vaultSnapshot,
+                didYouMeanCorpus = corpus,
+                catalog = catalogSnapshot
+            )
+            if (localFilterSeq.get() != seq) return@launch
+            val grouped = if (activeQuery.isNotEmpty() || selectedGenre != null || selectedYear != null || activeDiscoveryTag != null) {
+                SearchTierGrouper.group(
+                    query = activeQuery,
+                    rankedItems = processed.items,
+                    catalog = catalogSnapshot,
+                    vaultItems = vaultSnapshot,
+                    selectedCategory = selectedCategory
+                )
+            } else {
+                GroupedSearchResults()
+            }
+            if (localFilterSeq.get() != seq) return@launch
+            if (activeQuery.length >= 2) {
+                _searchDebugSnapshot.value = processed.debugSnapshot
+            }
+            val resetLimit = activeKey != lastSearchLimitQueryKey
+            if (resetLimit) {
+                lastSearchLimitQueryKey = activeKey
+            }
+            val latest = _universeState.value
+            _universeState.value = latest.copy(
+                searchResults = processed.items,
+                groupedSearch = grouped,
+                hiddenCategoryCounts = processed.hiddenCategoryCounts,
+                didYouMeanSuggestions = processed.didYouMeanSuggestions,
+                matchedAltTitles = processed.matchedAltTitles,
+                visibleSearchLimit = if (resetLimit) UniversalSearchEngine.PAGE_SIZE else latest.visibleSearchLimit,
+                isSearching = isSearchingFlag ?: latest.isSearching,
+                isRefreshingSearch = isRefreshingFlag ?: latest.isRefreshingSearch,
+                isShowingCachedSearch = isCachedFlag ?: latest.isShowingCachedSearch,
+                searchProviderWarnings = warningsOverride ?: latest.searchProviderWarnings,
+                searchError = errorOverride
+            )
         }
-        _universeState.value = u.copy(
-            searchResults = processed.items,
-            groupedSearch = grouped,
-            hiddenCategoryCounts = processed.hiddenCategoryCounts,
-            didYouMeanSuggestions = processed.didYouMeanSuggestions,
-            matchedAltTitles = processed.matchedAltTitles,
-            visibleSearchLimit = if (resetLimit) UniversalSearchEngine.PAGE_SIZE else u.visibleSearchLimit,
-            isSearching = isSearchingFlag ?: u.isSearching,
-            isRefreshingSearch = isRefreshingFlag ?: u.isRefreshingSearch,
-            isShowingCachedSearch = isCachedFlag ?: u.isShowingCachedSearch,
-            searchProviderWarnings = warningsOverride ?: u.searchProviderWarnings,
-            searchError = errorOverride
-        )
     }
 
     fun loadMoreSearchResults() {
@@ -1891,6 +1941,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
         if (trimmed.isEmpty()) {
             searchRequestSeq.incrementAndGet()
+            localFilterSeq.incrementAndGet()
+            universeLocalFilterJob?.cancel()
             val hasFacet = prev.selectedGenre != null || prev.selectedYearFilter != null || prev.activeDiscoveryTag != null
             if (hasFacet) {
                 reapplyUniverseSearchFilters(
