@@ -100,7 +100,7 @@ class SearchTierAndAliasUnitTest {
             selectedCategory = "all"
         )
 
-        assertTrue(grouped.isCuratedGrouping)
+        assertFalse(grouped.isCuratedGrouping)
         assertEquals(1, grouped.playlistCards.size)
         val card = grouped.playlistCards.first()
         assertEquals("naruto", card.universeKey)
@@ -108,12 +108,10 @@ class SearchTierAndAliasUnitTest {
         // Confirmed rule: Add to Timeline holds canon mainline + key canon movies ONLY (no filler Land of Snow id=442)
         assertTrue(card.canonSummaries.any { it.providerId == "16870" }) // The Last (canon bridge)
         assertFalse(card.canonSummaries.any { it.providerId == "442" }) // Filler movie excluded
-        // Tier 2 ordered Naruto -> Naruto: Shippuden -> Boruto
-        assertEquals("20", grouped.mainline.first().providerId)
-        assertEquals("1735", grouped.mainline[1].providerId)
-        // Tier 4 isolates OVA / Recap into collapsible extras
-        assertTrue(grouped.extras.any { it.providerId == "999901" })
-        assertTrue(grouped.extras.any { it.providerId == "999902" })
+        // Flat global order preserves incoming rankedItems order and keeps keyMovies/extras empty
+        assertEquals(raw.map { it.providerId }, grouped.mainline.take(raw.size).map { it.providerId })
+        assertTrue(grouped.keyMovies.isEmpty())
+        assertTrue(grouped.extras.isEmpty())
     }
 
     @Test
@@ -128,7 +126,8 @@ class SearchTierAndAliasUnitTest {
             selectedCategory = "all"
         )
         assertNotNull(mcuGrouped.playlistCards.firstOrNull { it.universeKey == "mcu" })
-        assertTrue(mcuGrouped.keyMovies.isNotEmpty())
+        assertTrue(mcuGrouped.mainline.isNotEmpty())
+        assertTrue(mcuGrouped.keyMovies.isEmpty())
 
         val dcGrouped = SearchTierGrouper.group(
             query = "DC",
@@ -139,7 +138,8 @@ class SearchTierAndAliasUnitTest {
         )
         assertNotNull(dcGrouped.playlistCards.firstOrNull { it.universeKey == "dc" })
         assertTrue(dcGrouped.mainline.any { it.title == "Peacemaker" || it.title == "The Penguin" })
-        assertTrue(dcGrouped.keyMovies.any { it.title == "Man of Steel" })
+        assertTrue(dcGrouped.mainline.any { it.title == "Man of Steel" })
+        assertTrue(dcGrouped.keyMovies.isEmpty())
     }
 
     @Test

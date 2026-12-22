@@ -107,6 +107,8 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
 import com.example.ui.theme.WatchlistGold
+import com.example.data.remote.UnifiedMediaDetails
+import com.example.domain.SeasonMetadataCodec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -162,7 +164,8 @@ fun PlusBottomSheet(
         currentValue: Int,
         proposedValue: Int,
         onConfirm: () -> Unit
-    ) -> Unit = { _, _, _, _, cb -> cb() }
+    ) -> Unit = { _, _, _, _, cb -> cb() },
+    remoteDetails: UnifiedMediaDetails? = null
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -266,20 +269,125 @@ fun PlusBottomSheet(
         }
     }
 
+    val matchedRemoteSeasons = remember(remoteDetails, source, providerId) {
+        if (remoteDetails != null &&
+            remoteDetails.summary.source.equals(source, ignoreCase = true) &&
+            remoteDetails.summary.providerId == providerId
+        ) {
+            remoteDetails.seasons
+        } else emptyList()
+    }
+    val initialSeason = existingItem?.season ?: 1
+    val initialEpisode = existingItem?.episode ?: 0
+    val storedSeasonCountsJson = existingItem?.seasonCountsJson ?: "{}"
+    val storedTotalSeasons = remoteDetails?.totalSeasons
+        ?.takeIf { matchedRemoteSeasons.isNotEmpty() || (existingItem != null && remoteDetails.summary.providerId == existingItem.providerId) }
+        ?: existingItem?.totalSeasons
+        ?: prefill?.seasonCount
+
+    val seasonBounds = remember(
+        season,
+        storedTotalSeasons,
+        storedSeasonCountsJson,
+        totalEpisodes,
+        airingStatus,
+        posterUrl,
+        releaseDate,
+        matchedRemoteSeasons,
+        mediaType
+    ) {
+        if (mediaType in setOf("series", "anime")) {
+            SeasonMetadataCodec.resolveBounds(
+                requestedSeason = season,
+                storedTotalSeasons = storedTotalSeasons,
+                storedSeasonCountsJson = storedSeasonCountsJson,
+                storedTotalEpisodes = totalEpisodes,
+                storedAiringStatus = airingStatus,
+                storedPosterUrl = posterUrl,
+                storedYear = releaseDate.take(4),
+                remoteSeasons = matchedRemoteSeasons
+            )
+        } else null
+    }
+
+    // Track manual season switching so switching to S2 immediately loads S2's own data
+    val switchSeason: (Int) -> Unit = { targetSeason ->
+        val boundedMax = seasonBounds?.seasonCount ?: 1
+        val nextS = targetSeason.coerceIn(1, boundedMax)
+        if (nextS != season) {
+            season = nextS
+            val nextBounds = SeasonMetadataCodec.resolveBounds(
+                requestedSeason = nextS,
+                storedTotalSeasons = storedTotalSeasons,
+                storedSeasonCountsJson = storedSeasonCountsJson,
+                storedTotalEpisodes = totalEpisodes,
+                storedAiringStatus = airingStatus,
+                storedPosterUrl = existingItem?.posterUrl ?: prefill?.posterUrl,
+                storedYear = existingItem?.releaseDate?.take(4) ?: releaseDate.take(4),
+                remoteSeasons = matchedRemoteSeasons
+            )
+            if (nextBounds.selectedSeasonEpisodes != null) {
+                totalEpisodes = nextBounds.selectedSeasonEpisodes
+                totalInputText = nextBounds.selectedSeasonEpisodes.toString()
+            }
+            if (nextBounds.selectedSeasonIsUpcoming) {
+                airingStatus = "upcoming"
+                isOngoing = false
+                status = "watchlist"
+                episode = 0
+            } else {
+                airingStatus = nextBounds.selectedSeasonAiringStatus.takeIf { it != "unknown" } ?: "finished"
+                val restoredEp = if (nextS == initialSeason) initialEpisode else 0
+                val maxForNext = nextBounds.selectedSeasonEpisodes
+                episode = if (maxForNext != null) restoredEp.coerceIn(0, maxForNext) else restoredEp
+                if (nextS != initialSeason && status == "completed" && maxForNext != null && episode < maxForNext) {
+                    status = if (episode > 0) "watching" else "watchlist"
+                }
+            }
+            if (!nextBounds.selectedSeasonPosterUrl.isNullOrBlank()) {
+                posterUrl = nextBounds.selectedSeasonPosterUrl
+            }
+        }
+    }
+
+    val effectiveSeasonEpisodes = if (mediaType == "series" && seasonBounds != null) {
+        seasonBounds.selectedSeasonEpisodes
+    } else totalEpisodes
+
+    val effectiveAiringStatus = if (mediaType == "series" && seasonBounds?.selectedSeasonIsUpcoming == true) {
+        "upcoming"
+    } else airingStatus
+
     val isUnreleased = TrackingEngine.isUnreleased(
-        airingStatus = airingStatus,
+        airingStatus = effectiveAiringStatus,
         isOngoing = if (mediaType == "movie") false else isOngoing,
-        airedCount = airedCount,
-        total = if (mediaType == "manga") totalChapters else totalEpisodes
+        airedCount = if (mediaType == "series" && seasonBounds?.selectedSeasonIsUpcoming == true) null else airedCount,
+        total = if (mediaType == "manga") totalChapters else effectiveSeasonEpisodes
     )
     val effectiveAiredCap = TrackingEngine.effectiveProgressCap(
         mediaType = mediaType,
-        airedCount = airedCount,
-        nextAiringEp = existingItem?.nextAiringEp,
-        total = if (mediaType == "manga") totalChapters else totalEpisodes,
-        isOngoing = isOngoing,
-        airingStatus = airingStatus
+        airedCount = if (mediaType == "series" && seasonBounds?.hasMultipleSeasons == true) null else airedCount,
+        nextAiringEp = if (mediaType == "series" && seasonBounds?.hasMultipleSeasons == true) null else existingItem?.nextAiringEp,
+        total = if (mediaType == "manga") totalChapters else effectiveSeasonEpisodes,
+        isOngoing = if (mediaType == "series" && seasonBounds?.selectedSeasonIsUpcoming == false && seasonBounds.selectedSeasonAiringStatus == "finished") false else isOngoing,
+        airingStatus = effectiveAiringStatus
     )
+
+    // Keep local season clamped strictly within real existing seasons
+    LaunchedEffect(seasonBounds?.seasonCount) {
+        val maxS = seasonBounds?.seasonCount ?: return@LaunchedEffect
+        if (season > maxS) season = maxS
+        if (season < 1) season = 1
+    }
+
+    // Align totalEpisodes display with the active season's real episode count for multi-season series
+    LaunchedEffect(seasonBounds?.selectedSeasonEpisodes, mediaType, season) {
+        val sEp = seasonBounds?.selectedSeasonEpisodes
+        if (mediaType == "series" && sEp != null && seasonBounds.hasMultipleSeasons) {
+            totalEpisodes = sEp
+            totalInputText = sEp.toString()
+        }
+    }
 
     LaunchedEffect(effectiveAiredCap, mediaType, isUnreleased) {
         if (isUnreleased) {
@@ -754,7 +862,7 @@ fun PlusBottomSheet(
                                             if (mediaType == "manga") {
                                                 chapter = TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveAiredCap)
                                             } else {
-                                                episode = TrackingEngine.completedProgressFor(episode, totalEpisodes, effectiveAiredCap)
+                                                episode = TrackingEngine.completedProgressFor(episode, effectiveSeasonEpisodes, effectiveAiredCap)
                                             }
                                         }
                                     }
@@ -976,7 +1084,19 @@ fun PlusBottomSheet(
                                         StepperPill(
                                             value = if (isUnreleased) 0 else chapter,
                                             maxValue = if (isUnreleased) 0 else effectiveAiredCap,
-                                            onDec = { chapter = (chapter - 1).coerceAtLeast(0) },
+                                            onDec = {
+                                                val prev = chapter
+                                                val next = (chapter - 1).coerceAtLeast(0)
+                                                chapter = next
+                                                status = SeasonMetadataCodec.statusAfterManualProgressChange(
+                                                    currentStatus = status,
+                                                    previousProgress = prev,
+                                                    newProgress = next,
+                                                    seasonOrEntryTotal = effectiveAiredCap ?: totalChapters,
+                                                    isMovie = false,
+                                                    isUnreleased = isUnreleased
+                                                )
+                                            },
                                             onInc = { chapter++ },
                                             onBlockedInc = {
                                                 if (isUnreleased) {
@@ -1035,16 +1155,17 @@ fun PlusBottomSheet(
                                                 }
                                             }
                                         } else {
+                                            val maxSeasonAllowed = (seasonBounds?.seasonCount ?: 1).coerceAtLeast(1)
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.SpaceEvenly
                                             ) {
                                                 HapticPickerWheel(
                                                     label = "Season",
-                                                    value = season,
+                                                    value = season.coerceIn(1, maxSeasonAllowed),
                                                     minValue = 1,
-                                                    maxValue = 99,
-                                                    onValueChange = { season = it }
+                                                    maxValue = maxSeasonAllowed,
+                                                    onValueChange = { nextS -> switchSeason(nextS) }
                                                 )
                                                 HapticPickerWheel(
                                                     label = "Episode",
@@ -1052,23 +1173,53 @@ fun PlusBottomSheet(
                                                     minValue = 0,
                                                     maxValue = when {
                                                         effectiveAiredCap != null -> effectiveAiredCap
-                                                        isOngoing -> (totalEpisodes ?: 9999) + 1
-                                                        else -> totalEpisodes ?: 9999
+                                                        isOngoing -> (effectiveSeasonEpisodes ?: 9999) + 1
+                                                        else -> effectiveSeasonEpisodes ?: 9999
                                                     },
-                                                    isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
+                                                    isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && effectiveSeasonEpisodes != null && episode > effectiveSeasonEpisodes,
                                                     onValueChange = { picked ->
-                                                        if (effectiveAiredCap != null && picked > effectiveAiredCap) {
-                                                            episode = effectiveAiredCap
+                                                        val prevEp = episode
+                                                        val safePicked = if (effectiveAiredCap != null && picked > effectiveAiredCap) {
                                                             onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
-                                                        } else {
-                                                            episode = picked
+                                                            effectiveAiredCap
+                                                        } else picked
+                                                        episode = safePicked
+                                                        val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
+                                                            currentStatus = status,
+                                                            previousProgress = prevEp,
+                                                            newProgress = safePicked,
+                                                            seasonOrEntryTotal = effectiveAiredCap ?: effectiveSeasonEpisodes,
+                                                            isMovie = false,
+                                                            isUnreleased = isUnreleased
+                                                        )
+                                                        if (nextStatus != status) {
+                                                            status = nextStatus
                                                         }
                                                     }
                                                 )
                                             }
+                                            val contextBadge = seasonBounds?.totalContextLabel
+                                            if (contextBadge != null) {
+                                                Text(
+                                                    text = "Season $season: ${effectiveSeasonEpisodes ?: "TBA"} ep · $contextBadge",
+                                                    color = FrostCyan,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            } else if (maxSeasonAllowed == 1) {
+                                                Text(
+                                                    text = "Only 1 season released so far",
+                                                    color = TextTertiary,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
                                             if (effectiveAiredCap != null) {
                                                 Text(
-                                                    text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
+                                                    text = if (seasonBounds?.hasMultipleSeasons == true && !isOngoing) {
+                                                        "Season $season has $effectiveAiredCap episodes"
+                                                    } else {
+                                                        TrackingEngine.toastAiredLimit(effectiveAiredCap)
+                                                    },
                                                     color = TextTertiary,
                                                     fontSize = 11.sp
                                                 )
@@ -1135,11 +1286,22 @@ fun PlusBottomSheet(
                                                 },
                                                 isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
                                                 onValueChange = { picked ->
-                                                    if (effectiveAiredCap != null && picked > effectiveAiredCap) {
-                                                        episode = effectiveAiredCap
+                                                    val prevEp = episode
+                                                    val safePicked = if (effectiveAiredCap != null && picked > effectiveAiredCap) {
                                                         onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
-                                                    } else {
-                                                        episode = picked
+                                                        effectiveAiredCap
+                                                    } else picked
+                                                    episode = safePicked
+                                                    val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
+                                                        currentStatus = status,
+                                                        previousProgress = prevEp,
+                                                        newProgress = safePicked,
+                                                        seasonOrEntryTotal = effectiveAiredCap ?: totalEpisodes,
+                                                        isMovie = false,
+                                                        isUnreleased = isUnreleased
+                                                    )
+                                                    if (nextStatus != status) {
+                                                        status = nextStatus
                                                     }
                                                 }
                                             )
@@ -1220,28 +1382,35 @@ fun PlusBottomSheet(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
+                                        "manga" -> 10
+                                        "movie" -> 105
+                                        "series" -> 45
+                                        else -> 24
+                                    }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (mediaType == "movie") "Total runtime (min)" else "Length override (min)",
+                                            text = when (mediaType) {
+                                                "movie" -> "Total runtime (min)"
+                                                "manga" -> "Reading pace (min / ch)"
+                                                else -> "Episode length (min / ep)"
+                                            },
                                             color = TextPrimary,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                         Text(
                                             text = when {
-                                                runtimeOverride != null -> "Custom user value"
+                                                mediaType == "movie" && runtimeOverride != null -> "Custom total runtime"
                                                 mediaType == "movie" && !hasValidProviderMovieRuntime -> "Missing from API — set manually"
-                                                else -> "Auto-resolved from content type"
+                                                mediaType == "manga" && runtimeOverride != null -> "~$shownLen min per chapter · custom override"
+                                                mediaType == "manga" -> "~$shownLen min per chapter · auto-resolved"
+                                                runtimeOverride != null -> "~$shownLen min per episode · custom override"
+                                                else -> "~$shownLen min per episode · auto-resolved"
                                             },
                                             color = TextTertiary,
                                             fontSize = 11.sp
                                         )
-                                    }
-                                    val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
-                                        "manga" -> 10
-                                        "movie" -> 105
-                                        "series" -> 45
-                                        else -> 24
                                     }
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1388,7 +1557,7 @@ fun PlusBottomSheet(
                                     isOngoing,
                                     season,
                                     safeEp,
-                                    totalEpisodes,
+                                    effectiveSeasonEpisodes,
                                     safeCh,
                                     volume,
                                     totalChapters,
@@ -1409,7 +1578,7 @@ fun PlusBottomSheet(
                                     safeSaveWatchedMin,
                                     saveAndAddAnother,
                                     if (isUnreleased) null else airedCount,
-                                    airingStatus
+                                    effectiveAiringStatus
                                 )
                                 if (saveAndAddAnother) {
                                     title = ""

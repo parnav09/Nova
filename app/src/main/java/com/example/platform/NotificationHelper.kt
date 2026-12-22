@@ -1,0 +1,132 @@
+package com.example.platform
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+
+object NotificationHelper {
+    const val CHANNEL_ID = "nova_release_radar"
+    const val CHANNEL_NAME = "New Seasons & Releases"
+    const val GROUP_KEY = "com.aistudio.animetrackernova.RADAR_GROUP"
+    const val EXTRA_OPEN_ITEM_ID = "extra_open_item_id"
+    const val EXTRA_OPEN_TIMELINE_KEY = "extra_open_timeline_key"
+    private const val SUMMARY_NOTIFICATION_ID = 9001
+
+    fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Alerts for newly announced seasons, episodes, and sequels across your Vault."
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+    }
+
+    fun canPost(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }
+    }
+
+    fun postRadarEvents(context: Context, events: List<RadarDiffEvent>) {
+        if (events.isEmpty() || !canPost(context)) return
+        ensureChannel(context)
+        val nm = NotificationManagerCompat.from(context)
+
+        for (event in events.take(5)) {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_ITEM_ID, event.itemId)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                event.itemId.hashCode(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(event.headline)
+                .setContentText(event.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(event.body))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setGroup(GROUP_KEY)
+                .setContentIntent(pi)
+                .build()
+
+            runCatching { nm.notify(event.fingerprint.hashCode(), notification) }
+        }
+
+        if (events.size > 1) {
+            val summaryIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val summaryPi = PendingIntent.getActivity(
+                context,
+                SUMMARY_NOTIFICATION_ID,
+                summaryIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val summary = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("${events.size} new season & episode updates")
+                .setContentText(events.take(3).joinToString(" · ") { it.title })
+                .setGroup(GROUP_KEY)
+                .setGroupSummary(true)
+                .setAutoCancel(true)
+                .setContentIntent(summaryPi)
+                .build()
+            runCatching { nm.notify(SUMMARY_NOTIFICATION_ID, summary) }
+        }
+    }
+
+    /**
+     * Posts a clear franchise-named alert when new phases, sagas, movies, or arcs are
+     * silently added to a user's saved Timeline. Tapping opens that Timeline auto-expanded.
+     */
+    fun postTimelineUpdateAlert(context: Context, plan: com.example.domain.TimelineAppendPlan) {
+        if (!canPost(context)) return
+        ensureChannel(context)
+        val nm = NotificationManagerCompat.from(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TIMELINE_KEY, plan.blueprintKey)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            ("timeline_${plan.blueprintKey}").hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(plan.notificationTitle)
+            .setContentText(plan.notificationBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(plan.notificationBody))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setGroup(GROUP_KEY)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(("timeline_${plan.blueprintKey}_${plan.newNodes.size}").hashCode(), notification) }
+    }
+}

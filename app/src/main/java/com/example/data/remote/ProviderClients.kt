@@ -166,6 +166,8 @@ class AniListClient(
                   coverImage { large extraLarge color }
                   bannerImage
                   averageScore
+                  popularity
+                  favourites
                   episodes
                   chapters
                   duration
@@ -749,7 +751,9 @@ class AniListClient(
             isMultiSeason = seasonNum != null && seasonNum > 1,
             franchiseKey = franchiseKey,
             englishTitle = english?.let(NovaTextUtils::sanitizePlainText),
-            romajiTitle = romaji?.let(NovaTextUtils::sanitizePlainText)
+            romajiTitle = romaji?.let(NovaTextUtils::sanitizePlainText),
+            popularity = if (m.isNull("popularity")) null else m.optDouble("popularity", 0.0).takeIf { it > 0.0 },
+            voteCount = if (m.isNull("favourites")) null else m.optInt("favourites", 0).takeIf { it >= 0 }
         )
     }
 
@@ -1042,6 +1046,66 @@ class TmdbClient(
         return null
     }
 
+    /**
+     * Fetches the official transparent title/franchise logo from TMDB images endpoint
+     * (`/collection/{id}/images`, `/tv/{id}/images`, or `/movie/{id}/images`).
+     * Prefers English logos, then language-neutral, returning a w500 PNG URL.
+     */
+    suspend fun fetchFranchiseLogo(pathType: String, providerId: String): String? = withContext(Dispatchers.IO) {
+        if (!isConfigured || providerId.isBlank()) return@withContext null
+        val safeType = when (pathType.lowercase()) {
+            "collection" -> "collection"
+            "tv", "series", "show" -> "tv"
+            "movie" -> "movie"
+            else -> return@withContext null
+        }
+        val path = "/$safeType/$providerId/images?include_image_language=en,null"
+        try {
+            val req = buildRequest(path)
+            httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@withContext null
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return@withContext null
+                val root = JSONObject(body)
+                val logos = root.optJSONArray("logos") ?: return@withContext null
+                if (logos.length() == 0) return@withContext null
+
+                var bestPath: String? = null
+                var bestScore = -1.0
+                for (i in 0 until logos.length()) {
+                    val o = logos.optJSONObject(i) ?: continue
+                    val fp = o.optString("file_path", "").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                    val lang = o.optString("iso_639_1", "").takeIf { it != "null" }.orEmpty()
+                    val voteAvg = o.optDouble("vote_average", 0.0)
+                    val voteCnt = o.optInt("vote_count", 0)
+                    val isPng = fp.endsWith(".png", ignoreCase = true)
+                    val langBonus = when (lang) {
+                        "en" -> 100.0
+                        "" -> 40.0
+                        else -> 0.0
+                    }
+                    val fmtBonus = if (isPng) 20.0 else 0.0
+                    val score = langBonus + fmtBonus + voteAvg * 2.0 + voteCnt.coerceAtMost(20) * 0.25
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestPath = fp
+                    }
+                }
+                val chosen = bestPath ?: return@withContext null
+                val norm = if (chosen.startsWith("/")) chosen else "/$chosen"
+                val pngPath = if (norm.endsWith(".svg", ignoreCase = true)) {
+                    norm.substringBeforeLast('.') + ".png"
+                } else norm
+                "$imageBaseUrl/w500$pngPath"
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.d(logTag, "TMDB logo fetch skipped for $safeType/$providerId: ${t.message}")
+            null
+        }
+    }
+
     suspend fun fetchTopRatedMovies(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
         logStartupConfigOnce()
         if (!isConfigured) {
@@ -1098,6 +1162,44 @@ class TmdbClient(
             null,
             posterWidth,
             excludeJpAnimatedTv = true
+        )
+    }
+
+    suspend fun searchMovies(
+        query: String,
+        posterWidth: Int = 780,
+        page: Int = 1
+    ): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) {
+            logMisconfigured("/search/movie?query=$query")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
+        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
+        return fetchList(
+            "/search/movie?language=en-US&include_adult=false&page=$page&query=$encoded",
+            "movie",
+            posterWidth,
+            excludeJpAnimatedTv = false,
+            excludeJpAnimatedMovies = false
+        )
+    }
+
+    suspend fun searchTv(
+        query: String,
+        posterWidth: Int = 780,
+        page: Int = 1
+    ): ProviderResult<List<UnifiedMediaSummary>> {
+        if (!isConfigured) {
+            logMisconfigured("/search/tv?query=$query")
+            return ProviderResult.Error("auth", "TMDB key not configured")
+        }
+        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
+        return fetchList(
+            "/search/tv?language=en-US&include_adult=false&page=$page&query=$encoded",
+            "series",
+            posterWidth,
+            excludeJpAnimatedTv = false,
+            excludeJpAnimatedMovies = false
         )
     }
 
@@ -1453,7 +1555,9 @@ class TmdbClient(
                                 releaseDate = if (isMovie) o.optString("release_date") else o.optString("first_air_date"),
                                 synopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", "")),
                                 seasonNumber = if (!isMovie) FranchiseSeasonEngine.extractSeasonNumber(title) else null,
-                                franchiseKey = if (!isMovie) FranchiseSeasonEngine.franchiseKey(title) else null
+                                franchiseKey = if (!isMovie) FranchiseSeasonEngine.franchiseKey(title) else null,
+                                popularity = if (o.isNull("popularity")) null else o.optDouble("popularity", 0.0).takeIf { it > 0.0 },
+                                voteCount = if (o.isNull("vote_count")) null else o.optInt("vote_count", 0).takeIf { it >= 0 }
                             )
                         )
                     }

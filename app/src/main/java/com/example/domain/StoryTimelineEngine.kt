@@ -17,7 +17,8 @@ data class EnrichedTimelineHub(
     val hasDropToday: Boolean = false,
     val watchingCount: Int = 0,
     val completedCount: Int = 0,
-    val plannedCount: Int = 0
+    val plannedCount: Int = 0,
+    val logoUrl: String? = null
 )
 
 /**
@@ -228,7 +229,8 @@ object StoryTimelineEngine {
                 hasDropToday = hasToday,
                 watchingCount = items.count { it.status == "watching" },
                 completedCount = items.count { it.status == "completed" },
-                plannedCount = items.count { it.status == "watchlist" }
+                plannedCount = items.count { it.status == "watchlist" },
+                logoUrl = blueprint?.logoUrl ?: timeline.logoUrl
             )
         }
 
@@ -343,7 +345,8 @@ object StoryTimelineEngine {
             upNextNodeIndex = upNextIdx,
             nextBreakpointCallout = nextBp,
             progressFraction = frac.coerceIn(0f, 1f),
-            sourceLabel = "Curated Order"
+            sourceLabel = "Curated Order",
+            logoUrl = blueprint.logoUrl
         )
     }
 
@@ -407,7 +410,7 @@ object StoryTimelineEngine {
             formatBadge = fmtBadge,
             phase = bn.phase,
             releaseDate = resolvedRelease,
-            posterUrl = live?.posterUrl ?: local?.posterUrl,
+            posterUrl = live?.posterUrl ?: local?.posterUrl ?: bn.posterUrl,
             accentHex = live?.accentHex ?: local?.accentA,
             episodeStart = epStart,
             episodeEnd = epEnd,
@@ -426,7 +429,14 @@ object StoryTimelineEngine {
             skippedFillerCount = skippedCount,
             nextAiringAt = live?.nextAiringAtUtcMs ?: local?.nextAiringAt,
             nextAiringEp = live?.nextAiringEp ?: local?.nextAiringEp,
-            isCurrentDetail = currentDetailKey != null && bn.canonicalKey == currentDetailKey
+            isCurrentDetail = currentDetailKey != null && bn.canonicalKey == currentDetailKey,
+            totalSeasons = local?.totalSeasons,
+            wholeSeriesTotalEpisodes = if (local != null && (local.totalSeasons ?: 0) > 1) {
+                SeasonMetadataCodec.decode(local.seasonCountsJson).values.sumOf { it.episodeCount ?: 0 }.takeIf { it > 0 }
+                    ?: local.totalEpisodes
+            } else {
+                null
+            }
         )
     }
 

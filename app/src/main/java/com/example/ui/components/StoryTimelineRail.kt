@@ -55,6 +55,7 @@ import com.example.domain.ResolvedStoryTimeline
 import com.example.domain.StoryCanonClass
 import com.example.domain.StoryTimelineNode
 import com.example.domain.TimelineOrderMode
+import com.example.domain.TimelineSyncEngine
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SlidingSegmentedControl
 import com.example.ui.design.SpatialGlassSurface
@@ -543,9 +544,10 @@ private fun StoryNodeCard(
 
                     val metaLine = buildString {
                         node.rangeLabel?.let { append(it) }
-                        if (node.releaseDate.isNotBlank()) {
+                        val releaseBadge = TimelineSyncEngine.formatReleaseBadge(node.releaseDate, node.isUpcoming)
+                        if (!releaseBadge.isNullOrBlank()) {
                             if (isNotEmpty()) append(" · ")
-                            append(node.releaseDate.take(4))
+                            append(releaseBadge)
                         }
                         if (node.isMovieOrSpecial && node.runtimeMin != null && node.runtimeMin > 0) {
                             if (isNotEmpty()) append(" · ")
@@ -566,14 +568,22 @@ private fun StoryNodeCard(
                         )
                     }
 
+                    val multiSeasonLabel = if (!node.isMovieOrSpecial && (node.totalSeasons ?: 0) > 1) {
+                        val epTotal = node.wholeSeriesTotalEpisodes
+                        if (epTotal != null && epTotal > 0) "${node.totalSeasons} seasons · $epTotal ep total"
+                        else "${node.totalSeasons} seasons"
+                    } else null
+
                     val canonLine = buildString {
-                        if (node.canonEpisodesInSegment != null && !node.isMovieOrSpecial) {
+                        if (multiSeasonLabel != null) {
+                            append(multiSeasonLabel)
+                        } else if (node.canonEpisodesInSegment != null && !node.isMovieOrSpecial) {
                             append("${node.canonEpisodesInSegment} canon ep")
                             if (node.skippedFillerCount > 0) {
                                 append(" (${node.skippedFillerCount} filler skipped)")
                             }
                         } else if (node.isUpcoming) {
-                            append("Unreleased · Locked to Plan")
+                            append(if (node.releaseDate.isBlank()) "Upcoming · TBA · Locked to Plan" else "Unreleased · Locked to Plan")
                         } else if (node.segmentCompleted) {
                             append("Completed in Vault")
                         }

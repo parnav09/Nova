@@ -2,13 +2,51 @@ package com.example.domain
 
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
+import java.text.Normalizer
 import java.util.Locale
+import kotlin.math.ln
+import kotlin.math.min
+
+data class SearchIntentHint(
+    val rawQuery: String,
+    val cleanQuery: String,
+    val mediaTypeHint: String? = null, // "movie", "series", "anime", "manga", "kdrama"
+    val yearHint: Int? = null
+)
+
+data class ScoreBreakdown(
+    val canonicalKey: String,
+    val title: String,
+    val mediaType: String,
+    val year: Int?,
+    val total: Int,
+    val textMatchScore: Int,
+    val matchReason: String,
+    val popularityBonus: Int,
+    val voteBonus: Int,
+    val ratingBonus: Int,
+    val recencyBonus: Int,
+    val intentBonus: Int,
+    val vaultBonus: Int
+)
+
+data class SearchDebugSnapshot(
+    val rawQuery: String,
+    val cleanQuery: String,
+    val mediaTypeHint: String?,
+    val yearHint: Int?,
+    val activeCategory: String,
+    val fetchedPoolSize: Int,
+    val mergedPoolSize: Int,
+    val topEntries: List<ScoreBreakdown>
+)
 
 data class SearchFilterResult(
     val items: List<UnifiedMediaSummary>,
     val hiddenCategoryCounts: Map<String, Int>,
     val didYouMeanSuggestions: List<String>,
-    val matchedAltTitles: Map<String, String>
+    val matchedAltTitles: Map<String, String>,
+    val debugSnapshot: SearchDebugSnapshot? = null
 )
 
 data class CachedSearchEntry(
@@ -54,10 +92,18 @@ class SearchMemoryCache(
 }
 
 /**
- * Unified Search Intelligence, Strict Multi-Media Filtering & Ranking Engine.
- * Powers Anime, Manga, Movies, Series, and K-Dramas across AniList + TMDB.
+ * Unified Client-Side Search Relevance Engine (Elasticsearch-inspired, offline-capable).
+ * Powers Anime, Manga, Movies, Series, and K-Dramas across AniList + TMDB with:
+ * - Accent/punctuation-safe normalization that NEVER drops short/common words
+ * - Soft intent parsing ("from tv", "dune 2021", "from movie")
+ * - Cross-provider deduplication & metadata merge (ID + normalized title & year)
+ * - Single chip-invariant global additive relevance score
+ * - Per-result ScoreBreakdown for hidden Developer Logs debugging
  */
 object UniversalSearchEngine {
+    const val PAGE_SIZE = 20
+    const val DEBOUNCE_MS = 300L
+
     val CATEGORY_CHIPS: List<Pair<String, String>> = listOf(
         "all" to "All",
         "anime" to "Anime",
@@ -94,6 +140,31 @@ object UniversalSearchEngine {
         "upcoming" to "Upcoming"
     )
 
+    private val COMMON_SHORT_WORDS = setOf(
+        "from", "it", "up", "us", "her", "you", "the", "dark", "lost", "home",
+        "love", "life", "time", "dead", "star", "fire", "blue", "red", "black",
+        "white", "man", "girl", "boy", "war", "one", "two", "run", "out", "see",
+        "way", "day", "all", "new", "old", "bad", "big", "god", "king", "cars"
+    )
+
+    private val TYPE_INTENT_TOKENS: Map<String, String> = mapOf(
+        "movie" to "movie",
+        "movies" to "movie",
+        "film" to "movie",
+        "films" to "movie",
+        "tv" to "series",
+        "series" to "series",
+        "show" to "series",
+        "shows" to "series",
+        "anime" to "anime",
+        "manga" to "manga",
+        "manhwa" to "manga",
+        "manhua" to "manga",
+        "drama" to "kdrama",
+        "kdrama" to "kdrama",
+        "k-drama" to "kdrama"
+    )
+
     /** Extra shortcuts complementing FuzzySearchEngine (popular K-Dramas, movies, franchises). */
     private val EXTRA_ALIASES: Map<String, List<String>> = mapOf(
         "cloy" to listOf("Crash Landing on You"),
@@ -120,23 +191,94 @@ object UniversalSearchEngine {
         "st" to listOf("Stranger Things")
     )
 
+    /**
+     * Normalizes text for relevance scoring: trim, collapse spaces, lowercase, strip accents
+     * and punctuation. NEVER drops short or common words (From, It, Up, Us, Her, You, Dune, Cars).
+     */
+    fun normalizeForMatch(raw: String): String {
+        if (raw.isBlank()) return ""
+        val decomposed = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
+        return decomposed
+            .replace(Regex("[\\-_:'\".,!?/&()\\[\\]{};·•]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    /**
+     * Extracts soft media-type and 4-digit year hints (e.g., "from tv" -> clean="from", type="series";
+     * "dune 2021" -> clean="dune", year=2021). Falls back to keeping original query if stripping
+     * would empty it.
+     */
+    fun parseIntent(rawQuery: String): SearchIntentHint {
+        val trimmed = rawQuery.trim().replace(Regex("\\s+"), " ")
+        if (trimmed.isEmpty()) return SearchIntentHint("", "")
+        val tokens = trimmed.split(" ")
+        if (tokens.size < 2) {
+            return SearchIntentHint(rawQuery = trimmed, cleanQuery = trimmed)
+        }
+
+        var typeHint: String? = null
+        var yearHint: Int? = null
+        val kept = mutableListOf<String>()
+
+        for ((idx, tok) in tokens.withIndex()) {
+            val low = tok.lowercase(Locale.ROOT).trim { !it.isLetterOrDigit() && it != '-' }
+            val mappedType = TYPE_INTENT_TOKENS[low]
+            val parsedYear = if (low.matches(Regex("(19\\d{2}|20[0-3]\\d)"))) low.toIntOrNull() else null
+
+            val isEdgeOrTrailing = idx == tokens.lastIndex || idx == tokens.size - 2 || idx == 0
+            when {
+                typeHint == null && mappedType != null && isEdgeOrTrailing -> {
+                    typeHint = mappedType
+                }
+                yearHint == null && parsedYear != null && isEdgeOrTrailing -> {
+                    yearHint = parsedYear
+                }
+                else -> kept.add(tok)
+            }
+        }
+
+        val cleaned = kept.joinToString(" ").trim()
+        return if (cleaned.isEmpty()) {
+            SearchIntentHint(rawQuery = trimmed, cleanQuery = trimmed)
+        } else {
+            SearchIntentHint(
+                rawQuery = trimmed,
+                cleanQuery = cleaned,
+                mediaTypeHint = typeHint,
+                yearHint = yearHint
+            )
+        }
+    }
+
+    /** True when a query is short (<= 5 chars) or a common English word that warrants fetching page 2. */
+    fun isShortOrCommonQuery(rawQuery: String): Boolean {
+        val clean = normalizeForMatch(parseIntent(rawQuery).cleanQuery)
+        if (clean.isEmpty()) return false
+        return clean.length <= 5 || clean in COMMON_SHORT_WORDS
+    }
+
     fun expandQueries(raw: String, catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()): List<String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
-        val stripped = StoryBlueprintCatalog.stripRegionalSearchNoise(trimmed).ifBlank { trimmed }
+        val intent = parseIntent(trimmed)
+        val effective = intent.cleanQuery
+        val stripped = StoryBlueprintCatalog.stripRegionalSearchNoise(effective).ifBlank { effective }
         val key = FuzzySearchEngine.compactKey(stripped)
         val out = linkedSetOf<String>()
         // 1. Offline catalog aliases (instant 0ms, supports acronyms, native, Romaji, K-drama, Hindi-transliterated)
-        catalog.findAliasMatches(trimmed).forEach { alias ->
+        catalog.findAliasMatches(effective).forEach { alias ->
             if (alias.query.isNotBlank()) out.add(alias.query)
             if (alias.displayTitle.isNotBlank()) out.add(alias.displayTitle)
         }
         // 2. Built-in fallback shortcuts
         EXTRA_ALIASES[key]?.forEach { out.add(it) }
         FuzzySearchEngine.expandSearchQueries(stripped).forEach { out.add(it) }
-        if (!stripped.equals(trimmed, ignoreCase = true)) {
+        if (!stripped.equals(effective, ignoreCase = true)) {
             out.add(stripped)
         }
+        out.add(effective)
         return out.toList()
     }
 
@@ -148,8 +290,10 @@ object UniversalSearchEngine {
         return item.copy(title = eng, altTitles = nextAlts)
     }
 
-    fun cacheKeyFor(query: String): String =
-        "search_v2:" + FuzzySearchEngine.compactKey(query).ifBlank { query.trim().lowercase(Locale.ROOT) }
+    fun cacheKeyFor(query: String): String {
+        val clean = parseIntent(query).cleanQuery
+        return "search_v3:" + FuzzySearchEngine.compactKey(clean).ifBlank { clean.trim().lowercase(Locale.ROOT) }
+    }
 
     fun normalizeScope(category: String): String = when (category.lowercase(Locale.ROOT)) {
         "manga" -> "anilist_manga"
@@ -162,7 +306,9 @@ object UniversalSearchEngine {
 
     fun needsAniListAnime(category: String): Boolean = category.lowercase(Locale.ROOT) in setOf("all", "anime", "movies", "series")
     fun needsAniListManga(category: String): Boolean = category.lowercase(Locale.ROOT) in setOf("all", "manga")
-    fun needsTmdb(category: String): Boolean = category.lowercase(Locale.ROOT) in setOf("all", "movies", "series", "kdrama")
+    fun needsTmdbMovies(category: String): Boolean = category.lowercase(Locale.ROOT) in setOf("all", "movies")
+    fun needsTmdbTv(category: String): Boolean = category.lowercase(Locale.ROOT) in setOf("all", "series", "kdrama")
+    fun needsTmdb(category: String): Boolean = needsTmdbMovies(category) || needsTmdbTv(category)
 
     fun extractYear(releaseDate: String?): Int? {
         if (releaseDate.isNullOrBlank()) return null
@@ -240,8 +386,97 @@ object UniversalSearchEngine {
             ?: categoryKey.replaceFirstChar { it.uppercase() }
 
     /**
-     * Unified deduplication, relevance scoring, strict category/genre/year/tag filtering,
-     * hidden-category rescue calculation, alternate-title hint extraction, and "Did you mean...?" suggestions.
+     * Merges duplicates first by provider ID, then across providers sharing the same
+     * normalized title + broad medium + release year (±1 yr when AniList ↔ TMDB).
+     * Never collapses distinct mediums (e.g., Manga vs Anime).
+     */
+    fun dedupeAndMergeAcrossProviders(rawPool: List<UnifiedMediaSummary>): List<UnifiedMediaSummary> {
+        val byId = LinkedHashMap<String, UnifiedMediaSummary>()
+        for (raw in rawPool) {
+            val normalized = preferOfficialEnglish(raw.copy(mediaType = resolveMediaType(raw)))
+            val cKey = CanonicalMediaMatcher.canonicalKey(normalized.source, normalized.providerId)
+            val existing = byId[cKey]
+            byId[cKey] = if (existing == null) normalized else mergeTwoSummaries(existing, normalized)
+        }
+
+        val merged = mutableListOf<UnifiedMediaSummary>()
+        for (candidate in byId.values) {
+            val candTitle = FuzzySearchEngine.compactKey(candidate.title)
+            val candYear = extractYear(candidate.releaseDate)
+            val candBroad = broadMedium(candidate.mediaType)
+
+            val matchIdx = if (candTitle.length < 2) -1 else merged.indexOfFirst { existing ->
+                val exBroad = broadMedium(existing.mediaType)
+                if (exBroad != candBroad) return@indexOfFirst false
+                val exTitle = FuzzySearchEngine.compactKey(existing.title)
+                if (exTitle != candTitle) return@indexOfFirst false
+                val exYear = extractYear(existing.releaseDate)
+                when {
+                    candYear == null || exYear == null -> existing.source == candidate.source && exBroad == candBroad
+                    existing.source != candidate.source && candTitle.length >= 4 -> kotlin.math.abs(exYear - candYear) <= 1
+                    else -> exYear == candYear
+                }
+            }
+            if (matchIdx >= 0) {
+                merged[matchIdx] = mergeTwoSummaries(merged[matchIdx], candidate)
+            } else {
+                merged.add(candidate)
+            }
+        }
+        return merged
+    }
+
+    private fun broadMedium(mediaType: String): String = when (mediaType.lowercase(Locale.ROOT)) {
+        "movie" -> "movie"
+        "manga" -> "manga"
+        else -> "show" // anime & series unify across AniList ↔ TMDB
+    }
+
+    private fun mergeTwoSummaries(a: UnifiedMediaSummary, b: UnifiedMediaSummary): UnifiedMediaSummary {
+        // Prefer AniList for anime/manga identity, TMDB for live-action movie/series
+        val primary = when {
+            a.source == "anilist" && (a.mediaType == "anime" || a.mediaType == "manga") -> a
+            b.source == "anilist" && (b.mediaType == "anime" || b.mediaType == "manga") -> b
+            a.source == "tmdb" && (a.mediaType == "series" || a.mediaType == "movie") -> a
+            b.source == "tmdb" && (b.mediaType == "series" || b.mediaType == "movie") -> b
+            else -> a
+        }
+        val secondary = if (primary === a) b else a
+        val combinedAlts = (primary.altTitles + secondary.altTitles + listOfNotNull(secondary.title.takeIf { it != primary.title }))
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals(primary.title, ignoreCase = true) }
+            .distinct()
+        val maxPop = listOfNotNull(primary.popularity, secondary.popularity).maxOrNull()
+        val maxVotes = listOfNotNull(primary.voteCount, secondary.voteCount).maxOrNull()
+        val bestRating = when {
+            primary.publicRating != null && secondary.publicRating != null ->
+                if ((secondary.voteCount ?: 0) > (primary.voteCount ?: 0) * 3) secondary.publicRating else primary.publicRating
+            else -> primary.publicRating ?: secondary.publicRating
+        }
+        return primary.copy(
+            altTitles = combinedAlts,
+            posterUrl = primary.posterUrl ?: secondary.posterUrl,
+            backdropUrl = primary.backdropUrl ?: secondary.backdropUrl,
+            accentHex = primary.accentHex ?: secondary.accentHex,
+            publicRating = bestRating,
+            totalEpisodes = primary.totalEpisodes ?: secondary.totalEpisodes,
+            totalChapters = primary.totalChapters ?: secondary.totalChapters,
+            runtimeMin = primary.runtimeMin ?: secondary.runtimeMin,
+            genres = if (primary.genres.isNotEmpty()) primary.genres else secondary.genres,
+            releaseDate = primary.releaseDate.ifBlank { secondary.releaseDate },
+            synopsis = primary.synopsis.ifBlank { secondary.synopsis },
+            studio = primary.studio.ifBlank { secondary.studio },
+            englishTitle = primary.englishTitle ?: secondary.englishTitle,
+            romajiTitle = primary.romajiTitle ?: secondary.romajiTitle,
+            popularity = maxPop,
+            voteCount = maxVotes
+        )
+    }
+
+    /**
+     * Unified deduplication, global additive relevance scoring (chip-invariant!),
+     * soft intent boosting, strict category/genre/year/tag filtering, hidden-category rescue,
+     * alternate-title hint extraction, "Did you mean...?" suggestions, and debug score snapshot.
      */
     fun processAndFilter(
         rawPool: List<UnifiedMediaSummary>,
@@ -254,37 +489,48 @@ object UniversalSearchEngine {
         didYouMeanCorpus: List<UnifiedMediaSummary> = emptyList(),
         catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()
     ): SearchFilterResult {
-        val trimmed = query.trim()
-        val variants = if (trimmed.isNotEmpty()) expandQueries(trimmed, catalog) else emptyList()
+        val intent = parseIntent(query)
+        val cleanQuery = intent.cleanQuery
+        val variants = if (cleanQuery.isNotEmpty()) expandQueries(cleanQuery, catalog) else emptyList()
         val vaultKeys = vaultItems.map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }.toSet()
         val vaultTitles = vaultItems.map { CanonicalMediaMatcher.titleKey(it.title) }.filter { it.isNotEmpty() }.toSet()
 
-        // Cross-provider canonical deduplication + English-first primary title enforcement
-        val deduped = rawPool
-            .distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-            .map { item -> preferOfficialEnglish(item.copy(mediaType = resolveMediaType(item))) }
+        val deduped = dedupeAndMergeAcrossProviders(rawPool)
 
-        val scored = if (trimmed.isEmpty()) {
+        val scored = if (cleanQuery.isEmpty()) {
             deduped.map { item ->
-                val baseScore = ((item.publicRating ?: 6.0f) * 8f).toInt()
-                val vaultBoost = if (isVaultCompanion(item, vaultKeys, vaultTitles)) 4 else 0
-                ScoredItem(item, baseScore + vaultBoost, null)
+                val popBonus = popularityBonus(item.popularity)
+                val voteBonus = voteBonus(item.voteCount)
+                val ratingBonus = ratingBonus(item.publicRating, item.voteCount)
+                val recencyBonus = recencyBonus(extractYear(item.releaseDate))
+                val vaultBonus = if (isVaultCompanion(item, vaultKeys, vaultTitles)) 35 else 0
+                val total = popBonus + voteBonus + ratingBonus * 2 + recencyBonus + vaultBonus
+                ScoredItem(
+                    item = item,
+                    totalScore = total,
+                    matchedAlt = null,
+                    breakdown = ScoreBreakdown(
+                        canonicalKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId),
+                        title = item.title,
+                        mediaType = item.mediaType,
+                        year = extractYear(item.releaseDate),
+                        total = total,
+                        textMatchScore = 0,
+                        matchReason = "browse",
+                        popularityBonus = popBonus,
+                        voteBonus = voteBonus,
+                        ratingBonus = ratingBonus * 2,
+                        recencyBonus = recencyBonus,
+                        intentBonus = 0,
+                        vaultBonus = vaultBonus
+                    )
+                )
             }
         } else {
-            val allScored = deduped.map { item ->
-                val bestVariantScore = variants.maxOf { v -> FuzzySearchEngine.score(v, item.title, item.altTitles) }
-                val directTitleScore = variants.maxOf { v -> FuzzySearchEngine.score(v, item.title, emptyList()) }
-                val matchedAlt = if (directTitleScore < 72 && bestVariantScore >= 52) {
-                    item.altTitles.firstOrNull { alt ->
-                        variants.any { v -> FuzzySearchEngine.score(v, alt, emptyList()) >= 60 }
-                    }
-                } else null
-                val ratingTie = ((item.publicRating ?: 0f) * 0.6f).toInt()
-                val vaultTie = if (isVaultCompanion(item, vaultKeys, vaultTitles)) 5 else 0
-                ScoredItem(item, bestVariantScore + ratingTie + vaultTie, matchedAlt, bestVariantScore)
+            val allScored = deduped.mapNotNull { item ->
+                scoreItem(item, variants, intent, vaultKeys, vaultTitles)
             }
-            val hasStrong = allScored.any { it.rawMatchScore >= 68 }
-            allScored.filter { if (hasStrong) it.rawMatchScore >= 46 else it.rawMatchScore >= 38 }
+            allScored
         }
 
         // Apply Genre, Year & Discovery Tag first so hidden-category rescue counts respect active facets
@@ -294,7 +540,7 @@ object UniversalSearchEngine {
                 matchesDiscoveryTag(entry.item, discoveryTag)
         }
 
-        // Strict category filtering
+        // Strict category filtering (NEVER changes the relative global score!)
         val catNorm = selectedCategory.lowercase(Locale.ROOT)
         val filtered = facetMatched.filter { matchesCategory(it.item, catNorm) }
 
@@ -310,6 +556,9 @@ object UniversalSearchEngine {
 
         val ranked = filtered.sortedWith(
             compareByDescending<ScoredItem> { it.totalScore }
+                .thenByDescending { it.breakdown.textMatchScore }
+                .thenByDescending { it.item.voteCount ?: 0 }
+                .thenByDescending { it.item.popularity ?: 0.0 }
                 .thenByDescending { it.item.publicRating ?: 0f }
                 .thenByDescending { extractYear(it.item.releaseDate) ?: 0 }
         )
@@ -321,18 +570,261 @@ object UniversalSearchEngine {
             }
         }
 
-        val suggestions = if (ranked.isEmpty() && trimmed.length >= 2) {
-            buildDidYouMeanSuggestions(trimmed, (rawPool + didYouMeanCorpus), catalog)
+        val suggestions = if (ranked.isEmpty() && cleanQuery.length >= 2) {
+            buildDidYouMeanSuggestions(cleanQuery, (rawPool + didYouMeanCorpus), catalog)
         } else {
             emptyList()
         }
+
+        val debug = SearchDebugSnapshot(
+            rawQuery = intent.rawQuery,
+            cleanQuery = cleanQuery,
+            mediaTypeHint = intent.mediaTypeHint,
+            yearHint = intent.yearHint,
+            activeCategory = catNorm,
+            fetchedPoolSize = rawPool.size,
+            mergedPoolSize = deduped.size,
+            topEntries = ranked.take(25).map { it.breakdown }
+        )
 
         return SearchFilterResult(
             items = ranked.map { it.item },
             hiddenCategoryCounts = hiddenCounts,
             didYouMeanSuggestions = suggestions,
-            matchedAltTitles = altTitleHints
+            matchedAltTitles = altTitleHints,
+            debugSnapshot = debug
         )
+    }
+
+    private fun scoreItem(
+        item: UnifiedMediaSummary,
+        variants: List<String>,
+        intent: SearchIntentHint,
+        vaultKeys: Set<String>,
+        vaultTitles: Set<String>
+    ): ScoredItem? {
+        val primaryCandidates = listOfNotNull(item.title, item.englishTitle, item.romajiTitle)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val altCandidates = item.altTitles
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it !in primaryCandidates }
+            .distinct()
+
+        var bestTextScore = 0
+        var bestReason = "none"
+        var bestPrimaryScore = 0
+        var matchedAlt: String? = null
+
+        for (v in variants) {
+            val vNorm = normalizeForMatch(v)
+            val vCompact = FuzzySearchEngine.compactKey(v)
+            if (vNorm.isEmpty() || vCompact.isEmpty()) continue
+            val isAliasVariant = !vNorm.equals(normalizeForMatch(intent.cleanQuery), ignoreCase = true)
+
+            for (cand in primaryCandidates) {
+                val (s, reason) = computeTextMatchScore(v, vNorm, vCompact, cand, isAliasVariant)
+                if (s > bestPrimaryScore) bestPrimaryScore = s
+                if (s > bestTextScore) {
+                    bestTextScore = s
+                    bestReason = reason
+                    matchedAlt = null
+                }
+            }
+            for (alt in altCandidates) {
+                val (s, reason) = computeTextMatchScore(v, vNorm, vCompact, alt, isAliasVariant)
+                if (s > bestTextScore) {
+                    bestTextScore = s
+                    bestReason = "$reason(alt)"
+                    if (bestPrimaryScore < 480) matchedAlt = alt
+                }
+            }
+        }
+
+        // Strict relevance gate so unrelated noise never pollutes results
+        if (bestTextScore < 180) return null
+
+        val year = extractYear(item.releaseDate)
+        val popBonus = popularityBonus(item.popularity)
+        val voteBonus = voteBonus(item.voteCount)
+        val ratingBonus = ratingBonus(item.publicRating, item.voteCount)
+        val recencyBonus = recencyBonus(year)
+        val typeHintBonus = if (intent.mediaTypeHint != null && matchesCategory(item, intent.mediaTypeHint)) 120 else 0
+        val yearHintBonus = if (intent.yearHint != null && year == intent.yearHint) 150 else 0
+        val intentBonus = typeHintBonus + yearHintBonus
+        val vaultBonus = if (isVaultCompanion(item, vaultKeys, vaultTitles)) 35 else 0
+
+        val total = bestTextScore + popBonus + voteBonus + ratingBonus + recencyBonus + intentBonus + vaultBonus
+
+        return ScoredItem(
+            item = item,
+            totalScore = total,
+            matchedAlt = matchedAlt,
+            breakdown = ScoreBreakdown(
+                canonicalKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId),
+                title = item.title,
+                mediaType = item.mediaType,
+                year = year,
+                total = total,
+                textMatchScore = bestTextScore,
+                matchReason = bestReason,
+                popularityBonus = popBonus,
+                voteBonus = voteBonus,
+                ratingBonus = ratingBonus,
+                recencyBonus = recencyBonus,
+                intentBonus = intentBonus,
+                vaultBonus = vaultBonus
+            )
+        )
+    }
+
+    private fun computeTextMatchScore(
+        rawQuery: String,
+        qNorm: String,
+        qCompact: String,
+        rawCandidate: String,
+        isAliasVariant: Boolean
+    ): Pair<Int, String> {
+        val cNorm = normalizeForMatch(rawCandidate)
+        val cCompact = FuzzySearchEngine.compactKey(rawCandidate)
+        if (cNorm.isEmpty() || cCompact.isEmpty()) return 0 to "none"
+
+        // 1. Exact full-title match (preserves short/common words like "from", "it", "up", "us", "her", "you")
+        if (cNorm == qNorm || cCompact == qCompact) {
+            return if (isAliasVariant) 960 to "alias_exact" else 1000 to "exact"
+        }
+
+        // 2. Acronym exact match (e.g., "jjk", "aot", "snk")
+        val acronyms = FuzzySearchEngine.generateAcronyms(rawCandidate)
+        if (qCompact in acronyms) {
+            return 920 to "acronym"
+        }
+
+        val cWords = cNorm.split(" ").filter { it.isNotBlank() }
+        val qWords = qNorm.split(" ").filter { it.isNotBlank() }
+
+        // 3. Title starts with query (prefer clean word boundary & tighter length match)
+        val startsWord = cNorm.startsWith("$qNorm ")
+        val startsCompact = qCompact.length >= 3 && cCompact.startsWith(qCompact)
+        if (startsWord || startsCompact) {
+            val lenGap = (cCompact.length - qCompact.length).coerceAtLeast(0)
+            val closenessBonus = (40 - lenGap).coerceIn(0, 40)
+            val base = if (startsWord) 650 else 610
+            val finalScore = if (isAliasVariant) base - 20 else base
+            return (finalScore + closenessBonus) to "prefix"
+        }
+
+        // 4. All query words appear as whole words
+        if (qWords.isNotEmpty() && qWords.all { qw -> qw in cWords }) {
+            val consecutive = cNorm.contains(" $qNorm ") || cNorm.endsWith(" $qNorm") || cNorm.startsWith("$qNorm ")
+            val score = if (consecutive) 540 else 480
+            return (if (isAliasVariant) score - 15 else score) to "whole_word"
+        }
+
+        // 5. Typo tolerance: edit distance 1 (length >= 5) or 2 (length >= 8)
+        val maxDist = when {
+            qCompact.length >= 8 -> 2
+            qCompact.length >= 5 -> 1
+            else -> 0
+        }
+        if (maxDist > 0) {
+            val fullDist = boundedLevenshtein(qCompact, cCompact, maxDist)
+            if (fullDist in 1..maxDist) {
+                return (if (fullDist == 1) 360 else 260) to "fuzzy_full_$fullDist"
+            }
+            // Check sliding prefix/word window so "one peice" hits "One Piece" and "jujutsu kaise" hits "Jujutsu Kaisen"
+            val qLen = qCompact.length
+            if (cCompact.length > qLen) {
+                val maxStart = (cCompact.length - qLen).coerceAtMost(24)
+                var bestDist = maxDist + 1
+                for (start in 0..maxStart) {
+                    val sub = cCompact.substring(start, start + qLen)
+                    val d = boundedLevenshtein(qCompact, sub, maxDist)
+                    if (d < bestDist) bestDist = d
+                    if (bestDist == 1) break
+                }
+                if (bestDist in 1..maxDist) {
+                    return (if (bestDist == 1) 320 else 220) to "fuzzy_win_$bestDist"
+                }
+            }
+            if (qWords.size == 1) {
+                var bestWordDist = maxDist + 1
+                for (cw in cWords) {
+                    if (kotlin.math.abs(cw.length - qCompact.length) <= maxDist) {
+                        val d = boundedLevenshtein(qCompact, cw, maxDist)
+                        if (d < bestWordDist) bestWordDist = d
+                    }
+                }
+                if (bestWordDist in 1..maxDist) {
+                    return (if (bestWordDist == 1) 320 else 220) to "fuzzy_word_$bestWordDist"
+                }
+            }
+            // Multi-word token fuzzy match (e.g., "one peice" against ["one", "piece"])
+            if (qWords.size >= 2) {
+                val allMatchFuzzy = qWords.all { qw ->
+                    val tol = if (qw.length >= 8) 2 else if (qw.length >= 4) 1 else 0
+                    cWords.any { cw -> cw == qw || (tol > 0 && boundedLevenshtein(qw, cw, tol) <= tol) }
+                }
+                if (allMatchFuzzy) {
+                    return 320 to "fuzzy_tokens"
+                }
+            }
+        }
+
+        // 6. Substring partial match (only for len >= 3 so 2-letter queries don't drown in noise)
+        if (qCompact.length >= 3 && (cCompact.contains(qCompact) || cNorm.contains(qNorm))) {
+            return 180 to "partial"
+        }
+
+        // Check existing FuzzySearchEngine as fallback for transpositions on 3-4 letter titles
+        val fallbackScore = FuzzySearchEngine.score(rawQuery, rawCandidate, emptyList())
+        return if (fallbackScore >= 74 && qCompact.length >= 4) {
+            210 to "transposition"
+        } else {
+            0 to "none"
+        }
+    }
+
+    private fun popularityBonus(popularity: Double?): Int {
+        if (popularity == null || popularity <= 0.0) return 0
+        return (ln(1.0 + popularity) * 24.0).toInt().coerceIn(0, 210)
+    }
+
+    private fun voteBonus(voteCount: Int?): Int {
+        if (voteCount == null || voteCount <= 0) return 0
+        return (ln(1.0 + voteCount.toDouble()) * 18.0).toInt().coerceIn(0, 180)
+    }
+
+    private fun ratingBonus(rating: Float?, voteCount: Int?): Int {
+        if (rating == null || rating <= 0f) return 0
+        val base = (rating * 3f).toInt().coerceIn(0, 30)
+        return if (voteCount != null && voteCount in 0..5) base / 3 else base
+    }
+
+    private fun recencyBonus(year: Int?): Int {
+        if (year == null) return 0
+        return ((year - 1990).coerceIn(0, 36) * 24) / 36
+    }
+
+    private fun boundedLevenshtein(a: String, b: String, maxDist: Int): Int {
+        if (a == b) return 0
+        if (kotlin.math.abs(a.length - b.length) > maxDist) return maxDist + 1
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = curr[0]
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                val v = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                curr[j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            curr.copyInto(prev)
+        }
+        return prev[b.length]
     }
 
     private fun isVaultCompanion(
@@ -377,7 +869,7 @@ object UniversalSearchEngine {
 
     /** Computes non-overlapping highlight ranges for inline champagne-gold match emphasis. */
     fun findMatchRanges(text: String, query: String): List<IntRange> {
-        val trimmed = query.trim()
+        val trimmed = parseIntent(query).cleanQuery.trim()
         if (text.isEmpty() || trimmed.isEmpty()) return emptyList()
         val tokens = expandQueries(trimmed)
             .flatMap { it.split(Regex("\\s+")) }
@@ -396,7 +888,6 @@ object UniversalSearchEngine {
             }
         }
         if (rawRanges.isEmpty()) return emptyList()
-        // Merge overlapping ranges cleanly
         val sorted = rawRanges.sortedBy { it.first }
         val merged = mutableListOf<IntRange>()
         var current = sorted.first()
@@ -417,6 +908,6 @@ object UniversalSearchEngine {
         val item: UnifiedMediaSummary,
         val totalScore: Int,
         val matchedAlt: String?,
-        val rawMatchScore: Int = totalScore
+        val breakdown: ScoreBreakdown
     )
 }

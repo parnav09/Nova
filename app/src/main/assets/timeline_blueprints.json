@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "blueprints": [
     {
       "key": "naruto",
@@ -170,6 +170,7 @@
       "key": "mcu",
       "name": "Marvel Cinematic Universe",
       "scope": "tmdb",
+      "version": 2,
       "matchKeys": ["tmdb:1726", "tmdb:24428", "tmdb:299536", "tmdb:299534", "tmdb:84958", "tmdb:85271", "tmdb:634649", "tmdb:533535"],
       "matchCollections": ["86311", "131295", "131292", "131296", "284433", "422834", "531241", "529892"],
       "matchTitles": ["Avengers", "Iron Man", "Captain America", "Thor:", "Guardians of the Galaxy", "WandaVision", "Loki", "Spider-Man: Homecoming", "Spider-Man: Far From Home", "Spider-Man: No Way Home", "Doctor Strange", "Black Panther", "Ant-Man", "Deadpool & Wolverine"],
@@ -206,9 +207,23 @@
         { "source": "tmdb", "id": "453395", "mediaType": "movie", "title": "Doctor Strange in the Multiverse of Madness", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-05-06", "runtimeMin": 126, "canon": "canon" },
         { "source": "tmdb", "id": "616037", "mediaType": "movie", "title": "Thor: Love and Thunder", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-07-08", "runtimeMin": 119, "canon": "canon" },
         { "source": "tmdb", "id": "505642", "mediaType": "movie", "title": "Black Panther: Wakanda Forever", "format": "MOVIE", "phase": "Multiverse Saga · Phase 4", "releaseDate": "2022-11-11", "runtimeMin": 161, "canon": "canon" },
+        { "source": "tmdb", "id": "640146", "mediaType": "movie", "title": "Ant-Man and the Wasp: Quantumania", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2023-02-17", "runtimeMin": 124, "canon": "canon" },
         { "source": "tmdb", "id": "447365", "mediaType": "movie", "title": "Guardians of the Galaxy Vol. 3", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2023-05-05", "runtimeMin": 150, "canon": "canon" },
+        { "source": "tmdb", "id": "114472", "mediaType": "series", "title": "Secret Invasion", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2023-06-21", "totalEp": 6, "canon": "canon" },
+        { "source": "tmdb", "id": "609681", "mediaType": "movie", "title": "The Marvels", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2023-11-10", "runtimeMin": 105, "canon": "canon" },
+        { "source": "tmdb", "id": "122226", "mediaType": "series", "title": "Echo", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2024-01-09", "totalEp": 5, "canon": "canon" },
         { "source": "tmdb", "id": "533535", "mediaType": "movie", "title": "Deadpool & Wolverine", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2024-07-26", "runtimeMin": 128, "canon": "canon" },
-        { "source": "tmdb", "id": "202555", "mediaType": "series", "title": "Daredevil: Born Again", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-03-04", "totalEp": 9, "canon": "canon" }
+        { "source": "tmdb", "id": "138501", "mediaType": "series", "title": "Agatha All Along", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2024-09-18", "totalEp": 9, "canon": "canon" },
+        { "source": "tmdb", "id": "822119", "mediaType": "movie", "title": "Captain America: Brave New World", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-02-14", "runtimeMin": 118, "canon": "canon" },
+        { "source": "tmdb", "id": "202555", "mediaType": "series", "title": "Daredevil: Born Again", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-03-04", "totalEp": 9, "canon": "canon" },
+        { "source": "tmdb", "id": "986056", "mediaType": "movie", "title": "Thunderbolts*", "format": "MOVIE", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-05-02", "runtimeMin": 126, "canon": "canon" },
+        { "source": "tmdb", "id": "114471", "mediaType": "series", "title": "Ironheart", "format": "TV", "phase": "Multiverse Saga · Phase 5", "releaseDate": "2025-06-24", "totalEp": 6, "canon": "canon" },
+        { "source": "tmdb", "id": "617126", "mediaType": "movie", "title": "The Fantastic Four: First Steps", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2025-07-25", "runtimeMin": 115, "canon": "canon", "breakpoint": true, "note": "Opens Phase 6" },
+        { "source": "tmdb", "id": "198102", "mediaType": "series", "title": "Wonder Man", "format": "TV", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-01-27", "totalEp": 8, "canon": "canon" },
+        { "source": "tmdb", "id": "969681", "mediaType": "movie", "title": "Spider-Man: Brand New Day", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-07-31", "canon": "canon" },
+        { "source": "tmdb", "id": "213305", "mediaType": "series", "title": "Vision Quest", "format": "TV", "phase": "Multiverse Saga · Phase 6", "releaseDate": "", "canon": "canon", "note": "Upcoming · TBA" },
+        { "source": "tmdb", "id": "1003596", "mediaType": "movie", "title": "Avengers: Doomsday", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2026-12-18", "canon": "canon", "breakpoint": true, "note": "Phase 6 Avengers event" },
+        { "source": "tmdb", "id": "1003598", "mediaType": "movie", "title": "Avengers: Secret Wars", "format": "MOVIE", "phase": "Multiverse Saga · Phase 6", "releaseDate": "2027-12-17", "canon": "canon", "breakpoint": true, "note": "Multiverse Saga finale" }
       ]
     },
     {
@@ -233,7 +248,8 @@
         { "source": "tmdb", "id": "114461", "mediaType": "series", "title": "Ahsoka", "format": "TV", "phase": "The New Republic", "releaseDate": "2023-08-22", "totalEp": 8, "canon": "canon" },
         { "source": "tmdb", "id": "140607", "mediaType": "movie", "title": "Star Wars: The Force Awakens", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2015-12-18", "runtimeMin": 138, "canon": "canon" },
         { "source": "tmdb", "id": "181808", "mediaType": "movie", "title": "Star Wars: The Last Jedi", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2017-12-15", "runtimeMin": 152, "canon": "canon" },
-        { "source": "tmdb", "id": "181812", "mediaType": "movie", "title": "Star Wars: The Rise of Skywalker", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2019-12-20", "runtimeMin": 142, "canon": "canon" }
+        { "source": "tmdb", "id": "181812", "mediaType": "movie", "title": "Star Wars: The Rise of Skywalker", "format": "MOVIE", "phase": "Rise of the First Order", "releaseDate": "2019-12-20", "runtimeMin": 142, "canon": "canon" },
+        { "source": "tmdb", "id": "1228246", "mediaType": "movie", "title": "The Mandalorian and Grogu", "format": "MOVIE", "phase": "The New Republic", "releaseDate": "2026-05-22", "canon": "canon", "note": "Continues The Mandalorian story on the big screen" }
       ]
     },
     {
@@ -301,7 +317,9 @@
         { "source": "tmdb", "id": "110492", "mediaType": "series", "title": "Peacemaker", "format": "TV", "phase": "New Era & Elseworlds", "releaseDate": "2022-01-13", "totalEp": 8, "canon": "canon" },
         { "source": "tmdb", "id": "414906", "mediaType": "movie", "title": "The Batman", "format": "MOVIE", "phase": "Elseworlds", "releaseDate": "2022-03-04", "runtimeMin": 176, "canon": "canon" },
         { "source": "tmdb", "id": "194764", "mediaType": "series", "title": "The Penguin", "format": "TV", "phase": "Elseworlds", "releaseDate": "2024-09-19", "totalEp": 8, "canon": "canon" },
-        { "source": "tmdb", "id": "1061474", "mediaType": "movie", "title": "Superman", "format": "MOVIE", "phase": "DCU Chapter One", "releaseDate": "2025-07-11", "runtimeMin": 129, "canon": "canon" }
+        { "source": "tmdb", "id": "1061474", "mediaType": "movie", "title": "Superman", "format": "MOVIE", "phase": "DCU Chapter One", "releaseDate": "2025-07-11", "runtimeMin": 129, "canon": "canon" },
+        { "source": "tmdb", "id": "1075794", "mediaType": "movie", "title": "Supergirl: Woman of Tomorrow", "format": "MOVIE", "phase": "DCU Chapter One", "releaseDate": "2026-06-26", "canon": "canon" },
+        { "source": "tmdb", "id": "414907", "mediaType": "movie", "title": "The Batman Part II", "format": "MOVIE", "phase": "Elseworlds", "releaseDate": "2027-10-01", "canon": "canon" }
       ]
     }
   ],

@@ -151,8 +151,29 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         NovaImagePipeline.install(this)
+        handleNotificationDeepLink(intent)
         setContent {
             NovaApp(viewModel = viewModel)
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationDeepLink(intent)
+    }
+
+    private fun handleNotificationDeepLink(intent: android.content.Intent?) {
+        val timelineKey = intent?.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
+        if (!timelineKey.isNullOrBlank()) {
+            intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
+            viewModel.openTimelineByKey(timelineKey)
+            return
+        }
+        val itemId = intent?.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_ITEM_ID)
+        if (!itemId.isNullOrBlank()) {
+            intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_ITEM_ID)
+            viewModel.openItemById(itemId)
         }
     }
 }
@@ -186,6 +207,11 @@ fun NovaApp(viewModel: NovaViewModel) {
     val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
     val autoPauseOn by viewModel.autoPauseOn.collectAsStateWithLifecycle()
     val notifOn by viewModel.notifOn.collectAsStateWithLifecycle()
+    val statusNotifPrefs by viewModel.statusNotifPrefs.collectAsStateWithLifecycle()
+    val radarLastRunAt by viewModel.radarLastRunAt.collectAsStateWithLifecycle()
+    val timelineSagaNotifOn by viewModel.timelineSagaNotifOn.collectAsStateWithLifecycle()
+    val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
+    val searchDebugSnapshot by viewModel.searchDebugSnapshot.collectAsStateWithLifecycle()
     val showBacklog by viewModel.showBacklog.collectAsStateWithLifecycle()
     val notesCapacityMode by viewModel.notesCapacityMode.collectAsStateWithLifecycle()
     val displayName by viewModel.displayName.collectAsStateWithLifecycle()
@@ -207,6 +233,11 @@ fun NovaApp(viewModel: NovaViewModel) {
     LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
         if (activeStackKey != null && activeStackItems.isEmpty()) {
             viewModel.closeStackDrawer()
+        }
+    }
+    LaunchedEffect(currentTab) {
+        if (currentTab == NovaTab.TIMELINES) {
+            viewModel.backfillMissingTimelineArtwork()
         }
     }
 
@@ -319,6 +350,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onQuickAdd = viewModel::quickAddFromUniverse,
                         onCreateCustom = { viewModel.openPlusSheet() },
                         onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
+                        onLoadMoreSearch = viewModel::loadMoreSearchResults,
                         onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
                         onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }
                     )
@@ -339,7 +371,8 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onOpenTimelineNode = viewModel::openTimelineNodeDetails,
                         onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
                         onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
-                        onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) }
+                        onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) },
+                        franchiseLogos = franchiseLogos
                     )
 
                     NovaTab.PROFILE -> ProfileScreen(
@@ -375,7 +408,13 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onOpenTrash = { viewModel.pushRoute(SubRoute.Trash) },
                         onOpenHealth = { viewModel.pushRoute(SubRoute.SystemHealth) },
                         onOpenDataSources = { viewModel.pushRoute(SubRoute.DataSources) },
-                        onOpenDevLogs = { viewModel.pushRoute(SubRoute.DevLogs) }
+                        onOpenDevLogs = { viewModel.pushRoute(SubRoute.DevLogs) },
+                        statusNotifPrefs = statusNotifPrefs,
+                        radarLastRunAt = radarLastRunAt,
+                        timelineSagaNotifOn = timelineSagaNotifOn,
+                        onStatusNotifChange = viewModel::setStatusNotifEnabled,
+                        onTimelineSagaNotifChange = viewModel::setTimelineSagaNotifOn,
+                        onCheckRadarNow = viewModel::runReleaseRadarCheckNow
                     )
                 }
             }
@@ -448,13 +487,25 @@ fun NovaApp(viewModel: NovaViewModel) {
                             onBack = { viewModel.handleBack() }
                         )
                     }
-                    is SubRoute.SuperTag -> SuperTagScreen(
-                        tag = tags.firstOrNull { it.id == route.tagId },
-                        allItems = activeItems,
-                        itemTags = itemTags,
-                        onOpenDetails = viewModel::openDetailsForItem,
-                        onBack = { viewModel.handleBack() }
-                    )
+                    is SubRoute.SuperTag -> {
+                        val superTag = tags.firstOrNull { it.id == route.tagId }
+                        val resolvedLogo = superTag?.let { t ->
+                            val low = t.name.lowercase()
+                            franchiseLogos[low] ?: blueprintCatalog.blueprints.firstOrNull {
+                                it.name.equals(t.name, ignoreCase = true) ||
+                                    it.key.equals(t.name, ignoreCase = true) ||
+                                    it.matchTitleKeywords.any { kw -> kw.equals(t.name, ignoreCase = true) }
+                            }?.let { bp -> bp.logoUrl ?: franchiseLogos[bp.key.lowercase()] }
+                        }
+                        SuperTagScreen(
+                            tag = superTag,
+                            allItems = activeItems,
+                            itemTags = itemTags,
+                            onOpenDetails = viewModel::openDetailsForItem,
+                            onBack = { viewModel.handleBack() },
+                            logoUrl = resolvedLogo
+                        )
+                    }
                     SubRoute.Trash -> TrashScreen(
                         trashItems = trashItems,
                         onRestore = viewModel::restoreFromTrash,
@@ -471,7 +522,8 @@ fun NovaApp(viewModel: NovaViewModel) {
                     SubRoute.DevLogs -> DevLogsScreen(
                         logs = systemLogs,
                         onOpenDesignLab = { viewModel.pushRoute(SubRoute.DesignLab) },
-                        onBack = { viewModel.handleBack() }
+                        onBack = { viewModel.handleBack() },
+                        searchDebug = searchDebugSnapshot
                     )
                     SubRoute.DesignLab -> DesignLabScreen(onBack = { viewModel.handleBack() })
                 }
@@ -580,6 +632,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                     onDismiss = viewModel::closePlusSheet,
                     onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
                     onRequestExtremeJumpConfirm = viewModel::requestExtremeJumpConfirm,
+                    remoteDetails = detailRemote,
                     sheetModifier = Modifier.animateEnterExit(
                         enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
                         exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })

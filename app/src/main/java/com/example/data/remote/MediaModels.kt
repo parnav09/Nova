@@ -33,7 +33,9 @@ data class UnifiedMediaSummary(
     val isMultiSeason: Boolean = false,
     val franchiseKey: String? = null,
     val englishTitle: String? = null,
-    val romajiTitle: String? = null
+    val romajiTitle: String? = null,
+    val popularity: Double? = null,
+    val voteCount: Int? = null
 )
 
 data class UnifiedSeasonInfo(

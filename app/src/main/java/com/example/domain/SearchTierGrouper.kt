@@ -48,9 +48,6 @@ data class GroupedSearchResults(
 
 object SearchTierGrouper {
 
-    private val EXTRA_FORMATS = setOf("OVA", "ONA", "SPECIAL", "TV_SHORT", "MUSIC", "PV", "CM")
-    private val RECAP_REGEX = Regex("\\b(recap|summary|omnibus|digest|flashback|mini[- ]?anime|chibi|omake)\\b", RegexOption.IGNORE_CASE)
-
     fun group(
         query: String,
         rankedItems: List<UnifiedMediaSummary>,
@@ -95,18 +92,13 @@ object SearchTierGrouper {
         }
 
         val primaryBp = matchedBlueprints.firstOrNull()
-        val blueprintOrderIndex = if (primaryBp != null) {
-            val map = LinkedHashMap<String, Int>()
-            primaryBp.nodes.forEachIndexed { idx, node ->
-                map.putIfAbsent(node.canonicalKey, idx)
-            }
-            map
-        } else emptyMap()
 
-        // Ensure curated canon mainline & key movie entries appear in Tiers 2/3 even during instant offline alias hits
-        val combinedPool = LinkedHashMap<String, UnifiedMediaSummary>()
+        // Confirmed architecture: pin Tier-1 Franchise Playlist card(s) when a franchise matches,
+        // and display all individual results directly below in ONE flat global relevance order.
+        // Never re-sort by oldest release date and never split across type quotas.
+        val flatOrdered = LinkedHashMap<String, UnifiedMediaSummary>()
         rankedItems.forEach { item ->
-            combinedPool.putIfAbsent(CanonicalMediaMatcher.canonicalKey(item.source, item.providerId), item)
+            flatOrdered.putIfAbsent(CanonicalMediaMatcher.canonicalKey(item.source, item.providerId), item)
         }
         if (primaryBp != null && (cat == "all" || cat == "anime" || cat == "movies" || cat == "series")) {
             primaryBp.nodes
@@ -115,75 +107,17 @@ object SearchTierGrouper {
                 .forEach { node ->
                     val summary = nodeToSummary(node, liveByKey[node.canonicalKey])
                     if (UniversalSearchEngine.matchesCategory(summary, cat)) {
-                        combinedPool.putIfAbsent(node.canonicalKey, summary)
+                        flatOrdered.putIfAbsent(node.canonicalKey, summary)
                     }
                 }
         }
-
-        val allCandidates = combinedPool.values.toList()
-        val mainlineList = mutableListOf<UnifiedMediaSummary>()
-        val keyMoviesList = mutableListOf<UnifiedMediaSummary>()
-        val extrasList = mutableListOf<UnifiedMediaSummary>()
-
-        allCandidates.forEach { item ->
-            val fmt = item.providerFormat?.uppercase(Locale.ROOT).orEmpty()
-            val isMovie = item.mediaType.equals("movie", ignoreCase = true) || fmt == "MOVIE"
-            val isRecapOrExtra = fmt in EXTRA_FORMATS || RECAP_REGEX.containsMatchIn(item.title)
-            val isInPrimaryBp = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId) in blueprintOrderIndex
-            val isStandaloneOna = fmt == "ONA" && (item.totalEpisodes ?: 0) >= 6 && !RECAP_REGEX.containsMatchIn(item.title)
-
-            when {
-                isRecapOrExtra && !isStandaloneOna && !isInPrimaryBp -> extrasList.add(item)
-                isMovie -> {
-                    val bpNode = primaryBp?.nodes?.firstOrNull {
-                        it.canonicalKey == CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                    }
-                    if (bpNode != null && bpNode.canonClass.isPureFiller) {
-                        extrasList.add(item)
-                    } else {
-                        keyMoviesList.add(item)
-                    }
-                }
-                else -> mainlineList.add(item)
-            }
-        }
-
-        val sortedMainline = if (primaryBp != null) {
-            mainlineList.sortedWith(
-                compareBy<UnifiedMediaSummary>(
-                    { blueprintOrderIndex[CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)] ?: 999 },
-                    { it.releaseDate.ifBlank { "9999-99-99" } },
-                    { it.seasonNumber ?: 99 }
-                )
-            )
-        } else {
-            mainlineList.sortedWith(
-                compareByDescending<UnifiedMediaSummary> {
-                    if (trimmed.isNotEmpty()) FuzzySearchEngine.score(trimmed, it.title, it.altTitles) >= 70 else false
-                }.thenBy { it.releaseDate.ifBlank { "9999-99-99" } }
-                    .thenBy { it.seasonNumber ?: 99 }
-            )
-        }
-
-        val sortedMovies = if (primaryBp != null) {
-            keyMoviesList.sortedWith(
-                compareBy<UnifiedMediaSummary>(
-                    { blueprintOrderIndex[CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)] ?: 999 },
-                    { it.releaseDate.ifBlank { "9999-99-99" } }
-                )
-            )
-        } else {
-            keyMoviesList.sortedBy { it.releaseDate.ifBlank { "9999-99-99" } }
-        }
-
-        val sortedExtras = extrasList.sortedBy { it.releaseDate.ifBlank { "9999-99-99" } }
 
         return GroupedSearchResults(
             playlistCards = playlistCards,
-            mainline = sortedMainline,
-            keyMovies = sortedMovies,
-            extras = sortedExtras,
-            isCuratedGrouping = primaryBp != null
+            mainline = flatOrdered.values.toList(),
+            keyMovies = emptyList(),
+            extras = emptyList(),
+            isCuratedGrouping = false
         )
     }
 

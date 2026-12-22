@@ -42,6 +42,7 @@ import com.example.domain.TodayWatchTimeEngine
 import com.example.data.TimelineBlueprintLoader
 import com.example.domain.FranchisePlaylistPreview
 import com.example.domain.GroupedSearchResults
+import com.example.domain.SearchDebugSnapshot
 import com.example.domain.SearchTierGrouper
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.StoryTimelineNode
@@ -139,6 +140,7 @@ data class UniverseState(
     val isLoadingMore: Boolean = false,
     val isOffline: Boolean = false,
     val currentPage: Int = 1,
+    val visibleSearchLimit: Int = UniversalSearchEngine.PAGE_SIZE,
     val tmdbConfigured: Boolean = false,
     val tmdbAuthNotice: String? = null
 )
@@ -214,6 +216,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _notifOn = MutableStateFlow(false)
     val notifOn: StateFlow<Boolean> = _notifOn.asStateFlow()
+
+    private val _statusNotifPrefs = MutableStateFlow(
+        mapOf(
+            "watching" to true,
+            "watchlist" to true,
+            "onhold" to true,
+            "completed" to true,
+            "dropped" to false
+        )
+    )
+    val statusNotifPrefs: StateFlow<Map<String, Boolean>> = _statusNotifPrefs.asStateFlow()
+
+    private val _radarLastRunAt = MutableStateFlow<Long?>(null)
+    val radarLastRunAt: StateFlow<Long?> = _radarLastRunAt.asStateFlow()
+
+    private val _timelineSagaNotifOn = MutableStateFlow(true)
+    val timelineSagaNotifOn: StateFlow<Boolean> = _timelineSagaNotifOn.asStateFlow()
+
+    private val _franchiseLogos = MutableStateFlow<Map<String, String>>(emptyMap())
+    val franchiseLogos: StateFlow<Map<String, String>> = _franchiseLogos.asStateFlow()
+
+    private val _searchDebugSnapshot = MutableStateFlow<SearchDebugSnapshot?>(null)
+    val searchDebugSnapshot: StateFlow<SearchDebugSnapshot?> = _searchDebugSnapshot.asStateFlow()
+    private var lastSearchLimitQueryKey: String? = null
 
     private val _showBacklog = MutableStateFlow(true)
     val showBacklog: StateFlow<Boolean> = _showBacklog.asStateFlow()
@@ -368,11 +394,51 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
      * whenever an AniList/custom item lacks artwork or fails to load, then caches it in Room.
      */
     fun resolveMissingArtwork(item: MediaItemEntity) {
-        if (!repo.tmdb.isConfigured) return
         if (!checkedArtworkIds.add(item.id)) return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { repo.resolveFallbackArtwork(item) }
-                .onFailure { Log.w("NOVA_TMDB", "Cross-API artwork lookup failed for '${item.title}': ${it.message}") }
+            runCatching { repo.hydrateArtworkAndSeasons(item) }
+                .onFailure { Log.w("NOVA_TMDB", "Artwork/season hydration failed for '${item.title}': ${it.message}") }
+        }
+    }
+
+    /** Silently hydrates missing posters and season counts for a batch of Timeline items (max 3 concurrent). */
+    private fun hydrateItemsArtworkAndSeasons(itemIds: List<String>) {
+        if (itemIds.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val targets = itemIds.distinct()
+                .mapNotNull { id -> repo.getItemById(id) }
+                .filter { item ->
+                    item.source.lowercase() in setOf("tmdb", "anilist") &&
+                        item.providerId.isNotBlank() &&
+                        (item.posterUrl.isNullOrBlank() || (item.mediaType == "series" && item.seasonCountsJson == "{}"))
+                }
+            for (chunk in targets.chunked(3)) {
+                coroutineScope {
+                    chunk.map { target ->
+                        async {
+                            checkedArtworkIds.add(target.id)
+                            runCatching { repo.hydrateArtworkAndSeasons(target) }
+                                .onFailure { Log.w("NOVA_TMDB", "Timeline hydration failed for '${target.title}': ${it.message}") }
+                        }
+                    }.forEach { it.await() }
+                }
+            }
+        }
+    }
+
+    /** Backfills missing posters for any already-saved items visible in Timelines. */
+    fun backfillMissingTimelineArtwork() {
+        val missingIds = activeItems.value
+            .filter {
+                it.source.lowercase() in setOf("tmdb", "anilist") &&
+                    it.providerId.isNotBlank() &&
+                    it.posterUrl.isNullOrBlank() &&
+                    checkedArtworkIds.add(it.id)
+            }
+            .take(18)
+            .map { it.id }
+        if (missingIds.isNotEmpty()) {
+            hydrateItemsArtworkAndSeasons(missingIds)
         }
     }
 
@@ -443,6 +509,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             _remindersOn.value = repo.getSetting(NovaRepository.KEY_REMINDERS_ON, "true").toBooleanStrictOrNull() ?: true
             _autoPauseOn.value = repo.getSetting(NovaRepository.KEY_AUTOPAUSE_ON, "true").toBooleanStrictOrNull() ?: true
             _notifOn.value = repo.getSetting(NovaRepository.KEY_NOTIF_ON, "false").toBooleanStrictOrNull() ?: false
+            _timelineSagaNotifOn.value = repo.getTimelineSagaNotifEnabled()
+            _statusNotifPrefs.value = repo.getAllStatusNotifPrefs()
+            _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
             _showBacklog.value = repo.getSetting(NovaRepository.KEY_SHOW_BACKLOG, "true").toBooleanStrictOrNull() ?: true
             _notesCapacityMode.value = repo.getSetting(NovaRepository.KEY_NOTES_CAPACITY, "auto")
             _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
@@ -453,6 +522,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             val savedRecents = repo.getRecentSearches()
             _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
 
+            // Schedule battery-friendly 12-hour unmetered Wi-Fi Release Radar (no foreground service)
+            com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+
             // Immediately load bundled watch-order blueprints (0ms network wait), then silently sync edge updates
             launch(Dispatchers.IO) {
                 val bundled = blueprintLoader.loadBundled()
@@ -460,8 +532,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     _blueprintCatalog.value = bundled
                 }
                 val synced = repo.loadBlueprintCatalog(blueprintLoader, allowRemoteSync = true)
-                if (synced.blueprints.isNotEmpty()) {
-                    _blueprintCatalog.value = synced
+                val effectiveCatalog = if (synced.blueprints.isNotEmpty()) synced else bundled
+                if (effectiveCatalog.blueprints.isNotEmpty()) {
+                    _blueprintCatalog.value = effectiveCatalog
+                    // Silently auto-append newly added phases/sagas/movies for already-tracked Timelines
+                    runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
+                    ensureFranchiseLogosLoaded(effectiveCatalog)
                 }
             }
 
@@ -536,7 +612,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         repo.syncItemFromProviderSummary(
                             itemId = tracked.id,
                             summary = res.data.summary,
-                            explicitAiredCount = res.data.airedCount
+                            explicitAiredCount = res.data.airedCount,
+                            remoteDetails = res.data
                         )
                     }
                     // Direct cached MangaDex fallback when AniList has no chapter count for reading formats
@@ -1590,6 +1667,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             didYouMeanCorpus = corpus,
             catalog = _blueprintCatalog.value
         )
+        if (activeQuery.length >= 2) {
+            _searchDebugSnapshot.value = processed.debugSnapshot
+        }
         val grouped = if (activeQuery.isNotEmpty() || u.selectedGenre != null || u.selectedYearFilter != null || u.activeDiscoveryTag != null) {
             SearchTierGrouper.group(
                 query = activeQuery,
@@ -1601,18 +1681,34 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             GroupedSearchResults()
         }
+        val activeKey = UniversalSearchEngine.cacheKeyFor(activeQuery)
+        val resetLimit = activeKey != lastSearchLimitQueryKey
+        if (resetLimit) {
+            lastSearchLimitQueryKey = activeKey
+        }
         _universeState.value = u.copy(
             searchResults = processed.items,
             groupedSearch = grouped,
             hiddenCategoryCounts = processed.hiddenCategoryCounts,
             didYouMeanSuggestions = processed.didYouMeanSuggestions,
             matchedAltTitles = processed.matchedAltTitles,
+            visibleSearchLimit = if (resetLimit) UniversalSearchEngine.PAGE_SIZE else u.visibleSearchLimit,
             isSearching = isSearchingFlag ?: u.isSearching,
             isRefreshingSearch = isRefreshingFlag ?: u.isRefreshingSearch,
             isShowingCachedSearch = isCachedFlag ?: u.isShowingCachedSearch,
             searchProviderWarnings = warningsOverride ?: u.searchProviderWarnings,
             searchError = errorOverride
         )
+    }
+
+    fun loadMoreSearchResults() {
+        val u = _universeState.value
+        val total = if (u.groupedSearch.hasAnyResults) u.groupedSearch.flatItems.size else u.searchResults.size
+        if (u.visibleSearchLimit < total) {
+            _universeState.value = u.copy(
+                visibleSearchLimit = (u.visibleSearchLimit + UniversalSearchEngine.PAGE_SIZE).coerceAtMost(total)
+            )
+        }
     }
 
     fun setUniverseSearchFocused(focused: Boolean) {
@@ -1660,9 +1756,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         resetUniverseSearch(saveQuery = false)
     }
 
-    /** Saves query to Recent Searches, clears Search state cleanly, then opens the selected title's Details. */
+    /** Saves query to Recent Searches, preserves scroll & results for Back navigation, then opens Details. */
     fun openUniverseSummaryAndReset(summary: UnifiedMediaSummary) {
-        resetUniverseSearch(saveQuery = true)
+        val prev = _universeState.value
+        val trimmed = prev.searchQuery.trim()
+        if (trimmed.length >= 2) {
+            val nextRecents = (listOf(trimmed) + prev.recentSearches)
+                .distinctBy { it.lowercase() }
+                .take(NovaRepository.MAX_RECENT_SEARCHES)
+            _universeState.value = prev.copy(recentSearches = nextRecents, isSearchFocused = false)
+            viewModelScope.launch { repo.saveRecentSearches(nextRecents) }
+        }
         openDetailsForSummary(summary)
     }
 
@@ -1694,6 +1798,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             for (i in 0 until linkedIds.size - 1) {
                 repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
             }
+            // Immediately hydrate real posters & per-season counts for newly added/linked Timeline nodes
+            hydrateItemsArtworkAndSeasons(linkedIds)
             val msg = if (addedCount > 0) {
                 "Added $addedCount titles to ${preview.universeName} Timeline"
             } else {
@@ -1795,12 +1901,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     warningsOverride = emptyList()
                 )
             } else {
+                lastSearchLimitQueryKey = null
                 _universeState.value = _universeState.value.copy(
                     searchResults = emptyList(),
                     groupedSearch = GroupedSearchResults(),
                     hiddenCategoryCounts = emptyMap(),
                     didYouMeanSuggestions = emptyList(),
                     matchedAltTitles = emptyMap(),
+                    visibleSearchLimit = UniversalSearchEngine.PAGE_SIZE,
                     isSearching = false,
                     isRefreshingSearch = false,
                     isShowingCachedSearch = false,
@@ -1868,10 +1976,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private fun launchUniverseSearchFetch(query: String, categoryContext: String, forceRefresh: Boolean) {
         val trimmed = query.trim()
         if (trimmed.length < 2) return
+        val intent = UniversalSearchEngine.parseIntent(trimmed)
+        val cleanQuery = intent.cleanQuery
         val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
         val requestId = searchRequestSeq.incrementAndGet()
-        val posterWidth = maxOf(tierConfig.value.posterCardWidth, 342)
-        val debounceMs = if (forceRefresh) 0L else if (trimmed.length <= 3) 180L else 260L
+        val posterWidth = maxOf(tierConfig.value.posterCardWidth, 780)
+        // Blueprint 3.4: consistent 300 ms debounce with immediate cancellation of stale jobs
+        val debounceMs = if (forceRefresh) 0L else UniversalSearchEngine.DEBOUNCE_MS
 
         universeSearchJob?.cancel()
         universeSearchJob = viewModelScope.launch {
@@ -1910,13 +2021,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 searchError = null
             )
 
-            val variants = UniversalSearchEngine.expandQueries(trimmed, _blueprintCatalog.value)
-            val primaryQuery = variants.firstOrNull() ?: trimmed
+            val variants = UniversalSearchEngine.expandQueries(cleanQuery, _blueprintCatalog.value)
+            val primaryQuery = variants.firstOrNull() ?: cleanQuery
             val secondaryQuery = variants.firstOrNull { !it.equals(primaryQuery, ignoreCase = true) }
+            val pages = if (UniversalSearchEngine.isShortOrCommonQuery(cleanQuery)) listOf(1, 2) else listOf(1)
 
             val wantAnime = UniversalSearchEngine.needsAniListAnime(categoryContext)
             val wantManga = UniversalSearchEngine.needsAniListManga(categoryContext)
-            val wantTmdb = UniversalSearchEngine.needsTmdb(categoryContext) && repo.tmdb.isConfigured
+            val wantTmdbMovie = UniversalSearchEngine.needsTmdbMovies(categoryContext) && repo.tmdb.isConfigured
+            val wantTmdbTv = UniversalSearchEngine.needsTmdbTv(categoryContext) && repo.tmdb.isConfigured
 
             val accumulated = if (rawSearchPoolQueryKey == qKey && !forceRefresh) {
                 rawSearchPool.toMutableList()
@@ -1934,7 +2047,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             fun publishPartial(done: Boolean, cachedFlag: Boolean = false, errorMsg: String? = null) {
                 if (searchRequestSeq.get() != requestId) return
                 val dedupedPool = AniListClient.annotateMultiSeason(
-                    snapshotAccumulated().distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                    UniversalSearchEngine.dedupeAndMergeAcrossProviders(snapshotAccumulated())
                 )
                 rawSearchPool = dedupedPool
                 rawSearchPoolQueryKey = qKey
@@ -1954,82 +2067,140 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (wantAnime) {
                     jobs += launch {
-                        val res = repo.aniList.search(primaryQuery, "ANIME", perPage = 16)
-                        if (searchRequestSeq.get() != requestId) return@launch
-                        when (res) {
-                            is ProviderResult.Success -> {
-                                fetchedAnimeForQueryKey = qKey
-                                anyNetworkSuccess = true
-                                synchronized(accumulated) { accumulated.addAll(res.data) }
-                                // Only fire secondary variant when query actually expanded and primary results are thin
-                                if (secondaryQuery != null && res.data.size < 6) {
-                                    val sec = repo.aniList.search(secondaryQuery, "ANIME", perPage = 12)
-                                    if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
-                                        synchronized(accumulated) { accumulated.addAll(sec.data) }
-                                    }
+                        var okCount = 0
+                        for (pg in pages) {
+                            if (searchRequestSeq.get() != requestId) return@launch
+                            when (val res = repo.aniList.search(primaryQuery, "ANIME", page = pg, perPage = UniversalSearchEngine.PAGE_SIZE)) {
+                                is ProviderResult.Success -> {
+                                    okCount++
+                                    anyNetworkSuccess = true
+                                    synchronized(accumulated) { accumulated.addAll(res.data) }
+                                    if (pg == 1 && res.data.size < UniversalSearchEngine.PAGE_SIZE) break
                                 }
-                                publishPartial(done = false)
+                                is ProviderResult.Error -> {
+                                    anyNetworkError = true
+                                    if (pg == 1) {
+                                        recordWarning(
+                                            if (res.code == 429) "AniList is resting — showing available results"
+                                            else "AniList unavailable — showing available results"
+                                        )
+                                    }
+                                    Log.w("NOVA_SEARCH", "AniList anime search error p$pg for '$trimmed': ${res.message}")
+                                    break
+                                }
                             }
-                            is ProviderResult.Error -> {
-                                anyNetworkError = true
-                                recordWarning(
-                                    if (res.code == 429) "AniList is resting — showing available results"
-                                    else "AniList unavailable — showing available results"
-                                )
-                                Log.w("NOVA_SEARCH", "AniList anime search error for '$trimmed': ${res.message}")
+                        }
+                        if (okCount > 0 && searchRequestSeq.get() == requestId) {
+                            fetchedAnimeForQueryKey = qKey
+                            if (secondaryQuery != null && snapshotAccumulated().count { it.source == "anilist" && it.mediaType == "anime" } < 6) {
+                                val sec = repo.aniList.search(secondaryQuery, "ANIME", page = 1, perPage = UniversalSearchEngine.PAGE_SIZE)
+                                if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
+                                    synchronized(accumulated) { accumulated.addAll(sec.data) }
+                                }
                             }
+                            publishPartial(done = false)
                         }
                     }
                 }
 
                 if (wantManga) {
                     jobs += launch {
-                        val res = repo.aniList.search(primaryQuery, "MANGA", perPage = 16)
-                        if (searchRequestSeq.get() != requestId) return@launch
-                        when (res) {
-                            is ProviderResult.Success -> {
-                                fetchedMangaForQueryKey = qKey
-                                anyNetworkSuccess = true
-                                synchronized(accumulated) { accumulated.addAll(res.data) }
-                                publishPartial(done = false)
+                        var okCount = 0
+                        for (pg in pages) {
+                            if (searchRequestSeq.get() != requestId) return@launch
+                            when (val res = repo.aniList.search(primaryQuery, "MANGA", page = pg, perPage = UniversalSearchEngine.PAGE_SIZE)) {
+                                is ProviderResult.Success -> {
+                                    okCount++
+                                    anyNetworkSuccess = true
+                                    synchronized(accumulated) { accumulated.addAll(res.data) }
+                                    if (pg == 1 && res.data.size < UniversalSearchEngine.PAGE_SIZE) break
+                                }
+                                is ProviderResult.Error -> {
+                                    anyNetworkError = true
+                                    if (pg == 1) {
+                                        recordWarning(
+                                            if (res.code == 429) "AniList is resting — showing available results"
+                                            else "AniList unavailable — showing available results"
+                                        )
+                                    }
+                                    Log.w("NOVA_SEARCH", "AniList manga search error p$pg for '$trimmed': ${res.message}")
+                                    break
+                                }
                             }
-                            is ProviderResult.Error -> {
-                                anyNetworkError = true
-                                recordWarning(
-                                    if (res.code == 429) "AniList is resting — showing available results"
-                                    else "AniList unavailable — showing available results"
-                                )
-                                Log.w("NOVA_SEARCH", "AniList manga search error for '$trimmed': ${res.message}")
-                            }
+                        }
+                        if (okCount > 0 && searchRequestSeq.get() == requestId) {
+                            fetchedMangaForQueryKey = qKey
+                            publishPartial(done = false)
                         }
                     }
                 }
 
-                if (wantTmdb) {
+                if (wantTmdbMovie) {
                     jobs += launch {
-                        val res = repo.tmdb.search(primaryQuery, maxOf(posterWidth, 780))
-                        if (searchRequestSeq.get() != requestId) return@launch
-                        when (res) {
-                            is ProviderResult.Success -> {
-                                fetchedTmdbForQueryKey = qKey
-                                anyNetworkSuccess = true
-                                synchronized(accumulated) { accumulated.addAll(res.data) }
-                                if (secondaryQuery != null && res.data.size < 6) {
-                                    val sec = repo.tmdb.search(secondaryQuery, maxOf(posterWidth, 780))
-                                    if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
-                                        synchronized(accumulated) { accumulated.addAll(sec.data) }
-                                    }
+                        var okCount = 0
+                        for (pg in pages) {
+                            if (searchRequestSeq.get() != requestId) return@launch
+                            when (val res = repo.tmdb.searchMovies(primaryQuery, posterWidth, page = pg)) {
+                                is ProviderResult.Success -> {
+                                    okCount++
+                                    anyNetworkSuccess = true
+                                    synchronized(accumulated) { accumulated.addAll(res.data) }
+                                    if (pg == 1 && res.data.size < UniversalSearchEngine.PAGE_SIZE) break
                                 }
-                                publishPartial(done = false)
+                                is ProviderResult.Error -> {
+                                    anyNetworkError = true
+                                    if (pg == 1) {
+                                        recordWarning(
+                                            if (res.code == 429) "TMDB is resting — showing available results"
+                                            else "TMDB unreachable — showing AniList & cached results"
+                                        )
+                                    }
+                                    Log.w("NOVA_TMDB", "TMDB movie search error p$pg for '$trimmed': ${res.message}")
+                                    break
+                                }
                             }
-                            is ProviderResult.Error -> {
-                                anyNetworkError = true
-                                recordWarning(
-                                    if (res.code == 429) "TMDB is resting — showing available results"
-                                    else "TMDB unreachable — showing AniList & cached results"
-                                )
-                                Log.w("NOVA_TMDB", "TMDB search error for '$trimmed' [${res.category}/${res.code}]: ${res.message}")
+                        }
+                        if (okCount > 0 && searchRequestSeq.get() == requestId) {
+                            if (!wantTmdbTv) fetchedTmdbForQueryKey = qKey
+                            publishPartial(done = false)
+                        }
+                    }
+                }
+
+                if (wantTmdbTv) {
+                    jobs += launch {
+                        var okCount = 0
+                        for (pg in pages) {
+                            if (searchRequestSeq.get() != requestId) return@launch
+                            when (val res = repo.tmdb.searchTv(primaryQuery, posterWidth, page = pg)) {
+                                is ProviderResult.Success -> {
+                                    okCount++
+                                    anyNetworkSuccess = true
+                                    synchronized(accumulated) { accumulated.addAll(res.data) }
+                                    if (pg == 1 && res.data.size < UniversalSearchEngine.PAGE_SIZE) break
+                                }
+                                is ProviderResult.Error -> {
+                                    anyNetworkError = true
+                                    if (pg == 1) {
+                                        recordWarning(
+                                            if (res.code == 429) "TMDB is resting — showing available results"
+                                            else "TMDB unreachable — showing AniList & cached results"
+                                        )
+                                    }
+                                    Log.w("NOVA_TMDB", "TMDB tv search error p$pg for '$trimmed': ${res.message}")
+                                    break
+                                }
                             }
+                        }
+                        if (okCount > 0 && searchRequestSeq.get() == requestId) {
+                            fetchedTmdbForQueryKey = qKey
+                            if (secondaryQuery != null && snapshotAccumulated().count { it.source == "tmdb" && it.mediaType == "series" } < 6) {
+                                val sec = repo.tmdb.searchTv(secondaryQuery, posterWidth, page = 1)
+                                if (sec is ProviderResult.Success && searchRequestSeq.get() == requestId) {
+                                    synchronized(accumulated) { accumulated.addAll(sec.data) }
+                                }
+                            }
+                            publishPartial(done = false)
                         }
                     }
                 }
@@ -2042,37 +2213,31 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             val finalAccumulated = snapshotAccumulated()
             if (anyNetworkSuccess && finalAccumulated.isNotEmpty()) {
                 val finalPool = AniListClient.annotateMultiSeason(
-                    finalAccumulated.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                    UniversalSearchEngine.dedupeAndMergeAcrossProviders(finalAccumulated)
                 )
                 searchMemoryCache.put(qKey, finalPool, UniversalSearchEngine.normalizeScope(categoryContext))
                 viewModelScope.launch {
-                    repo.saveCachedSummaries(qKey, finalPool.take(48), NovaRepository.SEARCH_CACHE_FRESH_MS)
+                    repo.saveCachedSummaries(qKey, finalPool.take(120), NovaRepository.SEARCH_CACHE_FRESH_MS)
                 }
                 publishPartial(done = true, cachedFlag = false, errorMsg = null)
             } else if (!anyNetworkSuccess && anyNetworkError) {
-                // Fallback to stale memory or persistent Room cache — NEVER a dead blank screen!
+                // Offline / provider down: silently search cached results + user's Vault — never show a dead error screen
                 val staleMem = searchMemoryCache.getStale(qKey)?.items
                 val staleRoom = if (staleMem.isNullOrEmpty()) repo.loadCachedSearchPool(qKey, allowStale = true)?.first else null
-                val fallback = staleMem ?: staleRoom
-                if (!fallback.isNullOrEmpty()) {
-                    rawSearchPool = fallback
-                    rawSearchPoolQueryKey = qKey
-                    reapplyUniverseSearchFilters(
-                        poolOverride = fallback + localCorpus,
-                        queryOverride = trimmed,
-                        isSearchingFlag = false,
-                        isRefreshingFlag = false,
-                        isCachedFlag = true,
-                        warningsOverride = (snapshotWarnings() + "Showing offline cache").distinct(),
-                        errorOverride = null
-                    )
-                } else {
-                    publishPartial(
-                        done = true,
-                        cachedFlag = false,
-                        errorMsg = "Couldn't reach providers right now. Check connection and retry."
-                    )
-                }
+                val fallback = staleMem ?: staleRoom.orEmpty()
+                val mergedOfflinePool = (fallback + localCorpus)
+                    .distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                rawSearchPool = fallback
+                rawSearchPoolQueryKey = qKey
+                reapplyUniverseSearchFilters(
+                    poolOverride = mergedOfflinePool,
+                    queryOverride = trimmed,
+                    isSearchingFlag = false,
+                    isRefreshingFlag = false,
+                    isCachedFlag = true,
+                    warningsOverride = if (fallback.isNotEmpty()) (snapshotWarnings() + "Showing offline cache").distinct() else listOf("Offline — searching your Vault & cache"),
+                    errorOverride = null
+                )
             } else {
                 publishPartial(done = true, cachedFlag = false, errorMsg = null)
             }
@@ -2168,6 +2333,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 prefilledSummary = prefilledSummary,
                 restoredDraft = draft
             )
+            // Ensure real per-season metadata is loaded when editing a series/anime straight from Home/Timeline
+            if (editingItemId != null) {
+                val item = activeItems.value.firstOrNull { it.id == editingItemId } ?: repo.getItemById(editingItemId)
+                if (item != null &&
+                    item.source.lowercase() in setOf("tmdb", "anilist") &&
+                    item.providerId.isNotBlank() &&
+                    (_detailRemoteData.value?.summary?.providerId != item.providerId ||
+                        _detailRemoteData.value?.seasons.isNullOrEmpty())
+                ) {
+                    fetchRemoteDetails(item.source, item.providerId, item.mediaType)
+                }
+            }
         }
     }
 
@@ -2322,10 +2499,23 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         isOngoing = safeEditOngoing,
                         airingStatus = effectiveAiringStatus
                     )
+                    val userLoweredProgressBelowTotal = !isEditUnreleased &&
+                        normalizedType != "movie" &&
+                        editTotal != null && editTotal > 0 &&
+                        (if (normalizedType == "manga") chapter else episode) < editTotal
+                    val effectiveFinalStatus = when {
+                        isEditUnreleased -> "watchlist"
+                        normalizedType != "movie" && finalStatus == "completed" && userLoweredProgressBelowTotal -> {
+                            val p = if (normalizedType == "manga") chapter else episode
+                            if (p <= 0) "watchlist" else "watching"
+                        }
+                        else -> finalStatus
+                    }
                     val completingNonMovieNow = !isEditUnreleased &&
                         normalizedType != "movie" &&
                         !safeEditOngoing &&
-                        finalStatus == "completed"
+                        effectiveFinalStatus == "completed" &&
+                        !userLoweredProgressBelowTotal
                     val rawEpisode = when {
                         isEditUnreleased -> 0
                         normalizedType == "movie" -> finalMovieMinutes
@@ -2354,7 +2544,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         mediaType = normalizedType,
                         title = cleanTitle,
                         titleNorm = NovaTextUtils.normalizeTitle(cleanTitle),
-                        status = finalStatus,
+                        status = effectiveFinalStatus,
                         isOngoing = safeEditOngoing,
                         airingStatus = effectiveAiringStatus,
                         airedCount = when {
@@ -2703,6 +2893,73 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun setNotifOn(on: Boolean) {
         _notifOn.value = on
         viewModelScope.launch { repo.setSetting(NovaRepository.KEY_NOTIF_ON, on.toString()) }
+        if (on) {
+            com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+        }
+    }
+
+    fun setStatusNotifEnabled(status: String, enabled: Boolean) {
+        val norm = status.lowercase()
+        _statusNotifPrefs.value = _statusNotifPrefs.value.toMutableMap().apply { put(norm, enabled) }
+        viewModelScope.launch { repo.setStatusNotifEnabled(norm, enabled) }
+    }
+
+    fun runReleaseRadarCheckNow() {
+        com.example.platform.ReleaseRadarWorker.enqueueCheckNow(getApplication())
+        showToast("Checking saved titles for new seasons & episodes…", accent = FrostCyan)
+        viewModelScope.launch {
+            delay(3000L)
+            _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
+        }
+    }
+
+    fun setTimelineSagaNotifOn(on: Boolean) {
+        _timelineSagaNotifOn.value = on
+        viewModelScope.launch { repo.setTimelineSagaNotifEnabled(on) }
+    }
+
+    fun openTimelineByKey(franchiseKey: String) {
+        if (franchiseKey.isBlank()) return
+        _timelineOrderMode.value = TimelineOrderMode.MY_ORDER
+        _pendingTimelineFocusKey.value = franchiseKey
+        _currentTab.value = NovaTab.TIMELINES
+        _backStack.value = emptyList()
+    }
+
+    fun ensureFranchiseLogosLoaded(catalog: StoryBlueprintCatalog = _blueprintCatalog.value) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val items = activeItems.value
+            val currentMap = _franchiseLogos.value.toMutableMap()
+            var changed = false
+            for (bp in catalog.blueprints) {
+                val key = bp.key.lowercase()
+                if (currentMap[key].isNullOrBlank()) {
+                    val sample = items.firstOrNull {
+                        bp.matchesProviderKey(it.source, it.providerId) ||
+                            bp.matchesFranchiseKeyOrTitle(it.franchiseId, it.title)
+                    }
+                    if (sample != null || !bp.logoUrl.isNullOrBlank()) {
+                        val url = runCatching { repo.loadFranchiseLogoCached(key, bp, sample) }.getOrNull()
+                        if (!url.isNullOrBlank()) {
+                            currentMap[key] = url
+                            currentMap[bp.name.lowercase()] = url
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if (changed) _franchiseLogos.value = currentMap
+        }
+    }
+
+    fun openItemById(itemId: String) {
+        if (itemId.isBlank()) return
+        viewModelScope.launch {
+            val item = activeItems.value.firstOrNull { it.id == itemId } ?: repo.getItemById(itemId)
+            if (item != null) {
+                openDetailsForItem(item.id)
+            }
+        }
     }
 
     fun setShowBacklog(show: Boolean) {
@@ -2856,6 +3113,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     applyItemProgress(local, node.episodeEnd, fromManualInput = false)
                 }
                 else -> setItemStatus(local.id, "completed")
+            }
+            if (local.posterUrl.isNullOrBlank()) {
+                resolveMissingArtwork(local)
             }
             return
         }

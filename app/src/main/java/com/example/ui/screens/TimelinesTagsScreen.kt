@@ -78,12 +78,16 @@ import com.example.domain.CanonMode
 import com.example.domain.EnrichedTimelineHub
 import com.example.domain.NovaTextUtils
 import com.example.domain.SmartIdentityEngine
+import com.example.domain.SmartTagFilterEngine
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.StoryTimelineEngine
 import com.example.domain.StoryTimelineNode
+import com.example.domain.TagFilterMode
+import com.example.domain.TagSortOption
 import com.example.domain.TimelineOrderMode
 import com.example.ui.components.StoryTimelineRail
 import com.example.ui.design.ChameleonColor
+import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
@@ -122,6 +126,7 @@ fun TimelinesTagsScreen(
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
     onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
     onOpenSuperTag: (String) -> Unit,
+    franchiseLogos: Map<String, String> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -129,7 +134,9 @@ fun TimelinesTagsScreen(
     val haptics = rememberNovaHaptics()
     var mode by remember { mutableStateOf("timeline") } // "timeline" or "tags"
     var selectedFranchiseKey by remember { mutableStateOf<String?>(null) } // null = All hubs
-    var activeTagId by remember { mutableStateOf<String?>(null) }
+    var selectedTagIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var tagFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
+    var tagSortOption by remember { mutableStateOf(TagSortOption.RECENT) }
 
     // Unified Story Timeline hubs (includes completed/on-hold so prequels & watched movies stay anchored)
     val timelineHubs = remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
@@ -163,10 +170,17 @@ fun TimelinesTagsScreen(
         else timelineHubs.filter { it.franchiseKey == selectedFranchiseKey }
     }
 
-    val tagCounts = remember(itemTags, allItems) {
-        val activeIds = allItems.map { it.id }.toSet()
-        itemTags.filter { it.itemId in activeIds }.groupBy { it.tagId }.mapValues { it.value.size }
+    val tagFilterResult = remember(allItems, tags, itemTags, selectedTagIds, tagFilterMode, tagSortOption) {
+        SmartTagFilterEngine.filterAndSort(
+            allItems = allItems,
+            allTags = tags,
+            itemTags = itemTags,
+            selectedTagIds = selectedTagIds,
+            mode = tagFilterMode,
+            sort = tagSortOption
+        )
     }
+    val tagCounts = tagFilterResult.dynamicCountsByTagId
 
     // Split tags cleanly: Iconic Franchises first, Studios/Genres/Custom below
     val (franchiseTags, detailTags) = remember(tags) {
@@ -412,11 +426,16 @@ fun TimelinesTagsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        NovaEmblemBadge(
+                                        val hubLogo = hub.logoUrl
+                                            ?: franchiseLogos[hub.franchiseKey.lowercase()]
+                                            ?: franchiseLogos[hub.franchiseName.lowercase()]
+                                        FranchiseLogoBadge(
+                                            franchiseName = hub.franchiseName,
+                                            logoUrl = hubLogo,
                                             emblem = hub.emblem,
                                             monogram = hub.monogram,
                                             accentColor = accent,
-                                            size = 38.dp
+                                            height = 38.dp
                                         )
                                         Column(
                                             modifier = Modifier.weight(1f),
@@ -600,6 +619,124 @@ fun TimelinesTagsScreen(
                     contentPadding = PaddingValues(bottom = 124.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    // Obsidian-glass Multi-Tag AND/OR Filter Bar
+                    item {
+                        SpatialGlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tags_filter_bar"),
+                            shape = RoundedCornerShape(18.dp),
+                            auroraAccent = if (selectedTagIds.isNotEmpty()) FrostCyan else null
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = when {
+                                            selectedTagIds.isEmpty() -> "Tap tags to combine filters"
+                                            else -> "${tagFilterResult.matchingItems.size} ${if (tagFilterResult.matchingItems.size == 1) "match" else "matches"} · ${selectedTagIds.size} ${if (selectedTagIds.size == 1) "tag" else "tags"}"
+                                        },
+                                        color = if (selectedTagIds.isNotEmpty()) PureWhite else TextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (selectedTagIds.isNotEmpty()) {
+                                        Surface(
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                selectedTagIds = emptySet()
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = GlassFillBright,
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tags_filter_clear")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(horizontal = 12.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("Clear", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(TagFilterMode.AND, TagFilterMode.OR).forEach { m ->
+                                        val active = tagFilterMode == m
+                                        Surface(
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                tagFilterMode = m
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (active) FrostCyan.copy(alpha = 0.2f) else OnyxRaised,
+                                            border = BorderStroke(1.dp, if (active) FrostCyan else GlassBorder),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tags_mode_${m.name.lowercase()}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(horizontal = 12.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = m.label,
+                                                    color = if (active) FrostCyan else TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(Modifier.weight(1f))
+
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            tagSortOption = tagSortOption.next()
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = OnyxRaised,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("tags_sort_cycle")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "Sort: ${tagSortOption.label}",
+                                                color = TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (franchiseTags.isNotEmpty()) {
                         item {
                             Text(
@@ -619,33 +756,57 @@ fun TimelinesTagsScreen(
                                     val tagColor = ChameleonColor.parseHexOrNull(tag.colorHex)
                                         ?: ChameleonColor.parseHexOrNull(visual.accentHex)
                                         ?: FrostCyan
-                                    val selected = activeTagId == tag.id
+                                    val selected = tag.id in selectedTagIds
                                     val count = tagCounts[tag.id] ?: 0
+                                    val dimmed = selectedTagIds.isNotEmpty() && !selected && count == 0 && tagFilterMode == TagFilterMode.AND
+                                    val tagLogo = franchiseLogos[tag.name.lowercase()]
+                                        ?: blueprintCatalog.blueprints.firstOrNull {
+                                            it.name.equals(tag.name, ignoreCase = true) ||
+                                                it.key.equals(tag.name, ignoreCase = true) ||
+                                                it.matchTitleKeywords.any { kw -> kw.equals(tag.name, ignoreCase = true) }
+                                        }?.let { bp -> bp.logoUrl ?: franchiseLogos[bp.key.lowercase()] }
                                     Surface(
                                         onClick = {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            if (selected) onOpenSuperTag(tag.id) else activeTagId = tag.id
+                                            selectedTagIds = if (selected) selectedTagIds - tag.id else selectedTagIds + tag.id
                                         },
                                         shape = RoundedCornerShape(999.dp),
                                         color = if (selected) tagColor.copy(alpha = 0.25f) else OnyxRaised,
-                                        border = BorderStroke(1.dp, if (selected) tagColor else tagColor.copy(alpha = 0.45f)),
-                                        modifier = Modifier.heightIn(min = 48.dp)
+                                        border = BorderStroke(1.dp, if (selected) tagColor else tagColor.copy(alpha = if (dimmed) 0.18f else 0.45f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("tag_chip_${tag.id}")
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(start = 8.dp, end = 14.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            NovaEmblemBadge(
-                                                emblem = visual.emblem,
-                                                monogram = visual.monogram,
-                                                accentColor = tagColor,
-                                                size = 26.dp,
-                                                circular = true
-                                            )
+                                            if (!tagLogo.isNullOrBlank()) {
+                                                FranchiseLogoBadge(
+                                                    franchiseName = tag.name,
+                                                    logoUrl = tagLogo,
+                                                    emblem = visual.emblem,
+                                                    monogram = visual.monogram,
+                                                    accentColor = tagColor,
+                                                    height = 24.dp
+                                                )
+                                            } else {
+                                                NovaEmblemBadge(
+                                                    emblem = visual.emblem,
+                                                    monogram = visual.monogram,
+                                                    accentColor = tagColor,
+                                                    size = 26.dp,
+                                                    circular = true
+                                                )
+                                            }
                                             Text(
                                                 "${tag.name} · $count",
-                                                color = if (selected) PureWhite else TextPrimary,
+                                                color = when {
+                                                    selected -> PureWhite
+                                                    dimmed -> TextTertiary
+                                                    else -> TextPrimary
+                                                },
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
@@ -675,17 +836,20 @@ fun TimelinesTagsScreen(
                                     val tagColor = ChameleonColor.parseHexOrNull(tag.colorHex)
                                         ?: ChameleonColor.parseHexOrNull(visual.accentHex)
                                         ?: FrostCyan
-                                    val selected = activeTagId == tag.id
+                                    val selected = tag.id in selectedTagIds
                                     val count = tagCounts[tag.id] ?: 0
+                                    val dimmed = selectedTagIds.isNotEmpty() && !selected && count == 0 && tagFilterMode == TagFilterMode.AND
                                     Surface(
                                         onClick = {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            if (selected) onOpenSuperTag(tag.id) else activeTagId = tag.id
+                                            selectedTagIds = if (selected) selectedTagIds - tag.id else selectedTagIds + tag.id
                                         },
                                         shape = RoundedCornerShape(999.dp),
                                         color = if (selected) tagColor.copy(alpha = 0.25f) else OnyxRaised,
-                                        border = BorderStroke(1.dp, if (selected) tagColor else tagColor.copy(alpha = 0.35f)),
-                                        modifier = Modifier.heightIn(min = 48.dp)
+                                        border = BorderStroke(1.dp, if (selected) tagColor else tagColor.copy(alpha = if (dimmed) 0.16f else 0.35f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("tag_chip_${tag.id}")
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(start = 8.dp, end = 14.dp),
@@ -701,7 +865,11 @@ fun TimelinesTagsScreen(
                                             )
                                             Text(
                                                 "${tag.name} · $count",
-                                                color = if (selected) PureWhite else TextPrimary,
+                                                color = when {
+                                                    selected -> PureWhite
+                                                    dimmed -> TextTertiary
+                                                    else -> TextPrimary
+                                                },
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
@@ -712,63 +880,96 @@ fun TimelinesTagsScreen(
                         }
                     }
 
-                    val selectedTag = tags.firstOrNull { it.id == activeTagId }
-                    if (selectedTag != null) {
-                        val linkedIds = itemTags.filter { it.tagId == selectedTag.id }.map { it.itemId }.toSet()
-                        val matching = allItems.filter { it.id in linkedIds }
-                        val selVisual = SmartIdentityEngine.resolveTagVisual(selectedTag.name)
-                        val selColor = ChameleonColor.parseHexOrNull(selectedTag.colorHex) ?: FrostCyan
+                    if (selectedTagIds.isNotEmpty()) {
+                        val matching = tagFilterResult.matchingItems
+                        val singleSelectedTag = if (selectedTagIds.size == 1) tags.firstOrNull { it.id == selectedTagIds.first() } else null
+                        val typeBreakdown = tagFilterResult.countByMediaType.entries.joinToString(" · ") { (t, c) ->
+                            "${t.replaceFirstChar { it.uppercase() }} $c"
+                        }
                         item {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    NovaEmblemBadge(
-                                        emblem = selVisual.emblem,
-                                        monogram = selVisual.monogram,
-                                        accentColor = selColor,
-                                        size = 32.dp
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = singleSelectedTag?.name ?: "Combined Filter (${tagFilterMode.label})",
+                                        fontFamily = OutfitFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 17.sp,
+                                        color = PureWhite,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                    Text(selectedTag.name, fontFamily = OutfitFontFamily, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = PureWhite)
+                                    if (typeBreakdown.isNotBlank()) {
+                                        Text(
+                                            text = typeBreakdown,
+                                            color = TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
-                                Surface(
-                                    onClick = { onOpenSuperTag(selectedTag.id) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = FrostCyan.copy(alpha = 0.16f),
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                                        Text("Open Super Tag", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                if (singleSelectedTag != null) {
+                                    Surface(
+                                        onClick = { onOpenSuperTag(singleSelectedTag.id) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = FrostCyan.copy(alpha = 0.16f),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("open_super_tag_button")
+                                    ) {
+                                        Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                                            Text("Open Super Tag", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                 }
                             }
                         }
-                        items(matching, key = { it.id }) { item ->
-                            SpatialGlassSurface(
-                                modifier = Modifier.fillMaxWidth().clickable { onOpenDetails(item.id) },
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        if (matching.isEmpty()) {
+                            item {
+                                SpatialGlassSurface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp)
                                 ) {
-                                    NovaPosterImage(
-                                        title = item.title,
-                                        posterUrlOrPath = item.posterUrl,
-                                        accentHexA = item.accentA,
-                                        accentHexB = item.accentB,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.width(42.dp)
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.title, color = PureWhite, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text("${item.mediaType.replaceFirstChar { it.uppercase() }} · ${item.status.replaceFirstChar { it.uppercase() }}", color = TextSecondary, fontSize = 12.sp)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("No titles match all selected tags", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Switch to Any (OR) or tap Clear to broaden results.", color = TextSecondary, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        } else {
+                            items(matching, key = { it.id }) { item ->
+                                SpatialGlassSurface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenDetails(item.id) }
+                                        .testTag("tag_result_${item.id}"),
+                                    shape = RoundedCornerShape(16.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        NovaPosterImage(
+                                            title = item.title,
+                                            posterUrlOrPath = item.posterUrl,
+                                            accentHexA = item.accentA,
+                                            accentHexB = item.accentB,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.width(42.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(item.title, color = PureWhite, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${item.mediaType.replaceFirstChar { it.uppercase() }} · ${item.status.replaceFirstChar { it.uppercase() }}", color = TextSecondary, fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }

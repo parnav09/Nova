@@ -32,6 +32,9 @@ import com.example.domain.PosterUrlUpgrader
 import com.example.domain.SmartIdentityEngine
 import com.example.domain.StatusAutomationEngine
 import com.example.domain.StoryBlueprintCatalog
+import com.example.domain.StoryOrderBlueprint
+import com.example.domain.TimelineAppendPlan
+import com.example.domain.TimelineSyncEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
 import com.example.data.remote.UnifiedRelation
@@ -227,7 +230,8 @@ class NovaRepository(
     suspend fun syncItemFromProviderSummary(
         itemId: String,
         summary: UnifiedMediaSummary,
-        explicitAiredCount: Int? = null
+        explicitAiredCount: Int? = null,
+        remoteDetails: UnifiedMediaDetails? = null
     ): MediaItemEntity? {
         val existing = dao.getItemById(itemId) ?: return null
         val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
@@ -334,7 +338,43 @@ class NovaRepository(
         val nextAltTitlesJson = JSONArray(mergedAlts).toString()
         val altsChanged = nextAltTitlesJson != existing.altTitlesJson
 
-        if (!typeChanged && !runtimeChanged && !subtypeChanged && !totalChanged && !airingChanged && !titleChanged && !altsChanged) {
+        val encodedSeasonsJson = remoteDetails?.seasons
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { com.example.domain.SeasonMetadataCodec.encode(it) }
+        val nextSeasonCountsJson = encodedSeasonsJson ?: existing.seasonCountsJson
+        val seasonCountsChanged = nextSeasonCountsJson != existing.seasonCountsJson
+
+        val nextTotalSeasons = remoteDetails?.totalSeasons
+            ?: remoteDetails?.seasons?.count { it.seasonNumber > 0 }?.takeIf { it > 0 }
+            ?: summary.seasonCount
+            ?: existing.totalSeasons
+        val totalSeasonsChanged = nextTotalSeasons != existing.totalSeasons
+
+        val perSeasonBounds = if (authoritativeType == "series" && nextSeasonCountsJson != "{}") {
+            com.example.domain.SeasonMetadataCodec.resolveBounds(
+                requestedSeason = existing.season,
+                storedTotalSeasons = nextTotalSeasons,
+                storedSeasonCountsJson = nextSeasonCountsJson,
+                storedTotalEpisodes = summary.totalEpisodes ?: existing.totalEpisodes,
+                storedAiringStatus = effectiveAiringStatus,
+                remoteSeasons = remoteDetails?.seasons.orEmpty()
+            )
+        } else null
+        val authoritativeTotalEpisodes = when {
+            authoritativeType == "movie" -> 1
+            authoritativeType == "manga" -> null
+            perSeasonBounds?.selectedSeasonEpisodes != null -> perSeasonBounds.selectedSeasonEpisodes
+            else -> summary.totalEpisodes ?: existing.totalEpisodes
+        }
+        val effectiveTotalChanged = totalChanged ||
+            (authoritativeType != "manga" && authoritativeTotalEpisodes != null && authoritativeTotalEpisodes != existing.totalEpisodes)
+
+        val nextPosterUrl = existing.posterUrl?.takeIf { it.isNotBlank() } ?: summary.posterUrl?.takeIf { it.isNotBlank() }
+        val nextBackdropUrl = existing.backdropUrl?.takeIf { it.isNotBlank() } ?: summary.backdropUrl?.takeIf { it.isNotBlank() } ?: nextPosterUrl
+        val artworkChanged = (nextPosterUrl != existing.posterUrl && !nextPosterUrl.isNullOrBlank()) ||
+            (nextBackdropUrl != existing.backdropUrl && !nextBackdropUrl.isNullOrBlank())
+
+        if (!typeChanged && !runtimeChanged && !subtypeChanged && !effectiveTotalChanged && !airingChanged && !titleChanged && !altsChanged && !seasonCountsChanged && !totalSeasonsChanged && !artworkChanged) {
             return existing
         }
 
@@ -366,6 +406,9 @@ class NovaRepository(
                 isOngoing = false,
                 originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
                 genresJson = if (summary.genres.isNotEmpty()) JSONArray(summary.genres).toString() else existing.genresJson,
+                posterUrl = nextPosterUrl,
+                backdropUrl = nextBackdropUrl,
+                posterKind = if (!nextPosterUrl.isNullOrBlank() && existing.posterKind == "generated") "provider" else existing.posterKind,
                 providerSyncedAt = now,
                 updatedAt = now
             )
@@ -381,7 +424,9 @@ class NovaRepository(
                 status = if (syncUnreleased) "watchlist" else existing.status,
                 episode = safeClampedEpisode,
                 chapter = safeClampedChapter,
-                totalEpisodes = if (authoritativeType == "manga") null else (summary.totalEpisodes ?: existing.totalEpisodes),
+                totalEpisodes = authoritativeTotalEpisodes,
+                totalSeasons = nextTotalSeasons,
+                seasonCountsJson = nextSeasonCountsJson,
                 totalChapters = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else null,
                 airingStatus = effectiveAiringStatus,
                 isOngoing = summary.isOngoing,
@@ -390,6 +435,9 @@ class NovaRepository(
                 nextAiringEp = summary.nextAiringEp,
                 originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
                 genresJson = if (summary.genres.isNotEmpty()) JSONArray(summary.genres).toString() else existing.genresJson,
+                posterUrl = nextPosterUrl,
+                backdropUrl = nextBackdropUrl,
+                posterKind = if (!nextPosterUrl.isNullOrBlank() && existing.posterKind == "generated") "provider" else existing.posterKind,
                 providerSyncedAt = now,
                 updatedAt = now
             )
@@ -409,6 +457,8 @@ class NovaRepository(
             }
         }
     }
+
+    suspend fun getItemById(id: String): MediaItemEntity? = dao.getItemById(id)
 
     suspend fun getSetting(key: String, default: String): String = dao.getSetting(key) ?: default
     suspend fun setSetting(key: String, value: String) = dao.upsertSetting(SettingEntity(key, value))
@@ -1117,6 +1167,8 @@ class NovaRepository(
                         if (item.seasonCount != null) put("seasonCount", item.seasonCount)
                         put("isMultiSeason", item.isMultiSeason)
                         put("franchiseKey", item.franchiseKey ?: org.json.JSONObject.NULL)
+                        if (item.popularity != null) put("popularity", item.popularity)
+                        if (item.voteCount != null) put("voteCount", item.voteCount)
                     }
                 )
             }
@@ -1198,7 +1250,9 @@ class NovaRepository(
                         seasonNumber = if (o.has("seasonNumber") && !o.isNull("seasonNumber")) o.optInt("seasonNumber") else null,
                         seasonCount = if (o.has("seasonCount") && !o.isNull("seasonCount")) o.optInt("seasonCount") else null,
                         isMultiSeason = o.optBoolean("isMultiSeason", false),
-                        franchiseKey = o.optString("franchiseKey").takeIf { it.isNotBlank() && it != "null" }
+                        franchiseKey = o.optString("franchiseKey").takeIf { it.isNotBlank() && it != "null" },
+                        popularity = if (o.has("popularity") && !o.isNull("popularity")) o.optDouble("popularity").takeIf { it > 0.0 } else null,
+                        voteCount = if (o.has("voteCount") && !o.isNull("voteCount")) o.optInt("voteCount").takeIf { it >= 0 } else null
                     )
                 )
             }
@@ -1478,6 +1532,183 @@ class NovaRepository(
         return true
     }
 
+    /**
+     * Hydrates missing poster/backdrop AND authoritative per-season counts directly from
+     * the item's primary provider (AniList/TMDB), falling back to TMDB title artwork search.
+     */
+    suspend fun hydrateArtworkAndSeasons(item: MediaItemEntity, posterWidth: Int = 780): MediaItemEntity? {
+        val cleanSource = item.source.lowercase().trim()
+        val cleanProviderId = item.providerId.trim()
+        if (cleanSource in setOf("tmdb", "anilist") && cleanProviderId.isNotBlank()) {
+            when (val res = loadDetailsWithCache(cleanSource, cleanProviderId, item.mediaType, posterWidth)) {
+                is ProviderResult.Success -> {
+                    val synced = syncItemFromProviderSummary(
+                        itemId = item.id,
+                        summary = res.data.summary,
+                        explicitAiredCount = res.data.airedCount,
+                        remoteDetails = res.data
+                    )
+                    if (synced != null && !synced.posterUrl.isNullOrBlank()) {
+                        return synced
+                    }
+                    // If provider returned no poster, fall back to TMDB cross-API artwork lookup
+                    if (resolveFallbackArtwork(synced ?: item)) {
+                        return dao.getItemById(item.id)
+                    }
+                    return synced
+                }
+                is ProviderResult.Error -> {
+                    if (item.posterUrl.isNullOrBlank() && resolveFallbackArtwork(item)) {
+                        return dao.getItemById(item.id)
+                    }
+                }
+            }
+        } else if (item.posterUrl.isNullOrBlank()) {
+            if (resolveFallbackArtwork(item)) {
+                return dao.getItemById(item.id)
+            }
+        }
+        return item
+    }
+
+    suspend fun isStatusNotifEnabled(status: String): Boolean {
+        val key = notifKeyForStatus(status)
+        val defaultOn = !status.equals("dropped", ignoreCase = true)
+        return dao.getSetting(key)?.toBooleanStrictOrNull() ?: defaultOn
+    }
+
+    suspend fun setStatusNotifEnabled(status: String, enabled: Boolean) {
+        dao.upsertSetting(SettingEntity(notifKeyForStatus(status), enabled.toString()))
+    }
+
+    suspend fun getAllStatusNotifPrefs(): Map<String, Boolean> {
+        return ALL_VAULT_STATUSES.associateWith { isStatusNotifEnabled(it) }
+    }
+
+    suspend fun getTimelineSagaNotifEnabled(): Boolean {
+        return dao.getSetting(KEY_NOTIF_TIMELINE_SAGAS)?.toBooleanStrictOrNull() ?: true
+    }
+
+    suspend fun setTimelineSagaNotifEnabled(enabled: Boolean) {
+        dao.upsertSetting(SettingEntity(KEY_NOTIF_TIMELINE_SAGAS, enabled.toString()))
+    }
+
+    /**
+     * Resolves and caches an official franchise logo (Room meta_cache for 30 days)
+     * from blueprint URL or TMDB collection/title images endpoint.
+     */
+    suspend fun loadFranchiseLogoCached(
+        franchiseKey: String,
+        blueprint: StoryOrderBlueprint?,
+        sampleItem: MediaItemEntity?
+    ): String? {
+        val normKey = franchiseKey.lowercase().trim()
+        if (normKey.isBlank()) return null
+
+        blueprint?.logoUrl?.takeIf { it.isNotBlank() }?.let { return it }
+
+        val cacheKey = "franchise_logo:$normKey"
+        val now = NovaTextUtils.utcNowMs()
+        val cached = dao.getMetaCache(cacheKey)
+        if (cached != null && cached.expiresAt > now) {
+            return cached.json.takeIf { it.isNotBlank() && it != "NONE" }
+        }
+
+        val fetched: String? = singleFlight.run(cacheKey) {
+            if (!tmdb.isConfigured) return@run null
+            // Prefer TMDB collection logo if matched
+            val colId = blueprint?.matchCollectionIds?.firstOrNull { it.isNotBlank() }
+            val colLogo = if (!colId.isNullOrBlank()) tmdb.fetchFranchiseLogo("collection", colId) else null
+            if (!colLogo.isNullOrBlank()) return@run colLogo
+
+            // Otherwise use a representative TMDB item from the blueprint or user's Vault
+            val bpTmdbNode = blueprint?.nodes?.firstOrNull { it.source.equals("tmdb", ignoreCase = true) && it.providerId.isNotBlank() }
+            val pathType = when {
+                bpTmdbNode != null -> if (bpTmdbNode.mediaType == "movie") "movie" else "tv"
+                sampleItem != null && sampleItem.source.equals("tmdb", ignoreCase = true) -> if (sampleItem.isMovie) "movie" else "tv"
+                else -> null
+            }
+            val pid = bpTmdbNode?.providerId ?: sampleItem?.takeIf { it.source.equals("tmdb", ignoreCase = true) }?.providerId
+            if (pathType != null && !pid.isNullOrBlank()) {
+                tmdb.fetchFranchiseLogo(pathType, pid)
+            } else null
+        }
+
+        dao.upsertMetaCache(
+            MetaCacheEntity(
+                key = cacheKey,
+                json = fetched.orEmpty().ifBlank { "NONE" },
+                fetchedAt = now,
+                expiresAt = now + TimelineBlueprintLoader.LOGO_CACHE_TTL_MS
+            )
+        )
+        return fetched
+    }
+
+    /**
+     * Silently appends newly discovered canon nodes (new phases, sagas, movies, arcs)
+     * as `watchlist` (Plan) for every franchise Timeline the user already tracks.
+     * Strictly skips items present in active Vault or Trash.
+     */
+    suspend fun syncSavedTimelinesFromCatalog(catalog: StoryBlueprintCatalog): List<TimelineAppendPlan> {
+        if (catalog.blueprints.isEmpty()) return emptyList()
+        val allRows = dao.getAllItemsIncludingDeleted()
+        val active = allRows.filter { it.deletedAt == null }
+        val trashed = allRows.filter { it.deletedAt != null }
+        val plans = TimelineSyncEngine.computeAutoAppendPlans(
+            catalog = catalog,
+            activeItems = active,
+            trashedItems = trashed
+        )
+        if (plans.isEmpty()) return emptyList()
+
+        val appliedPlans = mutableListOf<TimelineAppendPlan>()
+        for (plan in plans) {
+            val actuallyAdded = mutableListOf<com.example.domain.BlueprintNode>()
+            val chainIds = mutableListOf<String>()
+            for (node in plan.newNodes) {
+                val summary = UnifiedMediaSummary(
+                    source = node.source,
+                    providerId = node.providerId,
+                    mediaType = node.mediaType,
+                    title = node.title,
+                    posterUrl = node.posterUrl,
+                    totalEpisodes = node.totalEpisodes,
+                    runtimeMin = node.runtimeMin,
+                    providerFormat = node.format,
+                    releaseDate = node.releaseDate,
+                    franchiseKey = plan.blueprintKey
+                )
+                when (val outcome = addFromSummary(summary, status = "watchlist")) {
+                    is AddItemOutcome.Added -> {
+                        actuallyAdded.add(node)
+                        chainIds.add(outcome.item.id)
+                    }
+                    is AddItemOutcome.Duplicate -> chainIds.add(outcome.existing.id)
+                    is AddItemOutcome.InTrash -> Unit
+                }
+            }
+            for (i in 0 until chainIds.size - 1) {
+                linkItems(chainIds[i], chainIds[i + 1], "suggested_path")
+            }
+            if (actuallyAdded.isNotEmpty()) {
+                val lead = actuallyAdded.first().title
+                val body = if (actuallyAdded.size == 1) {
+                    "$lead was added to your ${plan.franchiseName} Timeline as Plan."
+                } else {
+                    "$lead & ${actuallyAdded.size - 1} more new entries were added to Plan."
+                }
+                appliedPlans.add(
+                    plan.copy(
+                        newNodes = actuallyAdded,
+                        notificationBody = body
+                    )
+                )
+            }
+        }
+        return appliedPlans
+    }
+
     fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?): Int = when {
         mediaType.equals("movie", ignoreCase = true) -> 2
         totalEpisodes == null || totalEpisodes <= 30 -> 5
@@ -1507,6 +1738,24 @@ class NovaRepository(
         const val KEY_RECENT_SEARCHES = "universe_recent_searches_json"
         const val KEY_TIMELINE_SKIP_FILLER = "timeline_skip_filler"
         const val KEY_TIMELINE_FILLER_OVERRIDES = "timeline_filler_overrides_json"
+        const val KEY_RADAR_LAST_RUN_AT = "radar_last_run_at"
+        const val KEY_NOTIF_STATUS_WATCHING = "notif_status_watching"
+        const val KEY_NOTIF_STATUS_WATCHLIST = "notif_status_watchlist"
+        const val KEY_NOTIF_STATUS_ONHOLD = "notif_status_onhold"
+        const val KEY_NOTIF_STATUS_COMPLETED = "notif_status_completed"
+        const val KEY_NOTIF_STATUS_DROPPED = "notif_status_dropped"
+        const val KEY_NOTIF_TIMELINE_SAGAS = "notif_timeline_sagas"
+        val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
+
+        fun notifKeyForStatus(status: String): String = when (status.lowercase()) {
+            "watching" -> KEY_NOTIF_STATUS_WATCHING
+            "watchlist" -> KEY_NOTIF_STATUS_WATCHLIST
+            "onhold" -> KEY_NOTIF_STATUS_ONHOLD
+            "completed" -> KEY_NOTIF_STATUS_COMPLETED
+            "dropped" -> KEY_NOTIF_STATUS_DROPPED
+            else -> KEY_NOTIF_STATUS_WATCHING
+        }
+
         const val MAX_RECENT_SEARCHES = 12
         const val SEARCH_CACHE_FRESH_MS = 24L * 60L * 60_000L
         const val MANGADEX_CACHE_TTL_MS = 12L * 60L * 60_000L

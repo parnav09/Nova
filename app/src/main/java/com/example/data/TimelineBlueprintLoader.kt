@@ -107,6 +107,72 @@ class TimelineBlueprintLoader(
         }
     }
 
+    /**
+     * Fetches the compact edge-cached Release Radar delta digest (1 HTTP call per phone per 12h)
+     * using ETag conditional requests. Returns null on 304, unconfigured proxy, or offline.
+     */
+    suspend fun fetchRadarDigestIfProxyConfigured(
+        sinceVersion: Int,
+        cachedEtag: String?
+    ): Pair<String, String?>? = withContext(Dispatchers.IO) {
+        if (!TmdbEndpoints.isUsingProxy) return@withContext null
+        val workerOrigin = extractOrigin(TmdbEndpoints.apiBaseUrl) ?: return@withContext null
+        val url = "$workerOrigin/nova/radar/digest.json?since=$sinceVersion"
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .apply {
+                    if (!cachedEtag.isNullOrBlank()) header("If-None-Match", cachedEtag)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.code == 304 || !res.isSuccessful) return@withContext null
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return@withContext null
+                body to res.header("ETag")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.d("NOVA_TIMELINE", "Worker radar digest skipped: ${t.message}")
+            null
+        }
+    }
+
+    /**
+     * Fetches a single franchise's full phase/saga bundle (including official logoUrl & posters)
+     * from the Cloudflare Worker edge cache.
+     */
+    suspend fun fetchFranchiseBundleIfProxyConfigured(
+        franchiseKey: String,
+        cachedEtag: String?
+    ): Pair<String, String?>? = withContext(Dispatchers.IO) {
+        if (!TmdbEndpoints.isUsingProxy || franchiseKey.isBlank()) return@withContext null
+        val workerOrigin = extractOrigin(TmdbEndpoints.apiBaseUrl) ?: return@withContext null
+        val url = "$workerOrigin/nova/franchise/${franchiseKey.lowercase()}.json"
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .apply {
+                    if (!cachedEtag.isNullOrBlank()) header("If-None-Match", cachedEtag)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.code == 304 || !res.isSuccessful) return@withContext null
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return@withContext null
+                body to res.header("ETag")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.d("NOVA_TIMELINE", "Worker franchise bundle skipped for $franchiseKey: ${t.message}")
+            null
+        }
+    }
+
     fun updateMemoryCache(catalog: StoryBlueprintCatalog) {
         if (catalog.blueprints.isNotEmpty()) {
             memoryCatalog = catalog
@@ -119,9 +185,13 @@ class TimelineBlueprintLoader(
 
     companion object {
         const val ASSET_NAME = "timeline_blueprints.json"
-        const val CACHE_KEY_MANIFEST = "timeline_blueprints_manifest_v1"
-        const val CACHE_KEY_ETAG = "timeline_blueprints_etag_v1"
+        const val CACHE_KEY_MANIFEST = "timeline_blueprints_manifest_v2"
+        const val CACHE_KEY_ETAG = "timeline_blueprints_etag_v2"
+        const val CACHE_KEY_DIGEST_ETAG = "radar_digest_etag_v1"
+        const val CACHE_KEY_DIGEST_VER = "radar_digest_version_v1"
         const val MANIFEST_TTL_MS = 24L * 60L * 60_000L
         const val TMDB_COLLECTION_TTL_MS = 7L * 24L * 60L * 60_000L
+        const val LOGO_CACHE_TTL_MS = 30L * 24L * 60L * 60_000L
     }
 }
+

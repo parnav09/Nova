@@ -62,6 +62,7 @@ import com.example.domain.NovaTextUtils
 import com.example.domain.SmartIdentityEngine
 import com.example.ui.design.BackChevronButton
 import com.example.ui.design.ChameleonColor
+import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SkeletonGloss
@@ -179,7 +180,8 @@ fun SuperTagScreen(
     allItems: List<MediaItemEntity>,
     itemTags: List<ItemTagEntity>,
     onOpenDetails: (String) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    logoUrl: String? = null
 ) {
     val linkedIds = remember(tag?.id, itemTags) {
         if (tag == null) emptySet() else itemTags.filter { it.tagId == tag.id }.map { it.itemId }.toSet()
@@ -209,11 +211,13 @@ fun SuperTagScreen(
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         if (visual != null) {
-                            NovaEmblemBadge(
+                            FranchiseLogoBadge(
+                                franchiseName = tag?.name.orEmpty(),
+                                logoUrl = logoUrl,
                                 emblem = visual.emblem,
                                 monogram = visual.monogram,
                                 accentColor = tagAccent,
-                                size = 46.dp
+                                height = 46.dp
                             )
                         }
                         Column {
@@ -451,43 +455,92 @@ fun DataSourcesScreen(onBack: () -> Unit) {
 fun DevLogsScreen(
     logs: List<SystemLogEntity>,
     onOpenDesignLab: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    searchDebug: com.example.domain.SearchDebugSnapshot? = null
 ) {
     val clipboard = LocalClipboardManager.current
+    var showSearchScores by remember { mutableStateOf(false) }
     val report = remember(logs) {
         if (logs.isEmpty()) "NOVA v1.0.0 — Zero open system health entries."
         else logs.joinToString("\n") { "[${it.category}] ${it.title} (x${it.count}): ${it.humanText} | ${it.rawJson}" }
     }
     Column(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
         SubScreenHeader("Developer Logs", onBack)
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Surface(
-                    onClick = { clipboard.setText(AnnotatedString(report)) },
-                    shape = RoundedCornerShape(999.dp),
-                    color = FrostCyan,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Copy Error Report", color = VoidBlack, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        LazyColumn(
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Surface(
+                        onClick = { clipboard.setText(AnnotatedString(report)) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = FrostCyan,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy Error Report", color = VoidBlack, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
                     }
-                }
-                Surface(
-                    onClick = onOpenDesignLab,
-                    shape = RoundedCornerShape(999.dp),
-                    color = GlassFillBright,
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text("Design Lab", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Surface(
+                        onClick = onOpenDesignLab,
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("Design Lab", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        }
                     }
                 }
             }
-            SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                Text(report, color = TextSecondary, fontSize = 12.sp, modifier = Modifier.padding(14.dp))
+            item {
+                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Text(report, color = TextSecondary, fontSize = 12.sp, modifier = Modifier.padding(14.dp))
+                }
+            }
+            item {
+                SpatialGlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showSearchScores = !showSearchScores },
+                    shape = RoundedCornerShape(16.dp),
+                    auroraAccent = if (showSearchScores) FrostCyan else null
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (showSearchScores) "Hide Search Score Breakdown" else "Search Score Breakdown (Debug)",
+                            color = FrostCyan,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (showSearchScores) {
+                            if (searchDebug == null) {
+                                Text("Run any Universe search (2+ chars) to inspect scoring.", color = TextSecondary, fontSize = 12.sp)
+                            } else {
+                                Text(
+                                    text = "Query: \"${searchDebug.rawQuery}\" -> clean=\"${searchDebug.cleanQuery}\" | typeHint=${searchDebug.mediaTypeHint ?: "-"} | yearHint=${searchDebug.yearHint ?: "-"} | cat=${searchDebug.activeCategory} | pool=${searchDebug.fetchedPoolSize}->${searchDebug.mergedPoolSize}",
+                                    color = PureWhite,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                searchDebug.topEntries.forEachIndexed { idx, entry ->
+                                    Text(
+                                        text = "${idx + 1}. ${entry.title} (${entry.mediaType}, ${entry.year ?: "?"}) = ${entry.total} [txt:${entry.textMatchScore} ${entry.matchReason}, pop:${entry.popularityBonus}, vote:${entry.voteBonus}, rate:${entry.ratingBonus}, rec:${entry.recencyBonus}, int:${entry.intentBonus}, vlt:${entry.vaultBonus}]",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

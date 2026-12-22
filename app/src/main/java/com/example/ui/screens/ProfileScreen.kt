@@ -130,6 +130,18 @@ fun ProfileScreen(
     onOpenHealth: () -> Unit,
     onOpenDataSources: () -> Unit,
     onOpenDevLogs: () -> Unit,
+    statusNotifPrefs: Map<String, Boolean> = mapOf(
+        "watching" to true,
+        "watchlist" to true,
+        "onhold" to true,
+        "completed" to true,
+        "dropped" to false
+    ),
+    radarLastRunAt: Long? = null,
+    timelineSagaNotifOn: Boolean = true,
+    onStatusNotifChange: (String, Boolean) -> Unit = { _, _ -> },
+    onTimelineSagaNotifChange: (Boolean) -> Unit = {},
+    onCheckRadarNow: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -291,13 +303,100 @@ fun ProfileScreen(
                     haptics.selection(view, hapticsEnabled, activeTier)
                     onShowBacklogChange(it)
                 }
-                SettingsSwitchRow("Episode Release Alerts", "Local alerts for Watching titles only", notifOn) { enable ->
+                SettingsSwitchRow("Release & Season Alerts", "Background radar every 12h on Wi-Fi", notifOn) { enable ->
                     haptics.selection(view, hapticsEnabled, activeTier)
                     if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
                         if (granted) onNotifChange(true) else notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
                         onNotifChange(enable)
+                    }
+                }
+                val lastCheckedText = remember(radarLastRunAt) {
+                    if (radarLastRunAt == null || radarLastRunAt <= 0L) "Not checked yet"
+                    else {
+                        val minsAgo = ((NovaTextUtils.utcNowMs() - radarLastRunAt) / 60_000L).coerceAtLeast(0L)
+                        when {
+                            minsAgo < 2 -> "Just now"
+                            minsAgo < 60 -> "$minsAgo min ago"
+                            minsAgo < 1440 -> "${minsAgo / 60}h ago"
+                            else -> "${minsAgo / 1440}d ago"
+                        }
+                    }
+                }
+                if (notifOn) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 8.dp)
+                    ) {
+                        Text(
+                            "Alert Lists (All 5 Vault Lists)",
+                            color = TextTertiary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                        )
+                        listOf(
+                            Triple("watching", "Watching", "New episodes & upcoming seasons"),
+                            Triple("watchlist", "Watchlist / Plan", "Premiere unlocks & new seasons"),
+                            Triple("onhold", "On Hold", "Returning seasons & new cours"),
+                            Triple("completed", "Completed", "New seasons & sequel movies"),
+                            Triple("dropped", "Dropped", "Optional updates for dropped titles")
+                        ).forEach { (key, label, sub) ->
+                            SettingsSwitchRow(
+                                title = label,
+                                subtitle = sub,
+                                checked = statusNotifPrefs[key] ?: (key != "dropped")
+                            ) { checked ->
+                                haptics.selection(view, hapticsEnabled, activeTier)
+                                onStatusNotifChange(key, checked)
+                            }
+                        }
+                        SettingsSwitchRow(
+                            title = "Timeline & Future Saga Alerts",
+                            subtitle = "Auto-add & notify for new phases, arcs, and movies",
+                            checked = timelineSagaNotifOn
+                        ) { checked ->
+                            haptics.selection(view, hapticsEnabled, activeTier)
+                            onTimelineSagaNotifChange(checked)
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Radar last checked: $lastCheckedText",
+                        color = TextTertiary,
+                        fontSize = 11.sp
+                    )
+                    Surface(
+                        onClick = {
+                            haptics.selection(view, hapticsEnabled, activeTier)
+                            onCheckRadarNow()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = FrostCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("radar_check_now_button")
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Check now",
+                                color = FrostCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }

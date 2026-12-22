@@ -60,7 +60,8 @@ data class BlueprintNode(
     val runtimeMin: Int? = null,
     val canonClass: StoryCanonClass = StoryCanonClass.CANON,
     val isBreakpoint: Boolean = false,
-    val breakpointNote: String? = null
+    val breakpointNote: String? = null,
+    val posterUrl: String? = null
 ) {
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
 }
@@ -76,7 +77,9 @@ data class StoryOrderBlueprint(
     val nodes: List<BlueprintNode> = emptyList(),
     /** Map of canonical key ("anilist:20") -> compact filler episode ranges. */
     val fillerRangesByKey: Map<String, List<EpisodeRange>> = emptyMap(),
-    val fillerSummaryNote: String? = null
+    val fillerSummaryNote: String? = null,
+    val logoUrl: String? = null,
+    val accentHex: String? = null
 ) {
     val hasFillerContent: Boolean
         get() = fillerRangesByKey.values.any { it.isNotEmpty() } || nodes.any { it.canonClass.isPureFiller }
@@ -231,7 +234,9 @@ data class StoryTimelineNode(
     val skippedFillerCount: Int = 0,
     val nextAiringAt: Long? = null,
     val nextAiringEp: Int? = null,
-    val isCurrentDetail: Boolean = false
+    val isCurrentDetail: Boolean = false,
+    val totalSeasons: Int? = null,
+    val wholeSeriesTotalEpisodes: Int? = null
 ) {
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
     val isMovieOrSpecial: Boolean
@@ -264,7 +269,8 @@ data class ResolvedStoryTimeline(
     val upNextNodeIndex: Int? = null,
     val nextBreakpointCallout: String? = null,
     val progressFraction: Float = 0f,
-    val sourceLabel: String = "Live Graph" // "Curated Order", "TMDB Collection", "Live Graph", "Release Date"
+    val sourceLabel: String = "Live Graph", // "Curated Order", "TMDB Collection", "Live Graph", "Release Date"
+    val logoUrl: String? = null
 )
 
 /**
@@ -351,7 +357,8 @@ object BlueprintCatalogParser {
                             runtimeMin = no.optInt("runtimeMin", -1).takeIf { it > 0 },
                             canonClass = StoryCanonClass.fromKey(no.optString("canon", "canon")),
                             isBreakpoint = no.optBoolean("breakpoint", false),
-                            breakpointNote = no.optString("note", "").takeIf { it.isNotBlank() && it != "null" }
+                            breakpointNote = no.optString("note", "").takeIf { it.isNotBlank() && it != "null" },
+                            posterUrl = no.optString("posterUrl", "").takeIf { it.isNotBlank() && it != "null" }
                         )
                     )
                 }
@@ -377,7 +384,9 @@ object BlueprintCatalogParser {
                         matchTitleKeywords = matchTitles,
                         nodes = nodes,
                         fillerRangesByKey = fillerMap,
-                        fillerSummaryNote = obj.optString("fillerNote", "").takeIf { it.isNotBlank() && it != "null" }
+                        fillerSummaryNote = obj.optString("fillerNote", "").takeIf { it.isNotBlank() && it != "null" },
+                        logoUrl = obj.optString("logoUrl", "").takeIf { it.isNotBlank() && it != "null" },
+                        accentHex = obj.optString("accentHex", "").takeIf { it.isNotBlank() && it != "null" }
                     )
                 )
             }

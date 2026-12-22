@@ -152,6 +152,7 @@ fun UniverseScreen(
     onQuickAdd: (UnifiedMediaSummary) -> Unit,
     onCreateCustom: () -> Unit,
     onLoadMore: () -> Unit,
+    onLoadMoreSearch: () -> Unit = {},
     onGoToVault: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
@@ -162,6 +163,7 @@ fun UniverseScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
+    val searchListState = rememberLazyListState()
     val vaultMap = remember(vaultItems) { CanonicalMediaMatcher.buildVaultMap(vaultItems) }
     val categories = UniversalSearchEngine.CATEGORY_CHIPS
     val hasActiveFacets = state.selectedGenre != null || state.selectedYearFilter != null || state.activeDiscoveryTag != null
@@ -429,9 +431,37 @@ fun UniverseScreen(
 
                     val grouped = state.groupedSearch
                     val hasAnyHits = grouped.hasAnyResults || state.searchResults.isNotEmpty()
+                    val allMainline = if (grouped.hasAnyResults) grouped.mainline else state.searchResults
+                    val visibleMainline = remember(allMainline, state.visibleSearchLimit) {
+                        allMainline.take(state.visibleSearchLimit)
+                    }
+                    val hasMoreSearch = visibleMainline.size < allMainline.size
+                    val queryResetKey = remember(state.searchQuery) {
+                        UniversalSearchEngine.cacheKeyFor(state.searchQuery)
+                    }
+                    var lastResetKey by remember { mutableStateOf(queryResetKey) }
+                    LaunchedEffect(queryResetKey) {
+                        if (queryResetKey != lastResetKey) {
+                            lastResetKey = queryResetKey
+                            searchListState.scrollToItem(0)
+                        }
+                    }
+                    LaunchedEffect(searchListState, visibleMainline.size, hasMoreSearch) {
+                        if (!hasMoreSearch) return@LaunchedEffect
+                        snapshotFlow {
+                            val lastVisible = searchListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            val total = searchListState.layoutInfo.totalItemsCount
+                            total > 0 && lastVisible >= total - 4
+                        }
+                            .distinctUntilChanged()
+                            .collect { nearEnd ->
+                                if (nearEnd) onLoadMoreSearch()
+                            }
+                    }
                     var extrasExpanded by remember(state.searchQuery, state.selectedCategory) { mutableStateOf(false) }
 
                     LazyColumn(
+                        state = searchListState,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -493,15 +523,15 @@ fun UniverseScreen(
                                 }
                             }
 
-                            val mainlineItems = if (grouped.hasAnyResults) grouped.mainline else state.searchResults
+                            val mainlineItems = visibleMainline
                             val showSectionHeaders = grouped.playlistCards.isNotEmpty() || grouped.keyMovies.isNotEmpty() || grouped.extras.isNotEmpty()
 
-                            // Tier 2: Mainline Series (logical sequence)
+                            // Flat globally ranked results (pages of 20)
                             if (mainlineItems.isNotEmpty()) {
                                 if (showSectionHeaders) {
                                     item(key = "tier_header_mainline") {
                                         SearchTierSectionLabel(
-                                            text = if (grouped.isCuratedGrouping) "MAINLINE · WATCH ORDER" else "MAINLINE",
+                                            text = "TOP RESULTS · ${allMainline.size}",
                                             accent = FrostCyan
                                         )
                                     }
@@ -529,6 +559,29 @@ fun UniverseScreen(
                                             onQuickAdd(item)
                                         }
                                     )
+                                }
+                                if (hasMoreSearch) {
+                                    item(key = "search_load_more_footer") {
+                                        Surface(
+                                            onClick = onLoadMoreSearch,
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = Onyx,
+                                            border = BorderStroke(1.dp, GlassBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("search_load_more")
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
+                                                Text(
+                                                    text = "Load more (${allMainline.size - visibleMainline.size} remaining)",
+                                                    color = FrostCyan,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
