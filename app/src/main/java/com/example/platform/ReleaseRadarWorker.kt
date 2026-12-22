@@ -85,6 +85,41 @@ class ReleaseRadarWorker(
                         NotificationHelper.postTimelineUpdateAlert(applicationContext, plan)
                     }
                 }
+                val activeItemsForHubs = dao.getAllActiveItems()
+                val timelineHubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+                    allItems = activeItemsForHubs,
+                    catalog = catalog,
+                    orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
+                    globalSkipFiller = true,
+                    nowUtcMs = now
+                )
+                val alertedKeys = appliedPlans.map { it.blueprintKey }.toSet()
+                for (hub in timelineHubs) {
+                    val recKey = com.example.domain.TimelineRecheckScheduler.settingsKeyFor(hub.franchiseKey)
+                    val prevRec = com.example.domain.TimelineRecheckRecord.fromJson(dao.getSetting(recKey))
+                    if (!com.example.domain.TimelineRecheckScheduler.isDueForRecheck(
+                            record = prevRec,
+                            isCompletedTimeline = hub.isCompletedTimeline,
+                            nowMs = now,
+                            forceCheck = forceCheckAll
+                        )
+                    ) {
+                        continue
+                    }
+                    val (updatedRec, alertPlan) = com.example.domain.TimelineRecheckScheduler.evaluateTimelineChangeAlert(
+                        hub = hub,
+                        previous = prevRec,
+                        nowMs = now
+                    )
+                    repo.setSetting(recKey, updatedRec.toJson())
+                    if (alertPlan != null &&
+                        masterNotifOn &&
+                        timelineSagaNotifOn &&
+                        hub.franchiseKey !in alertedKeys
+                    ) {
+                        NotificationHelper.postTimelineUpdateAlert(applicationContext, alertPlan)
+                    }
+                }
             }
 
             // Step 3: Gentle per-item fallback checks ONLY for tracked titles not yet covered by edge digest

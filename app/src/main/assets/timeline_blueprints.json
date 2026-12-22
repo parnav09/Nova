@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "blueprints": [
     {
       "key": "naruto",
@@ -125,12 +125,15 @@
       "key": "jjk",
       "name": "Jujutsu Kaisen",
       "scope": "anilist",
-      "matchKeys": ["anilist:113415", "anilist:131573", "anilist:145064"],
+      "version": 2,
+      "matchKeys": ["anilist:113415", "anilist:131573", "anilist:145064", "anilist:172463"],
       "matchTitles": ["Jujutsu Kaisen"],
       "nodes": [
         { "source": "anilist", "id": "131573", "mediaType": "movie", "title": "Jujutsu Kaisen 0", "format": "MOVIE", "phase": "Prequel", "releaseDate": "2021-12-24", "runtimeMin": 105, "canon": "canon", "breakpoint": true, "note": "Chronological prequel set 1 year before S1" },
         { "source": "anilist", "id": "113415", "mediaType": "anime", "title": "Jujutsu Kaisen", "format": "TV", "phase": "Main Series", "releaseDate": "2020-10-03", "totalEp": 24, "canon": "canon" },
-        { "source": "anilist", "id": "145064", "mediaType": "anime", "title": "Jujutsu Kaisen Season 2", "format": "TV", "phase": "Main Series", "releaseDate": "2023-07-06", "totalEp": 23, "canon": "canon" }
+        { "source": "anilist", "id": "145064", "mediaType": "anime", "title": "Jujutsu Kaisen Season 2", "format": "TV", "phase": "Main Series", "releaseDate": "2023-07-06", "totalEp": 23, "canon": "canon" },
+        { "source": "anilist", "id": "172463", "mediaType": "anime", "title": "Jujutsu Kaisen Season 3: The Culling Game – Part 1", "format": "TV", "phase": "Culling Game", "releaseDate": "2026-01-09", "totalEp": 12, "canon": "canon", "note": "First cour of the Culling Game Arc (completed Mar 2026)" },
+        { "source": "anilist", "id": "upcoming_jjk_s4_culling_game_pt2", "mediaType": "anime", "title": "Jujutsu Kaisen Season 4: The Culling Game – Part 2", "format": "TV", "phase": "Culling Game", "releaseDate": "2027-10-01", "canon": "canon", "note": "Announced for October 2027 · Official ID will sync automatically once live" }
       ]
     },
     {

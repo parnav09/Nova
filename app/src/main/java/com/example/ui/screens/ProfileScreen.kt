@@ -210,16 +210,41 @@ fun ProfileScreen(
                         }
                     }
 
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        ProfileStat("Watch Time", NovaTextUtils.formatMinutes(stats.totalWatchMinutes))
-                        ProfileStat("Today", NovaTextUtils.formatMinutes(stats.todayWatchMinutes))
-                        ProfileStat("Reading", NovaTextUtils.formatMinutes(stats.totalReadingMinutes))
+                    var showExactHours by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showExactHours = !showExactHours }
+                            .testTag("profile_stats_duration_row"),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        ProfileStat(
+                            "Watch Time",
+                            if (showExactHours) NovaTextUtils.formatExactHours(stats.totalWatchMinutes)
+                            else NovaTextUtils.formatMinutes(stats.totalWatchMinutes)
+                        )
+                        ProfileStat(
+                            "Today",
+                            if (showExactHours) NovaTextUtils.formatExactHours(stats.todayWatchMinutes)
+                            else NovaTextUtils.formatMinutes(stats.todayWatchMinutes)
+                        )
+                        ProfileStat(
+                            "Reading",
+                            if (showExactHours) NovaTextUtils.formatExactHours(stats.totalReadingMinutes)
+                            else NovaTextUtils.formatMinutes(stats.totalReadingMinutes)
+                        )
                     }
                     if (showBacklog) {
+                        val backlogText = if (showExactHours) {
+                            "about ${NovaTextUtils.formatExactHours(stats.backlogMinutes)}"
+                        } else {
+                            NovaTextUtils.formatMinutes(stats.backlogMinutes, true)
+                        }
                         Text(
-                            text = "Backlog: ${NovaTextUtils.formatMinutes(stats.backlogMinutes, true)} across Watching & Watchlist",
+                            text = "Backlog: $backlogText across Watching & Watchlist",
                             color = TextSecondary,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { showExactHours = !showExactHours }
                         )
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

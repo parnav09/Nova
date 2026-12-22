@@ -1200,18 +1200,27 @@ class TmdbClient(
         )
     }
 
-    suspend fun fetchKoreanDramas(page: Int = 1, posterWidth: Int = 780): ProviderResult<List<UnifiedMediaSummary>> {
+    suspend fun fetchKoreanDramas(
+        page: Int = 1,
+        posterWidth: Int = 780,
+        sortBy: String = "popularity.desc",
+        withGenres: String? = null,
+        airingOnly: Boolean = false
+    ): ProviderResult<List<UnifiedMediaSummary>> {
         logStartupConfigOnce()
         if (!isConfigured) {
             logMisconfigured("/discover/tv?origin=KR")
             return ProviderResult.Error("auth", "TMDB key not configured")
         }
+        val genreParam = withGenres?.takeIf { it.isNotBlank() }?.let { "&with_genres=$it" }.orEmpty()
+        val statusParam = if (airingOnly) "&with_status=0" else ""
+        val voteFloor = if (sortBy == "vote_average.desc") "&vote_count.gte=60" else ""
         return fetchList(
-            "/discover/tv?language=en-US&include_adult=false&with_origin_country=KR&sort_by=popularity.desc&page=$page",
+            "/discover/tv?language=en-US&include_adult=false&with_origin_country=KR&without_genres=16&sort_by=$sortBy$genreParam$statusParam$voteFloor&page=$page",
             "tv",
             posterWidth,
-            excludeJpAnimatedTv = false,
-            excludeJpAnimatedMovies = false
+            excludeJpAnimatedTv = true,
+            excludeJpAnimatedMovies = true
         )
     }
 
@@ -1357,8 +1366,7 @@ class TmdbClient(
                                 }
                             }
                         }
-                        val usedLabels = mutableSetOf<String>()
-                        val regularSeasons = seasons
+                        val rawRegularSeasons = seasons
                             .filter { it.seasonNumber > 0 }
                             .ifEmpty { seasons }
                             .sortedWith(
@@ -1368,17 +1376,7 @@ class TmdbClient(
                                     { it.seasonNumber }
                                 )
                             )
-                            .map { s ->
-                                val part = FranchiseSeasonEngine.extractPartNumber(s.title)
-                                var assignedPart = part ?: 1
-                                var label = if (assignedPart >= 2) "S${s.seasonNumber} P$assignedPart" else "S${s.seasonNumber}"
-                                while (label in usedLabels) {
-                                    assignedPart += 1
-                                    label = "S${s.seasonNumber} P$assignedPart"
-                                }
-                                usedLabels.add(label)
-                                s.copy(partNumber = assignedPart.takeIf { it >= 2 }, label = label)
-                            }
+                        val regularSeasons = com.example.domain.SeasonPartConsolidator.consolidateSeasons(rawRegularSeasons)
                         val specialSeasonsExtras = if (!isMovie) {
                             seasons.filter { it.seasonNumber == 0 }.map { sp ->
                                 UnifiedRelation(

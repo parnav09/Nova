@@ -678,6 +678,7 @@ private fun UniverseTabHost(viewModel: NovaViewModel) {
         state = universeState,
         vaultItems = activeItems,
         onSelectCategory = viewModel::setUniverseCategory,
+        onSelectSubFilter = viewModel::setUniverseSubFilter,
         onSearchChange = viewModel::onUniverseSearchQueryChange,
         onSearchFocusChange = viewModel::setUniverseSearchFocused,
         onSubmitSearch = viewModel::submitUniverseSearch,
@@ -694,6 +695,7 @@ private fun UniverseTabHost(viewModel: NovaViewModel) {
         onQuickAdd = viewModel::quickAddFromUniverse,
         onCreateCustom = { viewModel.openPlusSheet() },
         onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
+        onLoadMoreSections = viewModel::loadMoreUniverseSections,
         onLoadMoreSearch = viewModel::loadMoreSearchResults,
         onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
         onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }

@@ -136,6 +136,7 @@ fun UniverseScreen(
     state: UniverseState,
     vaultItems: List<MediaItemEntity>,
     onSelectCategory: (String) -> Unit,
+    onSelectSubFilter: (String?) -> Unit = {},
     onSearchChange: (String) -> Unit,
     onSearchFocusChange: (Boolean) -> Unit = {},
     onSubmitSearch: (String) -> Unit = {},
@@ -152,6 +153,7 @@ fun UniverseScreen(
     onQuickAdd: (UnifiedMediaSummary) -> Unit,
     onCreateCustom: () -> Unit,
     onLoadMore: () -> Unit,
+    onLoadMoreSections: () -> Unit = {},
     onLoadMoreSearch: () -> Unit = {},
     onGoToVault: () -> Unit,
     onRetry: () -> Unit,
@@ -741,7 +743,11 @@ fun UniverseScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Your personal Vault is always ready offline. We'll reconnect quietly once signal stabilizes.",
+                        text = if (state.offlineClearedNotice) {
+                            "Discovery cache cleared automatically to stay fresh. Your Vault, Timelines, Tags, and Backups stay safe offline."
+                        } else {
+                            "Your personal Vault is always ready offline. We'll reconnect quietly once signal stabilizes."
+                        },
                         color = TextSecondary,
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center
@@ -826,17 +832,92 @@ fun UniverseScreen(
                 }
             }
 
-            // Live 3D Cover-Flow Carousel + Bento Discovery Rails
+            // Live 3D Cover-Flow Carousel + Category-Scoped Sub-Filters + Infinite Discovery Rails
             else -> {
+                val subFilters = remember(state.selectedCategory) {
+                    com.example.domain.UniverseDiscoveryFeedEngine.subFiltersFor(state.selectedCategory)
+                }
+                val filteredTrending = remember(state.selectedCategory, state.selectedSubFilter, state.trending) {
+                    com.example.domain.UniverseDiscoveryFeedEngine.applySubFilter(
+                        state.selectedCategory,
+                        state.selectedSubFilter,
+                        state.trending
+                    )
+                }
+                val filteredSections = remember(state.selectedCategory, state.selectedSubFilter, state.sections) {
+                    if (state.selectedSubFilter.isNullOrBlank()) state.sections
+                    else state.sections.mapNotNull { sec ->
+                        val matching = com.example.domain.UniverseDiscoveryFeedEngine.applySubFilter(
+                            state.selectedCategory,
+                            state.selectedSubFilter,
+                            sec.items
+                        )
+                        if (matching.isNotEmpty()) sec.copy(items = matching) else null
+                    }
+                }
+
+                // Infinite vertical scroll trigger: load next discovery wave when near bottom
+                LaunchedEffect(listState, state.selectedCategory, state.sections.size, state.hasMoreSections, state.isLoadingMoreSections, state.selectedSubFilter) {
+                    if (!state.hasMoreSections || state.isLoadingMoreSections || !state.selectedSubFilter.isNullOrBlank()) return@LaunchedEffect
+                    snapshotFlow {
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                        val total = listState.layoutInfo.totalItemsCount
+                        total > 0 && lastVisible >= total - 2
+                    }
+                        .distinctUntilChanged()
+                        .collect { nearEnd ->
+                            if (nearEnd) onLoadMoreSections()
+                        }
+                }
+
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 124.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                    val featured = state.trending.take(7)
+                    if (subFilters.isNotEmpty()) {
+                        item(key = "universe_subfilters_${state.selectedCategory}") {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                items(subFilters, key = { "sub_${state.selectedCategory}_${it.key}" }) { chip ->
+                                    val selected = state.selectedSubFilter == chip.key
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onSelectSubFilter(chip.key)
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (selected) ChampagneGold.copy(alpha = 0.2f) else Onyx,
+                                        border = BorderStroke(1.dp, if (selected) ChampagneGold else GlassBorder),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("universe_subfilter_${chip.key}")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = chip.label,
+                                                color = if (selected) ChampagneGold else TextSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val featured = filteredTrending.take(7)
                     if (featured.isNotEmpty()) {
-                        item {
+                        item(key = "hero_carousel_${state.selectedCategory}_${state.selectedSubFilter.orEmpty()}") {
                             val pagerState = rememberPagerState(initialPage = 0, pageCount = { featured.size })
 
                             LaunchedEffect(pagerState.currentPage) {
@@ -885,8 +966,8 @@ fun UniverseScreen(
                         }
                     }
 
-                    // Subtle non-blocking notice if TMDB is missing or returned an error on any TMDB-mixed tab
-                    if (state.tmdbAuthNotice != null && state.selectedCategory in setOf("all", "movies", "series")) {
+                    // Subtle non-blocking notice if TMDB is missing or returned an error on any TMDB-backed tab
+                    if (state.tmdbAuthNotice != null && state.selectedCategory in setOf("all", "movies", "series", "kdrama")) {
                         item(key = "tmdb_notice") {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -897,7 +978,7 @@ fun UniverseScreen(
                                     .padding(horizontal = 16.dp)
                             ) {
                                 Text(
-                                    text = state.tmdbAuthNotice ?: "TMDB unavailable. Check TMDB_API_KEY in Secrets for live Movies and Series.",
+                                    text = state.tmdbAuthNotice ?: "TMDB unavailable. Check TMDB_API_KEY in Secrets for live Movies, Series, and K-Dramas.",
                                     color = TextSecondary,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -906,8 +987,8 @@ fun UniverseScreen(
                         }
                     }
 
-                    // Curated Virtualized Infinite-Loop Horizontal Rails (top Trending rail prominently placed first!)
-                    val rails = state.sections
+                    // Curated Virtualized Infinite-Loop Horizontal Rails
+                    val rails = filteredSections
                     if (rails.isNotEmpty()) {
                         items(
                             items = rails,
@@ -932,10 +1013,38 @@ fun UniverseScreen(
                                 }
                             )
                         }
-                    } else if (state.trending.size > 1) {
+                    } else if (!state.selectedSubFilter.isNullOrBlank()) {
+                        item(key = "subfilter_empty") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "No loaded titles match this filter yet",
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                                Surface(
+                                    onClick = { onSelectSubFilter(null) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = GlassFillBright,
+                                    border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.5f)),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
+                                        Text("Reset Filter", color = FrostCyan, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (filteredTrending.size > 1) {
                         item(key = "fallback_trending_rail") {
                             InfiniteLoopPosterRail(
-                                section = UnifiedSection("trending_now", "Trending Now", "${state.trending.size} looping", state.trending.take(TrendingLoopBuffer.MAX_TRENDING_POOL)),
+                                section = UnifiedSection("trending_now", "Trending Now", "${filteredTrending.size} looping", filteredTrending.take(TrendingLoopBuffer.MAX_TRENDING_POOL)),
                                 vaultMap = vaultMap,
                                 isParentSettled = isVerticalSettled,
                                 showLoopProgress = true,
@@ -951,6 +1060,34 @@ fun UniverseScreen(
                                     onQuickAdd(item)
                                 }
                             )
+                        }
+                    }
+
+                    // Smooth shimmer skeleton tail while loading infinite discovery wave
+                    if (state.isLoadingMoreSections) {
+                        item(key = "universe_wave_shimmer") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SkeletonGloss(
+                                    modifier = Modifier
+                                        .padding(horizontal = 16.dp)
+                                        .width(172.dp)
+                                        .height(18.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(4) {
+                                        SkeletonGloss(
+                                            modifier = Modifier
+                                                .width(142.dp)
+                                                .height(213.dp),
+                                            shape = RoundedCornerShape(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

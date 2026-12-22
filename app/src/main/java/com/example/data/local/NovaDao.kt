@@ -179,6 +179,9 @@ interface NovaDao {
     @Query("DELETE FROM meta_cache WHERE expires_at <= :nowUtc")
     suspend fun purgeExpiredMetaCache(nowUtc: Long)
 
+    @Query("DELETE FROM meta_cache WHERE key LIKE :prefix || '%'")
+    suspend fun deleteMetaCacheByPrefix(prefix: String)
+
     @Query("DELETE FROM meta_cache")
     suspend fun clearAllMetaCache()
 

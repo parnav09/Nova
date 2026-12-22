@@ -742,13 +742,7 @@ fun DetailsScreen(
                                             season.isUpcoming -> WatchlistGold.copy(alpha = 0.45f)
                                             else -> GlassBorder
                                         }
-                                        val meta = when {
-                                            season.isUpcoming -> "Upcoming"
-                                            season.episodeCount != null && season.episodeCount > 0 -> "${season.episodeCount} ep"
-                                            season.year.isNotBlank() -> season.year
-                                            season.partNumber != null && season.partNumber >= 2 -> "Part ${season.partNumber}"
-                                            else -> "Season ${season.seasonNumber}"
-                                        }
+                                        val meta = com.example.domain.SeasonPartConsolidator.formatSeasonChipMeta(season, activeRemote.seasons)
                                         Surface(
                                             onClick = {
                                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)

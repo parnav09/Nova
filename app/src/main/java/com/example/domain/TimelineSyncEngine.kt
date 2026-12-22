@@ -49,6 +49,7 @@ object TimelineSyncEngine {
 
             val missingCanon = bp.nodes.filter { node ->
                 !node.canonClass.isPureFiller &&
+                    !SeasonPartConsolidator.isSymbolicPlaceholderId(node.providerId) &&
                     node.canonicalKey !in activeKeys &&
                     node.canonicalKey !in trashedKeys
             }

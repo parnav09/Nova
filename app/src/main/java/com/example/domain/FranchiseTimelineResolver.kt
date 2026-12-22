@@ -447,7 +447,7 @@ object FranchiseTimelineResolver {
                     partNumber = finalPart.takeIf { it >= 2 },
                     label = label
                 )
-            }
+            }.let { SeasonPartConsolidator.consolidateSeasons(it) }
         } else {
             emptyList()
         }

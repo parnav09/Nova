@@ -113,15 +113,67 @@ object NovaTextUtils {
 
     fun formatMinutes(totalMinutes: Int, isEstimated: Boolean = false): String {
         val safe = totalMinutes.coerceAtLeast(0)
+        val raw = when {
+            safe == 0 -> "0 min"
+            safe < 60 -> "$safe min"
+            safe < 1_440 -> {
+                val hours = safe / 60
+                val mins = safe % 60
+                if (mins == 0) "${hours}h" else "${hours}h ${mins}m"
+            }
+            safe < 525_600 -> {
+                val totalHours = safe / 60
+                val days = totalHours / 24
+                val hours = totalHours % 24
+                if (hours == 0) "${days}d" else "${days}d ${hours}h"
+            }
+            else -> {
+                val totalDays = safe / 1_440
+                val years = totalDays / 365
+                val days = totalDays % 365
+                if (days == 0) "${years}y" else "${years}y ${days}d"
+            }
+        }
+        return if (isEstimated && safe > 0) "about $raw" else raw
+    }
+
+    /** Exact hours & minutes breakdown for tap-to-inspect tooltips and detail screens (e.g., "89h 39m"). */
+    fun formatExactHours(totalMinutes: Int): String {
+        val safe = totalMinutes.coerceAtLeast(0)
         val hours = safe / 60
         val mins = safe % 60
-        val raw = when {
+        return when {
             safe == 0 -> "0 min"
             hours == 0 -> "$mins min"
             mins == 0 -> "${hours}h"
             else -> "${hours}h ${mins}m"
         }
-        return if (isEstimated && safe > 0) "about $raw" else raw
+    }
+
+    /** Ultra-compact auto-scaled duration for tight pill badges (e.g., "14h 20m", "3d 17h", "1y 24d"). */
+    fun formatMinutesCompact(totalMinutes: Int): String {
+        val safe = totalMinutes.coerceAtLeast(0)
+        return when {
+            safe == 0 -> "0m"
+            safe < 60 -> "${safe}m"
+            safe < 1_440 -> {
+                val hours = safe / 60
+                val mins = safe % 60
+                if (mins == 0) "${hours}h" else "${hours}h ${mins}m"
+            }
+            safe < 525_600 -> {
+                val totalHours = safe / 60
+                val days = totalHours / 24
+                val hours = totalHours % 24
+                if (hours == 0) "${days}d" else "${days}d ${hours}h"
+            }
+            else -> {
+                val totalDays = safe / 1_440
+                val years = totalDays / 365
+                val days = totalDays % 365
+                if (days == 0) "${years}y" else "${years}y ${days}d"
+            }
+        }
     }
 
     fun localDayKey(utcMs: Long, timeZone: TimeZone = TimeZone.getDefault()): String {

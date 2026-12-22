@@ -147,7 +147,9 @@ class FranchiseIntegrityUnitTest {
         for (bp in catalog.blueprints) {
             val wrongKeys = bp.idCorrections.map { it.normalizedWrongKey }.toSet()
             for (node in bp.nodes) {
-                assertTrue("ID must be numeric for ${node.title}: ${node.providerId}", node.providerId.all { it.isDigit() })
+                val validId = node.providerId.all { it.isDigit() } ||
+                    com.example.domain.SeasonPartConsolidator.isSymbolicPlaceholderId(node.providerId)
+                assertTrue("ID must be numeric (or symbolic upcoming placeholder) for ${node.title}: ${node.providerId}", validId)
                 assertFalse("Superseded wrongKey ${node.canonicalKey} leaked into ${bp.key}", node.canonicalKey in wrongKeys)
                 idToTitles.getOrPut(node.canonicalKey) { mutableSetOf() }.add(node.title.lowercase())
             }

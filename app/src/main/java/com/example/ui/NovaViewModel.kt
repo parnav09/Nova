@@ -143,7 +143,12 @@ data class UniverseState(
     val currentPage: Int = 1,
     val visibleSearchLimit: Int = UniversalSearchEngine.PAGE_SIZE,
     val tmdbConfigured: Boolean = false,
-    val tmdbAuthNotice: String? = null
+    val tmdbAuthNotice: String? = null,
+    val selectedSubFilter: String? = null,
+    val sectionWave: Int = 1,
+    val isLoadingMoreSections: Boolean = false,
+    val hasMoreSections: Boolean = true,
+    val offlineClearedNotice: Boolean = false
 )
 
 data class PlusSheetState(
@@ -488,12 +493,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     )
     private var bingeSession: BingeToastSession? = null
 
+    private var universeWaveJob: Job? = null
+    private var lastObservedOnline: Boolean? = null
+
     private data class CachedUniverseTab(
         val fetchedAtMs: Long,
         val trending: List<UnifiedMediaSummary>,
         val upcoming: List<UnifiedMediaSummary>,
         val sections: List<UnifiedSection>,
-        val tmdbAuthNotice: String?
+        val tmdbAuthNotice: String?,
+        val sectionWave: Int = 1,
+        val hasMoreSections: Boolean = true
     )
     private val universeSessionCache = mutableMapOf<String, CachedUniverseTab>()
     private val universeCacheTtlMs = 10L * 60_000L
@@ -565,6 +575,26 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { repo.normalizeLegacyTagsIfNeeded(effectiveCatalog) }
                     ensureFranchiseLogosLoaded(effectiveCatalog)
                 }
+            }
+
+            // Reactive online/offline watcher: evict ONLY ephemeral Universe browse cache when offline;
+            // auto-refresh active Universe tab smoothly when back online. Never touches Vault/Timelines/Tags/Backups!
+            launch {
+                com.example.platform.ConnectivityObserver.observeOnline(getApplication())
+                    .collect { isOnline ->
+                        val prev = lastObservedOnline
+                        lastObservedOnline = isOnline
+                        if (!isOnline) {
+                            evictEphemeralUniverseCacheOnOffline()
+                        } else if (prev == false) {
+                            val activeCat = _universeState.value.selectedCategory
+                            _universeState.value = _universeState.value.copy(
+                                isOffline = false,
+                                offlineClearedNotice = false
+                            )
+                            loadUniverseDiscovery(activeCat, resetPage = true, forceRefresh = true)
+                        }
+                    }
             }
 
             // First launch lands on Universe; later launches land on Home (Blueprint 3.2)
@@ -1196,10 +1226,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Universe Discovery & Search (Blueprint 3.4, 10.6) ---
     fun setUniverseCategory(category: String) {
+        val normalized = category.lowercase(java.util.Locale.ROOT)
         val current = _universeState.value
+        universeWaveJob?.cancel()
         _universeState.value = current.copy(
-            selectedCategory = category,
+            selectedCategory = normalized,
+            selectedSubFilter = null,
             currentPage = 1,
+            sectionWave = 1,
+            hasMoreSections = true,
+            isLoadingMoreSections = false,
             tmdbAuthNotice = null
         )
         val hasFacetMode = current.searchQuery.trim().isNotEmpty() ||
@@ -1240,11 +1276,43 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         return AniListClient.annotateMultiSeason(items.distinctBy { "${it.source}:${it.providerId}" })
     }
 
+    fun setUniverseSubFilter(subFilterKey: String?) {
+        val current = _universeState.value
+        val next = if (current.selectedSubFilter == subFilterKey) null else subFilterKey
+        _universeState.value = current.copy(selectedSubFilter = next)
+    }
+
+    private fun evictEphemeralUniverseCacheOnOffline() {
+        universeDiscoveryJob?.cancel()
+        universeWaveJob?.cancel()
+        universeSessionCache.clear()
+        _universeState.value = _universeState.value.copy(
+            trending = emptyList(),
+            upcoming = emptyList(),
+            sections = emptyList(),
+            isLoading = false,
+            isLoadingMore = false,
+            isLoadingMoreSections = false,
+            isOffline = true,
+            offlineClearedNotice = true,
+            sectionWave = 1,
+            hasMoreSections = true
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.clearEphemeralUniverseCache() }
+        }
+    }
+
     fun loadUniverseDiscovery(category: String, resetPage: Boolean, forceRefresh: Boolean = false) {
-        val normalizedCategory = if (category == "kdrama") "series" else category
+        val normalizedCategory = category.lowercase(java.util.Locale.ROOT)
         val nowMs = NovaTextUtils.utcNowMs()
         val tmdbReady = repo.tmdb.isConfigured
-        val categoryExpectsTmdb = normalizedCategory in setOf("all", "movies", "series")
+        val categoryExpectsTmdb = normalizedCategory in setOf("all", "movies", "series", "kdrama")
+
+        if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(getApplication())) {
+            evictEphemeralUniverseCacheOnOffline()
+            return
+        }
 
         // Session cache fast-path: skip refiring API calls within TTL,
         // EXCEPT if TMDB is configured and previously returned zero/error notice for a TMDB-mixed tab.
@@ -1261,8 +1329,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     sections = cached.sections,
                     isLoading = false,
                     isLoadingMore = false,
+                    isLoadingMoreSections = false,
                     isOffline = false,
+                    offlineClearedNotice = false,
                     currentPage = 1,
+                    sectionWave = cached.sectionWave,
+                    hasMoreSections = cached.hasMoreSections,
                     tmdbConfigured = tmdbReady,
                     tmdbAuthNotice = cached.tmdbAuthNotice
                 )
@@ -1335,6 +1407,45 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
             coroutineScope {
                 when (normalizedCategory) {
+                    "kdrama" -> {
+                        // Strict 100% Korean Live-Action Dramas ONLY (zero anime, zero non-KR TV)
+                        val popDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = page, posterWidth = width, sortBy = "popularity.desc") } else null
+                        if (resetPage) {
+                            val airingDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width, sortBy = "popularity.desc", airingOnly = true) } else null
+                            val romanceDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width, withGenres = "10749|18") } else null
+                            val thrillerDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width, withGenres = "53|9648|80") } else null
+                            val fantasyDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width, withGenres = "10765") } else null
+                            val topDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width, sortBy = "vote_average.desc") } else null
+
+                            fun pureKd(list: List<UnifiedMediaSummary>) =
+                                com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory("kdrama", UniverseMixer.dedupe(list))
+
+                            val popularKd = pureKd(popDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+                            val airingKd = pureKd(airingDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+                            val romanceKd = pureKd(romanceDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+                            val thrillerKd = pureKd(thrillerDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+                            val fantasyKd = pureKd(fantasyDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+                            val topKd = pureKd(topDef?.let { trackTmdbResult(it.await()) }.orEmpty()).take(20)
+
+                            val heroLoop = UniverseMixer.dedupe(popularKd + airingKd + topKd).take(24)
+                            results.addAll(heroLoop)
+                            upcomingList = airingKd
+
+                            if (popularKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_trending", "Trending K-Dramas", "Pure Korean series", popularKd))
+                            if (airingKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_airing", "On Air Right Now", "Currently airing", airingKd))
+                            if (romanceKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_romance", "Romance & Drama", "Heartfelt Korean stories", romanceKd))
+                            if (thrillerKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_thriller", "Thriller & Mystery", "High-stakes twists", thrillerKd))
+                            if (fantasyKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_fantasy", "Fantasy & Sci-Fi", "Otherworldly K-Dramas", fantasyKd))
+                            if (topKd.isNotEmpty()) newSections.add(UnifiedSection("kdrama_top", "Top Rated K-Dramas", "Highest acclaim", topKd))
+                        } else {
+                            val more = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(
+                                "kdrama",
+                                popDef?.let { trackTmdbResult(it.await()) }.orEmpty()
+                            )
+                            results.addAll(more)
+                        }
+                    }
+
                     "anime" -> {
                         // Strict 100% Anime Only (zero live-action movies or TV series)
                         val trendingDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 24) }
@@ -1586,34 +1697,25 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Offline Room meta_cache save/fallback
-            if (resetPage) {
-                if (anySuccess) {
-                    launch(Dispatchers.IO) {
-                        repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
-                        if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
-                        newSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
-                    }
-                } else {
-                    val cachedMain = repo.loadCachedSummaries("universe_${normalizedCategory}_main")
-                    val cachedUp = repo.loadCachedSummaries("universe_${normalizedCategory}_up")
-                    if (cachedMain.isNotEmpty()) {
-                        results.addAll(cachedMain)
-                        if (upcomingList.isEmpty()) upcomingList = cachedUp
-                        anySuccess = true
-                    }
+            // Ephemeral Universe cache persistence while online ONLY (offline clears immediately!)
+            if (resetPage && anySuccess) {
+                launch(Dispatchers.IO) {
+                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
+                    if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
+                    newSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
                 }
             }
 
-            val merged = if (resetPage) {
+            val rawMerged = if (resetPage) {
                 UniverseMixer.dedupe(enrichAndDedupe(results))
             } else {
                 UniverseMixer.dedupe(enrichAndDedupe(_universeState.value.trending + results))
             }
+            val merged = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, rawMerged)
             val finalSections = if (resetPage) {
-                newSections.ifEmpty {
-                    if (merged.isNotEmpty()) listOf(UnifiedSection("${normalizedCategory}_cached", "Trending Now", "${merged.size} titles", merged.take(20)))
-                    else emptyList()
+                newSections.mapNotNull { sec ->
+                    val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, sec.items)
+                    if (pure.isNotEmpty()) sec.copy(items = pure) else null
                 }
             } else {
                 _universeState.value.sections
@@ -1627,20 +1729,182 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     trending = merged,
                     upcoming = upcomingList,
                     sections = finalSections,
-                    tmdbAuthNotice = authNotice
+                    tmdbAuthNotice = authNotice,
+                    sectionWave = 1,
+                    hasMoreSections = true
                 )
             }
 
-            _universeState.value = _universeState.value.copy(
-                trending = merged,
-                upcoming = upcomingList,
-                sections = finalSections,
-                isLoading = false,
-                isLoadingMore = false,
-                isOffline = !anySuccess && sawNetworkFail,
-                currentPage = page,
-                tmdbAuthNotice = authNotice
-            )
+            val offlineNow = !anySuccess && sawNetworkFail
+            if (offlineNow) {
+                evictEphemeralUniverseCacheOnOffline()
+            } else {
+                _universeState.value = _universeState.value.copy(
+                    trending = merged,
+                    upcoming = upcomingList,
+                    sections = finalSections,
+                    isLoading = false,
+                    isLoadingMore = false,
+                    isLoadingMoreSections = false,
+                    isOffline = false,
+                    offlineClearedNotice = false,
+                    currentPage = page,
+                    sectionWave = if (resetPage) 1 else _universeState.value.sectionWave,
+                    hasMoreSections = if (resetPage) true else _universeState.value.hasMoreSections,
+                    tmdbAuthNotice = authNotice
+                )
+            }
+        }
+    }
+
+    /**
+     * Progressive infinite vertical discovery loader: appends Wave 2, 3, ... curated rails
+     * strictly filtered to the active category and deduplicated against existing rails.
+     */
+    fun loadMoreUniverseSections() {
+        val current = _universeState.value
+        if (current.isLoading || current.isLoadingMoreSections || !current.hasMoreSections || current.isOffline) return
+        if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(getApplication())) {
+            evictEphemeralUniverseCacheOnOffline()
+            return
+        }
+        val category = current.selectedCategory.lowercase(java.util.Locale.ROOT)
+        val nextWave = current.sectionWave + 1
+        val specs = com.example.domain.UniverseDiscoveryFeedEngine.waveFor(category, nextWave)
+        if (specs.isEmpty()) {
+            _universeState.value = current.copy(hasMoreSections = false, isLoadingMoreSections = false)
+            return
+        }
+
+        _universeState.value = current.copy(isLoadingMoreSections = true)
+        universeWaveJob?.cancel()
+        universeWaveJob = viewModelScope.launch {
+            val width = tierConfig.value.posterCardWidth
+            val tmdbReady = repo.tmdb.isConfigured
+            val seenSectionIds = current.sections.map { it.id }.toMutableSet()
+            val existingKeys = current.sections.flatMap { it.items }
+                .map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                .toHashSet()
+            val appended = mutableListOf<UnifiedSection>()
+
+            for (spec in specs) {
+                if (spec.id in seenSectionIds) continue
+                val items = mutableListOf<UnifiedMediaSummary>()
+                when (category) {
+                    "kdrama" -> if (tmdbReady) {
+                        val sort = if (spec.sortBy == "rating") "vote_average.desc" else "popularity.desc"
+                        val res = repo.tmdb.fetchKoreanDramas(page = spec.page, posterWidth = width, sortBy = sort, withGenres = spec.tmdbGenres)
+                        if (res is ProviderResult.Success) items.addAll(res.data)
+                    }
+                    "anime" -> {
+                        val sort = if (spec.sortBy == "rating") "SCORE_DESC" else "TRENDING_DESC"
+                        val res = repo.aniList.fetchDiscovery("ANIME", sort, page = spec.page, perPage = 22, genres = spec.aniListGenres.ifEmpty { null })
+                        if (res is ProviderResult.Success) items.addAll(enrichAndDedupe(UniverseMixer.strictlyAnime(res.data, 20)))
+                    }
+                    "manga" -> {
+                        val sort = if (spec.sortBy == "rating") "SCORE_DESC" else "TRENDING_DESC"
+                        val res = repo.aniList.fetchDiscovery(
+                            mediaType = "MANGA",
+                            sort = sort,
+                            page = spec.page,
+                            perPage = 22,
+                            genres = spec.aniListGenres.ifEmpty { null }
+                        )
+                        if (res is ProviderResult.Success) {
+                            val filtered = if (spec.originCountry == "KR") {
+                                res.data.filter { it.originCountry.equals("KR", ignoreCase = true) }
+                            } else res.data
+                            items.addAll(UniverseMixer.strictlyManga(filtered, 20))
+                        }
+                    }
+                    "movies" -> {
+                        val sortTmdb = if (spec.sortBy == "rating") "vote_average.desc" else "popularity.desc"
+                        val sortAni = if (spec.sortBy == "rating") "SCORE_DESC" else "POPULARITY_DESC"
+                        val tmdbItems = if (tmdbReady) {
+                            val res = if (spec.sortBy == "rating" && spec.tmdbGenres == null) {
+                                repo.tmdb.fetchTopRatedMovies(page = spec.page, posterWidth = width)
+                            } else {
+                                repo.tmdb.fetchDiscoverMovies(sortBy = sortTmdb, withGenres = spec.tmdbGenres, page = spec.page, posterWidth = width, excludeJpAnimation = true)
+                            }
+                            if (res is ProviderResult.Success) res.data else emptyList()
+                        } else emptyList()
+                        val aniItems = repo.aniList.fetchDiscovery("ANIME", sortAni, formats = listOf("MOVIE"), genres = spec.aniListGenres.ifEmpty { null }, page = spec.page, perPage = 14)
+                            .let { if (it is ProviderResult.Success) it.data.map { m -> m.copy(mediaType = "movie") } else emptyList() }
+                        items.addAll(UniverseMixer.mixMoviesTab(tmdbItems, aniItems, targetCount = 20))
+                    }
+                    "series" -> {
+                        val sortTmdb = if (spec.sortBy == "rating") "vote_average.desc" else "popularity.desc"
+                        val sortAni = if (spec.sortBy == "rating") "SCORE_DESC" else "POPULARITY_DESC"
+                        val tmdbItems = if (tmdbReady) {
+                            val res = if (spec.sortBy == "rating" && spec.tmdbGenres == null) {
+                                repo.tmdb.fetchTopRatedTv(page = spec.page, posterWidth = width)
+                            } else {
+                                repo.tmdb.fetchDiscoverTv(sortBy = sortTmdb, withGenres = spec.tmdbGenres, page = spec.page, posterWidth = width, excludeJpAnimation = true)
+                            }
+                            if (res is ProviderResult.Success) res.data else emptyList()
+                        } else emptyList()
+                        val aniItems = repo.aniList.fetchDiscovery("ANIME", sortAni, formats = listOf("TV", "TV_SHORT", "ONA"), genres = spec.aniListGenres.ifEmpty { null }, page = spec.page, perPage = 16)
+                            .let { if (it is ProviderResult.Success) enrichAndDedupe(UniverseMixer.strictlyAnime(it.data, 16)) else emptyList() }
+                        items.addAll(UniverseMixer.mixSeriesTab(tmdbItems, aniItems, targetCount = 20))
+                    }
+                    else -> {
+                        if (spec.originCountry == "KR" && tmdbReady) {
+                            val res = repo.tmdb.fetchKoreanDramas(page = spec.page, posterWidth = width)
+                            if (res is ProviderResult.Success) items.addAll(res.data)
+                        } else {
+                            val sortTmdb = if (spec.sortBy == "rating") "vote_average.desc" else "popularity.desc"
+                            val sortAni = if (spec.sortBy == "rating") "SCORE_DESC" else "POPULARITY_DESC"
+                            val mv = if (tmdbReady) {
+                                repo.tmdb.fetchDiscoverMovies(sortBy = sortTmdb, withGenres = spec.tmdbGenres, page = spec.page, posterWidth = width, excludeJpAnimation = true)
+                                    .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                            } else emptyList()
+                            val tv = if (tmdbReady) {
+                                repo.tmdb.fetchDiscoverTv(sortBy = sortTmdb, withGenres = spec.tmdbGenres, page = spec.page, posterWidth = width, excludeJpAnimation = true)
+                                    .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                            } else emptyList()
+                            val an = repo.aniList.fetchDiscovery("ANIME", sortAni, genres = spec.aniListGenres.ifEmpty { null }, page = spec.page, perPage = 16)
+                                .let { if (it is ProviderResult.Success) enrichAndDedupe(UniverseMixer.strictlyAnime(it.data, 16)) else emptyList() }
+                            val mg = repo.aniList.fetchDiscovery("MANGA", sortAni, page = spec.page, perPage = 12)
+                                .let { if (it is ProviderResult.Success) UniverseMixer.strictlyManga(it.data, 12) else emptyList() }
+                            items.addAll(UniverseMixer.mixAllTab(mv, tv, an, mg, targetCount = 20))
+                        }
+                    }
+                }
+
+                val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(
+                    category,
+                    UniverseMixer.dedupe(items)
+                )
+                val freshOnly = pure.filter {
+                    CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) !in existingKeys
+                }.ifEmpty { pure }
+
+                if (freshOnly.isNotEmpty()) {
+                    freshOnly.forEach { existingKeys.add(CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)) }
+                    seenSectionIds.add(spec.id)
+                    appended.add(UnifiedSection(spec.id, spec.title, spec.subtitle, freshOnly))
+                }
+            }
+
+            if (_universeState.value.selectedCategory == category && !_universeState.value.isOffline) {
+                val combinedSections = _universeState.value.sections + appended
+                val hasMore = nextWave < com.example.domain.UniverseDiscoveryFeedEngine.MAX_INFINITE_WAVES && appended.isNotEmpty()
+                _universeState.value = _universeState.value.copy(
+                    sections = combinedSections,
+                    sectionWave = nextWave,
+                    hasMoreSections = hasMore,
+                    isLoadingMoreSections = false
+                )
+                universeSessionCache[category]?.let { cached ->
+                    universeSessionCache[category] = cached.copy(
+                        sections = combinedSections,
+                        sectionWave = nextWave,
+                        hasMoreSections = hasMore
+                    )
+                }
+            } else {
+                _universeState.value = _universeState.value.copy(isLoadingMoreSections = false)
+            }
         }
     }
 

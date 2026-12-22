@@ -5,6 +5,20 @@ import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import java.util.Locale
 
+enum class TimelineStatusTab(val key: String, val label: String) {
+    WATCHING("watching", "Watching"),
+    COMPLETED("completed", "Completed"),
+    ALL("all", "All");
+
+    companion object {
+        fun fromKey(key: String?): TimelineStatusTab = when (key?.lowercase(Locale.ROOT)) {
+            "completed" -> COMPLETED
+            "all" -> ALL
+            else -> WATCHING
+        }
+    }
+}
+
 data class EnrichedTimelineHub(
     val franchiseKey: String,
     val franchiseName: String,
@@ -18,7 +32,17 @@ data class EnrichedTimelineHub(
     val watchingCount: Int = 0,
     val completedCount: Int = 0,
     val plannedCount: Int = 0,
-    val logoUrl: String? = null
+    val logoUrl: String? = null,
+    val watchedMinutes: Int = 0,
+    val remainingMinutes: Int = 0,
+    val hasVerifiedRuntimeTotals: Boolean = false,
+    val releasedNodeCount: Int = 0,
+    val completedReleasedCount: Int = 0,
+    val upcomingNodeCount: Int = 0,
+    val hasUpcoming: Boolean = false,
+    val isCompletedTimeline: Boolean = false,
+    val releasedProgressFraction: Float = 0f,
+    val exactDurationTooltip: String = ""
 )
 
 /**
@@ -236,6 +260,8 @@ object StoryTimelineEngine {
                 item.nextAiringAt?.let { NovaTextUtils.isSameLocalDay(it, nowUtcMs) } == true
             }
 
+            val metrics = computeHubMetrics(timeline, items)
+
             EnrichedTimelineHub(
                 franchiseKey = groupKey,
                 franchiseName = blueprint?.name ?: identity.franchiseName,
@@ -249,7 +275,17 @@ object StoryTimelineEngine {
                 watchingCount = items.count { it.status == "watching" },
                 completedCount = items.count { it.status == "completed" },
                 plannedCount = items.count { it.status == "watchlist" },
-                logoUrl = blueprint?.logoUrl ?: timeline.logoUrl
+                logoUrl = blueprint?.logoUrl ?: timeline.logoUrl,
+                watchedMinutes = metrics.watchedMinutes,
+                remainingMinutes = metrics.remainingMinutes,
+                hasVerifiedRuntimeTotals = metrics.hasVerifiedTotals,
+                releasedNodeCount = metrics.releasedNodeCount,
+                completedReleasedCount = metrics.completedReleasedCount,
+                upcomingNodeCount = metrics.upcomingNodeCount,
+                hasUpcoming = metrics.upcomingNodeCount > 0,
+                isCompletedTimeline = metrics.isCompletedTimeline,
+                releasedProgressFraction = metrics.releasedProgressFraction,
+                exactDurationTooltip = metrics.exactDurationTooltip
             )
         }
 
@@ -345,10 +381,11 @@ object StoryTimelineEngine {
         }
 
         val withUpNext = annotateUpNextAndProgress(rawBuilt)
-        val completedCount = withUpNext.count { it.segmentCompleted }
+        val releasedNodes = withUpNext.filterNot { it.isUpcoming }
+        val completedCount = releasedNodes.count { it.segmentCompleted }
         val upNextIdx = withUpNext.indexOfFirst { it.isUpNext }.takeIf { it >= 0 }
         val nextBp = findNextBreakpointCallout(withUpNext, upNextIdx)
-        val frac = if (withUpNext.isNotEmpty()) completedCount.toFloat() / withUpNext.size.toFloat() else 0f
+        val frac = if (releasedNodes.isNotEmpty()) completedCount.toFloat() / releasedNodes.size.toFloat() else 0f
 
         return ResolvedStoryTimeline(
             universeKey = blueprint.key,
@@ -533,9 +570,10 @@ object StoryTimelineEngine {
         }
 
         val withUpNext = annotateUpNextAndProgress(nodes)
-        val completedCount = withUpNext.count { it.segmentCompleted }
+        val releasedNodes = withUpNext.filterNot { it.isUpcoming }
+        val completedCount = releasedNodes.count { it.segmentCompleted }
         val upNextIdx = withUpNext.indexOfFirst { it.isUpNext }.takeIf { it >= 0 }
-        val frac = if (withUpNext.isNotEmpty()) completedCount.toFloat() / withUpNext.size.toFloat() else 0f
+        val frac = if (releasedNodes.isNotEmpty()) completedCount.toFloat() / releasedNodes.size.toFloat() else 0f
 
         return ResolvedStoryTimeline(
             universeKey = universeKey,
@@ -567,6 +605,91 @@ object StoryTimelineEngine {
         val bp = nodes.drop(start).firstOrNull { it.isBreakpoint && !it.segmentCompleted } ?: return null
         val note = bp.breakpointNote?.takeIf { it.isNotBlank() }
         return if (note != null) "$note · ${bp.title}" else bp.title
+    }
+
+    private data class HubMetrics(
+        val watchedMinutes: Int,
+        val remainingMinutes: Int,
+        val hasVerifiedTotals: Boolean,
+        val releasedNodeCount: Int,
+        val completedReleasedCount: Int,
+        val upcomingNodeCount: Int,
+        val isCompletedTimeline: Boolean,
+        val releasedProgressFraction: Float,
+        val exactDurationTooltip: String
+    )
+
+    /**
+     * Pure calculator for verified Timeline watch time, time left, and completion lifecycle.
+     * Strictly uses verified runtimes only — never invents fake numbers when runtime is missing.
+     */
+    private fun computeHubMetrics(
+        timeline: ResolvedStoryTimeline,
+        vaultItems: List<MediaItemEntity>
+    ): HubMetrics {
+        val vaultById = vaultItems.associateBy { it.id }
+        var watchedMin = 0
+        var remainingMin = 0
+        var sawVerified = false
+        var releasedCount = 0
+        var completedReleased = 0
+        var upcomingCount = 0
+
+        for (node in timeline.nodes) {
+            if (node.isUpcoming) {
+                upcomingCount++
+                continue
+            }
+            releasedCount++
+            if (node.segmentCompleted) {
+                completedReleased++
+            }
+            val rt = node.runtimeMin?.takeIf { it > 0 } ?: continue
+            val local = node.localItemId?.let { vaultById[it] }
+            if (node.isMovieOrSpecial) {
+                sawVerified = true
+                if (node.segmentCompleted) {
+                    watchedMin += rt
+                } else {
+                    val partial = (local?.watchedMinutes ?: 0).coerceIn(0, rt)
+                    watchedMin += partial
+                    remainingMin += (rt - partial)
+                }
+            } else {
+                val start = (node.episodeStart ?: 1).coerceAtLeast(1)
+                val end = node.episodeEnd ?: node.totalEpisodes ?: 0
+                if (end >= start) {
+                    sawVerified = true
+                    val span = (end - start + 1).coerceAtLeast(1)
+                    val done = if (node.segmentCompleted) {
+                        span
+                    } else {
+                        ((node.currentProgress - start + 1).coerceIn(0, span))
+                    }
+                    watchedMin += done * rt
+                    remainingMin += (span - done) * rt
+                }
+            }
+        }
+
+        val isCompleted = releasedCount > 0 && completedReleased >= releasedCount
+        val frac = if (releasedCount > 0) (completedReleased.toFloat() / releasedCount.toFloat()).coerceIn(0f, 1f) else 0f
+        val tooltip = buildList {
+            if (watchedMin > 0) add("${NovaTextUtils.formatExactHours(watchedMin)} watched")
+            if (remainingMin > 0) add("${NovaTextUtils.formatExactHours(remainingMin)} left")
+        }.joinToString(" · ")
+
+        return HubMetrics(
+            watchedMinutes = watchedMin,
+            remainingMinutes = remainingMin,
+            hasVerifiedTotals = sawVerified && (watchedMin > 0 || remainingMin > 0),
+            releasedNodeCount = releasedCount,
+            completedReleasedCount = completedReleased,
+            upcomingNodeCount = upcomingCount,
+            isCompletedTimeline = isCompleted,
+            releasedProgressFraction = frac,
+            exactDurationTooltip = tooltip
+        )
     }
 
     private fun findFallbackVaultItem(items: List<MediaItemEntity>, bn: BlueprintNode): MediaItemEntity? {

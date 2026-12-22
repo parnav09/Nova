@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -330,15 +331,23 @@ fun StoryTimelineRail(
                     Spacer(Modifier.width(6.dp))
                 }
 
+                val isSymbolicUpcoming = node.isUpcoming && com.example.domain.SeasonPartConsolidator.isSymbolicPlaceholderId(node.providerId)
+                val displayTitle = remember(node.nodeId, node.title, node.segmentCompleted, node.isUpcoming, timeline.nodes.size) {
+                    com.example.domain.SeasonPartConsolidator.displayTitleForNode(node, timeline.nodes)
+                }
                 StoryNodeCard(
                     node = node,
+                    displayTitle = displayTitle,
                     accentColor = accentColor,
                     isIndentedBreakpoint = isBreakpoint,
+                    isClickable = !isSymbolicUpcoming,
                     onClick = {
-                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                        onOpenNodeDetails(node)
+                        if (!isSymbolicUpcoming) {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            onOpenNodeDetails(node)
+                        }
                     },
-                    onMarkWatched = onMarkNodeWatched?.let { cb ->
+                    onMarkWatched = if (node.isUpcoming) null else onMarkNodeWatched?.let { cb ->
                         {
                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                             cb(node)
@@ -399,8 +408,10 @@ fun StoryTimelineRail(
 @Composable
 private fun StoryNodeCard(
     node: StoryTimelineNode,
+    displayTitle: String,
     accentColor: Color,
     isIndentedBreakpoint: Boolean,
+    isClickable: Boolean,
     onClick: () -> Unit,
     onMarkWatched: (() -> Unit)?,
     onJumpToEnd: (() -> Unit)?,
@@ -423,7 +434,7 @@ private fun StoryNodeCard(
     SpatialGlassSurface(
         modifier = modifier
             .then(if (borderAccent != null) Modifier.border(1.dp, borderAccent, RoundedCornerShape(16.dp)) else Modifier)
-            .clickable(onClick = onClick)
+            .then(if (isClickable) Modifier.clickable(onClick = onClick) else Modifier)
             .testTag("timeline_node_${node.providerId}"),
         shape = RoundedCornerShape(16.dp),
         auroraAccent = aurora
@@ -533,7 +544,7 @@ private fun StoryNodeCard(
                     }
 
                     Text(
-                        text = node.title,
+                        text = displayTitle,
                         color = PureWhite,
                         fontFamily = OutfitFontFamily,
                         fontWeight = FontWeight.Bold,
@@ -551,7 +562,7 @@ private fun StoryNodeCard(
                         }
                         if (!node.isUpcoming && node.isMovieOrSpecial && node.runtimeMin != null && node.runtimeMin > 0) {
                             if (isNotEmpty()) append(" · ")
-                            append("${node.runtimeMin}m")
+                            append(NovaTextUtils.formatMinutesCompact(node.runtimeMin))
                         }
                         if (node.nextAiringAt != null) {
                             if (isNotEmpty()) append(" · ")

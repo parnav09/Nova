@@ -85,6 +85,7 @@ import com.example.domain.StoryTimelineNode
 import com.example.domain.TagFilterMode
 import com.example.domain.TagSortOption
 import com.example.domain.TimelineOrderMode
+import com.example.domain.TimelineStatusTab
 import com.example.ui.components.StoryTimelineRail
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.FranchiseLogoBadge
@@ -134,10 +135,12 @@ fun TimelinesTagsScreen(
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
     var mode by remember { mutableStateOf("timeline") } // "timeline" or "tags"
+    var statusTab by remember { mutableStateOf(TimelineStatusTab.WATCHING) }
     var selectedFranchiseKey by remember { mutableStateOf<String?>(null) } // null = All hubs
     var selectedTagIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var tagFilterMode by remember { mutableStateOf(TagFilterMode.AND) }
     var tagSortOption by remember { mutableStateOf(TagSortOption.RECENT) }
+    val expandedDurationKeys = remember { mutableStateMapOf<String, Boolean>() }
 
     // Unified Story Timeline hubs (includes completed/on-hold so prequels & watched movies stay anchored)
     val timelineHubs = remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
@@ -150,11 +153,30 @@ fun TimelinesTagsScreen(
         )
     }
 
-    // Per-hub expand/collapse state; smart default opens up to first 3 hubs + any airing today
+    val watchingHubsCount = remember(timelineHubs) { timelineHubs.count { !it.isCompletedTimeline } }
+    val completedHubsCount = remember(timelineHubs) { timelineHubs.count { it.isCompletedTimeline } }
+    val effectiveStatusTab = remember(statusTab, timelineHubs.size, watchingHubsCount, completedHubsCount) {
+        when {
+            timelineHubs.isEmpty() -> statusTab
+            statusTab == TimelineStatusTab.WATCHING && watchingHubsCount == 0 -> TimelineStatusTab.ALL
+            else -> statusTab
+        }
+    }
+
+    val statusFilteredHubs = remember(timelineHubs, effectiveStatusTab) {
+        when (effectiveStatusTab) {
+            TimelineStatusTab.WATCHING -> timelineHubs.filter { !it.isCompletedTimeline }
+            TimelineStatusTab.COMPLETED -> timelineHubs.filter { it.isCompletedTimeline }
+            TimelineStatusTab.ALL -> timelineHubs
+        }
+    }
+
+    // Per-hub expand/collapse state; smart default opens up to first 2 hubs + any airing today
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
     LaunchedEffect(pendingFocusFranchiseKey) {
         if (!pendingFocusFranchiseKey.isNullOrBlank()) {
             mode = "timeline"
+            statusTab = TimelineStatusTab.ALL
             selectedFranchiseKey = null
             onOrderModeChange(TimelineOrderMode.MY_ORDER)
             expandedOverrides[pendingFocusFranchiseKey] = true
@@ -163,12 +185,12 @@ fun TimelinesTagsScreen(
     }
     fun isGroupExpanded(hub: EnrichedTimelineHub, index: Int): Boolean {
         if (selectedFranchiseKey != null) return true
-        return expandedOverrides[hub.franchiseKey] ?: (hub.hasDropToday || index < 2 || timelineHubs.size <= 2)
+        return expandedOverrides[hub.franchiseKey] ?: (hub.hasDropToday || index < 2 || statusFilteredHubs.size <= 2)
     }
 
-    val visibleHubs = remember(timelineHubs, selectedFranchiseKey) {
-        if (selectedFranchiseKey == null) timelineHubs
-        else timelineHubs.filter { it.franchiseKey == selectedFranchiseKey }
+    val visibleHubs = remember(statusFilteredHubs, selectedFranchiseKey) {
+        if (selectedFranchiseKey == null) statusFilteredHubs
+        else statusFilteredHubs.filter { it.franchiseKey == selectedFranchiseKey }
     }
 
     Column(
@@ -221,6 +243,25 @@ fun TimelinesTagsScreen(
         ) { currentMode ->
         Column(modifier = Modifier.fillMaxSize()) {
         if (currentMode == "timeline") {
+            // Status Tabs: Watching | Completed | All (with live counts)
+            SlidingSegmentedControl(
+                options = listOf(
+                    TimelineStatusTab.WATCHING.key to "Watching · $watchingHubsCount",
+                    TimelineStatusTab.COMPLETED.key to "Completed · $completedHubsCount",
+                    TimelineStatusTab.ALL.key to "All · ${timelineHubs.size}"
+                ),
+                selected = effectiveStatusTab.key,
+                onSelect = { key ->
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    statusTab = TimelineStatusTab.fromKey(key)
+                    selectedFranchiseKey = null
+                },
+                compact = true,
+                tagPrefix = "timeline_status"
+            )
+
+            Spacer(Modifier.height(10.dp))
+
             // Order toggle (default My Order | Release Order) + Expand/Collapse All control
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -239,13 +280,13 @@ fun TimelinesTagsScreen(
                     modifier = Modifier.weight(1f)
                 )
 
-                if (timelineHubs.size >= 2 && selectedFranchiseKey == null) {
-                    val allExpanded = timelineHubs.indices.all { idx -> isGroupExpanded(timelineHubs[idx], idx) }
+                if (statusFilteredHubs.size >= 2 && selectedFranchiseKey == null) {
+                    val allExpanded = statusFilteredHubs.indices.all { idx -> isGroupExpanded(statusFilteredHubs[idx], idx) }
                     Surface(
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             val target = !allExpanded
-                            timelineHubs.forEach { expandedOverrides[it.franchiseKey] = target }
+                            statusFilteredHubs.forEach { expandedOverrides[it.franchiseKey] = target }
                         },
                         shape = CircleShape,
                         color = GlassFillBright,
@@ -266,7 +307,7 @@ fun TimelinesTagsScreen(
                 }
             }
 
-            if (timelineHubs.size >= 2) {
+            if (statusFilteredHubs.size >= 2) {
                 Spacer(Modifier.height(10.dp))
                 // Crisp Franchise Quick-Switcher strip with iconic vector emblem badges
                 LazyRow(
@@ -276,7 +317,7 @@ fun TimelinesTagsScreen(
                 ) {
                     item(key = "all_hubs") {
                         val active = selectedFranchiseKey == null
-                        val totalCount = timelineHubs.sumOf { it.vaultItems.size }
+                        val totalCount = statusFilteredHubs.sumOf { it.vaultItems.size }
                         Surface(
                             onClick = {
                                 if (selectedFranchiseKey != null) haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
@@ -303,7 +344,7 @@ fun TimelinesTagsScreen(
                             }
                         }
                     }
-                    items(timelineHubs, key = { "pill_${it.franchiseKey}" }) { hub ->
+                    items(statusFilteredHubs, key = { "pill_${it.franchiseKey}" }) { hub ->
                         val active = selectedFranchiseKey == hub.franchiseKey
                         val accent = ChameleonColor.parseHexOrNull(hub.accentHex) ?: FrostCyan
                         Surface(
@@ -347,6 +388,12 @@ fun TimelinesTagsScreen(
             Spacer(Modifier.height(14.dp))
 
             if (visibleHubs.isEmpty()) {
+                val (emptyTitle, emptySub) = when {
+                    timelineHubs.isEmpty() -> "No active timelines yet" to "Add any anime, movie, or series to build its in-universe watch order with breakpoints."
+                    effectiveStatusTab == TimelineStatusTab.COMPLETED -> "No completed timelines yet" to "Finish every released step in a franchise to move it here automatically."
+                    effectiveStatusTab == TimelineStatusTab.WATCHING -> "All caught up" to "Every saved timeline is completed. Future seasons show an Upcoming badge."
+                    else -> "No matching timelines" to "Try switching tabs to view all your tracked universes."
+                }
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
@@ -354,9 +401,9 @@ fun TimelinesTagsScreen(
                 ) {
                     Icon(Icons.Rounded.Schedule, contentDescription = null, tint = FrostCyan.copy(alpha = 0.6f), modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(12.dp))
-                    Text("No active timelines yet", fontFamily = OutfitFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PureWhite)
+                    Text(emptyTitle, fontFamily = OutfitFontFamily, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PureWhite)
                     Spacer(Modifier.height(6.dp))
-                    Text("Add any anime, movie, or series to build its in-universe watch order with breakpoints.", color = TextSecondary, fontSize = 13.sp)
+                    Text(emptySub, color = TextSecondary, fontSize = 13.sp)
                 }
             } else {
                 LazyColumn(
@@ -372,13 +419,14 @@ fun TimelinesTagsScreen(
                         val expanded = isGroupExpanded(hub, idx)
                         val accent = ChameleonColor.parseHexOrNull(hub.accentHex) ?: FrostCyan
                         val upNextTitle = hub.timeline.upNextNodeIndex?.let { i -> hub.timeline.nodes.getOrNull(i)?.title }
-                        val pct = (hub.timeline.progressFraction * 100f).toInt()
+                        val pct = (hub.releasedProgressFraction * 100f).toInt()
+                        val showExact = expandedDurationKeys[hub.franchiseKey] == true
                         val subtitleLabel = when {
                             hub.hasDropToday -> "Airing today"
                             hub.nextAiringAt != null -> NovaTextUtils.formatRelativeCountdown(hub.nextAiringAt)
+                            hub.isCompletedTimeline -> "Completed"
                             !upNextTitle.isNullOrBlank() && pct > 0 -> "$pct% · Next: $upNextTitle"
                             !upNextTitle.isNullOrBlank() -> "Next: $upNextTitle"
-                            pct >= 100 -> "Completed"
                             hub.watchingCount > 0 -> "${hub.watchingCount} watching"
                             else -> "${hub.plannedCount} planned"
                         }
@@ -488,8 +536,82 @@ fun TimelinesTagsScreen(
                                         }
                                     }
 
-                                    // Slim universe completion progress bar
-                                    if (hub.timeline.nodes.size > 1) {
+                                    // Time watched / left & Upcoming badge strip (verified runtimes only; tap to inspect exact hours)
+                                    if (hub.hasVerifiedRuntimeTotals || hub.hasUpcoming) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = hub.exactDurationTooltip.isNotBlank()) {
+                                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                    expandedDurationKeys[hub.franchiseKey] = !showExact
+                                                }
+                                                .testTag("timeline_hub_time_${hub.franchiseKey}")
+                                        ) {
+                                            if (hub.watchedMinutes > 0) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = CompletedMint.copy(alpha = 0.12f),
+                                                    border = BorderStroke(0.5.dp, CompletedMint.copy(alpha = 0.35f))
+                                                ) {
+                                                    Text(
+                                                        text = "Watched ${NovaTextUtils.formatMinutesCompact(hub.watchedMinutes)}",
+                                                        color = CompletedMint,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (hub.remainingMinutes > 0) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = accent.copy(alpha = 0.12f),
+                                                    border = BorderStroke(0.5.dp, accent.copy(alpha = 0.35f))
+                                                ) {
+                                                    Text(
+                                                        text = "Left ${NovaTextUtils.formatMinutesCompact(hub.remainingMinutes)}",
+                                                        color = accent,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (hub.hasUpcoming) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = WatchlistGold.copy(alpha = 0.14f),
+                                                    border = BorderStroke(0.5.dp, WatchlistGold.copy(alpha = 0.45f))
+                                                ) {
+                                                    Text(
+                                                        text = if (hub.upcomingNodeCount == 1) "UPCOMING" else "${hub.upcomingNodeCount} UPCOMING",
+                                                        color = WatchlistGold,
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.ExtraBold,
+                                                        letterSpacing = 0.5.sp,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        AnimatedVisibility(visible = showExact && hub.exactDurationTooltip.isNotBlank()) {
+                                            Text(
+                                                text = "Exact: ${hub.exactDurationTooltip}",
+                                                color = TextTertiary,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+
+                                    // Slim universe completion progress bar (based strictly on released steps)
+                                    if (hub.releasedNodeCount > 1 || hub.timeline.nodes.size > 1) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -499,10 +621,10 @@ fun TimelinesTagsScreen(
                                         ) {
                                             Box(
                                                 modifier = Modifier
-                                                    .fillMaxWidth(hub.timeline.progressFraction.coerceIn(0f, 1f))
+                                                    .fillMaxWidth(hub.releasedProgressFraction.coerceIn(0f, 1f))
                                                     .fillMaxHeight()
                                                     .clip(RoundedCornerShape(999.dp))
-                                                    .background(if (pct >= 100) CompletedMint else accent)
+                                                    .background(if (hub.isCompletedTimeline) CompletedMint else accent)
                                             )
                                         }
                                     }

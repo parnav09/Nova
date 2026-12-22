@@ -1266,6 +1266,14 @@ class NovaRepository(
     suspend fun forgetGhostMemory() = dao.clearAllGhostMemory()
     suspend fun clearMetaCache() = dao.clearAllMetaCache()
 
+    /**
+     * Strictly clears ONLY ephemeral Universe discovery cache entries (`universe_%`).
+     * Never touches Vault items, Timelines, Tags, Progress Logs, Notes, Logos, Blueprints, Settings, or Backups.
+     */
+    suspend fun clearEphemeralUniverseCache() {
+        dao.deleteMetaCacheByPrefix(com.example.domain.UniverseDiscoveryFeedEngine.EPHEMERAL_CACHE_PREFIX)
+    }
+
     /** Caches Universe discovery lists in Room meta_cache for instant offline fallback. */
     suspend fun saveCachedSummaries(key: String, items: List<UnifiedMediaSummary>, ttlMs: Long = 6L * 3600_000L) {
         if (items.isEmpty()) return
