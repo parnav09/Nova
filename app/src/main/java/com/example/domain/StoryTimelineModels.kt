@@ -61,7 +61,8 @@ data class BlueprintNode(
     val canonClass: StoryCanonClass = StoryCanonClass.CANON,
     val isBreakpoint: Boolean = false,
     val breakpointNote: String? = null,
-    val posterUrl: String? = null
+    val posterUrl: String? = null,
+    val releaseStatusLabel: String? = null
 ) {
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
 }
@@ -313,13 +314,16 @@ data class StoryTimelineNode(
     val nextAiringEp: Int? = null,
     val isCurrentDetail: Boolean = false,
     val totalSeasons: Int? = null,
-    val wholeSeriesTotalEpisodes: Int? = null
+    val wholeSeriesTotalEpisodes: Int? = null,
+    val releaseStatusLabel: String? = null
 ) {
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
+    val isLockedUpcoming: Boolean get() = isUpcoming
     val isMovieOrSpecial: Boolean
         get() = mediaType.equals("movie", ignoreCase = true) ||
             formatBadge.equals("Movie", ignoreCase = true) ||
             formatBadge.equals("OVA", ignoreCase = true) ||
+            formatBadge.equals("OAD", ignoreCase = true) ||
             formatBadge.equals("Special", ignoreCase = true)
 
     val rangeLabel: String?
@@ -435,7 +439,8 @@ object BlueprintCatalogParser {
                             canonClass = StoryCanonClass.fromKey(no.optString("canon", "canon")),
                             isBreakpoint = no.optBoolean("breakpoint", false),
                             breakpointNote = no.optString("note", "").takeIf { it.isNotBlank() && it != "null" },
-                            posterUrl = no.optString("posterUrl", "").takeIf { it.isNotBlank() && it != "null" }
+                            posterUrl = no.optString("posterUrl", "").takeIf { it.isNotBlank() && it != "null" },
+                            releaseStatusLabel = no.optString("statusLabel", "").takeIf { it.isNotBlank() && it != "null" }
                         )
                     )
                 }

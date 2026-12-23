@@ -5,7 +5,9 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.SearchTierGrouper
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.UniversalSearchEngine
+import kotlinx.coroutines.async
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -277,7 +279,7 @@ class SearchRelevanceUnitTest {
 
     @Test
     fun offlineTypoTolerantVaultSearch_andConstants() {
-        assertEquals(300L, UniversalSearchEngine.DEBOUNCE_MS)
+        assertEquals(500L, UniversalSearchEngine.DEBOUNCE_MS)
         assertEquals(20, UniversalSearchEngine.PAGE_SIZE)
 
         val offlinePool = listOf(
@@ -292,5 +294,72 @@ class SearchRelevanceUnitTest {
         val fromRes = UniversalSearchEngine.processAndFilter(offlinePool, "from", "all", vaultItems = vault)
         assertEquals("From", fromRes.items.first().title)
         assertEquals(35, fromRes.debugSnapshot!!.topEntries.first().vaultBonus)
+    }
+
+    @Test
+    fun smartAliasesAndRepeatedChars_rankIntendedTitlesFirst() {
+        val pool = listOf(
+            item(source = "anilist", id = "101280", mediaType = "anime", title = "That Time I Got Reincarnated as a Slime", popularity = 420.0, voteCount = 6500),
+            item(source = "anilist", id = "113415", mediaType = "anime", title = "Jujutsu Kaisen", popularity = 600.0, voteCount = 12000),
+            item(source = "anilist", id = "20", mediaType = "anime", title = "Naruto", popularity = 550.0, voteCount = 11000),
+            item(source = "anilist", id = "999", mediaType = "anime", title = "Narusegawa Chronicles", popularity = 30.0, voteCount = 10),
+            item(source = "tmdb", id = "66732", mediaType = "series", title = "Stranger Things", popularity = 500.0, voteCount = 18000),
+            item(source = "tmdb", id = "8888", mediaType = "movie", title = "Stranger in Town", popularity = 12.0, voteCount = 20)
+        )
+
+        assertEquals(
+            "That Time I Got Reincarnated as a Slime",
+            UniversalSearchEngine.processAndFilter(pool, "tansura", "all").items.first().title
+        )
+        assertEquals(
+            "Jujutsu Kaisen",
+            UniversalSearchEngine.processAndFilter(pool, "jujtsu", "all").items.first().title
+        )
+        assertEquals(
+            "Jujutsu Kaisen",
+            UniversalSearchEngine.processAndFilter(pool, "jjk", "all").items.first().title
+        )
+        assertEquals(
+            "Naruto",
+            UniversalSearchEngine.processAndFilter(pool, "narutoo", "all").items.first().title
+        )
+        assertEquals(
+            "Stranger Things",
+            UniversalSearchEngine.processAndFilter(pool, "stranger", "all").items.first().title
+        )
+        assertEquals("naruto", UniversalSearchEngine.collapseRepeatedChars("narutoo"))
+        assertFalse(UniversalSearchEngine.isMeaningfulQuery(""))
+        assertFalse(UniversalSearchEngine.isMeaningfulQuery("a"))
+        assertFalse(UniversalSearchEngine.isMeaningfulQuery("..."))
+        assertFalse(UniversalSearchEngine.isMeaningfulQuery("??"))
+        assertTrue(UniversalSearchEngine.isMeaningfulQuery("up"))
+        assertTrue(UniversalSearchEngine.isMeaningfulQuery("jjk"))
+    }
+
+    @Test
+    fun singleFlightCoalescer_sharesConcurrentCalls() = kotlinx.coroutines.runBlocking {
+        val coalescer = com.example.data.remote.SingleFlightCoalescer<String>()
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val results = kotlinx.coroutines.coroutineScope {
+            val d1 = async {
+                coalescer.run("anilist:jujutsu:1") {
+                    calls.incrementAndGet()
+                    kotlinx.coroutines.delay(60L)
+                    "ok"
+                }
+            }
+            val d2 = async {
+                coalescer.run("anilist:jujutsu:1") {
+                    calls.incrementAndGet()
+                    kotlinx.coroutines.delay(60L)
+                    "ok"
+                }
+            }
+            listOf(d1.await(), d2.await())
+        }
+
+        assertEquals(1, calls.get())
+        assertEquals(listOf("ok", "ok"), results)
     }
 }

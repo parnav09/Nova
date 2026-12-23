@@ -38,7 +38,11 @@ import com.example.domain.TimelineAppendPlan
 import com.example.domain.TimelineSyncEngine
 import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
+import com.example.data.remote.UnifiedCastMember
 import com.example.data.remote.UnifiedRelation
+import com.example.domain.CastDiffResult
+import com.example.domain.CastSyncEngine
+import com.example.domain.FranchiseCrossCheckGate
 import com.example.ui.design.ChameleonColor
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
@@ -2007,6 +2011,217 @@ class NovaRepository(
         dao.upsertSetting(SettingEntity(KEY_TIMELINE_FILLER_OVERRIDES, obj.toString()))
     }
 
+    suspend fun getRemindMeKeys(): Set<String> = runCatching {
+        val raw = dao.getSetting(KEY_REMIND_ME_KEYS) ?: return emptySet()
+        parseJsonStringList(raw).map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+    }.getOrDefault(emptySet())
+
+    suspend fun toggleRemindMeKey(canonicalKey: String): Pair<Boolean, Set<String>> {
+        val norm = canonicalKey.trim().lowercase()
+        if (norm.isBlank()) return false to getRemindMeKeys()
+        val current = getRemindMeKeys().toMutableSet()
+        val nowReminded = if (norm in current) {
+            current.remove(norm)
+            false
+        } else {
+            current.add(norm)
+            true
+        }
+        val arr = JSONArray().apply { current.sorted().forEach { put(it) } }
+        dao.upsertSetting(SettingEntity(KEY_REMIND_ME_KEYS, arr.toString()))
+        return nowReminded to current.toSet()
+    }
+
+    suspend fun getCachedCast(source: String, providerId: String): List<UnifiedCastMember> {
+        val key = CastSyncEngine.cacheKeyFor(source, providerId)
+        val cached = dao.getMetaCache(key) ?: return emptyList()
+        return CastSyncEngine.decodeFromJson(cached.json)
+    }
+
+    suspend fun syncCastWithCache(
+        source: String,
+        providerId: String,
+        freshCast: List<UnifiedCastMember>,
+        castComplete: Boolean
+    ): CastDiffResult {
+        val key = CastSyncEngine.cacheKeyFor(source, providerId)
+        val existing = getCachedCast(source, providerId)
+        val diff = CastSyncEngine.diffAndMerge(
+            cached = existing,
+            fresh = freshCast,
+            isComplete = castComplete
+        )
+        if (!diff.skippedDueToIncompleteResponse && diff.mergedCast.isNotEmpty()) {
+            val now = NovaTextUtils.utcNowMs()
+            dao.upsertMetaCache(
+                MetaCacheEntity(
+                    key = key,
+                    json = CastSyncEngine.encodeToJson(diff.mergedCast),
+                    fetchedAt = now,
+                    expiresAt = now + CastSyncEngine.CAST_TTL_MS
+                )
+            )
+        }
+        return diff
+    }
+
+    suspend fun getDiscoveredUpcomingFor(universeKey: String): List<UnifiedMediaSummary> {
+        val norm = universeKey.trim().lowercase()
+        if (norm.isBlank()) return emptyList()
+        val cached = dao.getMetaCache("$KEY_DISCOVERED_UPCOMING_PREFIX$norm") ?: return emptyList()
+        return decodeUpcomingSummaries(cached.json)
+    }
+
+    suspend fun getAllDiscoveredUpcoming(universeKeys: Collection<String>): Map<String, List<UnifiedMediaSummary>> {
+        if (universeKeys.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, List<UnifiedMediaSummary>>()
+        universeKeys.distinct().forEach { key ->
+            val items = getDiscoveredUpcomingFor(key)
+            if (items.isNotEmpty()) result[key] = items
+        }
+        return result
+    }
+
+    /**
+     * Dynamically discovers officially announced/scheduled upcoming entries for studio-gated
+     * universes (e.g., Marvel Studios, DC Studios, Lucasfilm) via TMDB `/discover` and caches them
+     * cleanly in `meta_cache` without touching the user's Vault or backup size.
+     */
+    suspend fun discoverUpcomingForFranchise(
+        universeKey: String,
+        blueprint: StoryOrderBlueprint?,
+        forceRefresh: Boolean = false
+    ): List<UnifiedMediaSummary> {
+        val norm = universeKey.trim().lowercase()
+        if (norm.isBlank()) return emptyList()
+        val cacheKey = "$KEY_DISCOVERED_UPCOMING_PREFIX$norm"
+        val now = NovaTextUtils.utcNowMs()
+        val cached = dao.getMetaCache(cacheKey)
+        if (!forceRefresh && cached != null && cached.expiresAt > now) {
+            return decodeUpcomingSummaries(cached.json)
+        }
+        val companies = FranchiseCrossCheckGate.officialCompanyIdsFor(norm)
+        if (companies.isEmpty() || !tmdb.isConfigured) {
+            return cached?.let { decodeUpcomingSummaries(it.json) }.orEmpty()
+        }
+        return singleFlight.run("discover_up:$norm") {
+            val todayIso = java.time.LocalDate.now().toString()
+            val merged = LinkedHashMap<String, UnifiedMediaSummary>()
+            var fetchedAny = false
+            for (cid in companies.take(2)) {
+                when (val mRes = tmdb.discoverUpcomingByCompany(cid, isMovie = true, minReleaseDateIso = todayIso, posterWidth = 780)) {
+                    is ProviderResult.Success -> {
+                        fetchedAny = true
+                        mRes.data.forEach { s ->
+                            val enriched = s.copy(productionCompanyIds = s.productionCompanyIds + cid)
+                            if (FranchiseCrossCheckGate.isVerifiedForFranchise(
+                                    candidate = enriched,
+                                    targetUniverseKey = norm,
+                                    targetBlueprint = blueprint,
+                                    knownCollectionIds = blueprint?.matchCollectionIds.orEmpty()
+                                )
+                            ) {
+                                merged.putIfAbsent(CanonicalMediaMatcher.canonicalKey(enriched.source, enriched.providerId), enriched)
+                            }
+                        }
+                    }
+                    is ProviderResult.Error -> Unit
+                }
+                when (val tRes = tmdb.discoverUpcomingByCompany(cid, isMovie = false, minReleaseDateIso = todayIso, posterWidth = 780)) {
+                    is ProviderResult.Success -> {
+                        fetchedAny = true
+                        tRes.data.forEach { s ->
+                            val enriched = s.copy(productionCompanyIds = s.productionCompanyIds + cid)
+                            if (FranchiseCrossCheckGate.isVerifiedForFranchise(
+                                    candidate = enriched,
+                                    targetUniverseKey = norm,
+                                    targetBlueprint = blueprint,
+                                    knownCollectionIds = blueprint?.matchCollectionIds.orEmpty()
+                                )
+                            ) {
+                                merged.putIfAbsent(CanonicalMediaMatcher.canonicalKey(enriched.source, enriched.providerId), enriched)
+                            }
+                        }
+                    }
+                    is ProviderResult.Error -> Unit
+                }
+            }
+            if (fetchedAny) {
+                val list = merged.values.sortedBy { it.releaseDate.ifBlank { "9999-99-99" } }
+                dao.upsertMetaCache(
+                    MetaCacheEntity(
+                        key = cacheKey,
+                        json = encodeUpcomingSummaries(list),
+                        fetchedAt = now,
+                        expiresAt = now + UPCOMING_DISCOVERY_TTL_MS
+                    )
+                )
+                list
+            } else {
+                // Offline/error safety: preserve previous cached roadmap
+                cached?.let { decodeUpcomingSummaries(it.json) }.orEmpty()
+            }
+        }
+    }
+
+    private fun encodeUpcomingSummaries(items: List<UnifiedMediaSummary>): String {
+        val arr = JSONArray()
+        items.forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("src", s.source)
+                    put("id", s.providerId)
+                    put("mt", s.mediaType)
+                    put("t", s.title)
+                    if (!s.posterUrl.isNullOrBlank()) put("p", s.posterUrl)
+                    if (!s.backdropUrl.isNullOrBlank()) put("b", s.backdropUrl)
+                    if (!s.providerFormat.isNullOrBlank()) put("f", s.providerFormat)
+                    put("as", s.airingStatus)
+                    put("rd", s.releaseDate)
+                    if (!s.releaseStatusLabel.isNullOrBlank()) put("sl", s.releaseStatusLabel)
+                    if (s.productionCompanyIds.isNotEmpty()) {
+                        put("co", JSONArray().apply { s.productionCompanyIds.forEach { put(it) } })
+                    }
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeUpcomingSummaries(raw: String?): List<UnifiedMediaSummary> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    val title = o.optString("t", "").trim()
+                    if (id.isEmpty() || title.isEmpty()) continue
+                    val coArr = o.optJSONArray("co")
+                    val coList = if (coArr != null) {
+                        List(coArr.length()) { coArr.optInt(it, 0) }.filter { it > 0 }.toSet()
+                    } else emptySet()
+                    add(
+                        UnifiedMediaSummary(
+                            source = o.optString("src", "tmdb"),
+                            providerId = id,
+                            mediaType = o.optString("mt", "movie"),
+                            title = title,
+                            posterUrl = o.optString("p", "").takeIf { it.isNotBlank() && it != "null" },
+                            backdropUrl = o.optString("b", "").takeIf { it.isNotBlank() && it != "null" },
+                            providerFormat = o.optString("f", "").takeIf { it.isNotBlank() && it != "null" },
+                            airingStatus = o.optString("as", "upcoming"),
+                            releaseDate = o.optString("rd", ""),
+                            productionCompanyIds = coList,
+                            releaseStatusLabel = o.optString("sl", "").takeIf { it.isNotBlank() && it != "null" }
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun loadDetailsWithCache(source: String, providerId: String, mediaType: String, width: Int): ProviderResult<UnifiedMediaDetails> {
         val cacheKey = "details:$source:$providerId"
         return singleFlight.run(cacheKey) {
@@ -2014,16 +2229,25 @@ class NovaRepository(
                 "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width)
                 else -> aniList.fetchDetails(providerId)
             }
-            if (rawResult is ProviderResult.Success &&
-                source == "tmdb" &&
-                !rawResult.data.belongsToCollectionId.isNullOrBlank() &&
-                rawResult.data.relations.isEmpty()
-            ) {
-                val colParts = loadTmdbCollectionCached(rawResult.data.belongsToCollectionId, width)
-                if (colParts.size > 1) {
-                    val rels = colParts.map { UnifiedRelation(relationType = "MOVIE", summary = it) }
-                    return@run ProviderResult.Success(rawResult.data.copy(relations = rels))
+            if (rawResult is ProviderResult.Success) {
+                var enriched = rawResult.data
+                if (source == "tmdb" &&
+                    !enriched.belongsToCollectionId.isNullOrBlank() &&
+                    enriched.relations.isEmpty()
+                ) {
+                    val colParts = loadTmdbCollectionCached(enriched.belongsToCollectionId, width)
+                    if (colParts.size > 1) {
+                        val rels = colParts.map { UnifiedRelation(relationType = "MOVIE", summary = it) }
+                        enriched = enriched.copy(relations = rels)
+                    }
                 }
+                val diff = syncCastWithCache(
+                    source = source,
+                    providerId = providerId,
+                    freshCast = enriched.cast,
+                    castComplete = enriched.castFetchedComplete
+                )
+                return@run ProviderResult.Success(enriched.copy(cast = diff.mergedCast))
             }
             rawResult
         }.also { result ->
@@ -2527,6 +2751,8 @@ class NovaRepository(
         const val KEY_LAST_HEALED_CATALOG_VER = "last_healed_catalog_ver"
         const val KEY_TAG_SCHEMA_VER = "tag_schema_ver"
         const val KEY_USER_TAG_NAMES = "user_created_tag_names_json"
+        const val KEY_REMIND_ME_KEYS = "remind_me_keys"
+        const val KEY_DISCOVERED_UPCOMING_PREFIX = "discovered_upcoming:"
         const val TARGET_TAG_SCHEMA_VER = 2
         val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
 
@@ -2542,5 +2768,6 @@ class NovaRepository(
         const val MAX_RECENT_SEARCHES = 12
         const val SEARCH_CACHE_FRESH_MS = 24L * 60L * 60_000L
         const val MANGADEX_CACHE_TTL_MS = 12L * 60L * 60_000L
+        const val UPCOMING_DISCOVERY_TTL_MS = 24L * 60L * 60_000L
     }
 }

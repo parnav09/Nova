@@ -191,6 +191,7 @@ fun NovaApp(viewModel: NovaViewModel) {
     val unreadHealthCount by viewModel.unreadHealthCount.collectAsStateWithLifecycle()
     val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
     val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
+    val timelineBuilderProgress by viewModel.timelineBuilderProgress.collectAsStateWithLifecycle()
 
     val imeVisible = WindowInsets.isImeVisible
 
@@ -407,6 +408,12 @@ fun NovaApp(viewModel: NovaViewModel) {
                     }
                 )
             }
+
+            // Centered obsidian real-progress overlay while building a Franchise Timeline
+            com.example.ui.components.TimelineBuilderOverlay(
+                state = timelineBuilderProgress,
+                onCancel = viewModel::cancelTimelineBuild
+            )
 
             // Seamless real-logo launch portal (0.8s cold start only, zero fake vector loop, 0ms on warm resume)
             if (showSplash) {
@@ -715,6 +722,7 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
     val timelineHubs by viewModel.timelineHubs.collectAsStateWithLifecycle()
     val userCreatedTagNamesLower by viewModel.userCreatedTagNamesLower.collectAsStateWithLifecycle()
+    val remindMeKeys by viewModel.remindMeKeys.collectAsStateWithLifecycle()
 
     TimelinesTagsScreen(
         allItems = activeItems,
@@ -740,7 +748,9 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         userCreatedTagNamesLower = userCreatedTagNamesLower,
         onRenameTag = viewModel::renameTag,
         onMergeTag = viewModel::mergeTagInto,
-        onDeleteTag = viewModel::deleteTagCompletely
+        onDeleteTag = viewModel::deleteTagCompletely,
+        remindedKeys = remindMeKeys,
+        onToggleRemindMe = { node -> viewModel.toggleRemindMe(node.canonicalKey, node.title) }
     )
 }
 
@@ -845,6 +855,8 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
                 val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
                 val notesCapacityMode by viewModel.notesCapacityMode.collectAsStateWithLifecycle()
+                val remindMeKeys by viewModel.remindMeKeys.collectAsStateWithLifecycle()
+                val detailCastChanges by viewModel.detailCastChanges.collectAsStateWithLifecycle()
                 val matchingRemoteSummary = detailRemote?.summary?.takeIf { remoteSum ->
                     val routeSum = route.summary
                     if (routeSum != null) {
@@ -894,7 +906,10 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onStepProgress = viewModel::stepItemProgress,
                     onOpenNotes = { id, t, lim -> viewModel.pushRoute(SubRoute.Notes(id, t, lim)) },
                     onOpenRelation = viewModel::openDetailsForSummary,
-                    onAddSuggestedPath = viewModel::addSuggestedPath
+                    onAddSuggestedPath = viewModel::addSuggestedPath,
+                    castChangeKindByKey = detailCastChanges,
+                    remindedKeys = remindMeKeys,
+                    onToggleRemindMe = viewModel::toggleRemindMe
                 )
             }
             is SubRoute.Notes -> {

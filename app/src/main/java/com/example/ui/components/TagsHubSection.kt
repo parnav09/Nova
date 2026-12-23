@@ -50,6 +50,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,8 +60,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -84,12 +91,11 @@ import com.example.ui.design.ChameleonColor
 import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
 import com.example.ui.design.NovaPosterImage
-import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
-import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
@@ -97,6 +103,11 @@ import com.example.ui.theme.PureWhite
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+
+private val TagsCardSurface = Color(0xFF0F1016)
+private val TagsCardBorder = Color(0x18FFFFFF)
+private val TagsChipSurface = Color(0xFF13151E)
+private val TagsChipBorder = Color(0x1CFFFFFF)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -248,16 +259,18 @@ fun TagsHubSection(
                 ) {
                     Text(
                         text = "FRANCHISES & EMBLEMS",
-                        color = FrostCyan,
+                        color = TextTertiary,
+                        fontFamily = InterFontFamily,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp
+                        letterSpacing = 1.6.sp
                     )
                     Text(
                         text = "${model.franchiseHubs.size} ${if (model.franchiseHubs.size == 1) "hub" else "hubs"}",
                         color = TextTertiary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontFamily = InterFontFamily,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -344,53 +357,88 @@ fun TagsHubSection(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (globalScopeAll) "ALL VAULT TITLES" else "PERSONAL VAULT",
-                        color = FrostCyan,
+                        color = TextTertiary,
+                        fontFamily = InterFontFamily,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp
+                        letterSpacing = 1.6.sp
                     )
                     Text(
                         text = "${globalScopeItems.size} ${if (globalScopeItems.size == 1) "title" else "titles"}",
-                        color = TextTertiary,
-                        fontSize = 11.sp
+                        color = TextTertiary.copy(alpha = 0.8f),
+                        fontFamily = InterFontFamily,
+                        fontSize = 10.5.sp
                     )
                 }
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = OnyxRaised,
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier.testTag("tags_scope_toggle")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .drawBehind {
+                            val visH = 30.dp.toPx()
+                            val top = (size.height - visH) / 2f
+                            val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                            drawRoundRect(
+                                color = TagsChipSurface,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr
+                            )
+                            drawRoundRect(
+                                color = TagsChipBorder,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr,
+                                style = Stroke(width = 0.75.dp.toPx())
+                            )
+                        }
+                        .padding(horizontal = 3.dp)
+                        .testTag("tags_scope_toggle")
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        listOf(false to "Personal", true to "Show All").forEach { (isAll, label) ->
-                            val active = globalScopeAll == isAll
-                            Surface(
-                                onClick = {
+                    listOf(false to "Personal", true to "Show All").forEach { (isAll, label) ->
+                        val active = globalScopeAll == isAll
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 48.dp)
+                                .clickable {
                                     haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                     globalScopeAll = isAll
                                     if (!isAll) {
-                                        // Clear selections that no longer exist in Personal scope gracefully
                                         globalSelectedFormat = globalSelectedFormat?.takeIf { it in globalFormatCounts }
                                     }
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (active) FrostCyan.copy(alpha = 0.22f) else Color.Transparent,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag(if (isAll) "tags_scope_all" else "tags_scope_personal")
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (active) PureWhite else TextSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
-                                    )
                                 }
-                            }
+                                .drawBehind {
+                                    if (active) {
+                                        val visH = 24.dp.toPx()
+                                        val top = (size.height - visH) / 2f
+                                        val cr = CornerRadius(6.5.dp.toPx(), 6.5.dp.toPx())
+                                        drawRoundRect(
+                                            color = Color(0xFF1A2230),
+                                            topLeft = Offset(0f, top),
+                                            size = Size(size.width, visH),
+                                            cornerRadius = cr
+                                        )
+                                        drawRoundRect(
+                                            color = FrostCyan.copy(alpha = 0.36f),
+                                            topLeft = Offset(0f, top),
+                                            size = Size(size.width, visH),
+                                            cornerRadius = cr,
+                                            style = Stroke(width = 0.6.dp.toPx())
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 10.dp)
+                                .testTag(if (isAll) "tags_scope_all" else "tags_scope_personal"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) PureWhite else TextTertiary,
+                                fontFamily = InterFontFamily,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
@@ -400,13 +448,14 @@ fun TagsHubSection(
         // Dedicated FORMATS row above genres (Cinema, Series, Anime, Manga)
         if (globalFormatCounts.isNotEmpty()) {
             item(key = "personal_formats_row") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = "FORMATS",
                         color = TextTertiary,
+                        fontFamily = InterFontFamily,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp
+                        letterSpacing = 1.6.sp
                     )
                     FormatFilterRow(
                         formatCounts = globalFormatCounts,
@@ -459,38 +508,57 @@ fun TagsHubSection(
                 Text(
                     text = "STUDIOS, GENRES & CUSTOM",
                     color = TextTertiary,
+                    fontFamily = InterFontFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.4.sp
+                    letterSpacing = 1.6.sp
                 )
                 if (model.studioGenreCustomTags.isNotEmpty()) {
-                    Surface(
-                        onClick = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            showTagManagerPicker = true
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = OnyxRaised,
-                        border = BorderStroke(1.dp, GlassBorder),
+                    Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .heightIn(min = 48.dp)
-                            .testTag("tags_manage_button")
+                            .clickable {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                showTagManagerPicker = true
+                            }
+                            .drawBehind {
+                                val visH = 28.dp.toPx()
+                                val top = (size.height - visH) / 2f
+                                val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                                drawRoundRect(
+                                    color = TagsChipSurface,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr
+                                )
+                                drawRoundRect(
+                                    color = TagsChipBorder,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr,
+                                    style = Stroke(width = 0.75.dp.toPx())
+                                )
+                            }
+                            .padding(horizontal = 10.dp)
+                            .testTag("tags_manage_button"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Edit,
                                 contentDescription = "Manage tags",
-                                tint = FrostCyan,
-                                modifier = Modifier.size(13.dp)
+                                tint = FrostCyan.copy(alpha = 0.85f),
+                                modifier = Modifier.size(12.dp)
                             )
                             Text(
                                 text = "Manage",
-                                color = PureWhite,
-                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                fontFamily = InterFontFamily,
+                                fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -501,7 +569,12 @@ fun TagsHubSection(
 
         if (visibleGlobalTags.isEmpty()) {
             item(key = "personal_tags_empty") {
-                SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = TagsCardSurface,
+                    border = BorderStroke(0.75.dp, TagsCardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -512,7 +585,7 @@ fun TagsHubSection(
                         Text(
                             text = if (globalScopeAll) "No genre or custom tags yet" else "No standalone Vault tags yet",
                             color = PureWhite,
-                            fontSize = 14.sp,
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center
                         )
@@ -532,8 +605,8 @@ fun TagsHubSection(
         } else {
             item(key = "personal_tags_cloud") {
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     visibleGlobalTags.forEach { (tag, visual) ->
                         val tagColor = ChameleonColor.parseHexOrNull(tag.colorHex)
@@ -597,17 +670,40 @@ fun TagsHubSection(
                         }
                     }
                     if (singleSelectedTag != null) {
-                        Surface(
-                            onClick = { onOpenSuperTag(singleSelectedTag.id) },
-                            shape = RoundedCornerShape(999.dp),
-                            color = FrostCyan.copy(alpha = 0.16f),
+                        Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .heightIn(min = 48.dp)
-                                .testTag("open_super_tag_button")
+                                .clickable { onOpenSuperTag(singleSelectedTag.id) }
+                                .drawBehind {
+                                    val visH = 28.dp.toPx()
+                                    val top = (size.height - visH) / 2f
+                                    val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                                    drawRoundRect(
+                                        color = FrostCyan.copy(alpha = 0.12f),
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr
+                                    )
+                                    drawRoundRect(
+                                        color = FrostCyan.copy(alpha = 0.36f),
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr,
+                                        style = Stroke(width = 0.75.dp.toPx())
+                                    )
+                                }
+                                .padding(horizontal = 12.dp)
+                                .testTag("open_super_tag_button"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                                Text("Open Super Tag", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
+                            Text(
+                                "Open Super Tag",
+                                color = FrostCyan,
+                                fontFamily = InterFontFamily,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
@@ -661,31 +757,45 @@ fun TagsHubSection(
                             val c = ChameleonColor.parseHexOrNull(tag.colorHex)
                                 ?: ChameleonColor.parseHexOrNull(visual.accentHex)
                                 ?: FrostCyan
-                            Surface(
-                                onClick = {
-                                    showTagManagerPicker = false
-                                    managingTagId = tag.id
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = OnyxRaised,
-                                border = BorderStroke(1.dp, c.copy(alpha = 0.45f)),
+                            Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .heightIn(min = 48.dp)
-                                    .testTag("manage_pick_tag_${tag.id}")
+                                    .clickable {
+                                        showTagManagerPicker = false
+                                        managingTagId = tag.id
+                                    }
+                                    .drawBehind {
+                                        val visH = 30.dp.toPx()
+                                        val top = (size.height - visH) / 2f
+                                        val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                                        drawRoundRect(
+                                            color = TagsChipSurface,
+                                            topLeft = Offset(0f, top),
+                                            size = Size(size.width, visH),
+                                            cornerRadius = cr
+                                        )
+                                        drawRoundRect(
+                                            color = c.copy(alpha = 0.35f),
+                                            topLeft = Offset(0f, top),
+                                            size = Size(size.width, visH),
+                                            cornerRadius = cr,
+                                            style = Stroke(width = 0.75.dp.toPx())
+                                        )
+                                    }
+                                    .padding(horizontal = 12.dp)
+                                    .testTag("manage_pick_tag_${tag.id}"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = tag.name,
-                                        color = PureWhite,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                Text(
+                                    text = tag.name,
+                                    color = PureWhite,
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -793,12 +903,13 @@ private fun FranchiseHubInlineCard(
         )
     }
 
-    SpatialGlassSurface(
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = TagsCardSurface,
+        border = BorderStroke(0.75.dp, if (isExpanded) accentColor.copy(alpha = 0.28f) else TagsCardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("franchise_hub_${hub.franchiseKey}"),
-        shape = RoundedCornerShape(20.dp),
-        auroraAccent = if (tier.allowAuroraGlow) accentColor else null
+            .testTag("franchise_hub_${hub.franchiseKey}")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Hub header row (48.dp+ touch target)
@@ -806,9 +917,9 @@ private fun FranchiseHubInlineCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onToggleExpand)
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (!logoUrl.isNullOrBlank()) {
                     FranchiseLogoBadge(
@@ -817,14 +928,14 @@ private fun FranchiseHubInlineCard(
                         emblem = hub.emblem,
                         monogram = hub.monogram,
                         accentColor = accentColor,
-                        height = 34.dp
+                        height = 32.dp
                     )
                 } else {
                     NovaEmblemBadge(
                         emblem = hub.emblem,
                         monogram = hub.monogram,
                         accentColor = accentColor,
-                        size = 40.dp,
+                        size = 36.dp,
                         circular = true
                     )
                 }
@@ -834,7 +945,7 @@ private fun FranchiseHubInlineCard(
                         text = hub.franchiseName,
                         fontFamily = OutfitFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
+                        fontSize = 15.sp,
                         color = PureWhite,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -845,6 +956,7 @@ private fun FranchiseHubInlineCard(
                             append(" · ${hub.completedCount}/${hub.totalCount} done")
                         },
                         color = TextSecondary,
+                        fontFamily = InterFontFamily,
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -852,52 +964,53 @@ private fun FranchiseHubInlineCard(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = accentColor.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f))
+                    shape = RoundedCornerShape(6.dp),
+                    color = accentColor.copy(alpha = 0.10f),
+                    border = BorderStroke(0.5.dp, accentColor.copy(alpha = 0.28f))
                 ) {
                     Text(
                         text = "${hub.totalCount}",
-                        color = PureWhite,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        color = accentColor,
+                        fontFamily = InterFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
                     )
                 }
 
                 Icon(
                     imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = if (isExpanded) "Collapse ${hub.franchiseName}" else "Expand ${hub.franchiseName}",
-                    tint = if (isExpanded) accentColor else TextSecondary,
+                    tint = if (isExpanded) accentColor else TextTertiary,
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(20.dp)
                         .rotate(chevronRotation)
                 )
             }
 
-            // Subtle franchise completion bar
+            // Slim 2.dp franchise completion bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
-                    .height(2.5.dp)
+                    .padding(horizontal = 12.dp)
+                    .height(2.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(GlassFillBright.copy(alpha = 0.45f))
+                    .background(Color(0x14FFFFFF))
             ) {
                 if (progressFraction > 0f) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(progressFraction.coerceIn(0f, 1f))
-                            .height(2.5.dp)
+                            .height(2.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(accentColor)
                     )
                 }
             }
 
-            Spacer(Modifier.height(if (isExpanded) 12.dp else 10.dp))
+            Spacer(Modifier.height(if (isExpanded) 6.dp else 10.dp))
 
-            // Inline Expanded Glass Hub Panel
+            // Inline Expanded Obsidian Hub Panel
             AnimatedVisibility(
                 visible = isExpanded,
                 enter = if (tier.allowTabSlide) fadeIn(tier.motionSpec()) + expandVertically(tier.motionSpec()) else fadeIn(tween(140)),
@@ -907,52 +1020,84 @@ private fun FranchiseHubInlineCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Quick hub shortcuts
+                    // Compact hub shortcut chips (32.dp visual inside 48.dp touch target)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Surface(
-                            onClick = onOpenTimeline,
-                            shape = RoundedCornerShape(999.dp),
-                            color = accentColor.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                        Box(
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
                                 .weight(1f)
-                                .testTag("hub_open_timeline_${hub.franchiseKey}")
+                                .heightIn(min = 48.dp)
+                                .clickable(onClick = onOpenTimeline)
+                                .drawBehind {
+                                    val visH = 32.dp.toPx()
+                                    val top = (size.height - visH) / 2f
+                                    val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                                    drawRoundRect(
+                                        color = accentColor.copy(alpha = 0.12f),
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr
+                                    )
+                                    drawRoundRect(
+                                        color = accentColor.copy(alpha = 0.34f),
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr,
+                                        style = Stroke(width = 0.75.dp.toPx())
+                                    )
+                                }
+                                .padding(horizontal = 10.dp)
+                                .testTag("hub_open_timeline_${hub.franchiseKey}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
-                                Icon(Icons.Rounded.Timeline, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Open Timeline", color = PureWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                Icon(Icons.Rounded.Timeline, contentDescription = null, tint = accentColor, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Open Timeline", color = PureWhite, fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
-                        Surface(
-                            onClick = onOpenOverview,
-                            shape = RoundedCornerShape(999.dp),
-                            color = OnyxRaised,
-                            border = BorderStroke(1.dp, GlassBorder),
+                        Box(
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
                                 .weight(1f)
-                                .testTag("hub_open_overview_${hub.franchiseKey}")
+                                .heightIn(min = 48.dp)
+                                .clickable(onClick = onOpenOverview)
+                                .drawBehind {
+                                    val visH = 32.dp.toPx()
+                                    val top = (size.height - visH) / 2f
+                                    val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                                    drawRoundRect(
+                                        color = TagsChipSurface,
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr
+                                    )
+                                    drawRoundRect(
+                                        color = TagsChipBorder,
+                                        topLeft = Offset(0f, top),
+                                        size = Size(size.width, visH),
+                                        cornerRadius = cr,
+                                        style = Stroke(width = 0.75.dp.toPx())
+                                    )
+                                }
+                                .padding(horizontal = 10.dp)
+                                .testTag("hub_open_overview_${hub.franchiseKey}"),
+                            contentAlignment = Alignment.Center
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Full Overview", color = TextPrimaryOrWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Full Overview", color = TextPrimaryOrWhite, fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                             }
                         }
                     }
@@ -965,25 +1110,27 @@ private fun FranchiseHubInlineCard(
                             selectedFormat = selectedFormat,
                             accentColor = accentColor,
                             tagPrefix = "hub_${hub.franchiseKey}_format",
+                            fadeColor = TagsCardSurface,
                             onSelectFormat = onSelectFormat
                         )
                     }
 
                     // Scoped Sub-Tags cloud
                     if (hub.subTags.isNotEmpty() && res != null) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = "SUB-TAGS IN ${hub.franchiseName.uppercase()}",
-                                color = accentColor,
+                                color = TextTertiary,
+                                fontFamily = InterFontFamily,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.2.sp,
+                                letterSpacing = 1.6.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(0.dp)
                             ) {
                                 hub.subTags.forEach { (tag, visual) ->
                                     val count = res.dynamicCountsByTagId[tag.id] ?: 0
@@ -1044,23 +1191,38 @@ private fun FranchiseHubInlineCard(
                                 CompactTagResultCard(item = item, onOpenDetails = onOpenDetails)
                             }
                             if (displayList.size > previewLimit) {
-                                Surface(
-                                    onClick = onToggleShowAllMatches,
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = OnyxRaised,
-                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
+                                        .clickable(onClick = onToggleShowAllMatches)
+                                        .drawBehind {
+                                            val visH = 32.dp.toPx()
+                                            val top = (size.height - visH) / 2f
+                                            val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                                            drawRoundRect(
+                                                color = TagsChipSurface,
+                                                topLeft = Offset(0f, top),
+                                                size = Size(size.width, visH),
+                                                cornerRadius = cr
+                                            )
+                                            drawRoundRect(
+                                                color = accentColor.copy(alpha = 0.30f),
+                                                topLeft = Offset(0f, top),
+                                                size = Size(size.width, visH),
+                                                cornerRadius = cr,
+                                                style = Stroke(width = 0.75.dp.toPx())
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = if (showAllMatches) "Show fewer" else "Show all ${displayList.size} titles",
-                                            color = accentColor,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                                    Text(
+                                        text = if (showAllMatches) "Show fewer" else "Show all ${displayList.size} titles",
+                                        color = accentColor,
+                                        fontFamily = InterFontFamily,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                             }
                         }
@@ -1080,54 +1242,111 @@ private fun FormatFilterRow(
     selectedFormat: String?,
     accentColor: Color,
     tagPrefix: String,
+    fadeColor: Color = VoidBlack,
     onSelectFormat: (String?) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        val allActive = selectedFormat == null
-        Surface(
-            onClick = { onSelectFormat(null) },
-            shape = RoundedCornerShape(999.dp),
-            color = if (allActive) accentColor.copy(alpha = 0.22f) else OnyxRaised,
-            border = BorderStroke(1.dp, if (allActive) accentColor else GlassBorder),
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier
-                .heightIn(min = 48.dp)
-                .testTag("${tagPrefix}_all")
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(end = 28.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "All · $totalCount",
-                    color = if (allActive) PureWhite else TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (allActive) FontWeight.Bold else FontWeight.SemiBold
+            val allActive = selectedFormat == null
+            CompactFormatChip(
+                label = "All",
+                count = totalCount,
+                active = allActive,
+                accentColor = accentColor,
+                testTagId = "${tagPrefix}_all",
+                onClick = { onSelectFormat(null) }
+            )
+            formatCounts.forEach { (fmt, count) ->
+                val active = selectedFormat.equals(fmt, ignoreCase = true)
+                CompactFormatChip(
+                    label = CanonicalGenreNormalizer.formatLabelFor(fmt),
+                    count = count,
+                    active = active,
+                    accentColor = accentColor,
+                    testTagId = "${tagPrefix}_$fmt",
+                    onClick = { onSelectFormat(if (active) null else fmt) }
                 )
             }
         }
-        formatCounts.forEach { (fmt, count) ->
-            val active = selectedFormat.equals(fmt, ignoreCase = true)
-            Surface(
-                onClick = { onSelectFormat(if (active) null else fmt) },
-                shape = RoundedCornerShape(999.dp),
-                color = if (active) accentColor.copy(alpha = 0.22f) else OnyxRaised,
-                border = BorderStroke(1.dp, if (active) accentColor else GlassBorder),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("${tagPrefix}_$fmt")
-            ) {
-                Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "${CanonicalGenreNormalizer.formatLabelFor(fmt)} · $count",
-                        color = if (active) PureWhite else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .width(26.dp)
+                .height(40.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(Color.Transparent, fadeColor)
                     )
-                }
+                )
+        )
+    }
+}
+
+@Composable
+private fun CompactFormatChip(
+    label: String,
+    count: Int,
+    active: Boolean,
+    accentColor: Color,
+    testTagId: String,
+    onClick: () -> Unit
+) {
+    val fill = if (active) accentColor.copy(alpha = 0.14f) else TagsChipSurface
+    val stroke = if (active) accentColor.copy(alpha = 0.44f) else TagsChipBorder
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .drawBehind {
+                val visH = 30.dp.toPx()
+                val top = (size.height - visH) / 2f
+                val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                drawRoundRect(
+                    color = fill,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, visH),
+                    cornerRadius = cr
+                )
+                drawRoundRect(
+                    color = stroke,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, visH),
+                    cornerRadius = cr,
+                    style = Stroke(width = 0.75.dp.toPx())
+                )
             }
+            .padding(horizontal = 11.dp)
+            .testTag(testTagId),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (active) PureWhite else TextSecondary,
+                fontFamily = InterFontFamily,
+                fontSize = 11.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+            Text(
+                text = "$count",
+                color = if (active) accentColor else TextTertiary,
+                fontFamily = InterFontFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
         }
     }
 }
@@ -1145,18 +1364,18 @@ private fun TagFilterControlBar(
     onCycleSort: () -> Unit,
     onClear: () -> Unit
 ) {
-    SpatialGlassSurface(
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = TagsCardSurface,
+        border = BorderStroke(0.75.dp, if (hasSelection) accentColor.copy(alpha = 0.26f) else TagsCardBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("${tagPrefix}_filter_bar"),
-        shape = RoundedCornerShape(16.dp),
-        auroraAccent = if (hasSelection) accentColor else null
+            .testTag("${tagPrefix}_filter_bar")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 10.dp, vertical = 2.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1165,14 +1384,16 @@ private fun TagFilterControlBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 6.dp)
                 ) {
                     Icon(
                         Icons.Rounded.AutoAwesome,
                         contentDescription = null,
                         tint = if (hasSelection) accentColor else TextTertiary,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(13.dp)
                     )
                     Text(
                         text = if (hasSelection) {
@@ -1181,71 +1402,125 @@ private fun TagFilterControlBar(
                             "Combine genres with AND / OR"
                         },
                         color = if (hasSelection) PureWhite else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = InterFontFamily,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (hasSelection) {
-                    Surface(
-                        onClick = onClear,
-                        shape = RoundedCornerShape(999.dp),
-                        color = GlassFillBright,
+                    Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .heightIn(min = 48.dp)
-                            .testTag("${tagPrefix}_filter_clear")
+                            .clickable(onClick = onClear)
+                            .drawBehind {
+                                val visH = 26.dp.toPx()
+                                val top = (size.height - visH) / 2f
+                                val cr = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                                drawRoundRect(
+                                    color = TagsChipSurface,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr
+                                )
+                                drawRoundRect(
+                                    color = TagsChipBorder,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr,
+                                    style = Stroke(width = 0.6.dp.toPx())
+                                )
+                            }
+                            .padding(horizontal = 10.dp)
+                            .testTag("${tagPrefix}_filter_clear"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                            Text("Clear", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
+                        Text("Clear", color = TextSecondary, fontFamily = InterFontFamily, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 listOf(TagFilterMode.AND, TagFilterMode.OR).forEach { m ->
                     val active = filterMode == m
-                    Surface(
-                        onClick = { onModeChange(m) },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (active) accentColor.copy(alpha = 0.2f) else OnyxRaised,
-                        border = BorderStroke(1.dp, if (active) accentColor else GlassBorder),
+                    val fill = if (active) accentColor.copy(alpha = 0.14f) else TagsChipSurface
+                    val stroke = if (active) accentColor.copy(alpha = 0.42f) else TagsChipBorder
+                    Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .heightIn(min = 48.dp)
-                            .testTag("${tagPrefix}_mode_${m.name.lowercase()}")
+                            .clickable { onModeChange(m) }
+                            .drawBehind {
+                                val visH = 26.dp.toPx()
+                                val top = (size.height - visH) / 2f
+                                val cr = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                                drawRoundRect(
+                                    color = fill,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr
+                                )
+                                drawRoundRect(
+                                    color = stroke,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr,
+                                    style = Stroke(width = 0.75.dp.toPx())
+                                )
+                            }
+                            .padding(horizontal = 11.dp)
+                            .testTag("${tagPrefix}_mode_${m.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = m.label,
-                                color = if (active) accentColor else TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.weight(1f))
-                Surface(
-                    onClick = onCycleSort,
-                    shape = RoundedCornerShape(999.dp),
-                    color = OnyxRaised,
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("${tagPrefix}_sort_cycle")
-                ) {
-                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                         Text(
-                            text = "Sort: ${sortOption.label}",
-                            color = PureWhite,
-                            fontSize = 11.sp,
+                            text = m.label,
+                            color = if (active) accentColor else TextTertiary,
+                            fontFamily = InterFontFamily,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .heightIn(min = 48.dp)
+                        .clickable(onClick = onCycleSort)
+                        .drawBehind {
+                            val visH = 26.dp.toPx()
+                            val top = (size.height - visH) / 2f
+                            val cr = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                            drawRoundRect(
+                                color = TagsChipSurface,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr
+                            )
+                            drawRoundRect(
+                                color = TagsChipBorder,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr,
+                                style = Stroke(width = 0.75.dp.toPx())
+                            )
+                        }
+                        .padding(horizontal = 10.dp)
+                        .testTag("${tagPrefix}_sort_cycle"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Sort: ${sortOption.label}",
+                        color = TextSecondary,
+                        fontFamily = InterFontFamily,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
         }
@@ -1265,44 +1540,72 @@ private fun TagChipPill(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(999.dp)
-    Surface(
-        shape = shape,
-        color = if (selected) accentColor.copy(alpha = 0.25f) else OnyxRaised,
-        border = BorderStroke(
-            1.dp,
-            if (selected) accentColor else accentColor.copy(alpha = if (dimmed) 0.16f else 0.36f)
-        ),
+    val fill = if (selected) accentColor.copy(alpha = 0.16f) else TagsChipSurface
+    val stroke = if (selected) accentColor.copy(alpha = 0.48f) else accentColor.copy(alpha = if (dimmed) 0.12f else 0.24f)
+    Box(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .heightIn(min = 48.dp)
-            .clip(shape)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
-            .testTag(testTagId)
+            .drawBehind {
+                val visH = 30.dp.toPx()
+                val top = (size.height - visH) / 2f
+                val cr = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                drawRoundRect(
+                    color = fill,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, visH),
+                    cornerRadius = cr
+                )
+                drawRoundRect(
+                    color = stroke,
+                    topLeft = Offset(0f, top),
+                    size = Size(size.width, visH),
+                    cornerRadius = cr,
+                    style = Stroke(width = 0.75.dp.toPx())
+                )
+            }
+            .padding(start = 6.dp, end = 10.dp)
+            .testTag(testTagId),
+        contentAlignment = Alignment.Center
     ) {
         Row(
-            modifier = Modifier.padding(start = 8.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             NovaEmblemBadge(
                 emblem = visual.emblem,
                 monogram = visual.monogram,
                 accentColor = accentColor,
-                size = 24.dp,
+                size = 18.dp,
                 circular = true
             )
             Text(
-                text = "$label · $count",
+                text = label,
                 color = when {
                     selected -> PureWhite
                     dimmed -> TextTertiary
                     else -> TextPrimaryOrWhite
                 },
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
+                fontFamily = InterFontFamily,
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+            Text(
+                text = "$count",
+                color = when {
+                    selected -> accentColor
+                    dimmed -> TextTertiary.copy(alpha = 0.6f)
+                    else -> TextTertiary
+                },
+                fontFamily = InterFontFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
         }
     }
@@ -1472,39 +1775,44 @@ private fun CompactTagResultCard(
     item: MediaItemEntity,
     onOpenDetails: (String) -> Unit
 ) {
-    SpatialGlassSurface(
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = TagsCardSurface,
+        border = BorderStroke(0.75.dp, TagsCardBorder),
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
             .clickable { onOpenDetails(item.id) }
-            .testTag("tag_result_${item.id}"),
-        shape = RoundedCornerShape(14.dp)
+            .testTag("tag_result_${item.id}")
     ) {
         Row(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             NovaPosterImage(
                 title = item.title,
                 posterUrlOrPath = item.posterUrl,
                 accentHexA = item.accentA,
                 accentHexB = item.accentB,
-                shape = RoundedCornerShape(9.dp),
-                modifier = Modifier.width(40.dp)
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.width(38.dp)
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     item.title,
                     color = PureWhite,
+                    fontFamily = OutfitFontFamily,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
+                    fontSize = 13.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     "${CanonicalGenreNormalizer.formatLabelFor(item.mediaType)} · ${item.status.replaceFirstChar { it.uppercase() }}",
                     color = TextSecondary,
-                    fontSize = 12.sp
+                    fontFamily = InterFontFamily,
+                    fontSize = 11.5.sp
                 )
             }
         }
@@ -1516,44 +1824,83 @@ private fun EmptyFilterRecoveryCard(
     onSwitchToOr: () -> Unit,
     onClear: () -> Unit
 ) {
-    SpatialGlassSurface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = TagsCardSurface,
+        border = BorderStroke(0.75.dp, TagsCardBorder),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 "No titles match all selected filters",
                 color = PureWhite,
-                fontSize = 14.sp,
+                fontFamily = InterFontFamily,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    onClick = onSwitchToOr,
-                    shape = RoundedCornerShape(999.dp),
-                    color = FrostCyan.copy(alpha = 0.18f),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .heightIn(min = 48.dp)
+                        .clickable(onClick = onSwitchToOr)
+                        .drawBehind {
+                            val visH = 30.dp.toPx()
+                            val top = (size.height - visH) / 2f
+                            val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                            drawRoundRect(
+                                color = FrostCyan.copy(alpha = 0.12f),
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr
+                            )
+                            drawRoundRect(
+                                color = FrostCyan.copy(alpha = 0.34f),
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr,
+                                style = Stroke(width = 0.75.dp.toPx())
+                            )
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                        Text("Try Any (OR)", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
+                    Text("Try Any (OR)", color = FrostCyan, fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Surface(
-                    onClick = onClear,
-                    shape = RoundedCornerShape(999.dp),
-                    color = GlassFillBright,
-                    modifier = Modifier.heightIn(min = 48.dp)
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .heightIn(min = 48.dp)
+                        .clickable(onClick = onClear)
+                        .drawBehind {
+                            val visH = 30.dp.toPx()
+                            val top = (size.height - visH) / 2f
+                            val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                            drawRoundRect(
+                                color = TagsChipSurface,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr
+                            )
+                            drawRoundRect(
+                                color = TagsChipBorder,
+                                topLeft = Offset(0f, top),
+                                size = Size(size.width, visH),
+                                cornerRadius = cr,
+                                style = Stroke(width = 0.75.dp.toPx())
+                            )
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-                        Text("Clear", color = PureWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                    Text("Clear", color = PureWhite, fontFamily = InterFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }

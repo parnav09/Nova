@@ -102,7 +102,7 @@ class SearchMemoryCache(
  */
 object UniversalSearchEngine {
     const val PAGE_SIZE = 20
-    const val DEBOUNCE_MS = 300L
+    const val DEBOUNCE_MS = 500L
 
     val CATEGORY_CHIPS: List<Pair<String, String>> = listOf(
         "all" to "All",
@@ -188,7 +188,11 @@ object UniversalSearchEngine {
         "atsv" to listOf("Spider-Man: Across the Spider-Verse"),
         "itsv" to listOf("Spider-Man: Into the Spider-Verse"),
         "tdk" to listOf("The Dark Knight"),
-        "st" to listOf("Stranger Things")
+        "st" to listOf("Stranger Things"),
+        "tansura" to listOf("That Time I Got Reincarnated as a Slime"),
+        "jujtsu" to listOf("Jujutsu Kaisen"),
+        "jujutso" to listOf("Jujutsu Kaisen"),
+        "narutoo" to listOf("Naruto")
     )
 
     /**
@@ -259,6 +263,29 @@ object UniversalSearchEngine {
         return clean.length <= 5 || clean in COMMON_SHORT_WORDS
     }
 
+    /** Collapses stretched repeated letters (e.g., "narutoo" -> "naruto", "jujutssu" -> "jujutsu"). */
+    fun collapseRepeatedChars(raw: String): String {
+        if (raw.length < 3) return raw
+        val sb = StringBuilder(raw.length)
+        var prev = '\u0000'
+        for (ch in raw) {
+            val low = ch.lowercaseChar()
+            if (low == prev && ch.isLetter()) {
+                continue
+            }
+            sb.append(ch)
+            prev = if (ch.isLetter()) low else '\u0000'
+        }
+        return sb.toString()
+    }
+
+    /** True when the trimmed query contains meaningful alphanumeric search content (not just punctuation/1 char). */
+    fun isMeaningfulQuery(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.length < 2) return false
+        return clean.any { it.isLetterOrDigit() } && clean.count { it.isLetterOrDigit() } >= 2
+    }
+
     fun expandQueries(raw: String, catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()): List<String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
@@ -266,15 +293,30 @@ object UniversalSearchEngine {
         val effective = intent.cleanQuery
         val stripped = StoryBlueprintCatalog.stripRegionalSearchNoise(effective).ifBlank { effective }
         val key = FuzzySearchEngine.compactKey(stripped)
+        val collapsed = collapseRepeatedChars(stripped)
+        val collapsedKey = FuzzySearchEngine.compactKey(collapsed)
         val out = linkedSetOf<String>()
         // 1. Offline catalog aliases (instant 0ms, supports acronyms, native, Romaji, K-drama, Hindi-transliterated)
         catalog.findAliasMatches(effective).forEach { alias ->
             if (alias.query.isNotBlank()) out.add(alias.query)
             if (alias.displayTitle.isNotBlank()) out.add(alias.displayTitle)
         }
-        // 2. Built-in fallback shortcuts
+        if (!collapsed.equals(effective, ignoreCase = true)) {
+            catalog.findAliasMatches(collapsed).forEach { alias ->
+                if (alias.query.isNotBlank()) out.add(alias.query)
+                if (alias.displayTitle.isNotBlank()) out.add(alias.displayTitle)
+            }
+        }
+        // 2. Built-in fallback shortcuts (check both raw compact key and collapsed duplicate-letter key)
         EXTRA_ALIASES[key]?.forEach { out.add(it) }
+        if (collapsedKey != key) {
+            EXTRA_ALIASES[collapsedKey]?.forEach { out.add(it) }
+        }
         FuzzySearchEngine.expandSearchQueries(stripped).forEach { out.add(it) }
+        if (!collapsed.equals(stripped, ignoreCase = true) && collapsed.length >= 2) {
+            FuzzySearchEngine.expandSearchQueries(collapsed).forEach { out.add(it) }
+            out.add(collapsed)
+        }
         if (!stripped.equals(effective, ignoreCase = true)) {
             out.add(stripped)
         }
@@ -695,6 +737,15 @@ object UniversalSearchEngine {
             return if (isAliasVariant) 960 to "alias_exact" else 1000 to "exact"
         }
 
+        // 1b. Collapsed repeated-character exact match (e.g., "narutoo" -> "Naruto", "frierenn" -> "Frieren")
+        if (qCompact.length >= 4) {
+            val qCollapsed = collapseRepeatedChars(qCompact)
+            val cCollapsed = collapseRepeatedChars(cCompact)
+            if (qCollapsed.length >= 4 && qCollapsed == cCollapsed) {
+                return (if (isAliasVariant) 910 else 940) to "collapsed_exact"
+            }
+        }
+
         // 2. Acronym exact match (e.g., "jjk", "aot", "snk")
         val acronyms = FuzzySearchEngine.generateAcronyms(rawCandidate)
         if (qCompact in acronyms) {
@@ -807,22 +858,30 @@ object UniversalSearchEngine {
         return ((year - 1990).coerceIn(0, 36) * 24) / 36
     }
 
+    /** Bounded Optimal String Alignment (Damerau-Levenshtein) distance so adjacent swaps ("ie"<->"ei") count as 1 edit. */
     private fun boundedLevenshtein(a: String, b: String, maxDist: Int): Int {
         if (a == b) return 0
         if (kotlin.math.abs(a.length - b.length) > maxDist) return maxDist + 1
-        val prev = IntArray(b.length + 1) { it }
-        val curr = IntArray(b.length + 1)
+        var prev2 = IntArray(b.length + 1)
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
         for (i in 1..a.length) {
             curr[0] = i
             var rowMin = curr[0]
             for (j in 1..b.length) {
                 val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                val v = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                var v = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                    v = min(v, prev2[j - 2] + 1)
+                }
                 curr[j] = v
                 if (v < rowMin) rowMin = v
             }
             if (rowMin > maxDist) return maxDist + 1
-            curr.copyInto(prev)
+            val tmp = prev2
+            prev2 = prev
+            prev = curr
+            curr = tmp
         }
         return prev[b.length]
     }

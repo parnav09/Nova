@@ -34,11 +34,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
@@ -52,8 +55,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -167,13 +175,16 @@ fun SearchZeroStatePanel(
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 128.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 128.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Recent Searches (persistent, individual remove + clear all)
+        // 1. Recent Searches (compact, refined obsidian chips with history icon & small x)
         if (recentSearches.isNotEmpty()) {
             item(key = "recent_header") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -183,131 +194,141 @@ fun SearchZeroStatePanel(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(Icons.Rounded.History, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                            Icon(
+                                Icons.Rounded.History,
+                                contentDescription = null,
+                                tint = ChampagneGold.copy(alpha = 0.85f),
+                                modifier = Modifier.size(14.dp)
+                            )
                             Text(
-                                text = "RECENT SEARCHES",
-                                color = TextSecondary,
+                                text = "RECENT",
+                                color = TextTertiary,
                                 fontFamily = InterFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                letterSpacing = 1.4.sp
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                letterSpacing = 1.6.sp
                             )
                         }
-                        Surface(
-                            onClick = {
-                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                onClearRecents()
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color.Transparent,
+                        Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .heightIn(min = 48.dp)
-                                .testTag("search_clear_recents")
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onClearRecents()
+                                }
+                                .padding(horizontal = 8.dp)
+                                .testTag("search_clear_recents"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
-                                Text(
-                                    text = "Clear",
-                                    color = ChampagneGold,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
+                            Text(
+                                text = "Clear",
+                                color = ChampagneGold.copy(alpha = 0.88f),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy((-8).dp)
                     ) {
                         recentSearches.forEach { term ->
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = GlassFillBright,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(start = 14.dp, end = 2.dp)
-                                ) {
-                                    Text(
-                                        text = term,
-                                        color = TextPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .widthIn(max = 170.dp)
-                                            .clickable {
-                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                onSelectQuery(term)
-                                            }
-                                            .padding(vertical = 12.dp)
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                            onRemoveRecent(term)
-                                        },
-                                        modifier = Modifier.testTag("remove_recent_$term")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Remove $term from recent searches",
-                                            tint = TextTertiary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                            CompactRecentSearchChip(
+                                term = term,
+                                onSelect = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onSelectQuery(term)
+                                },
+                                onRemove = {
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                    onRemoveRecent(term)
                                 }
-                            }
+                            )
                         }
                     }
                 }
             }
         }
 
-        // 2. Quick Discovery Tags (Top Rated, Airing Now, Upcoming)
+        // 2. Quick Discover (distinct luxury icon tiles, not generic oval pills)
         item(key = "discovery_tags") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(16.dp))
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = ChampagneGold.copy(alpha = 0.88f),
+                        modifier = Modifier.size(14.dp)
+                    )
                     Text(
                         text = "QUICK DISCOVER",
-                        color = TextSecondary,
+                        color = TextTertiary,
                         fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.4.sp
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.6.sp
                     )
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     UniversalSearchEngine.DISCOVERY_TAGS.forEach { (key, label) ->
                         val active = activeDiscoveryTag == key
+                        val icon = when (key) {
+                            "top_rated" -> Icons.Rounded.Star
+                            "airing_now" -> Icons.Rounded.Bolt
+                            else -> Icons.Rounded.Schedule
+                        }
+                        val accent = when (key) {
+                            "top_rated" -> ChampagneGold
+                            "airing_now" -> FrostCyan
+                            else -> WatchlistGold
+                        }
                         Surface(
                             onClick = {
                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                 onSelectDiscoveryTag(key)
                             },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (active) ChampagneGoldSoft else OnyxRaised,
-                            border = BorderStroke(1.dp, if (active) ChampagneGold else GlassBorder),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) accent.copy(alpha = 0.14f) else Color(0xFF101118),
+                            border = BorderStroke(
+                                width = if (active) 1.dp else 0.75.dp,
+                                color = if (active) accent.copy(alpha = 0.52f) else Color(0x18FFFFFF)
+                            ),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
                                 .testTag("discovery_tag_$key")
                         ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    tint = if (active) accent else accent.copy(alpha = 0.72f),
+                                    modifier = Modifier.size(16.dp)
+                                )
                                 Text(
                                     text = label,
-                                    color = if (active) ChampagneGold else TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1
+                                    color = if (active) PureWhite else TextSecondary,
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -316,7 +337,7 @@ fun SearchZeroStatePanel(
             }
         }
 
-        // 3. Genre & Year Quick Filters
+        // 3. Genre & Year Quick Filters (full-width edge-to-edge scrolling with fade edge — fixes clipping!)
         item(key = "genre_year_chips") {
             SearchFacetChipBar(
                 selectedGenre = selectedGenre,
@@ -331,7 +352,7 @@ fun SearchZeroStatePanel(
                     onSelectDiscoveryTag(null)
                 },
                 showSectionLabels = true,
-                horizontalPadding = 0.dp
+                horizontalPadding = 16.dp
             )
         }
 
@@ -339,17 +360,23 @@ fun SearchZeroStatePanel(
         if (trendingTitles.isNotEmpty()) {
             item(key = "trending_searches_header") {
                 Row(
+                    modifier = Modifier.padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Rounded.TrendingUp, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(16.dp))
+                    Icon(
+                        Icons.Rounded.TrendingUp,
+                        contentDescription = null,
+                        tint = FrostCyan.copy(alpha = 0.85f),
+                        modifier = Modifier.size(14.dp)
+                    )
                     Text(
                         text = "TRENDING NOW",
-                        color = TextSecondary,
+                        color = TextTertiary,
                         fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.4.sp
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.6.sp
                     )
                 }
             }
@@ -359,30 +386,31 @@ fun SearchZeroStatePanel(
                 SpatialGlassSurface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
                         .clickable {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             onOpenSummary(item)
                         },
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(13.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .heightIn(min = 54.dp)
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(11.dp)
                     ) {
                         NovaPosterImage(
                             title = item.title,
                             posterUrlOrPath = item.posterUrl,
                             accentHexA = item.accentHex,
                             accentHexB = null,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(7.dp),
                             targetWidthPx = 140,
                             targetHeightPx = 210,
                             modifier = Modifier
-                                .width(34.dp)
+                                .width(32.dp)
                                 .aspectRatio(2f / 3f)
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -391,7 +419,7 @@ fun SearchZeroStatePanel(
                                 color = TextPrimary,
                                 fontFamily = OutfitFontFamily,
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -422,8 +450,8 @@ fun SearchZeroStatePanel(
                         Icon(
                             imageVector = Icons.Rounded.Search,
                             contentDescription = null,
-                            tint = TextSecondary,
-                            modifier = Modifier.size(16.dp)
+                            tint = TextTertiary,
+                            modifier = Modifier.size(15.dp)
                         )
                     }
                 }
@@ -433,7 +461,158 @@ fun SearchZeroStatePanel(
 }
 
 /**
- * Compact, horizontally scrollable Genre & Year chip bar with optional clear-filters pill.
+ * Compact dark-luxury recent search chip: visually 30dp tall with rounded-9dp hairline border,
+ * neat history icon, and small × button while preserving accessible 48dp touch targets.
+ */
+@Composable
+private fun CompactRecentSearchChip(
+    term: String,
+    onSelect: () -> Unit,
+    onRemove: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .drawBehind {
+                val pillH = 30.dp.toPx().coerceAtMost(size.height)
+                val pillTop = (size.height - pillH) / 2f
+                val corner = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+                val stroke = 0.75.dp.toPx()
+                drawRoundRect(
+                    color = Color(0xFF12131A),
+                    topLeft = Offset(0f, pillTop),
+                    size = Size(size.width, pillH),
+                    cornerRadius = corner
+                )
+                drawRoundRect(
+                    color = Color(0x1CFFFFFF),
+                    topLeft = Offset(stroke / 2f, pillTop + stroke / 2f),
+                    size = Size((size.width - stroke).coerceAtLeast(0f), (pillH - stroke).coerceAtLeast(0f)),
+                    cornerRadius = corner,
+                    style = Stroke(width = stroke)
+                )
+            },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(topStart = 9.dp, bottomStart = 9.dp))
+                .clickable(onClick = onSelect)
+                .padding(start = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.History,
+                contentDescription = null,
+                tint = TextTertiary,
+                modifier = Modifier.size(12.dp)
+            )
+            Text(
+                text = term,
+                color = TextPrimary.copy(alpha = 0.92f),
+                fontFamily = InterFontFamily,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .heightIn(min = 48.dp)
+                .widthIn(min = 32.dp)
+                .clip(RoundedCornerShape(topEnd = 9.dp, bottomEnd = 9.dp))
+                .clickable(onClick = onRemove)
+                .padding(end = 6.dp)
+                .testTag("remove_recent_$term")
+                .semantics { contentDescription = "Remove $term from recent searches" },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = null,
+                tint = TextTertiary.copy(alpha = 0.85f),
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Compact obsidian facet chip with crisp 30dp visual height centered inside a 48dp touch target.
+ */
+@Composable
+private fun CompactFacetChip(
+    label: String,
+    active: Boolean,
+    accent: Color,
+    cornerRadiusDp: androidx.compose.ui.unit.Dp,
+    testTagValue: String,
+    onClick: () -> Unit,
+    leadingDot: Boolean = false
+) {
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .drawBehind {
+                val pillH = 30.dp.toPx().coerceAtMost(size.height)
+                val pillTop = (size.height - pillH) / 2f
+                val corner = CornerRadius(cornerRadiusDp.toPx(), cornerRadiusDp.toPx())
+                val stroke = (if (active) 1.dp else 0.75.dp).toPx()
+                drawRoundRect(
+                    color = if (active) accent.copy(alpha = 0.14f) else Color(0xFF0F1016),
+                    topLeft = Offset(0f, pillTop),
+                    size = Size(size.width, pillH),
+                    cornerRadius = corner
+                )
+                drawRoundRect(
+                    color = if (active) accent.copy(alpha = 0.48f) else Color(0x16FFFFFF),
+                    topLeft = Offset(stroke / 2f, pillTop + stroke / 2f),
+                    size = Size((size.width - stroke).coerceAtLeast(0f), (pillH - stroke).coerceAtLeast(0f)),
+                    cornerRadius = corner,
+                    style = Stroke(width = stroke)
+                )
+            }
+            .clip(RoundedCornerShape(cornerRadiusDp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp)
+            .testTag(testTagValue),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            if (leadingDot && active) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(accent)
+                )
+            }
+            Text(
+                text = label,
+                color = if (active) PureWhite else TextSecondary,
+                fontFamily = InterFontFamily,
+                fontSize = 12.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+/**
+ * Compact, horizontally scrollable Genre & Year chip bar with edge-to-edge scrolling,
+ * generous end padding, and a subtle VoidBlack right-edge fade overlay (prevents edge clipping).
  */
 @Composable
 fun SearchFacetChipBar(
@@ -452,114 +631,104 @@ fun SearchFacetChipBar(
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
     val hasActive = selectedGenre != null || selectedYear != null || activeDiscoveryTag != null
+    val fadeBrush = remember {
+        Brush.horizontalGradient(listOf(Color.Transparent, VoidBlack.copy(alpha = 0.86f), VoidBlack))
+    }
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier = modifier.fillMaxWidth()) {
         if (showSectionLabels) {
             Text(
                 text = "GENRE",
-                color = TextSecondary,
+                color = TextTertiary,
                 fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                letterSpacing = 1.4.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.sp,
+                letterSpacing = 1.6.sp,
                 modifier = Modifier.padding(horizontal = horizontalPadding)
             )
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = horizontalPadding),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (!showSectionLabels && hasActive) {
-                item(key = "facet_clear_all") {
-                    Surface(
-                        onClick = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            onClearFilters()
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = GlassFillBright,
-                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("search_clear_filters")
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp)
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(14.dp))
-                            Text("Reset", color = ChampagneGold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        }
-                    }
-                }
-            }
-            items(UniversalSearchEngine.GENRE_CHIPS, key = { "genre_$it" }) { genre ->
-                val active = selectedGenre.equals(genre, ignoreCase = true)
-                Surface(
-                    onClick = {
-                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                        onSelectGenre(genre)
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (active) ChampagneGoldSoft else OnyxRaised,
-                    border = BorderStroke(1.dp, if (active) ChampagneGold else GlassBorder),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("genre_chip_${genre.lowercase(Locale.ROOT)}")
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
-                        Text(
-                            text = genre,
-                            color = if (active) ChampagneGold else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding + 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (!showSectionLabels && hasActive) {
+                    item(key = "facet_clear_all") {
+                        CompactFacetChip(
+                            label = "Reset",
+                            active = true,
+                            accent = ChampagneGold,
+                            cornerRadiusDp = 9.dp,
+                            testTagValue = "search_clear_filters",
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                onClearFilters()
+                            }
                         )
                     }
                 }
+                items(UniversalSearchEngine.GENRE_CHIPS, key = { "genre_$it" }) { genre ->
+                    val active = selectedGenre.equals(genre, ignoreCase = true)
+                    CompactFacetChip(
+                        label = genre,
+                        active = active,
+                        accent = ChampagneGold,
+                        cornerRadiusDp = 9.dp,
+                        testTagValue = "genre_chip_${genre.lowercase(Locale.ROOT)}",
+                        onClick = {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            onSelectGenre(genre)
+                        }
+                    )
+                }
             }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(26.dp)
+                    .height(48.dp)
+                    .background(fadeBrush)
+            )
         }
         if (showSectionLabels) {
             Text(
                 text = "YEAR",
-                color = TextSecondary,
+                color = TextTertiary,
                 fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                letterSpacing = 1.4.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.sp,
+                letterSpacing = 1.6.sp,
                 modifier = Modifier.padding(start = horizontalPadding, end = horizontalPadding, top = 4.dp)
             )
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = horizontalPadding),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(UniversalSearchEngine.YEAR_CHIPS, key = { "year_${it.first}" }) { (key, label) ->
-                val active = selectedYear == key
-                Surface(
-                    onClick = {
-                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                        onSelectYear(key)
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (active) FrostCyan.copy(alpha = 0.16f) else OnyxRaised,
-                    border = BorderStroke(1.dp, if (active) FrostCyan else GlassBorder),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("year_chip_$key")
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
-                        Text(
-                            text = label,
-                            color = if (active) FrostCyan else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1
-                        )
-                    }
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding + 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(UniversalSearchEngine.YEAR_CHIPS, key = { "year_${it.first}" }) { (key, label) ->
+                    val active = selectedYear == key
+                    CompactFacetChip(
+                        label = label,
+                        active = active,
+                        accent = FrostCyan,
+                        cornerRadiusDp = 7.dp,
+                        testTagValue = "year_chip_$key",
+                        leadingDot = true,
+                        onClick = {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            onSelectYear(key)
+                        }
+                    )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(26.dp)
+                    .height(48.dp)
+                    .background(fadeBrush)
+            )
         }
     }
 }

@@ -204,54 +204,80 @@ fun UniverseScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            NovaWordmark(sizeSp = 19)
+            NovaWordmark(sizeSp = 18)
             Text(
                 text = "UNIVERSE",
                 color = TextTertiary,
                 fontFamily = InterFontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 11.sp,
-                letterSpacing = 1.6.sp
+                fontSize = 10.sp,
+                letterSpacing = 2.0.sp
             )
         }
 
-        // Glass Search Field + Cancel affordance + hairline refresh shimmer
+        // Sleek Obsidian Glass Search Bar + Cancel affordance + hairline refresh shimmer
+        val searchActive = state.searchQuery.isNotEmpty() || state.isSearchFocused
+        val focusGlowAlpha by animateFloatAsState(
+            targetValue = if (searchActive) 1f else 0f,
+            animationSpec = tween(220, easing = NovaTabEase),
+            label = "search_focus_glow"
+        )
+        val searchBarShape = RoundedCornerShape(14.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            SpatialGlassSurface(
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 50.dp),
-                shape = RoundedCornerShape(999.dp),
-                bright = state.searchQuery.isNotEmpty() || state.isSearchFocused
+                    .heightIn(min = 48.dp)
+                    .testTag("universe_search_bar_container"),
+                contentAlignment = Alignment.Center
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                        .padding(start = 16.dp, end = 4.dp),
+                        .height(44.dp)
+                        .clip(searchBarShape)
+                        .background(if (searchActive) Color(0xFF13141C) else Color(0xFF0E0F15))
+                        .border(
+                            width = if (searchActive) 1.dp else 0.75.dp,
+                            brush = if (searchActive) {
+                                Brush.linearGradient(
+                                    listOf(
+                                        ChampagneGold.copy(alpha = 0.42f * focusGlowAlpha + 0.12f),
+                                        Color(0x28FFFFFF),
+                                        FrostCyan.copy(alpha = 0.22f * focusGlowAlpha)
+                                    )
+                                )
+                            } else {
+                                Brush.linearGradient(
+                                    listOf(Color(0x22FFFFFF), Color(0x14FFFFFF))
+                                )
+                            },
+                            shape = searchBarShape
+                        )
+                        .padding(start = 13.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = null,
-                        tint = if (state.isSearchFocused || state.searchQuery.isNotEmpty()) ChampagneGold else TextSecondary,
-                        modifier = Modifier.size(20.dp)
+                        tint = if (searchActive) ChampagneGold else TextTertiary,
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(9.dp))
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 40.dp),
+                            .heightIn(min = 36.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
                         BasicTextField(
@@ -261,11 +287,11 @@ fun UniverseScreen(
                             textStyle = TextStyle(
                                 color = TextPrimary,
                                 fontFamily = InterFontFamily,
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 lineHeight = 18.sp,
                                 fontWeight = FontWeight.Medium
                             ),
-                            cursorBrush = SolidColor(FrostCyan),
+                            cursorBrush = SolidColor(ChampagneGold),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(
                                 onSearch = {
@@ -281,12 +307,13 @@ fun UniverseScreen(
                                 ) {
                                     if (state.searchQuery.isEmpty()) {
                                         Text(
-                                            text = "Search anime, K-dramas, movies, manga…",
-                                            color = TextSecondary,
+                                            text = "Search anime, series, movies…",
+                                            color = TextTertiary,
                                             fontFamily = InterFontFamily,
-                                            fontSize = 14.sp,
+                                            fontSize = 13.5.sp,
                                             lineHeight = 18.sp,
                                             maxLines = 1,
+                                            softWrap = false,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
@@ -313,7 +340,7 @@ fun UniverseScreen(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = stringResource(R.string.cd_clear),
                                 tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
@@ -327,19 +354,21 @@ fun UniverseScreen(
                         focusManager.clearFocus()
                         onExitSearch()
                     },
-                    shape = RoundedCornerShape(999.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = Color.Transparent,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("universe_search_cancel")
                 ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
                         Text(
                             text = "Cancel",
-                            color = ChampagneGold,
+                            color = ChampagneGold.copy(alpha = 0.92f),
+                            fontFamily = InterFontFamily,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -349,19 +378,20 @@ fun UniverseScreen(
         // Hairline shimmer bar directly beneath the search field (keeps existing results visible!)
         SearchHairlineShimmer(
             visible = state.isRefreshingSearch,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 2.dp)
         )
 
-        Spacer(Modifier.height(if (state.isRefreshingSearch) 2.dp else 10.dp))
+        Spacer(Modifier.height(if (state.isRefreshingSearch) 1.dp else 4.dp))
 
-        // Category filter chips (now includes K-Drama!)
+        // Sleek compact category tabs (All, Anime, Manga, Movies, Series, K-Drama)
         MediaFilterChipRow(
             options = categories,
             selectedKey = state.selectedCategory,
-            onSelect = onSelectCategory
+            onSelect = onSelectCategory,
+            compact = true
         )
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(4.dp))
 
         val contentMode = when {
             state.searchQuery.trim().isNotEmpty() || hasActiveFacets -> "search"

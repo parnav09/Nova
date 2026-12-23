@@ -85,8 +85,9 @@ class ReleaseRadarWorker(
                         NotificationHelper.postTimelineUpdateAlert(applicationContext, plan)
                     }
                 }
+                val remindedKeys = repo.getRemindMeKeys()
                 val activeItemsForHubs = dao.getAllActiveItems()
-                val timelineHubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+                val preliminaryHubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
                     allItems = activeItemsForHubs,
                     catalog = catalog,
                     orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
@@ -94,24 +95,82 @@ class ReleaseRadarWorker(
                     perFranchiseSkipFiller = repo.getTimelineFillerOverrides(),
                     nowUtcMs = now
                 )
-                val alertedKeys = appliedPlans.map { it.blueprintKey }.toSet()
-                for (hub in timelineHubs) {
-                    val recKey = com.example.domain.TimelineRecheckScheduler.settingsKeyFor(hub.franchiseKey)
-                    val prevRec = com.example.domain.TimelineRecheckRecord.fromJson(dao.getSetting(recKey))
-                    if (!com.example.domain.TimelineRecheckScheduler.isDueForRecheck(
-                            record = prevRec,
-                            isCompletedTimeline = hub.isCompletedTimeline,
-                            nowMs = now,
-                            forceCheck = forceCheckAll
-                        )
-                    ) {
-                        continue
+                val recordsByKey = preliminaryHubs.mapNotNull { h ->
+                    val recKey = com.example.domain.TimelineRecheckScheduler.settingsKeyFor(h.franchiseKey)
+                    com.example.domain.TimelineRecheckRecord.fromJson(dao.getSetting(recKey))?.let { h.franchiseKey to it }
+                }.toMap()
+                val dueBatch = com.example.domain.TimelineRecheckScheduler.pickStaggeredBatch(
+                    hubs = preliminaryHubs,
+                    recordsByKey = recordsByKey,
+                    nowMs = now,
+                    maxBatch = if (forceCheckAll) preliminaryHubs.size else 2,
+                    forceCheck = forceCheckAll
+                )
+                val discoveredByUniverse = if (dueBatch.isNotEmpty()) {
+                    val map = LinkedHashMap<String, List<com.example.data.remote.UnifiedMediaSummary>>()
+                    for (hub in dueBatch) {
+                        val bp = catalog.blueprints.firstOrNull { it.key == hub.franchiseKey }
+                        val found = runCatching {
+                            repo.discoverUpcomingForFranchise(hub.franchiseKey, bp, forceRefresh = forceCheckAll)
+                        }.getOrDefault(emptyList())
+                        if (found.isNotEmpty()) map[hub.franchiseKey] = found
                     }
+                    map
+                } else {
+                    emptyMap()
+                }
+                val refreshedHubs = if (discoveredByUniverse.isEmpty()) {
+                    preliminaryHubs
+                } else {
+                    com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+                        allItems = activeItemsForHubs,
+                        catalog = catalog,
+                        orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
+                        globalSkipFiller = repo.getTimelineSkipFiller(),
+                        perFranchiseSkipFiller = repo.getTimelineFillerOverrides(),
+                        nowUtcMs = now,
+                        extraDiscoveredByUniverse = discoveredByUniverse
+                    )
+                }.associateBy { it.franchiseKey }
+
+                val alertedKeys = appliedPlans.map { it.blueprintKey }.toSet()
+                for (baseHub in dueBatch) {
+                    val hub = refreshedHubs[baseHub.franchiseKey] ?: baseHub
+                    val recKey = com.example.domain.TimelineRecheckScheduler.settingsKeyFor(hub.franchiseKey)
+                    val prevRec = recordsByKey[hub.franchiseKey]
+
+                    // Light cast sync for up to 2 key items in this due hub (never wipes cache on offline/error)
+                    val castSamples = hub.vaultItems
+                        .filter { it.source in setOf("anilist", "tmdb") && it.providerId.isNotBlank() }
+                        .take(2)
+                    val castSigs = mutableListOf<String>()
+                    for (sample in castSamples) {
+                        runCatching {
+                            when (val res = repo.loadDetailsWithCache(sample.source, sample.providerId, sample.mediaType, width = 780)) {
+                                is ProviderResult.Success -> {
+                                    castSigs.add(
+                                        "${sample.source}:${sample.providerId}=" +
+                                            com.example.domain.CastSyncEngine.computeSignature(res.data.cast)
+                                    )
+                                }
+                                is ProviderResult.Error -> Unit
+                            }
+                        }
+                        delay(180L)
+                    }
+                    val combinedCastSig = if (castSigs.isNotEmpty()) {
+                        castSigs.sorted().joinToString("|").hashCode().toUInt().toString(16)
+                    } else {
+                        ""
+                    }
+
                     val (updatedRec, alertPlan) = com.example.domain.TimelineRecheckScheduler.evaluateTimelineChangeAlert(
                         hub = hub,
                         previous = prevRec,
                         nowMs = now,
-                        deviceJitterSeed = getDeviceJitterSeed(applicationContext)
+                        deviceJitterSeed = getDeviceJitterSeed(applicationContext),
+                        updatedCastSignature = combinedCastSig,
+                        remindedKeys = remindedKeys
                     )
                     repo.setSetting(recKey, updatedRec.toJson())
                     if (alertPlan != null &&

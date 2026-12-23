@@ -155,7 +155,8 @@ fun MediaFilterChipRow(
     options: List<Pair<String, String>>,
     selectedKey: String,
     onSelect: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -208,34 +209,43 @@ fun MediaFilterChipRow(
     }
 
     val strokePx = with(density) { 1.dp.toPx() }
-    val fillActive = FrostCyan.copy(alpha = 0.18f)
-    val borderActive = FrostCyan.copy(alpha = 0.65f)
-    val fillInactive = Color(0xFF111116)
+    val visualHeightPx = with(density) { if (compact) 34.dp.toPx() else 0f }
+    val compactCornerPx = with(density) { 10.dp.toPx() }
+    val fillActive = if (compact) FrostCyan.copy(alpha = 0.12f) else FrostCyan.copy(alpha = 0.18f)
+    val borderActive = if (compact) FrostCyan.copy(alpha = 0.38f) else FrostCyan.copy(alpha = 0.65f)
+    val fillInactive = if (compact) Color(0xFF0F1016) else Color(0xFF111116)
+    val borderInactive = if (compact) Color(0x16FFFFFF) else GlassBorder
 
     Row(
         modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(scrollState)
-            .padding(horizontal = 16.dp)
+            .padding(start = 16.dp, end = if (compact) 24.dp else 16.dp)
             .drawBehind {
                 if (pillAlpha > 0.01f && animatedWidth > 1f) {
-                    val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                    val pillH = if (compact) visualHeightPx.coerceAtMost(size.height) else size.height
+                    val pillTop = (size.height - pillH) / 2f
+                    val corner = if (compact) {
+                        CornerRadius(compactCornerPx, compactCornerPx)
+                    } else {
+                        CornerRadius(pillH / 2f, pillH / 2f)
+                    }
                     drawRoundRect(
                         color = fillActive.copy(alpha = fillActive.alpha * pillAlpha),
-                        topLeft = Offset(animatedLeft, 0f),
-                        size = Size(animatedWidth, size.height),
+                        topLeft = Offset(animatedLeft, pillTop),
+                        size = Size(animatedWidth, pillH),
                         cornerRadius = corner
                     )
                     drawRoundRect(
                         color = borderActive.copy(alpha = borderActive.alpha * pillAlpha),
-                        topLeft = Offset(animatedLeft + strokePx / 2f, strokePx / 2f),
-                        size = Size((animatedWidth - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                        topLeft = Offset(animatedLeft + strokePx / 2f, pillTop + strokePx / 2f),
+                        size = Size((animatedWidth - strokePx).coerceAtLeast(0f), (pillH - strokePx).coerceAtLeast(0f)),
                         cornerRadius = corner,
                         style = Stroke(width = strokePx)
                     )
                 }
             },
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         options.forEach { (key, label) ->
@@ -243,7 +253,7 @@ fun MediaFilterChipRow(
             val interactionSource = remember { MutableInteractionSource() }
             val pressed by interactionSource.collectIsPressedAsState()
             val fg by animateColorAsState(
-                targetValue = if (selected) FrostCyan else TextSecondary,
+                targetValue = if (selected) (if (compact) PureWhite else FrostCyan) else TextSecondary,
                 animationSpec = tween(160, easing = NovaTabEase),
                 label = "media_chip_fg"
             )
@@ -266,18 +276,26 @@ fun MediaFilterChipRow(
                     .minimumInteractiveComponentSize()
                     .heightIn(min = 48.dp)
                     .tactilePressScale(pressed, pressedScale = 0.94f)
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(if (compact) 10.dp else 999.dp))
                     .drawBehind {
                         if (borderAlpha > 0.01f) {
-                            val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                            val pillH = if (compact) visualHeightPx.coerceAtMost(size.height) else size.height
+                            val pillTop = (size.height - pillH) / 2f
+                            val corner = if (compact) {
+                                CornerRadius(compactCornerPx, compactCornerPx)
+                            } else {
+                                CornerRadius(pillH / 2f, pillH / 2f)
+                            }
                             drawRoundRect(
                                 color = fillInactive.copy(alpha = borderAlpha),
+                                topLeft = Offset(0f, pillTop),
+                                size = Size(size.width, pillH),
                                 cornerRadius = corner
                             )
                             drawRoundRect(
-                                color = GlassBorder.copy(alpha = GlassBorder.alpha * borderAlpha),
-                                topLeft = Offset(strokePx / 2f, strokePx / 2f),
-                                size = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                                color = borderInactive.copy(alpha = borderInactive.alpha * borderAlpha),
+                                topLeft = Offset(strokePx / 2f, pillTop + strokePx / 2f),
+                                size = Size((size.width - strokePx).coerceAtLeast(0f), (pillH - strokePx).coerceAtLeast(0f)),
                                 cornerRadius = corner,
                                 style = Stroke(width = strokePx)
                             )
@@ -292,7 +310,7 @@ fun MediaFilterChipRow(
                         }
                         onSelect(key)
                     }
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = if (compact) 13.dp else 16.dp, vertical = if (compact) 0.dp else 10.dp)
                     .testTag("media_chip_$key"),
                 contentAlignment = Alignment.Center
             ) {
@@ -301,7 +319,7 @@ fun MediaFilterChipRow(
                     color = fg,
                     fontFamily = InterFontFamily,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    fontSize = 13.sp,
+                    fontSize = if (compact) 12.5.sp else 13.sp,
                     maxLines = 1,
                     softWrap = false
                 )

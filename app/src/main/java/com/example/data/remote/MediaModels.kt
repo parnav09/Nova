@@ -35,7 +35,10 @@ data class UnifiedMediaSummary(
     val englishTitle: String? = null,
     val romajiTitle: String? = null,
     val popularity: Double? = null,
-    val voteCount: Int? = null
+    val voteCount: Int? = null,
+    val belongsToCollectionId: String? = null,
+    val productionCompanyIds: Set<Int> = emptySet(),
+    val releaseStatusLabel: String? = null // e.g., "SCHEDULED", "IN PRODUCTION", "POST PRODUCTION", "ANNOUNCED", "RUMORED"
 )
 
 data class UnifiedSeasonInfo(
@@ -64,11 +67,15 @@ data class UnifiedSection(
 data class UnifiedCastMember(
     val name: String,
     val role: String,
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val id: String = "", // Stable provider person/character id when available
+    val secondaryLabel: String = "", // e.g. Japanese voice actor name or episode count ("12 eps")
+    val roleCategory: String = "CAST", // "MAIN", "SUPPORTING", "CAST"
+    val order: Int = Int.MAX_VALUE
 )
 
 data class UnifiedRelation(
-    val relationType: String, // "SEQUEL", "PREQUEL", "ADAPTATION", "SIDE_STORY", "PARENT", "OVA", "ONA", "SPECIAL", "RECAP", "MOVIE", etc.
+    val relationType: String, // "SEQUEL", "PREQUEL", "ADAPTATION", "SIDE_STORY", "PARENT", "OVA", "OAD", "ONA", "SPECIAL", "RECAP", "MOVIE", "SPIN_OFF", "ALTERNATIVE", etc.
     val summary: UnifiedMediaSummary
 )
 
@@ -83,7 +90,10 @@ data class UnifiedMediaDetails(
     val relations: List<UnifiedRelation> = emptyList(),
     val seasons: List<UnifiedSeasonInfo> = emptyList(),
     val extras: List<UnifiedRelation> = emptyList(),
-    val belongsToCollectionId: String? = null
+    val belongsToCollectionId: String? = null,
+    val productionCompanyIds: Set<Int> = emptySet(),
+    val releaseStatusLabel: String? = null,
+    val castFetchedComplete: Boolean = false
 )
 
 sealed class ProviderResult<out T> {

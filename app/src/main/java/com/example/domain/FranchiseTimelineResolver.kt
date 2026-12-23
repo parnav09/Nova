@@ -33,8 +33,9 @@ data class ResolvedFranchiseTimeline(
  */
 object FranchiseTimelineResolver {
     val SPINE_RELATIONS = setOf("PREQUEL", "SEQUEL")
-    val TRAVERSED_RELATIONS = setOf("PREQUEL", "SEQUEL", "SIDE_STORY", "SUMMARY")
-    private val EXTRA_FORMATS = setOf("MOVIE", "OVA", "SPECIAL", "TV_SHORT")
+    val TRAVERSED_RELATIONS = FranchiseCrossCheckGate.ALLOWED_ANILIST_RELATIONS
+    private val EXTRA_FORMATS = setOf("MOVIE", "OVA", "OAD", "SPECIAL", "TV_SHORT")
+    private val OAD_REGEX = Regex("(?i)\\bOAD\\b")
     private val RECAP_REGEX = Regex("(?i)\\b(recap|summary|digest|soushuuhen|sōshūhen)\\b|総集編")
     private val TRAILING_SEASON_PART_REGEX = Regex(
         "(?i)\\s*(?:[:\\-–—]\\s*)?(?:the\\s+)?(?:final\\s+season|season\\s*\\d+|\\d+(?:st|nd|rd|th)\\s+season|part\\s*\\d+|cour\\s*\\d+|pt\\.?\\s*\\d+|s\\d+)\\s*$"
@@ -91,11 +92,16 @@ object FranchiseTimelineResolver {
         val relUpper = relationType.uppercase().trim()
         if (relUpper == "RECAP" || relUpper == "SUMMARY" || isRecapEntry(summary)) return "Recap"
         val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
+        val isOad = format == "OAD" || relUpper == "OAD" ||
+            OAD_REGEX.containsMatchIn(summary.title) ||
+            summary.altTitles.any { OAD_REGEX.containsMatchIn(it) }
         return when {
             relUpper == "MOVIE" || format == "MOVIE" || summary.mediaType.equals("movie", ignoreCase = true) -> "Movie"
+            isOad -> "OAD"
             relUpper == "OVA" || format == "OVA" -> "OVA"
             relUpper == "ONA" || format == "ONA" -> "ONA"
             relUpper == "SPECIAL" || format == "SPECIAL" || format == "TV_SHORT" -> "Special"
+            relUpper == "MANGA" || format == "MANGA" || format == "NOVEL" || summary.mediaType.equals("manga", ignoreCase = true) -> "Manga"
             relUpper == "ADAPTATION" -> "Source"
             relUpper == "SPIN_OFF" -> "Spin-off"
             relUpper == "PARENT" -> "Parent"
@@ -492,7 +498,7 @@ object FranchiseTimelineResolver {
         val timelineKeys = timeline.map { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }.toSet()
         val mergedOtherExtras = directOtherRelations.filter { rel ->
             val k = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId)
-            k !in timelineKeys && rel.relationType.uppercase() in setOf("ADAPTATION", "PARENT", "SPIN_OFF", "SUMMARY")
+            k !in timelineKeys && rel.relationType.uppercase() in setOf("ADAPTATION", "PARENT", "SPIN_OFF", "SUMMARY", "ALTERNATIVE")
         }.distinctBy { CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId) }
 
         val harmonizedCurrent = harmonizedByKey[currentKey]

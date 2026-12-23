@@ -88,7 +88,9 @@ object StoryTimelineEngine {
     private fun formatBadgeFor(format: String, mediaType: String): String {
         val fmt = format.uppercase(Locale.ROOT).trim()
         return when {
+            mediaType.equals("manga", ignoreCase = true) || fmt == "MANGA" || fmt == "ONE_SHOT" || fmt == "NOVEL" -> "Manga"
             fmt == "MOVIE" || mediaType.equals("movie", ignoreCase = true) -> "Movie"
+            fmt == "OAD" -> "OAD"
             fmt == "OVA" -> "OVA"
             fmt == "ONA" -> "ONA"
             fmt == "SPECIAL" || fmt == "TV_SHORT" -> "Special"
@@ -189,12 +191,13 @@ object StoryTimelineEngine {
         orderMode: TimelineOrderMode,
         globalSkipFiller: Boolean,
         perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
-        nowUtcMs: Long = NovaTextUtils.utcNowMs()
+        nowUtcMs: Long = NovaTextUtils.utcNowMs(),
+        extraDiscoveredByUniverse: Map<String, List<UnifiedMediaSummary>> = emptyMap()
     ): List<EnrichedTimelineHub> {
         val eligible = allItems.filter { it.status != "dropped" }
         if (eligible.isEmpty()) return emptyList()
 
-        fun groupKeyFor(item: MediaItemEntity): String {
+        fun rawGroupKeyFor(item: MediaItemEntity): String {
             val identity = SmartIdentityEngine.resolveForItem(item, catalog)
             val bp = catalog.findForProvider(
                 source = item.source,
@@ -205,12 +208,36 @@ object StoryTimelineEngine {
             return bp?.key ?: identity.franchiseKey
         }
 
+        // Union-find across curated blueprint keys, SmartIdentityEngine keys, and persisted franchiseId
+        // so movies, OVAs, OADs, spin-offs, seasons, and manga never scatter into separate cards.
+        val allKeys = mutableSetOf<String>()
+        val edges = mutableListOf<Pair<String, String>>()
+        val rawKeyByItemId = HashMap<String, String>(allItems.size)
+        for (item in allItems) {
+            val rk = rawGroupKeyFor(item)
+            rawKeyByItemId[item.id] = rk
+            allKeys.add(rk)
+            val fid = item.franchiseId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (fid.isNotEmpty() && fid != rk.lowercase(Locale.ROOT)) {
+                val bpByFid = catalog.blueprints.firstOrNull { it.key.equals(fid, ignoreCase = true) }?.key
+                val target = bpByFid ?: fid
+                allKeys.add(target)
+                edges.add(rk to target)
+            }
+        }
+        val unifiedMap = FranchiseCrossCheckGate.unifyKeys(allKeys, edges)
+        fun groupKeyFor(item: MediaItemEntity): String {
+            val rk = rawKeyByItemId[item.id] ?: rawGroupKeyFor(item)
+            val root = unifiedMap[rk] ?: rk
+            // Prefer curated blueprint key if any member maps to a blueprint
+            return if (catalog.blueprints.any { it.key == root }) root else rk
+        }
+
         val droppedCountByGroup = allItems
             .filter { it.status == "dropped" }
             .groupingBy { groupKeyFor(it) }
             .eachCount()
 
-        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey (with catalog!)
         val grouped = eligible.groupBy { groupKeyFor(it) }
 
         val hubs = grouped.map { (groupKey, items) ->
@@ -226,17 +253,54 @@ object StoryTimelineEngine {
             val skipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
             val canonMode = CanonMode.fromSkipFiller(skipFiller)
 
+            val discoveredExtras = extraDiscoveredByUniverse[groupKey].orEmpty()
+                .filter { cand ->
+                    FranchiseCrossCheckGate.isVerifiedForFranchise(
+                        candidate = cand,
+                        targetUniverseKey = groupKey,
+                        targetBlueprint = blueprint,
+                        knownCollectionIds = blueprint?.matchCollectionIds.orEmpty()
+                    )
+                }
+
             val timeline = if (blueprint != null) {
+                val extraLiveMap = discoveredExtras.associateBy {
+                    CanonicalMediaMatcher.canonicalKey(it.source, it.providerId)
+                }
+                val mergedNodes = if (discoveredExtras.isEmpty()) {
+                    blueprint.nodes
+                } else {
+                    val existingKeys = blueprint.nodes.map { it.canonicalKey }.toSet()
+                    val appended = discoveredExtras
+                        .filter { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) !in existingKeys }
+                        .map { d ->
+                            BlueprintNode(
+                                source = d.source,
+                                providerId = d.providerId,
+                                mediaType = d.mediaType,
+                                title = d.title,
+                                format = d.providerFormat.orEmpty(),
+                                phase = "Upcoming",
+                                releaseDate = d.releaseDate,
+                                totalEpisodes = d.totalEpisodes,
+                                runtimeMin = d.runtimeMin,
+                                canonClass = StoryCanonClass.CANON,
+                                posterUrl = d.posterUrl,
+                                releaseStatusLabel = d.releaseStatusLabel ?: "UPCOMING"
+                            )
+                        }
+                    blueprint.nodes + appended
+                }
                 resolveFromBlueprint(
-                    blueprint = blueprint,
-                    liveByKey = emptyMap(),
+                    blueprint = if (mergedNodes === blueprint.nodes) blueprint else blueprint.copy(nodes = mergedNodes),
+                    liveByKey = extraLiveMap,
                     vaultItems = items,
                     orderMode = orderMode,
                     canonMode = canonMode,
                     currentDetailKey = null
                 )
             } else {
-                val entries = items.map { item ->
+                val itemEntries = items.map { item ->
                     val sum = UnifiedMediaSummary(
                         source = item.source,
                         providerId = item.providerId.ifBlank { item.id },
@@ -258,10 +322,13 @@ object StoryTimelineEngine {
                     )
                     sum to formatBadgeFor(sum.providerFormat.orEmpty(), sum.mediaType)
                 }
+                val extraEntries = discoveredExtras.map { d ->
+                    d to formatBadgeFor(d.providerFormat.orEmpty(), d.mediaType)
+                }
                 resolveFromLiveSummaries(
                     universeKey = groupKey,
                     universeName = identity.franchiseName,
-                    entries = entries,
+                    entries = itemEntries + extraEntries,
                     vaultItems = items,
                     orderMode = orderMode,
                     currentDetailKey = null,
@@ -507,6 +574,13 @@ object StoryTimelineEngine {
                     ?: local.totalEpisodes
             } else {
                 null
+            },
+            releaseStatusLabel = when {
+                !upcoming -> null
+                !live?.releaseStatusLabel.isNullOrBlank() -> live?.releaseStatusLabel
+                !bn.releaseStatusLabel.isNullOrBlank() -> bn.releaseStatusLabel
+                resolvedRelease.isNotBlank() && MediaTerminology.isFutureReleaseDate(resolvedRelease) -> "SCHEDULED"
+                else -> "UPCOMING"
             }
         )
     }
@@ -579,7 +653,13 @@ object StoryTimelineEngine {
                 segmentCompleted = completed,
                 nextAiringAt = s.nextAiringAtUtcMs ?: local?.nextAiringAt,
                 nextAiringEp = s.nextAiringEp ?: local?.nextAiringEp,
-                isCurrentDetail = currentDetailKey != null && key == currentDetailKey
+                isCurrentDetail = currentDetailKey != null && key == currentDetailKey,
+                releaseStatusLabel = when {
+                    !upcoming -> null
+                    !s.releaseStatusLabel.isNullOrBlank() -> s.releaseStatusLabel
+                    s.releaseDate.isNotBlank() && MediaTerminology.isFutureReleaseDate(s.releaseDate) -> "SCHEDULED"
+                    else -> "UPCOMING"
+                }
             )
         }
 

@@ -44,6 +44,8 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
@@ -153,7 +155,10 @@ fun DetailsScreen(
     onStepProgress: (MediaItemEntity, Int) -> Unit,
     onOpenNotes: (String, String, Int) -> Unit,
     onOpenRelation: (UnifiedMediaSummary) -> Unit,
-    onAddSuggestedPath: (String?, List<UnifiedMediaSummary>) -> Unit
+    onAddSuggestedPath: (String?, List<UnifiedMediaSummary>) -> Unit,
+    castChangeKindByKey: Map<String, com.example.domain.CastChangeKind> = emptyMap(),
+    remindedKeys: Set<String> = emptySet(),
+    onToggleRemindMe: (String, String) -> Unit = { _, _ -> }
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -164,6 +169,7 @@ fun DetailsScreen(
     var extrasExpanded by remember(localItem?.id, fallbackSummary?.providerId, remoteDetails?.summary?.providerId) { mutableStateOf(false) }
     var storyOrderMode by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(TimelineOrderMode.MY_ORDER) }
     var showFullStorySheet by remember { mutableStateOf(false) }
+    var showCastSheet by remember { mutableStateOf(false) }
     var actionLocked by remember { mutableStateOf(false) }
 
     val remoteMatchesCurrent = remember(localItem?.source, localItem?.providerId, fallbackSummary?.source, fallbackSummary?.providerId, remoteDetails?.summary?.source, remoteDetails?.summary?.providerId) {
@@ -962,34 +968,72 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Cast Carousel
+                    // Cast Carousel + Full Searchable Cast Modal Trigger
                     if (activeRemote != null && activeRemote.cast.isNotEmpty()) {
-                        Text(
-                            "Cast & Characters",
-                            fontFamily = OutfitFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            color = TextPrimary,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
+                        val previewCast = remember(activeRemote.cast) { activeRemote.cast.take(18) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Cast & Characters",
+                                fontFamily = OutfitFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                color = TextPrimary
+                            )
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    showCastSheet = true
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = FrostCyan.copy(alpha = 0.12f),
+                                border = BorderStroke(0.75.dp, FrostCyan.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("details_cast_all_button")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "All · ${activeRemote.cast.size}",
+                                        color = FrostCyan,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(activeRemote.cast) { member ->
+                            items(previewCast, key = { com.example.domain.CastSyncEngine.memberKey(it) }) { member ->
                                 Column(
-                                    modifier = Modifier.width(78.dp),
+                                    modifier = Modifier
+                                        .width(84.dp)
+                                        .clickable {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            showCastSheet = true
+                                        },
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(64.dp)
+                                            .size(66.dp)
                                             .clip(CircleShape)
                                             .background(GlassFillBright)
-                                            .border(1.dp, GlassBorder, CircleShape),
+                                            .border(0.85.dp, GlassBorder, CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (!member.imageUrl.isNullOrBlank()) {
                                             AsyncImage(
-                                                model = PosterUrlUpgrader.upgradeForWidth(member.imageUrl, 780, isBackdrop = false),
+                                                model = PosterUrlUpgrader.upgradeForWidth(member.imageUrl, 342, isBackdrop = false),
                                                 contentDescription = member.name,
                                                 contentScale = ContentScale.Crop,
                                                 filterQuality = FilterQuality.High,
@@ -1001,8 +1045,25 @@ fun DetailsScreen(
                                     }
                                     Text(member.name, color = TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(member.role, color = TextTertiary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (member.secondaryLabel.isNotBlank()) {
+                                        Text(
+                                            member.secondaryLabel,
+                                            color = FrostCyan.copy(alpha = 0.78f),
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
+                        }
+                        if (showCastSheet) {
+                            com.example.ui.components.CastCharactersSheet(
+                                title = title,
+                                cast = activeRemote.cast,
+                                changeKindByKey = castChangeKindByKey,
+                                onDismiss = { showCastSheet = false }
+                            )
                         }
                     }
 
@@ -1304,7 +1365,9 @@ fun DetailsScreen(
                                                 },
                                                 onMarkNodeWatched = onMarkTimelineNodeWatched,
                                                 onJumpToEpisode = onJumpToTimelineEpisode,
-                                                onShowFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) }
+                                                onShowFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
+                                                remindedKeys = remindedKeys,
+                                                onToggleRemindMe = { node -> onToggleRemindMe(node.canonicalKey, node.title) }
                                             )
                                         }
                                     }
@@ -1470,21 +1533,67 @@ fun DetailsScreen(
             } else {
                 val targetSummary = activeRemote?.summary ?: fallbackSummary
                 if (targetSummary != null) {
-                    Button(
-                        onClick = {
-                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                            onAddOrOpenPlus(targetSummary)
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 54.dp)
-                            .testTag("details_add_vault_button")
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.action_add_to_vault), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    val targetKey = CanonicalMediaMatcher.canonicalKey(targetSummary.source, targetSummary.providerId)
+                    val isReminded = targetKey in remindedKeys
+                    if (isUnreleased) {
+                        val labelText = activeRemote?.releaseStatusLabel?.takeIf { it.isNotBlank() }
+                            ?: targetSummary.releaseStatusLabel?.takeIf { it.isNotBlank() }
+                            ?: "UPCOMING"
+                        Surface(
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                onToggleRemindMe(targetKey, targetSummary.title)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isReminded) FrostCyan.copy(alpha = 0.16f) else OnyxRaised,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isReminded) FrostCyan.copy(alpha = 0.5f) else WatchlistGold.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .testTag("details_remind_me_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isReminded) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                                    contentDescription = null,
+                                    tint = if (isReminded) FrostCyan else WatchlistGold,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (isReminded) "$labelText · Reminded" else "$labelText · Remind Me",
+                                    color = if (isReminded) FrostCyan else WatchlistGold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                onAddOrOpenPlus(targetSummary)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .testTag("details_add_vault_button")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.action_add_to_vault), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        }
                     }
                 }
             }

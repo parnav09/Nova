@@ -13,7 +13,8 @@ data class TimelineRecheckRecord(
     val lastKnownStatus: String, // "watching" or "completed"
     val lastNodeSignature: String = "",
     val lastNotifiedFingerprint: String = "",
-    val nextDueAtMs: Long = 0L
+    val nextDueAtMs: Long = 0L,
+    val castSignature: String = ""
 ) {
     fun toJson(): String = JSONObject().apply {
         put("key", franchiseKey)
@@ -22,6 +23,7 @@ data class TimelineRecheckRecord(
         put("nodeSig", lastNodeSignature)
         put("notifiedFp", lastNotifiedFingerprint)
         put("nextDue", nextDueAtMs)
+        if (castSignature.isNotBlank()) put("castSig", castSignature)
     }.toString()
 
     companion object {
@@ -37,7 +39,8 @@ data class TimelineRecheckRecord(
                     lastKnownStatus = obj.optString("status", "watching"),
                     lastNodeSignature = obj.optString("nodeSig", ""),
                     lastNotifiedFingerprint = obj.optString("notifiedFp", ""),
-                    nextDueAtMs = obj.optLong("nextDue", 0L)
+                    nextDueAtMs = obj.optLong("nextDue", 0L),
+                    castSignature = obj.optString("castSig", "")
                 )
             }.getOrNull()
         }
@@ -96,6 +99,37 @@ object TimelineRecheckScheduler {
         return nowMs >= targetNextDue
     }
 
+    /**
+     * Picks up to [maxBatch] stalest due franchise hubs for this background run so traffic stays
+     * smooth and burst-free across concurrent users (default 2 hubs per periodic run).
+     */
+    fun pickStaggeredBatch(
+        hubs: List<EnrichedTimelineHub>,
+        recordsByKey: Map<String, TimelineRecheckRecord>,
+        nowMs: Long,
+        maxBatch: Int = 2,
+        forceCheck: Boolean = false
+    ): List<EnrichedTimelineHub> {
+        if (hubs.isEmpty() || maxBatch <= 0) return emptyList()
+        return hubs
+            .filter { hub ->
+                isDueForRecheck(
+                    record = recordsByKey[hub.franchiseKey],
+                    isCompletedTimeline = hub.isCompletedTimeline,
+                    nowMs = nowMs,
+                    forceCheck = forceCheck
+                )
+            }
+            .sortedWith(
+                compareBy<EnrichedTimelineHub>(
+                    { recordsByKey[it.franchiseKey]?.lastCheckedAtMs ?: 0L },
+                    { if (it.isCompletedTimeline) 1 else 0 },
+                    { it.franchiseKey }
+                )
+            )
+            .take(maxBatch)
+    }
+
     /** Builds a stable signature covering every node ID, upcoming state, and release date in a Timeline. */
     fun computeNodeSignature(nodes: List<StoryTimelineNode>): String {
         if (nodes.isEmpty()) return ""
@@ -115,12 +149,15 @@ object TimelineRecheckScheduler {
         hub: EnrichedTimelineHub,
         previous: TimelineRecheckRecord?,
         nowMs: Long,
-        deviceJitterSeed: String = ""
+        deviceJitterSeed: String = "",
+        updatedCastSignature: String = "",
+        remindedKeys: Set<String> = emptySet()
     ): Pair<TimelineRecheckRecord, TimelineAppendPlan?> {
         val newStatus = if (hub.isCompletedTimeline) "completed" else "watching"
         val newSig = computeNodeSignature(hub.timeline.nodes)
         val combinedSeed = if (deviceJitterSeed.isBlank()) hub.franchiseKey else "$deviceJitterSeed:${hub.franchiseKey}"
         val nextDue = computeNextDueAtMs(hub.isCompletedTimeline, nowMs, combinedSeed)
+        val effectiveCastSig = updatedCastSignature.ifBlank { previous?.castSignature.orEmpty() }
 
         if (previous == null || previous.lastNodeSignature.isBlank()) {
             val initial = TimelineRecheckRecord(
@@ -129,20 +166,25 @@ object TimelineRecheckScheduler {
                 lastKnownStatus = newStatus,
                 lastNodeSignature = newSig,
                 lastNotifiedFingerprint = "",
-                nextDueAtMs = nextDue
+                nextDueAtMs = nextDue,
+                castSignature = effectiveCastSig
             )
             return initial to null
         }
 
         val sigChanged = newSig != previous.lastNodeSignature
+        val castChanged = updatedCastSignature.isNotBlank() &&
+            previous.castSignature.isNotBlank() &&
+            updatedCastSignature != previous.castSignature
         // Only treat Completed -> Watching as a release reopen when timeline nodes/dates actually changed.
         // Manual episode unchecks must NEVER fire a fake "new release reopened your Timeline" alert.
         val reopenedFromCompleted = sigChanged && previous.lastKnownStatus == "completed" && !hub.isCompletedTimeline
-        val fp = "${hub.franchiseKey}:$newStatus:$newSig"
+        val fp = "${hub.franchiseKey}:$newStatus:$newSig:$effectiveCastSig"
         val alreadyNotified = fp == previous.lastNotifiedFingerprint
 
-        val alert: TimelineAppendPlan? = if (sigChanged && !alreadyNotified) {
-            val upcomingNode = hub.timeline.nodes.lastOrNull { it.isUpcoming }
+        val alert: TimelineAppendPlan? = if ((sigChanged || castChanged) && !alreadyNotified) {
+            val remindedNode = hub.timeline.nodes.firstOrNull { it.canonicalKey in remindedKeys && it.isUpcoming }
+            val upcomingNode = remindedNode ?: hub.timeline.nodes.lastOrNull { it.isUpcoming }
             val (title, body) = when {
                 reopenedFromCompleted -> {
                     val newestReleased = hub.timeline.nodes.lastOrNull { !it.isUpcoming && !it.segmentCompleted }?.title
@@ -151,7 +193,15 @@ object TimelineRecheckScheduler {
                         else "A new release reopened your ${hub.franchiseName} Timeline."
                     )
                 }
-                upcomingNode != null -> {
+                sigChanged && remindedNode != null -> {
+                    val dateLabel = MediaTerminology.formatShortDate(remindedNode.releaseDate)
+                    "Reminder: ${remindedNode.title}" to buildString {
+                        append(remindedNode.releaseStatusLabel ?: "Upcoming update")
+                        if (!dateLabel.isNullOrBlank()) append(" · $dateLabel")
+                        append(" in ${hub.franchiseName}.")
+                    }
+                }
+                sigChanged && upcomingNode != null -> {
                     val dateLabel = MediaTerminology.formatShortDate(upcomingNode.releaseDate)
                     "${hub.franchiseName} Timeline Updated" to buildString {
                         append(upcomingNode.title)
@@ -159,6 +209,9 @@ object TimelineRecheckScheduler {
                         else append(" was updated in your Timeline")
                         append(".")
                     }
+                }
+                castChanged -> {
+                    "${hub.franchiseName} Cast Updated" to "New cast or character announcements were synced for ${hub.franchiseName}."
                 }
                 else -> {
                     "${hub.franchiseName} Timeline Updated" to "New entries or release dates were synced for ${hub.franchiseName}."
@@ -181,7 +234,8 @@ object TimelineRecheckScheduler {
             lastKnownStatus = newStatus,
             lastNodeSignature = newSig,
             lastNotifiedFingerprint = if (alert != null) fp else previous.lastNotifiedFingerprint,
-            nextDueAtMs = nextDue
+            nextDueAtMs = nextDue,
+            castSignature = effectiveCastSig
         )
         return updated to alert
     }

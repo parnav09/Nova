@@ -196,7 +196,32 @@ object SmartIdentityEngine {
         EmblemRule("ghibli", "Studio Ghibli", "Studio Ghibli", EmblemKind.LEAF_SWIRL, "#6CE0A0",
             listOf("spirited away", "princess mononoke", "totoro", "howl's moving castle", "kiki's delivery", "boy and the heron")),
         EmblemRule("dune", "Dune", "Dune", EmblemKind.SUN_FLAME, "#E89B4D",
-            listOf("dune"))
+            listOf("dune")),
+        EmblemRule("tensura", "Tensura", "Tempest", EmblemKind.WAVE_CREST, "#4DE3FF",
+            listOf(
+                "tensura",
+                "that time i got reincarnated as a slime",
+                "reincarnated as a slime",
+                "tensei shitara slime",
+                "slime diaries",
+                "tensura nikki",
+                "scarlet bond",
+                "visions of coleus",
+                "coleus no yume",
+                "guren no kizuna"
+            )),
+        EmblemRule("mushokutensei", "Mushoku Tensei", "Jobless Reincarnation", EmblemKind.HOURGLASS, "#F5B841",
+            listOf("mushoku tensei", "jobless reincarnation")),
+        EmblemRule("overlord", "Overlord", "Nazarick", EmblemKind.SHADOW_CROWN, "#B16CFF",
+            listOf("overlord", "sacred kingdom", "ple ple pleiades")),
+        EmblemRule("konosuba", "KonoSuba", "Crimson Demon", EmblemKind.LIGHTNING, "#FF6B8B",
+            listOf("konosuba", "kono subarashii", "god's blessing on this wonderful world")),
+        EmblemRule("apothecarydiaries", "The Apothecary Diaries", "Apothecary", EmblemKind.LOTUS_STAR, "#6CE0A0",
+            listOf("apothecary diaries", "kusuriya no hitorigoto")),
+        EmblemRule("classroomoftheelite", "Classroom of the Elite", "ANHS", EmblemKind.BRAND_MARK, "#E0485A",
+            listOf("classroom of the elite", "youkoso jitsuryoku")),
+        EmblemRule("monogatari", "Monogatari", "Araragi", EmblemKind.CRESCENT_STAR, "#C97BFF",
+            listOf("bakemonogatari", "nisemonogatari", "kizumonogatari", "monogatari series", "owarimonogatari"))
     )
 
     private val ruleByTagLower: Map<String, EmblemRule> by lazy {

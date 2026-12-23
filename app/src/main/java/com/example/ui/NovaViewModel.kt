@@ -30,6 +30,8 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
 import com.example.domain.ActiveStackKey
 import com.example.domain.CanonicalMediaMatcher
+import com.example.domain.CastChangeKind
+import com.example.domain.CastSyncEngine
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FuzzySearchEngine
 import com.example.domain.HomeStackEntry
@@ -189,6 +191,17 @@ data class ExtremeJumpConfirmTarget(
     val onConfirm: () -> Unit
 )
 
+data class TimelineBuilderProgress(
+    val visible: Boolean = false,
+    val franchiseName: String = "",
+    val progress: Float = 0f,
+    val stageText: String = "",
+    val currentStep: Int = 0,
+    val totalSteps: Int = 6,
+    val isError: Boolean = false,
+    val errorMessage: String = ""
+)
+
 class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val db = NovaDatabase.getInstance(application)
     val repo = NovaRepository(db)
@@ -281,6 +294,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingTimelineFocusKey = MutableStateFlow<String?>(null)
     val pendingTimelineFocusKey: StateFlow<String?> = _pendingTimelineFocusKey.asStateFlow()
+
+    private val _remindMeKeys = MutableStateFlow<Set<String>>(emptySet())
+    val remindMeKeys: StateFlow<Set<String>> = _remindMeKeys.asStateFlow()
+
+    private val _discoveredUpcomingByUniverse = MutableStateFlow<Map<String, List<UnifiedMediaSummary>>>(emptyMap())
+    val discoveredUpcomingByUniverse: StateFlow<Map<String, List<UnifiedMediaSummary>>> = _discoveredUpcomingByUniverse.asStateFlow()
+
+    private val _detailCastChanges = MutableStateFlow<Map<String, CastChangeKind>>(emptyMap())
+    val detailCastChanges: StateFlow<Map<String, CastChangeKind>> = _detailCastChanges.asStateFlow()
+
+    private val _timelineBuilderProgress = MutableStateFlow(TimelineBuilderProgress())
+    val timelineBuilderProgress: StateFlow<TimelineBuilderProgress> = _timelineBuilderProgress.asStateFlow()
+
+    private var timelineBuildJob: Job? = null
 
     // --- Reactive Room Data ---
     val activeItems: StateFlow<List<MediaItemEntity>> = repo.activeItems
@@ -425,18 +452,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
      * Off-main-thread Timeline hubs so TimelinesTagsScreen stays 60-144Hz smooth even on large Vaults.
      */
     val timelineHubs: StateFlow<List<com.example.domain.EnrichedTimelineHub>> = combine(
-        activeItems,
-        _blueprintCatalog,
-        _timelineOrderMode,
-        _timelineSkipFiller,
-        _timelineFillerOverrides
-    ) { items, catalog, orderMode, skipFiller, fillerOverrides ->
+        combine(activeItems, _blueprintCatalog, _timelineOrderMode) { items, catalog, orderMode ->
+            Triple(items, catalog, orderMode)
+        },
+        combine(_timelineSkipFiller, _timelineFillerOverrides, _discoveredUpcomingByUniverse) { skip, overrides, discovered ->
+            Triple(skip, overrides, discovered)
+        }
+    ) { (items, catalog, orderMode), (skipFiller, fillerOverrides, discovered) ->
         com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
             allItems = items,
             catalog = catalog,
             orderMode = orderMode,
             globalSkipFiller = skipFiller,
-            perFranchiseSkipFiller = fillerOverrides
+            perFranchiseSkipFiller = fillerOverrides,
+            extraDiscoveredByUniverse = discovered
         )
     }
         .flowOn(Dispatchers.Default)
@@ -625,6 +654,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
         _hasPreRestoreSnapshot.value = repo.hasPreRestoreSnapshot()
         _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
+        _remindMeKeys.value = repo.getRemindMeKeys()
+        val knownUniverses = listOf("mcu", "marvel", "dc", "starwars") + _blueprintCatalog.value.blueprints.map { it.key }
+        _discoveredUpcomingByUniverse.value = repo.getAllDiscoveredUpcoming(knownUniverses)
         val savedRecents = repo.getRecentSearches()
         _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
     }
@@ -770,11 +802,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         detailFetchJob?.cancel()
         _detailLoading.value = true
         _detailRemoteData.value = null
+        _detailCastChanges.value = emptyMap()
         detailFetchJob = viewModelScope.launch {
+            // Capture cached cast BEFORE network fetch so we can compute NEW/UPDATED badges and serve offline fallback
+            val cachedCastBefore = repo.getCachedCast(source, providerId)
             val width = tierConfig.value.posterDetailWidth
             when (val res = repo.loadDetailsWithCache(source, providerId, mediaType, width)) {
                 is ProviderResult.Success -> {
-                    _detailRemoteData.value = res.data
+                    val castDiff = CastSyncEngine.diffAndMerge(
+                        cached = cachedCastBefore,
+                        fresh = res.data.cast,
+                        isComplete = res.data.castFetchedComplete
+                    )
+                    _detailCastChanges.value = castDiff.changeKindByKey
+                    _detailRemoteData.value = res.data.copy(cast = castDiff.mergedCast)
                     // Self-heal any tracked Vault item whose saved type or runtime disagreed with the API
                     val matchedTracked = CanonicalMediaMatcher.findMatch(
                         activeItems = activeItems.value,
@@ -823,7 +864,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                is ProviderResult.Error -> _detailRemoteData.value = null
+                is ProviderResult.Error -> {
+                    if (cachedCastBefore.isNotEmpty()) {
+                        val fallbackSummary = (_backStack.value.lastOrNull() as? SubRoute.Details)?.summary
+                            ?: UnifiedMediaSummary(source = source, providerId = providerId, mediaType = mediaType, title = "")
+                        _detailRemoteData.value = UnifiedMediaDetails(
+                            summary = fallbackSummary,
+                            hook = "",
+                            fullSynopsis = "",
+                            cast = cachedCastBefore,
+                            castFetchedComplete = false
+                        )
+                    } else {
+                        _detailRemoteData.value = null
+                    }
+                }
             }
             _detailLoading.value = false
         }
@@ -2220,37 +2275,133 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
      * adds missing mainline canon + key canon movies cleanly (zero duplicates), saves & resets Search,
      * switches to Timelines tab in My Order, and auto-expands the target universe hub.
      */
-    fun addFranchiseToTimeline(preview: FranchisePlaylistPreview) {
-        resetUniverseSearch(saveQuery = true)
-        _timelineOrderMode.value = TimelineOrderMode.MY_ORDER
-        _pendingTimelineFocusKey.value = preview.universeKey
-        _currentTab.value = NovaTab.TIMELINES
-        _backStack.value = emptyList()
+    fun cancelTimelineBuild() {
+        timelineBuildJob?.cancel()
+        timelineBuildJob = null
+        _timelineBuilderProgress.value = TimelineBuilderProgress()
+        showToast("Timeline build canceled", accent = WatchlistGold)
+    }
 
+    fun toggleRemindMe(canonicalKey: String, title: String) {
+        val norm = canonicalKey.trim().lowercase()
+        if (norm.isBlank()) return
         viewModelScope.launch {
-            var addedCount = 0
-            val linkedIds = mutableListOf<String>()
-            for (summary in preview.canonSummaries) {
-                when (val outcome = repo.addFromSummary(summary, status = "watchlist")) {
-                    is AddItemOutcome.Added -> {
-                        addedCount++
-                        linkedIds.add(outcome.item.id)
+            val (nowOn, updatedSet) = repo.toggleRemindMeKey(norm)
+            _remindMeKeys.value = updatedSet
+            val msg = if (nowOn) "Reminder on for $title" else "Reminder turned off for $title"
+            showToast(msg, accent = if (nowOn) FrostCyan else WatchlistGold, coalescingKey = "remind_$norm")
+        }
+    }
+
+    fun addFranchiseToTimeline(preview: FranchisePlaylistPreview) {
+        timelineBuildJob?.cancel()
+        _timelineBuilderProgress.value = TimelineBuilderProgress(
+            visible = true,
+            franchiseName = preview.universeName,
+            progress = 0.08f,
+            stageText = "Preparing your franchise...",
+            currentStep = 1,
+            totalSteps = 6
+        )
+
+        timelineBuildJob = viewModelScope.launch {
+            try {
+                // Step 2: Check AniList & TMDB blueprint / relations
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.22f,
+                    stageText = "Checking AniList & TMDB relations...",
+                    currentStep = 2
+                )
+                val catalog = _blueprintCatalog.value
+                val bp = catalog.blueprints.firstOrNull { it.key.equals(preview.universeKey, ignoreCase = true) }
+
+                var addedCount = 0
+                val linkedIds = mutableListOf<String>()
+                val totalSummaries = preview.canonSummaries.size.coerceAtLeast(1)
+                preview.canonSummaries.forEachIndexed { idx, summary ->
+                    when (val outcome = repo.addFromSummary(summary, status = "watchlist")) {
+                        is AddItemOutcome.Added -> {
+                            addedCount++
+                            linkedIds.add(outcome.item.id)
+                        }
+                        is AddItemOutcome.Duplicate -> linkedIds.add(outcome.existing.id)
+                        is AddItemOutcome.InTrash -> Unit
                     }
-                    is AddItemOutcome.Duplicate -> linkedIds.add(outcome.existing.id)
-                    is AddItemOutcome.InTrash -> Unit
+                    val stepFrac = 0.22f + 0.16f * ((idx + 1).toFloat() / totalSummaries.toFloat())
+                    _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(progress = stepFrac)
                 }
+
+                // Step 3: Verify movies, OVAs & upcoming studio-gated announcements
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.45f,
+                    stageText = "Verifying movies, OVAs & upcoming announcements...",
+                    currentStep = 3
+                )
+                val discovered = runCatching {
+                    repo.discoverUpcomingForFranchise(preview.universeKey, bp, forceRefresh = false)
+                }.getOrDefault(emptyList())
+                if (discovered.isNotEmpty()) {
+                    _discoveredUpcomingByUniverse.value = _discoveredUpcomingByUniverse.value + (preview.universeKey to discovered)
+                }
+
+                // Step 4: Sync posters, per-season counts & cast cache (paced)
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.65f,
+                    stageText = "Syncing cast & characters...",
+                    currentStep = 4
+                )
+                if (linkedIds.isNotEmpty()) {
+                    val sampleItems = activeItems.value.filter { it.id in linkedIds }.take(4)
+                    sampleItems.forEachIndexed { idx, item ->
+                        if (item.source in setOf("anilist", "tmdb") && item.providerId.isNotBlank()) {
+                            runCatching { repo.hydrateArtworkAndSeasons(item, tierConfig.value.posterDetailWidth) }
+                            val castFrac = 0.65f + 0.17f * ((idx + 1).toFloat() / sampleItems.size.toFloat())
+                            _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(progress = castFrac)
+                            delay(100L)
+                        }
+                    }
+                    if (linkedIds.size > 4) {
+                        hydrateItemsArtworkAndSeasons(linkedIds.drop(4))
+                    }
+                }
+
+                // Step 5: Arrange watch order & chain links
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.88f,
+                    stageText = "Arranging watch order & tags...",
+                    currentStep = 5
+                )
+                for (i in 0 until linkedIds.size - 1) {
+                    repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
+                }
+
+                // Step 6: Sync to Timeline and reveal smoothly
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 1.0f,
+                    stageText = "Syncing to your Timeline...",
+                    currentStep = 6
+                )
+                delay(180L)
+
+                resetUniverseSearch(saveQuery = true)
+                _timelineOrderMode.value = TimelineOrderMode.MY_ORDER
+                _pendingTimelineFocusKey.value = preview.universeKey
+                _currentTab.value = NovaTab.TIMELINES
+                _backStack.value = emptyList()
+                _timelineBuilderProgress.value = TimelineBuilderProgress()
+
+                val msg = if (addedCount > 0) {
+                    "Added $addedCount titles to ${preview.universeName} Timeline"
+                } else {
+                    "Opened ${preview.universeName} Timeline"
+                }
+                showToast(msg, accent = CompletedMint)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _timelineBuilderProgress.value = TimelineBuilderProgress()
+                showToast("Couldn't finish building ${preview.universeName}. Saved entries are safe.", accent = WatchlistGold)
             }
-            for (i in 0 until linkedIds.size - 1) {
-                repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
-            }
-            // Immediately hydrate real posters & per-season counts for newly added/linked Timeline nodes
-            hydrateItemsArtworkAndSeasons(linkedIds)
-            val msg = if (addedCount > 0) {
-                "Added $addedCount titles to ${preview.universeName} Timeline"
-            } else {
-                "Opened ${preview.universeName} Timeline"
-            }
-            showToast(msg, accent = CompletedMint)
         }
     }
 
@@ -2287,7 +2438,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun submitUniverseSearch(query: String) {
         val clean = query.trim()
-        if (clean.length < 2) return
+        if (!UniversalSearchEngine.isMeaningfulQuery(clean)) return
         val updated = (listOf(clean) + _universeState.value.recentSearches)
             .distinctBy { it.lowercase() }
             .take(NovaRepository.MAX_RECENT_SEARCHES)
@@ -2298,7 +2449,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.saveRecentSearches(updated) }
         val qKey = UniversalSearchEngine.cacheKeyFor(clean)
         if (rawSearchPoolQueryKey != qKey || _universeState.value.searchResults.isEmpty()) {
-            launchUniverseSearchFetch(clean, _universeState.value.selectedCategory, forceRefresh = false)
+            launchUniverseSearchFetch(clean, _universeState.value.selectedCategory, forceRefresh = false, immediate = true)
         }
     }
 
@@ -2366,8 +2517,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Instant 0ms local match for 1-char typing (zero network spam!)
-        if (trimmed.length == 1) {
+        // Instant 0ms local match for 1-char or punctuation-only typing (zero network spam!)
+        if (!UniversalSearchEngine.isMeaningfulQuery(trimmed)) {
             searchRequestSeq.incrementAndGet()
             reapplyUniverseSearchFilters(
                 queryOverride = trimmed,
@@ -2384,6 +2535,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         if (memFresh != null) {
             rawSearchPool = memFresh.items
             rawSearchPoolQueryKey = qKey
+            if (memFresh.scope == "all") {
+                fetchedAnimeForQueryKey = qKey
+                fetchedMangaForQueryKey = qKey
+                fetchedTmdbForQueryKey = qKey
+            }
             reapplyUniverseSearchFilters(
                 poolOverride = memFresh.items + collectLocalUniversePool(),
                 queryOverride = trimmed,
@@ -2420,16 +2576,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         launchUniverseSearchFetch(trimmed, _universeState.value.selectedCategory, forceRefresh = false)
     }
 
-    private fun launchUniverseSearchFetch(query: String, categoryContext: String, forceRefresh: Boolean) {
+    private fun launchUniverseSearchFetch(
+        query: String,
+        categoryContext: String,
+        forceRefresh: Boolean,
+        immediate: Boolean = false
+    ) {
         val trimmed = query.trim()
-        if (trimmed.length < 2) return
+        if (!UniversalSearchEngine.isMeaningfulQuery(trimmed)) return
         val intent = UniversalSearchEngine.parseIntent(trimmed)
         val cleanQuery = intent.cleanQuery
         val qKey = UniversalSearchEngine.cacheKeyFor(trimmed)
         val requestId = searchRequestSeq.incrementAndGet()
         val posterWidth = tierConfig.value.posterCardWidth
-        // Blueprint 3.4: consistent 300 ms debounce with immediate cancellation of stale jobs
-        val debounceMs = if (forceRefresh) 0L else UniversalSearchEngine.DEBOUNCE_MS
+        // Smart 500 ms debounce during typing; immediate 0 ms on explicit keyboard Search/retry
+        val debounceMs = if (forceRefresh || immediate) 0L else UniversalSearchEngine.DEBOUNCE_MS
 
         universeSearchJob?.cancel()
         universeSearchJob = viewModelScope.launch {
@@ -2471,7 +2632,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             val variants = UniversalSearchEngine.expandQueries(cleanQuery, _blueprintCatalog.value)
             val primaryQuery = variants.firstOrNull() ?: cleanQuery
             val secondaryQuery = variants.firstOrNull { !it.equals(primaryQuery, ignoreCase = true) }
-            val pages = if (UniversalSearchEngine.isShortOrCommonQuery(cleanQuery)) listOf(1, 2) else listOf(1)
+            // Fetch page 1 by default to protect AniList/TMDB quota; only auto-fetch page 2 on explicit submit of short/common queries
+            val pages = if (immediate && UniversalSearchEngine.isShortOrCommonQuery(cleanQuery)) listOf(1, 2) else listOf(1)
 
             val wantAnime = UniversalSearchEngine.needsAniListAnime(categoryContext)
             val wantManga = UniversalSearchEngine.needsAniListManga(categoryContext)
@@ -3652,10 +3814,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markTimelineNodeWatched(node: StoryTimelineNode) {
         if (node.isUpcoming) {
+            val isReminded = node.canonicalKey in _remindMeKeys.value
             showToast(
-                MediaTerminology.toastNotReleased(node.mediaType, isSeason = false),
+                message = "Not released yet — unlocks on release.",
+                actionLabel = if (isReminded) null else "Remind Me",
                 accent = WatchlistGold,
-                coalescingKey = "unreleased_${node.nodeId}"
+                coalescingKey = "unreleased_${node.nodeId}",
+                onAction = if (isReminded) null else {
+                    { toggleRemindMe(node.canonicalKey, node.title) }
+                }
             )
             return
         }
