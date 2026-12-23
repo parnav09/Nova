@@ -140,7 +140,10 @@ data class NotePageEntity(
     @ColumnInfo(name = "updated_at") val updatedAt: Long
 )
 
-@Entity(tableName = "progress_log")
+@Entity(
+    tableName = "progress_log",
+    indices = [Index(name = "index_progress_log_item_id_at_utc", value = ["item_id", "at_utc"])]
+)
 data class ProgressLogEntity(
     @PrimaryKey val id: String,
     @ColumnInfo(name = "item_id") val itemId: String,

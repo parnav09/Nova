@@ -829,9 +829,11 @@ fun PlusBottomSheet(
                             } else {
                                 listOf("watching", "watchlist", "completed", "onhold", "dropped")
                             }
-                            val isSeasonForm = mediaType != "movie" && !MediaTerminology.isReading(mediaType) &&
-                                (season > 1 || providerFormat.equals("TV", ignoreCase = true) ||
-                                    Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|s\d+)\b|後編""").containsMatchIn(title))
+                            val isSeasonForm = remember(mediaType, season, providerFormat, title) {
+                                mediaType != "movie" && !MediaTerminology.isReading(mediaType) &&
+                                    (season > 1 || providerFormat.equals("TV", ignoreCase = true) ||
+                                        Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|s\d+)\b|後編""").containsMatchIn(title))
+                            }
                             MagneticStatusTrack(
                                 options = statusOptions,
                                 selectedStatus = if (isUnreleased) "watchlist" else if (status in statusOptions) status else statusOptions.first(),

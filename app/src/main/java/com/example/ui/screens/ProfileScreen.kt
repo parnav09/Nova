@@ -500,6 +500,8 @@ fun ProfileScreen(
                                     val intent = Intent(Intent.ACTION_SEND).apply {
                                         type = "application/json"
                                         putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_TITLE, file.name)
+                                        clipData = android.content.ClipData.newRawUri(file.name, uri)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(Intent.createChooser(intent, "Save NOVA Backup"))

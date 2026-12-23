@@ -45,11 +45,12 @@ enum class ToastSpeed(
     FAST("fast", "Fast", 2000L, 200L);
 
     fun durationFor(message: String): Long {
-        val words = message.trim().split(Regex("\\s+")).count { it.isNotBlank() }.coerceAtLeast(1)
+        val words = message.trim().split(WHITESPACE_REGEX).count { it.isNotBlank() }.coerceAtLeast(1)
         return baseMs + words * perWordMs
     }
 
     companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
         fun fromKey(key: String?): ToastSpeed =
             entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: NORMAL
     }

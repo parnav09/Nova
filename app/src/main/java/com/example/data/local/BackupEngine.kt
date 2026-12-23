@@ -32,7 +32,8 @@ data class BackupPayload(
     val radarStates: List<RadarStateEntity> = emptyList(),
     val drafts: List<DraftEntity> = emptyList(),
     val backupId: String = "",
-    val isLegacyV1: Boolean = false
+    val isLegacyV1: Boolean = false,
+    val exportTimeUtc: Long = 0L
 )
 
 sealed class BackupParseResult {
@@ -54,12 +55,17 @@ object BackupEngine {
         "radar_digest_ver",
         "timeline_blueprints_etag",
         "discovery_bundle_etag",
-        "discovery_bundle_ver"
+        "discovery_bundle_ver",
+        "ongoing_tracker_last_run_at",
+        "pending_offline_sync_flag",
+        "last_auto_sweep_at",
+        "smart_tag_backfill_ver"
     )
 
     private val EXCLUDED_SETTING_PREFIXES = listOf(
         "quarantine_",
         "radar_fp:",
+        "ongoing_alert:",
         "timeline_recheck:",
         "timeline_blueprints_",
         "radar_digest_",
@@ -647,7 +653,9 @@ object BackupEngine {
                 radarStates = radarStates,
                 drafts = drafts,
                 backupId = backupId,
-                isLegacyV1 = isLegacyV1
+                isLegacyV1 = isLegacyV1,
+                exportTimeUtc = root.optLong("exportTimeUtc", 0L).takeIf { it > 0L }
+                    ?: root.optLong("exportedAt", 0L).coerceAtLeast(0L)
             )
         )
     }

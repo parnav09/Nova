@@ -63,7 +63,7 @@ object NotificationHelper {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_stat_nova)
                 .setContentTitle(event.headline)
                 .setContentText(event.body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(event.body))
@@ -87,7 +87,7 @@ object NotificationHelper {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val summary = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_stat_nova)
                 .setContentTitle("${events.size} new season & episode updates")
                 .setContentText(events.take(3).joinToString(" · ") { it.title })
                 .setGroup(GROUP_KEY)
@@ -118,7 +118,7 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_nova)
             .setContentTitle(plan.notificationTitle)
             .setContentText(plan.notificationBody)
             .setStyle(NotificationCompat.BigTextStyle().bigText(plan.notificationBody))

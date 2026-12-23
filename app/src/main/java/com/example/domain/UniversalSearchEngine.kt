@@ -125,14 +125,23 @@ object UniversalSearchEngine {
         "Horror"
     )
 
-    val YEAR_CHIPS: List<Pair<String, String>> = listOf(
-        "2026" to "2026",
-        "2025" to "2025",
-        "2024" to "2024",
-        "2020s" to "2020s",
-        "2010s" to "2010s",
-        "classic" to "Classic"
-    )
+    fun currentYear(todayIso: String = MediaTerminology.todayIsoDate()): Int =
+        todayIso.take(4).toIntOrNull()?.coerceIn(2024, 2100) ?: java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+
+    val YEAR_CHIPS: List<Pair<String, String>>
+        get() {
+            val y = currentYear()
+            val decadeStart = (y / 10) * 10
+            val prevDecadeStart = decadeStart - 10
+            return listOf(
+                y.toString() to y.toString(),
+                (y - 1).toString() to (y - 1).toString(),
+                (y - 2).toString() to (y - 2).toString(),
+                "${decadeStart}s" to "${decadeStart}s",
+                "${prevDecadeStart}s" to "${prevDecadeStart}s",
+                "classic" to "Classic"
+            )
+        }
 
     val DISCOVERY_TAGS: List<Pair<String, String>> = listOf(
         "top_rated" to "Top Rated",
@@ -401,24 +410,26 @@ object UniversalSearchEngine {
     fun matchesYear(item: UnifiedMediaSummary, yearFilter: String?): Boolean {
         if (yearFilter.isNullOrBlank()) return true
         val year = extractYear(item.releaseDate) ?: return false
-        return when (yearFilter.lowercase(Locale.ROOT)) {
-            "2026" -> year == 2026
-            "2025" -> year == 2025
-            "2024" -> year == 2024
-            "2020s" -> year in 2020..2029
-            "2010s" -> year in 2010..2019
-            "classic" -> year < 2010
-            else -> year.toString() == yearFilter
+        val norm = yearFilter.trim().lowercase(Locale.ROOT)
+        return when {
+            norm == "classic" -> year < 2010
+            norm.endsWith("s") && norm.length == 5 -> {
+                val start = norm.dropLast(1).toIntOrNull() ?: return false
+                year in start..(start + 9)
+            }
+            else -> norm.toIntOrNull()?.let { year == it } ?: false
         }
     }
 
     fun matchesDiscoveryTag(item: UnifiedMediaSummary, tag: String?): Boolean {
         if (tag.isNullOrBlank()) return true
+        val todayIso = MediaTerminology.todayIsoDate()
+        val yearNow = currentYear(todayIso)
         return when (tag.lowercase(Locale.ROOT)) {
             "top_rated" -> (item.publicRating ?: 0f) >= 7.8f
             "airing_now" -> item.isOngoing || item.airingStatus.equals("airing", ignoreCase = true) || item.airingStatus.equals("releasing", ignoreCase = true)
-            "upcoming" -> item.airingStatus.equals("upcoming", ignoreCase = true) || item.airingStatus.equals("not_yet_released", ignoreCase = true) ||
-                (extractYear(item.releaseDate) ?: 0) >= 2026 && item.publicRating == null
+            "upcoming" -> MediaTerminology.isUnreleased(item.airingStatus, item.releaseDate, todayIso) ||
+                ((extractYear(item.releaseDate) ?: 0) >= yearNow && item.publicRating == null)
             else -> true
         }
     }

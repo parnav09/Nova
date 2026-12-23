@@ -182,9 +182,10 @@ object SearchTierGrouper {
                 )
             )
         }
+        val todayIso = MediaTerminology.todayIsoDate()
         val airingStatus = when {
             node.releaseDate.isBlank() -> "finished"
-            node.releaseDate > "2026-12-31" -> "upcoming"
+            MediaTerminology.isUnreleased(airingStatus = null, releaseDate = node.releaseDate, todayIso = todayIso) -> "upcoming"
             else -> "finished"
         }
         return UnifiedMediaSummary(

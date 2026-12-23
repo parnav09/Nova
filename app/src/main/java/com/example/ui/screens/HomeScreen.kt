@@ -668,7 +668,7 @@ fun HomeScreen(
                             }
                         } else {
                             val rows = stackedEntries.chunked(columnCount)
-                            items(rows.size, key = { idx -> rows[idx].joinToString("_") { it.entryKey } }) { rowIdx ->
+                            items(rows.size, key = { idx -> rows[idx].firstOrNull()?.entryKey ?: "row_$idx" }) { rowIdx ->
                                 val row = rows[rowIdx]
                                 val hasStackInRow = row.any { it is HomeStackEntry.Stacked }
                                 Row(

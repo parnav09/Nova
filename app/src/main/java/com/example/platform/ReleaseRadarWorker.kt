@@ -15,10 +15,8 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.data.NovaRepository
 import com.example.data.local.NovaDatabase
-import com.example.data.local.RadarStateEntity
 import com.example.data.remote.ProviderResult
 import com.example.domain.NovaTextUtils
-import com.example.domain.SeasonMetadataCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
@@ -44,7 +42,6 @@ class ReleaseRadarWorker(
         return try {
             val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)?.toBooleanStrictOrNull() ?: false
             val timelineSagaNotifOn = repo.getTimelineSagaNotifEnabled()
-            val statusPrefs = repo.getAllStatusNotifPrefs()
 
             // Step 1: Try compact edge-cached Worker Radar Digest (1 HTTP call per phone per 12h)
             val loader = com.example.data.TimelineBlueprintLoader(applicationContext)

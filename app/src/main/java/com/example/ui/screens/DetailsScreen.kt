@@ -237,23 +237,29 @@ fun DetailsScreen(
     val hook = activeRemote?.hook?.takeIf { it.isNotBlank() }
         ?: localItem?.hook?.takeIf { it.isNotBlank() }
         ?: NovaTextUtils.buildHook(fullSynopsis)
-    val genres = activeRemote?.summary?.genres?.takeIf { it.isNotEmpty() }
-        ?: localItem?.genresJson?.let { json ->
-            runCatching {
-                val arr = JSONArray(json)
-                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
-            }.getOrDefault(emptyList())
-        } ?: fallbackSummary?.genres ?: emptyList()
+    val genres = remember(activeRemote?.summary?.genres, localItem?.genresJson, fallbackSummary?.genres) {
+        activeRemote?.summary?.genres?.takeIf { it.isNotEmpty() }
+            ?: localItem?.genresJson?.let { json ->
+                runCatching {
+                    val arr = JSONArray(json)
+                    List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+            } ?: fallbackSummary?.genres ?: emptyList()
+    }
     val badgeSource = activeRemote?.summary?.source ?: localItem?.source ?: fallbackSummary?.source
     val badgeOrigin = activeRemote?.summary?.originCountry ?: localItem?.originCountry ?: fallbackSummary?.originCountry
-    val resolvedBadge = ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
-        mediaType = mediaType,
-        providerFormat = activeRemote?.summary?.providerFormat ?: fallbackSummary?.providerFormat,
-        subtype = localItem?.subtype?.takeUnless { badgeSource.equals("tmdb", ignoreCase = true) && it == "anime_movie" },
-        source = badgeSource,
-        originCountry = badgeOrigin,
-        genres = genres
-    )
+    val badgeFormat = activeRemote?.summary?.providerFormat ?: fallbackSummary?.providerFormat
+    val badgeSubtype = localItem?.subtype?.takeUnless { badgeSource.equals("tmdb", ignoreCase = true) && it == "anime_movie" }
+    val resolvedBadge = remember(mediaType, badgeFormat, badgeSubtype, badgeSource, badgeOrigin, genres) {
+        ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
+            mediaType = mediaType,
+            providerFormat = badgeFormat,
+            subtype = badgeSubtype,
+            source = badgeSource,
+            originCountry = badgeOrigin,
+            genres = genres
+        )
+    }
     val airingStatus = activeRemote?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
     val studio = activeRemote?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
     // Single unified total source preferring the tracked item's stored/edited count across Info, Progress, and Pill
@@ -628,7 +634,7 @@ fun DetailsScreen(
                             }
                             if (genres.isNotEmpty()) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(genres) { genre ->
+                                    items(genres, key = { it }) { genre ->
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = GlassFillBright,

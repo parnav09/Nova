@@ -96,12 +96,16 @@ class OngoingEpisodeTrackerWorker(
                                 lastNotifiedFingerprint = lastFp
                             )
 
-                            repo.syncItemFromProviderSummary(
+                            val syncOutcome = repo.syncItemFromProviderSummaryWithOutcome(
                                 itemId = item.id,
                                 summary = details.summary,
                                 explicitAiredCount = details.airedCount,
                                 remoteDetails = details
                             )
+                            if (syncOutcome.quarantined) {
+                                Log.w(TAG, "Skipped radar advance/alert for '${item.title}' — provider match quarantined")
+                                continue
+                            }
 
                             val bounds = SeasonMetadataCodec.resolveBounds(
                                 requestedSeason = item.season,
@@ -144,12 +148,10 @@ class OngoingEpisodeTrackerWorker(
                                 )
                             )
 
-                            if (diff != null && !alreadyAlertedThisEp) {
+                            if (willNotify) {
                                 repo.setSetting(fpKey, diff.fingerprint)
                                 repo.setSetting(dedupEpKey, "1")
-                                if (willNotify) {
-                                    pendingAlerts.add(diff)
-                                }
+                                pendingAlerts.add(diff)
                             }
                         }
                         is ProviderResult.Error -> {

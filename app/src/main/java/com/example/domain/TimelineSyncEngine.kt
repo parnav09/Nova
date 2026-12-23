@@ -25,7 +25,7 @@ object TimelineSyncEngine {
         catalog: StoryBlueprintCatalog,
         activeItems: List<MediaItemEntity>,
         trashedItems: List<MediaItemEntity> = emptyList(),
-        todayIsoDate: String = "2026-12-22"
+        todayIsoDate: String = MediaTerminology.todayIsoDate()
     ): List<TimelineAppendPlan> {
         if (activeItems.isEmpty() || catalog.blueprints.isEmpty()) return emptyList()
 

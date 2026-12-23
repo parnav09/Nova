@@ -207,6 +207,25 @@ data class TimelineBuilderProgress(
     val errorMessage: String = ""
 )
 
+data class PendingExternalRestore(
+    val displayName: String,
+    val rawJson: String,
+    val itemCount: Int,
+    val tagCount: Int,
+    val noteCount: Int,
+    val logCount: Int,
+    val franchiseCount: Int,
+    val exportTimeUtc: Long,
+    val isLegacyV1: Boolean,
+    val backupId: String
+)
+
+private data class ScopedStatsBundle(
+    val all: VaultStats = VaultStats(),
+    val personal: VaultStats = VaultStats(),
+    val franchise: VaultStats = VaultStats()
+)
+
 class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val db = NovaDatabase.getInstance(application)
     val repo = NovaRepository(db)
@@ -312,6 +331,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _timelineBuilderProgress = MutableStateFlow(TimelineBuilderProgress())
     val timelineBuilderProgress: StateFlow<TimelineBuilderProgress> = _timelineBuilderProgress.asStateFlow()
 
+    private val _pendingExternalRestore = MutableStateFlow<PendingExternalRestore?>(null)
+    val pendingExternalRestore: StateFlow<PendingExternalRestore?> = _pendingExternalRestore.asStateFlow()
+
+    private val _externalRestoreError = MutableStateFlow<String?>(null)
+    val externalRestoreError: StateFlow<String?> = _externalRestoreError.asStateFlow()
+
     private var timelineBuildJob: Job? = null
 
     // --- Reactive Room Data ---
@@ -341,20 +366,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _userCreatedTagNamesLower = MutableStateFlow<Set<String>>(emptySet())
     val userCreatedTagNamesLower: StateFlow<Set<String>> = _userCreatedTagNamesLower.asStateFlow()
 
-    private val localDayKeyFlow: Flow<String> = flow {
+    private val localDayKeyFlow: StateFlow<String> = flow {
         while (true) {
             val now = NovaTextUtils.utcNowMs()
             emit(NovaTextUtils.localDayKey(now))
             val sleepMs = NovaTextUtils.msUntilNextLocalMidnight(now) + 250L
             delay(sleepMs)
         }
-    }
-
-    val vaultStats: StateFlow<VaultStats> = combine(activeItems, progressLogs, localDayKeyFlow) { items, logs, todayDayKey ->
-        computeScopedStats(items, logs, todayDayKey)
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = NovaTextUtils.localDayKey(NovaTextUtils.utcNowMs())
+    )
 
     /**
      * Off-main-thread shared TagsScreenModel so TagsHubSection & SuperTag reuse one computed model
@@ -382,75 +405,145 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             com.example.domain.TagsScreenModel(emptyList(), emptySet(), emptyList(), emptyList())
         )
 
-    private fun computeScopedStats(
-        scopedItems: List<MediaItemEntity>,
-        allLogs: List<ProgressLogEntity>,
-        todayDayKey: String
-    ): VaultStats {
-        val allowedIds = scopedItems.map { it.id }.toSet()
-        val filteredLogs = allLogs.filter { it.itemId in allowedIds }
-        val now = NovaTextUtils.utcNowMs()
-        val fourteenDaysAgo = now - 14L * 86_400_000L
-        var totalWatch = 0
-        var totalRead = 0
-        var recentCount = 0
-        var recentUnits = 0
-        for (log in filteredLogs) {
-            val mins = log.delta * log.runtimeMin
-            if (log.mediaType == "manga") totalRead += mins else totalWatch += mins
-            if (log.delta > 0 && log.atUtc >= fourteenDaysAgo) {
-                recentCount++
-                recentUnits += log.delta
+    private fun computeBacklogMinutes(items: List<MediaItemEntity>): Int {
+        var backlog = 0
+        for (item in items) {
+            if (item.status != "watching" && item.status != "watchlist") continue
+            if (item.mediaType.equals("manga", ignoreCase = true)) continue
+            if (TrackingEngine.isUnreleased(
+                    airingStatus = item.airingStatus,
+                    isOngoing = item.isOngoing,
+                    airedCount = item.airedCount,
+                    total = item.primaryTotal,
+                    releaseDate = item.releaseDate
+                )
+            ) continue
+            val safeRuntime = TodayWatchTimeEngine.safeRuntimeMinutes(item.mediaType, item.runtimeMin)
+            backlog += if (item.isMovie) {
+                (safeRuntime - item.watchedMinutes).coerceAtLeast(0)
+            } else {
+                val cap = TrackingEngine.effectiveProgressCap(
+                    mediaType = item.mediaType,
+                    airedCount = item.airedCount,
+                    nextAiringEp = item.nextAiringEp,
+                    total = item.primaryTotal,
+                    isOngoing = item.isOngoing,
+                    airingStatus = item.airingStatus,
+                    releaseDate = item.releaseDate
+                )
+                val left = when {
+                    cap != null -> (cap - item.primaryProgress).coerceAtLeast(0)
+                    else -> TrackingEngine.remainingCount(
+                        item.primaryProgress, item.primaryTotal, item.airedCount, item.isOngoing
+                    ) ?: 0
+                }
+                left * safeRuntime
             }
         }
-        val todayWatch = TodayWatchTimeEngine.computeTodayWatchMinutes(
-            logs = filteredLogs.map {
-                WatchTimeLogEntry(it.mediaType, it.delta, it.runtimeMin, it.kind, it.atUtc)
-            },
-            todayDayKey = todayDayKey
-        )
-        val backlog = scopedItems.filter { it.status == "watching" || it.status == "watchlist" }
-            .sumOf { item ->
-                when {
-                    item.mediaType == "manga" -> 0
-                    item.isMovie -> (item.runtimeMin - item.watchedMinutes).coerceAtLeast(0)
-                    else -> {
-                        val left = com.example.domain.TrackingEngine.remainingCount(
-                            item.primaryProgress, item.primaryTotal, item.airedCount, item.isOngoing
-                        ) ?: 0
-                        left * item.runtimeMin
-                    }
-                }
-            }
-        return VaultStats(
-            totalWatchMinutes = totalWatch.coerceAtLeast(0),
-            todayWatchMinutes = todayWatch,
-            totalReadingMinutes = totalRead.coerceAtLeast(0),
-            backlogMinutes = backlog.coerceAtLeast(0),
-            recentEntries14Days = recentCount,
-            recentUnits14Days = recentUnits
-        )
+        return backlog.coerceAtLeast(0)
     }
 
-    val personalVaultStats: StateFlow<VaultStats> = combine(
-        tagsScreenModel,
-        progressLogs,
-        localDayKeyFlow
-    ) { model, logs, dayKey ->
-        computeScopedStats(model.personalItems, logs, dayKey)
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
-
-    val franchiseVaultStats: StateFlow<VaultStats> = combine(
+    /**
+     * Single-pass stats bundle calculating All, Personal, and Franchise metrics together
+     * over one scan of progress_log using unified TodayWatchTimeEngine & TrackingEngine math.
+     */
+    private val scopedStatsBundle: StateFlow<ScopedStatsBundle> = combine(
         activeItems,
         tagsScreenModel,
         progressLogs,
         localDayKeyFlow
-    ) { items, model, logs, dayKey ->
-        computeScopedStats(items.filter { it.id in model.franchiseItemIds }, logs, dayKey)
+    ) { items, model, allLogs, todayDayKey ->
+        val activeIds = HashSet<String>(items.size * 2)
+        val personalItems = model.personalItems
+        val personalIds = HashSet<String>(personalItems.size * 2)
+        val franchiseIds = model.franchiseItemIds
+        val franchiseItems = ArrayList<MediaItemEntity>(franchiseIds.size)
+        for (item in items) {
+            activeIds.add(item.id)
+            if (item.id in franchiseIds) franchiseItems.add(item)
+        }
+        for (item in personalItems) {
+            personalIds.add(item.id)
+        }
+
+        val now = NovaTextUtils.utcNowMs()
+        val fourteenDaysAgo = now - 14L * 86_400_000L
+        var allWatch = 0; var allRead = 0; var allToday = 0; var allRecentCount = 0; var allRecentUnits = 0
+        var persWatch = 0; var persRead = 0; var persToday = 0; var persRecentCount = 0; var persRecentUnits = 0
+        var franWatch = 0; var franRead = 0; var franToday = 0; var franRecentCount = 0; var franRecentUnits = 0
+
+        for (log in allLogs) {
+            val inAll = log.itemId in activeIds
+            if (!inAll) continue
+            val inPersonal = log.itemId in personalIds
+            val inFranchise = log.itemId in franchiseIds
+            val isManga = log.mediaType.equals("manga", ignoreCase = true)
+            val safeRuntime = TodayWatchTimeEngine.safeRuntimeMinutes(log.mediaType, log.runtimeMin)
+            val mins = log.delta * safeRuntime
+            val isRecent = log.delta > 0 && log.atUtc >= fourteenDaysAgo
+            val isTodayVideo = !isManga &&
+                log.kind != TodayWatchTimeEngine.INITIAL_IMPORT_KIND &&
+                NovaTextUtils.localDayKey(log.atUtc) == todayDayKey
+
+            if (isManga) allRead += mins else allWatch += mins
+            if (isTodayVideo) allToday += mins
+            if (isRecent) { allRecentCount++; allRecentUnits += log.delta }
+
+            if (inPersonal) {
+                if (isManga) persRead += mins else persWatch += mins
+                if (isTodayVideo) persToday += mins
+                if (isRecent) { persRecentCount++; persRecentUnits += log.delta }
+            }
+            if (inFranchise) {
+                if (isManga) franRead += mins else franWatch += mins
+                if (isTodayVideo) franToday += mins
+                if (isRecent) { franRecentCount++; franRecentUnits += log.delta }
+            }
+        }
+
+        ScopedStatsBundle(
+            all = VaultStats(
+                totalWatchMinutes = allWatch.coerceAtLeast(0),
+                todayWatchMinutes = allToday.coerceAtLeast(0),
+                totalReadingMinutes = allRead.coerceAtLeast(0),
+                backlogMinutes = computeBacklogMinutes(items),
+                recentEntries14Days = allRecentCount,
+                recentUnits14Days = allRecentUnits
+            ),
+            personal = VaultStats(
+                totalWatchMinutes = persWatch.coerceAtLeast(0),
+                todayWatchMinutes = persToday.coerceAtLeast(0),
+                totalReadingMinutes = persRead.coerceAtLeast(0),
+                backlogMinutes = computeBacklogMinutes(personalItems),
+                recentEntries14Days = persRecentCount,
+                recentUnits14Days = persRecentUnits
+            ),
+            franchise = VaultStats(
+                totalWatchMinutes = franWatch.coerceAtLeast(0),
+                todayWatchMinutes = franToday.coerceAtLeast(0),
+                totalReadingMinutes = franRead.coerceAtLeast(0),
+                backlogMinutes = computeBacklogMinutes(franchiseItems),
+                recentEntries14Days = franRecentCount,
+                recentUnits14Days = franRecentUnits
+            )
+        )
     }
         .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ScopedStatsBundle())
+
+    val vaultStats: StateFlow<VaultStats> = scopedStatsBundle
+        .map { it.all }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+
+    val personalVaultStats: StateFlow<VaultStats> = scopedStatsBundle
+        .map { it.personal }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+
+    val franchiseVaultStats: StateFlow<VaultStats> = scopedStatsBundle
+        .map { it.franchise }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
 
     /**
@@ -702,6 +795,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val effectiveCatalog = if (synced.blueprints.isNotEmpty()) synced else bundled
                 if (effectiveCatalog.blueprints.isNotEmpty()) {
                     _blueprintCatalog.value = effectiveCatalog
+                    // Reload persisted upcoming discoveries now that all blueprint keys are known
+                    val knownUniverses = (listOf("mcu", "marvel", "dc", "starwars") + effectiveCatalog.blueprints.map { it.key }).distinct()
+                    _discoveredUpcomingByUniverse.value = repo.getAllDiscoveredUpcoming(knownUniverses)
                     // Automatic self-healing: swap any corrected IDs (e.g. 213305 -> 213375 VisionQuest)
                     val healedIds = runCatching { repo.reconcileAndHealTimelinesFromCatalog(effectiveCatalog) }
                         .getOrDefault(emptyList())
@@ -714,7 +810,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
                     runCatching { repo.normalizeLegacyTagsIfNeeded(effectiveCatalog) }
                     runCatching { repo.runInactivityLifecycleSweep() }
-                    ensureFranchiseLogosLoaded(effectiveCatalog)
+                    // Defer non-visible franchise logo fetching off the initial Home cold-start window
+                    delay(1_200L)
+                    if (_currentTab.value == NovaTab.TIMELINES || _franchiseLogos.value.isEmpty()) {
+                        ensureFranchiseLogosLoaded(effectiveCatalog)
+                    }
                 }
             }
 
@@ -755,9 +855,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             _currentTab.value = if (completedFirst) NovaTab.HOME else NovaTab.UNIVERSE
             if (!completedFirst) repo.markFirstLaunchDone()
 
-            // Run hidden startup janitor + initial live Universe load
+            // Run hidden startup janitor; defer Universe discovery off the Home cold-start critical path
             launch { repo.runStartupJanitor() }
-            launch { loadUniverseDiscovery(category = "all", resetPage = true) }
+            if (!completedFirst) {
+                launch { loadUniverseDiscovery(category = "all", resetPage = true) }
+            }
 
             // Splash timing & exit are driven by NovaLogoSplashPortal's single monotonic 0.8s clock
         }
@@ -803,6 +905,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = tab
         if (tab == NovaTab.UNIVERSE && _universeState.value.trending.isEmpty() && !_universeState.value.isLoading) {
             loadUniverseDiscovery(_universeState.value.selectedCategory, resetPage = true)
+        }
+        if (tab == NovaTab.TIMELINES && _franchiseLogos.value.isEmpty() && _blueprintCatalog.value.blueprints.isNotEmpty()) {
+            ensureFranchiseLogosLoaded(_blueprintCatalog.value)
         }
     }
 
@@ -1013,14 +1118,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             airingStatus = item.airingStatus,
             isOngoing = item.isOngoing,
             airedCount = item.airedCount,
-            total = item.primaryTotal
+            total = item.primaryTotal,
+            releaseDate = item.releaseDate
         )
 
     private fun isSeasonEntry(item: MediaItemEntity): Boolean {
         if (item.isMovie || MediaTerminology.isReading(item.mediaType)) return false
         if (item.season > 1) return true
-        return Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|final\s+season|s\d+)\b|後編""")
-            .containsMatchIn(item.title)
+        return SEASON_ENTRY_REGEX.containsMatchIn(item.title)
     }
 
     private fun airedCapFor(item: MediaItemEntity): Int? {
@@ -3696,7 +3801,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val resolvedIdentity = SmartIdentityEngine.resolve(label)
         val movieCount = distinctSummaries.count { it.mediaType.equals("movie", ignoreCase = true) }
         val preview = FranchisePlaylistPreview(
-            universeKey = franchiseKey?.takeIf { it.isNotBlank() } ?: label.lowercase().replace(Regex("[^a-z0-9]+"), "_"),
+            universeKey = franchiseKey?.takeIf { it.isNotBlank() } ?: label.lowercase().replace(NON_ALNUM_REGEX, "_"),
             universeName = label,
             providerScope = distinctSummaries.firstOrNull()?.source?.uppercase() ?: "MIXED",
             emblem = resolvedIdentity.emblem,
@@ -3869,8 +3974,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runReleaseRadarCheckNow() {
-        com.example.platform.ReleaseRadarWorker.enqueueCheckNow(getApplication())
-        showToast("Checking saved titles for new seasons & episodes…", accent = FrostCyan)
+        val ctx = getApplication<Application>()
+        com.example.platform.ReleaseRadarWorker.enqueueCheckNow(ctx)
+        com.example.platform.OngoingEpisodeTrackerWorker.enqueueCheckNow(ctx)
+        showToast("Checking ongoing episodes & saved franchises…", accent = FrostCyan)
         viewModelScope.launch {
             delay(3000L)
             _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
@@ -3999,7 +4106,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun createBackupFile(): File = withContext(Dispatchers.IO) {
         val json = repo.exportBackupJson()
         val dir = File(getApplication<Application>().filesDir, "backups").apply { mkdirs() }
-        val fileName = "NOVA-Backup-${NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs())}.json"
+        val fileName = "NOVA-Backup-${NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs())}.nova.json"
         val out = File(dir, fileName)
         out.writeText(json, Charsets.UTF_8)
         val now = NovaTextUtils.utcNowMs()
@@ -4011,44 +4118,157 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         out
     }
 
-    fun restoreFromUri(uri: Uri) {
+    /** Safely reads & validates an externally opened backup URI without touching Room until user confirms. */
+    fun inspectIncomingBackupUri(uri: Uri) {
+        viewModelScope.launch {
+            val readResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = getApplication<Application>().contentResolver
+                    val displayName = resolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }?.takeIf { it.isNotBlank() }
+                        ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                        ?: "backup.json"
+                    val raw = resolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_BACKUP_FILE_BYTES) {
+                                return@runCatching Triple(displayName, "", true)
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: ""
+                    Triple(displayName, raw, false)
+                }.getOrNull()
+            }
+            if (readResult == null) {
+                _externalRestoreError.value = "Could not read this file. Your Vault was not changed."
+                return@launch
+            }
+            val (displayName, raw, tooLarge) = readResult
+            if (tooLarge) {
+                _externalRestoreError.value = "This file is too large to be a NOVA backup (max 25 MB). Your Vault was not changed."
+                return@launch
+            }
+            if (raw.isBlank()) {
+                _externalRestoreError.value = "This file is empty or unreadable. Your Vault was not changed."
+                return@launch
+            }
+            when (val parsed = com.example.data.local.BackupEngine.parseAndValidate(raw)) {
+                is com.example.data.local.BackupParseResult.Valid -> {
+                    val p = parsed.payload
+                    _pendingExternalRestore.value = PendingExternalRestore(
+                        displayName = displayName,
+                        rawJson = raw,
+                        itemCount = p.items.count { it.deletedAt == null },
+                        tagCount = p.tags.size,
+                        noteCount = p.notes.size,
+                        logCount = p.progressLogs.size,
+                        franchiseCount = p.franchises.size,
+                        exportTimeUtc = p.exportTimeUtc,
+                        isLegacyV1 = p.isLegacyV1,
+                        backupId = p.backupId
+                    )
+                }
+                is com.example.data.local.BackupParseResult.Invalid -> {
+                    _externalRestoreError.value = when (parsed.code) {
+                        "tampered" -> "\"$displayName\" failed checksum verification — it may be edited or corrupted. Your Vault was not changed."
+                        "foreign" -> "\"$displayName\" is not an Anime Tracker Nova backup file. Your Vault was not changed."
+                        "unsupported_version" -> "\"$displayName\" was created by a newer version of NOVA. Your Vault was not changed."
+                        else -> "\"$displayName\" is not a valid backup file. Your Vault was not changed."
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissPendingExternalRestore() {
+        _pendingExternalRestore.value = null
+    }
+
+    fun dismissExternalRestoreError() {
+        _externalRestoreError.value = null
+    }
+
+    fun confirmPendingExternalRestore(replaceVault: Boolean) {
+        val pending = _pendingExternalRestore.value ?: return
+        _pendingExternalRestore.value = null
+        viewModelScope.launch {
+            applyBackupJson(pending.rawJson, replaceVault = replaceVault)
+        }
+    }
+
+    fun restoreFromUri(uri: Uri, replaceVault: Boolean = false) {
         viewModelScope.launch {
             val raw = withContext(Dispatchers.IO) {
                 runCatching {
-                    getApplication<Application>().contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_BACKUP_FILE_BYTES) return@use null
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    }
                 }.getOrNull()
             }
             if (raw.isNullOrBlank()) {
                 showToast("This backup file is invalid or damaged. Nothing was changed.", accent = DroppedSoftRed)
                 return@launch
             }
-            when (val res = repo.restoreFromBackupJson(raw)) {
-                is RestoreOutcome.Restored -> {
-                    clearTransientStateAfterRestore()
-                    hydrateSavedSettingsFromRepo()
-                    refreshHardwareSnapshot()
-                    com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
-                    launch(Dispatchers.IO) {
-                        val catalog = _blueprintCatalog.value
-                        val healedIds = runCatching { repo.reconcileAndHealTimelinesFromCatalog(catalog) }
-                            .getOrDefault(emptyList())
-                        if (healedIds.isNotEmpty()) {
-                            hydrateItemsArtworkAndSeasons(healedIds)
-                        }
-                        runCatching { repo.syncSavedTimelinesFromCatalog(catalog) }
-                        runCatching { repo.normalizeLegacyTagsIfNeeded(catalog, force = res.isLegacyV1) }
-                        _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
-                        ensureFranchiseLogosLoaded(catalog)
+            applyBackupJson(raw, replaceVault = replaceVault)
+        }
+    }
+
+    private suspend fun applyBackupJson(raw: String, replaceVault: Boolean) {
+        when (val res = repo.restoreFromBackupJson(raw, replaceVault = replaceVault)) {
+            is RestoreOutcome.Restored -> {
+                clearTransientStateAfterRestore()
+                hydrateSavedSettingsFromRepo()
+                refreshHardwareSnapshot()
+                com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+                com.example.platform.OngoingEpisodeTrackerWorker.schedulePeriodic(getApplication())
+                viewModelScope.launch(Dispatchers.IO) {
+                    val catalog = _blueprintCatalog.value
+                    val healedIds = runCatching { repo.reconcileAndHealTimelinesFromCatalog(catalog) }
+                        .getOrDefault(emptyList())
+                    if (healedIds.isNotEmpty()) {
+                        hydrateItemsArtworkAndSeasons(healedIds)
                     }
-                    val prefix = if (res.isLegacyV1) "Migrated v1 backup:" else "Restored:"
-                    val settingsNote = if (res.settingsApplied > 0) " • settings applied" else ""
-                    showToast(
-                        "$prefix ${res.addedCount} added, ${res.mergedCount} merged$settingsNote",
-                        accent = CompletedMint
-                    )
+                    runCatching { repo.syncSavedTimelinesFromCatalog(catalog) }
+                    runCatching { repo.normalizeLegacyTagsIfNeeded(catalog, force = res.isLegacyV1) }
+                    _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
+                    ensureFranchiseLogosLoaded(catalog)
                 }
-                is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
+                val prefix = when {
+                    replaceVault -> "Replaced Vault:"
+                    res.isLegacyV1 -> "Migrated v1 backup:"
+                    else -> "Restored:"
+                }
+                val settingsNote = if (res.settingsApplied > 0) " • settings applied" else ""
+                showToast(
+                    "$prefix ${res.addedCount} added, ${res.mergedCount} merged$settingsNote",
+                    accent = CompletedMint
+                )
             }
+            is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
         }
     }
 
@@ -4234,4 +4454,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         obj.keys().forEach { key -> map[key] = obj.optLong(key, 0L) }
         map
     }.getOrDefault(emptyMap())
+
+    companion object {
+        private const val MAX_BACKUP_FILE_BYTES = 25 * 1024 * 1024
+        private val SEASON_ENTRY_REGEX = Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|final\s+season|s\d+)\b|後編""")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+    }
 }

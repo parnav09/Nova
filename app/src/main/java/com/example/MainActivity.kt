@@ -151,7 +151,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         NovaImagePipeline.install(this)
-        handleNotificationDeepLink(intent)
+        handleIncomingIntent(intent)
         setContent {
             NovaApp(viewModel = viewModel)
         }
@@ -160,17 +160,40 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleNotificationDeepLink(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleNotificationDeepLink(intent: android.content.Intent?) {
-        val timelineKey = intent?.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
+    private fun handleIncomingIntent(intent: android.content.Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action == android.content.Intent.ACTION_VIEW) {
+            val uri = intent.data
+            if (uri != null && (uri.scheme == "content" || uri.scheme == "file")) {
+                intent.data = null
+                viewModel.inspectIncomingBackupUri(uri)
+                return
+            }
+        } else if (action == android.content.Intent.ACTION_SEND) {
+            val uri: android.net.Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM, android.net.Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(android.content.Intent.EXTRA_STREAM)
+            }
+            if (uri != null && (uri.scheme == "content" || uri.scheme == "file")) {
+                intent.removeExtra(android.content.Intent.EXTRA_STREAM)
+                viewModel.inspectIncomingBackupUri(uri)
+                return
+            }
+        }
+
+        val timelineKey = intent.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
         if (!timelineKey.isNullOrBlank()) {
             intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
             viewModel.openTimelineByKey(timelineKey)
             return
         }
-        val itemId = intent?.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_ITEM_ID)
+        val itemId = intent.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_ITEM_ID)
         if (!itemId.isNullOrBlank()) {
             intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_ITEM_ID)
             viewModel.openItemById(itemId)
@@ -192,6 +215,9 @@ fun NovaApp(viewModel: NovaViewModel) {
     val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
     val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
     val timelineBuilderProgress by viewModel.timelineBuilderProgress.collectAsStateWithLifecycle()
+    val pendingExternalRestore by viewModel.pendingExternalRestore.collectAsStateWithLifecycle()
+    val externalRestoreError by viewModel.externalRestoreError.collectAsStateWithLifecycle()
+    val tabSaveableStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
 
     val imeVisible = WindowInsets.isImeVisible
 
@@ -267,11 +293,13 @@ fun NovaApp(viewModel: NovaViewModel) {
                 },
                 label = "tab_content"
             ) { tab ->
-                when (tab) {
-                    NovaTab.HOME -> HomeTabHost(viewModel = viewModel)
-                    NovaTab.UNIVERSE -> UniverseTabHost(viewModel = viewModel)
-                    NovaTab.TIMELINES -> TimelinesTabHost(viewModel = viewModel)
-                    NovaTab.PROFILE -> ProfileTabHost(viewModel = viewModel, unreadHealthCount = unreadHealthCount)
+                tabSaveableStateHolder.SaveableStateProvider(tab.key) {
+                    when (tab) {
+                        NovaTab.HOME -> HomeTabHost(viewModel = viewModel)
+                        NovaTab.UNIVERSE -> UniverseTabHost(viewModel = viewModel)
+                        NovaTab.TIMELINES -> TimelinesTabHost(viewModel = viewModel)
+                        NovaTab.PROFILE -> ProfileTabHost(viewModel = viewModel, unreadHealthCount = unreadHealthCount)
+                    }
                 }
             }
 
@@ -415,6 +443,23 @@ fun NovaApp(viewModel: NovaViewModel) {
                 state = timelineBuilderProgress,
                 onCancel = viewModel::cancelTimelineBuild
             )
+
+            // Direct "Open With" Backup Restore confirmation preview
+            pendingExternalRestore?.let { pending ->
+                com.example.ui.components.ExternalBackupRestoreDialog(
+                    pending = pending,
+                    onConfirm = viewModel::confirmPendingExternalRestore,
+                    onDismiss = viewModel::dismissPendingExternalRestore
+                )
+            }
+
+            // Dismissible notice for unrelated/damaged files opened via "Open With"
+            externalRestoreError?.let { errMsg ->
+                com.example.ui.components.ExternalBackupErrorDialog(
+                    message = errMsg,
+                    onDismiss = viewModel::dismissExternalRestoreError
+                )
+            }
 
             // Seamless real-logo launch portal (0.8s cold start only, zero fake vector loop, 0ms on warm resume)
             if (showSplash) {

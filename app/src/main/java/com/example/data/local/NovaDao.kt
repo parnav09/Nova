@@ -252,6 +252,9 @@ interface NovaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSetting(setting: SettingEntity)
 
+    @Query("SELECT * FROM settings WHERE key LIKE :prefix || '%'")
+    suspend fun getSettingsByPrefix(prefix: String): List<SettingEntity>
+
     @Query("DELETE FROM settings WHERE key = :key")
     suspend fun deleteSettingByKey(key: String)
 
@@ -264,4 +267,7 @@ interface NovaDao {
 
     @Query("DELETE FROM sync_queue WHERE id = :id")
     suspend fun removeSync(id: String)
+
+    @Query("DELETE FROM sync_queue")
+    suspend fun clearAllSyncQueue()
 }
