@@ -32,6 +32,7 @@ data class EnrichedTimelineHub(
     val watchingCount: Int = 0,
     val completedCount: Int = 0,
     val plannedCount: Int = 0,
+    val droppedCount: Int = 0,
     val logoUrl: String? = null,
     val watchedMinutes: Int = 0,
     val remainingMinutes: Int = 0,
@@ -193,8 +194,7 @@ object StoryTimelineEngine {
         val eligible = allItems.filter { it.status != "dropped" }
         if (eligible.isEmpty()) return emptyList()
 
-        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey (with catalog!)
-        val grouped = eligible.groupBy { item ->
+        fun groupKeyFor(item: MediaItemEntity): String {
             val identity = SmartIdentityEngine.resolveForItem(item, catalog)
             val bp = catalog.findForProvider(
                 source = item.source,
@@ -202,11 +202,25 @@ object StoryTimelineEngine {
                 franchiseKey = identity.franchiseKey,
                 title = item.title
             )
-            bp?.key ?: identity.franchiseKey
+            return bp?.key ?: identity.franchiseKey
         }
 
+        val droppedCountByGroup = allItems
+            .filter { it.status == "dropped" }
+            .groupingBy { groupKeyFor(it) }
+            .eachCount()
+
+        // Group primarily by curated blueprint key when matched, else SmartIdentityEngine franchiseKey (with catalog!)
+        val grouped = eligible.groupBy { groupKeyFor(it) }
+
         val hubs = grouped.map { (groupKey, items) ->
-            val lead = items.first()
+            val lead = items.minWithOrNull(
+                compareBy<MediaItemEntity>(
+                    { sortableReleaseDate(it.releaseDate) },
+                    { it.createdAt },
+                    { it.title.lowercase(Locale.ROOT) }
+                )
+            ) ?: items.first()
             val identity = SmartIdentityEngine.resolveForItem(lead, catalog)
             val blueprint = catalog.blueprints.firstOrNull { it.key == groupKey }
             val skipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
@@ -276,6 +290,7 @@ object StoryTimelineEngine {
                 watchingCount = items.count { it.status == "watching" },
                 completedCount = items.count { it.status == "completed" },
                 plannedCount = items.count { it.status == "watchlist" },
+                droppedCount = droppedCountByGroup[groupKey] ?: 0,
                 logoUrl = blueprint?.logoUrl ?: timeline.logoUrl,
                 watchedMinutes = metrics.watchedMinutes,
                 remainingMinutes = metrics.remainingMinutes,
@@ -445,12 +460,10 @@ object StoryTimelineEngine {
         val currentProgress = local?.primaryProgress ?: 0
         val segCompleted = when {
             upcoming || local == null -> false
-            isMovieLike -> local.status.equals("completed", ignoreCase = true) ||
-                local.watchCount >= 1 ||
-                (local.runtimeMin > 0 && local.watchedMinutes >= local.runtimeMin)
-            epEnd != null -> local.status.equals("completed", ignoreCase = true) || local.episode >= epEnd
-            else -> local.status.equals("completed", ignoreCase = true) ||
-                (totalEp != null && totalEp > 0 && local.episode >= totalEp)
+            isMovieLike -> local.status.equals("completed", ignoreCase = true)
+            epEnd != null -> local.status.equals("completed", ignoreCase = true) ||
+                (local.episode >= epEnd && (local.totalEpisodes == null || epEnd < local.totalEpisodes))
+            else -> local.status.equals("completed", ignoreCase = true)
         }
 
         val fmtBadge = if (bn.format.isNotBlank()) {
@@ -537,7 +550,7 @@ object StoryTimelineEngine {
             val isMovie = s.mediaType.equals("movie", ignoreCase = true) || s.providerFormat.equals("MOVIE", ignoreCase = true)
             val completed = when {
                 upcoming || local == null -> false
-                isMovie -> local.status.equals("completed", ignoreCase = true) || local.watchCount >= 1
+                isMovie -> local.status.equals("completed", ignoreCase = true)
                 else -> local.status.equals("completed", ignoreCase = true)
             }
             val badge = FranchiseTimelineResolver.formatBadgeLabel(s, relHint)

@@ -713,6 +713,7 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
     val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
     val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
+    val timelineHubs by viewModel.timelineHubs.collectAsStateWithLifecycle()
     val userCreatedTagNamesLower by viewModel.userCreatedTagNamesLower.collectAsStateWithLifecycle()
 
     TimelinesTagsScreen(
@@ -735,6 +736,7 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onOpenTimelineByKey = viewModel::openTimelineByKey,
         franchiseLogos = franchiseLogos,
         precomputedTagsModel = tagsScreenModel,
+        precomputedTimelineHubs = timelineHubs,
         userCreatedTagNamesLower = userCreatedTagNamesLower,
         onRenameTag = viewModel::renameTag,
         onMergeTag = viewModel::mergeTagInto,
@@ -842,6 +844,7 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
                 val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
                 val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+                val notesCapacityMode by viewModel.notesCapacityMode.collectAsStateWithLifecycle()
                 val matchingRemoteSummary = detailRemote?.summary?.takeIf { remoteSum ->
                     val routeSum = route.summary
                     if (routeSum != null) {
@@ -857,6 +860,19 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     activeItems = activeItems,
                     summary = route.summary ?: matchingRemoteSummary
                 )
+                val existingNotesForItem by remember(resolvedLocalItem?.id) {
+                    resolvedLocalItem?.id?.let { viewModel.repo.observeNotes(it) }
+                        ?: kotlinx.coroutines.flow.flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val effectiveNotesLimit = resolvedLocalItem?.let { item ->
+                    val computed = viewModel.repo.computeSmartNoteCapacity(
+                        mediaType = item.mediaType,
+                        totalEpisodes = item.totalEpisodes,
+                        mode = notesCapacityMode
+                    )
+                    val highestExisting = (existingNotesForItem.maxOfOrNull { it.pageIndex }?.plus(1)) ?: 0
+                    maxOf(computed, highestExisting)
+                }
                 DetailsScreen(
                     localItem = resolvedLocalItem,
                     fallbackSummary = route.summary,
@@ -867,6 +883,7 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     blueprintCatalog = blueprintCatalog,
                     globalSkipFiller = timelineSkipFiller,
                     perFranchiseSkipFiller = timelineFillerOverrides,
+                    effectiveNotesPageLimit = effectiveNotesLimit,
                     onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
                     onOpenTimelineNode = viewModel::openTimelineNodeDetails,
                     onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,

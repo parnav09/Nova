@@ -319,62 +319,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val vaultStats: StateFlow<VaultStats> = combine(activeItems, progressLogs, localDayKeyFlow) { items, logs, todayDayKey ->
-        val now = NovaTextUtils.utcNowMs()
-        val fourteenDaysAgo = now - 14L * 86_400_000L
-        var totalWatch = 0
-        var totalRead = 0
-        var recentCount = 0
-        var recentUnits = 0
-
-        for (log in logs) {
-            val mins = log.delta * log.runtimeMin
-            if (log.mediaType == "manga") {
-                totalRead += mins
-            } else {
-                totalWatch += mins
-            }
-            if (log.delta > 0 && log.atUtc >= fourteenDaysAgo) {
-                recentCount++
-                recentUnits += log.delta
-            }
-        }
-
-        val todayWatch = TodayWatchTimeEngine.computeTodayWatchMinutes(
-            logs = logs.map {
-                WatchTimeLogEntry(
-                    mediaType = it.mediaType,
-                    delta = it.delta,
-                    runtimeMin = it.runtimeMin,
-                    kind = it.kind,
-                    atUtc = it.atUtc
-                )
-            },
-            todayDayKey = todayDayKey
-        )
-
-        val backlog = items.filter { it.status == "watching" || it.status == "watchlist" }
-            .sumOf { item ->
-                when {
-                    item.mediaType == "manga" -> 0
-                    item.isMovie -> (item.runtimeMin - item.watchedMinutes).coerceAtLeast(0)
-                    else -> {
-                        val left = com.example.domain.TrackingEngine.remainingCount(
-                            item.primaryProgress, item.primaryTotal, item.airedCount, item.isOngoing
-                        ) ?: 0
-                        left * item.runtimeMin
-                    }
-                }
-            }
-
-        VaultStats(
-            totalWatchMinutes = totalWatch.coerceAtLeast(0),
-            todayWatchMinutes = todayWatch,
-            totalReadingMinutes = totalRead.coerceAtLeast(0),
-            backlogMinutes = backlog.coerceAtLeast(0),
-            recentEntries14Days = recentCount,
-            recentUnits14Days = recentUnits
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+        computeScopedStats(items, logs, todayDayKey)
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
 
     /**
      * Off-main-thread shared TagsScreenModel so TagsHubSection & SuperTag reuse one computed model
@@ -472,6 +420,27 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VaultStats())
+
+    /**
+     * Off-main-thread Timeline hubs so TimelinesTagsScreen stays 60-144Hz smooth even on large Vaults.
+     */
+    val timelineHubs: StateFlow<List<com.example.domain.EnrichedTimelineHub>> = combine(
+        activeItems,
+        _blueprintCatalog,
+        _timelineOrderMode,
+        _timelineSkipFiller,
+        _timelineFillerOverrides
+    ) { items, catalog, orderMode, skipFiller, fillerOverrides ->
+        com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+            allItems = items,
+            catalog = catalog,
+            orderMode = orderMode,
+            globalSkipFiller = skipFiller,
+            perFranchiseSkipFiller = fillerOverrides
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // --- UI States ---
     private val _homeFilter = MutableStateFlow(HomeFilterState())
@@ -2816,11 +2785,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val item = activeItems.value.firstOrNull { it.id == editingItemId } ?: repo.getItemById(editingItemId)
                 if (item != null &&
                     item.source.lowercase() in setOf("tmdb", "anilist") &&
-                    item.providerId.isNotBlank() &&
-                    (_detailRemoteData.value?.summary?.providerId != item.providerId ||
-                        _detailRemoteData.value?.seasons.isNullOrEmpty())
+                    item.providerId.isNotBlank()
                 ) {
-                    fetchRemoteDetails(item.source, item.providerId, item.mediaType)
+                    val cachedRemote = _detailRemoteData.value
+                    val matchesCachedRemote = cachedRemote?.summary?.let { remote ->
+                        CanonicalMediaMatcher.canonicalKey(remote.source, remote.providerId) ==
+                            CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                    } == true
+                    if (!matchesCachedRemote || cachedRemote.seasons.isEmpty()) {
+                        fetchRemoteDetails(item.source, item.providerId, item.mediaType)
+                    }
                 }
             }
         }
@@ -3052,6 +3026,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         genresJson = if (effectiveGenres.isNotEmpty()) org.json.JSONArray(effectiveGenres).toString() else existing.genresJson,
                         posterUrl = posterUrl ?: existing.posterUrl,
                         posterKind = if (!posterUrl.isNullOrBlank() && !posterUrl.startsWith("http")) "custom" else existing.posterKind,
+                        backdropUrl = backdropUrl ?: existing.backdropUrl,
+                        accentA = accentHex?.takeIf { it.isNotBlank() } ?: existing.accentA,
+                        publicRating = publicRating ?: existing.publicRating,
+                        synopsis = synopsis.ifBlank { existing.synopsis },
+                        studio = studio.ifBlank { existing.studio },
+                        releaseDate = releaseDate.ifBlank { existing.releaseDate },
                         updatedAt = now,
                         lastProgressAt = now
                     )
@@ -3538,12 +3518,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
             when (val res = repo.restoreFromBackupJson(raw)) {
                 is RestoreOutcome.Restored -> {
+                    clearTransientStateAfterRestore()
                     hydrateSavedSettingsFromRepo()
                     refreshHardwareSnapshot()
                     com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
                     launch(Dispatchers.IO) {
-                        runCatching { repo.normalizeLegacyTagsIfNeeded(_blueprintCatalog.value, force = res.isLegacyV1) }
-                        ensureFranchiseLogosLoaded(_blueprintCatalog.value)
+                        val catalog = _blueprintCatalog.value
+                        val healedIds = runCatching { repo.reconcileAndHealTimelinesFromCatalog(catalog) }
+                            .getOrDefault(emptyList())
+                        if (healedIds.isNotEmpty()) {
+                            hydrateItemsArtworkAndSeasons(healedIds)
+                        }
+                        runCatching { repo.syncSavedTimelinesFromCatalog(catalog) }
+                        runCatching { repo.normalizeLegacyTagsIfNeeded(catalog, force = res.isLegacyV1) }
+                        _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
+                        ensureFranchiseLogosLoaded(catalog)
                     }
                     val prefix = if (res.isLegacyV1) "Migrated v1 backup:" else "Restored:"
                     val settingsNote = if (res.settingsApplied > 0) " • settings applied" else ""
@@ -3557,12 +3546,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun clearTransientStateAfterRestore() {
+        pendingProgressWrites.values.forEach { it.cancel() }
+        pendingProgressWrites.clear()
+        pendingOptimisticProgress.clear()
+        checkedArtworkIds.clear()
+        searchMemoryCache.clear()
+        _activeStackKey.value = null
+        _lastActiveStackMeta.value = null
+    }
+
     fun undoLastRestore() {
         viewModelScope.launch {
             when (val res = repo.undoLastRestore()) {
                 is RestoreOutcome.Restored -> {
+                    clearTransientStateAfterRestore()
                     hydrateSavedSettingsFromRepo()
                     refreshHardwareSnapshot()
+                    com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
                     showToast("Reverted to pre-restore Vault (${res.addedCount} titles)", accent = CompletedMint)
                 }
                 is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
@@ -3577,7 +3578,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
                 showToast("Tag updated", accent = CompletedMint)
             } else {
-                showToast("Enter a valid tag name", accent = WatchlistGold)
+                showToast("Enter a valid single tag name", accent = WatchlistGold)
             }
         }
     }
@@ -3585,6 +3586,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun mergeTagInto(sourceTagId: String, destinationTagId: String, destinationName: String) {
         viewModelScope.launch {
             if (repo.mergeTagInto(sourceTagId, destinationTagId)) {
+                _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
                 showToast("Merged into $destinationName", accent = CompletedMint)
             }
         }
@@ -3593,6 +3595,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteTagCompletely(tagId: String, tagName: String) {
         viewModelScope.launch {
             if (repo.deleteTagCompletely(tagId)) {
+                _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
                 showToast("Deleted tag $tagName", accent = FrostCyan)
             }
         }
@@ -3661,7 +3664,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             when {
                 node.isMovieOrSpecial -> setItemStatus(local.id, "completed")
                 node.episodeEnd != null && (local.totalEpisodes == null || node.episodeEnd < local.totalEpisodes) -> {
-                    applyItemProgress(local, node.episodeEnd, fromManualInput = false)
+                    if (local.episode >= node.episodeEnd) {
+                        showToast(
+                            "Already past Ep ${node.episodeEnd}",
+                            accent = FrostCyan,
+                            coalescingKey = "already_past_${node.nodeId}"
+                        )
+                    } else {
+                        applyItemProgress(local, node.episodeEnd, fromManualInput = false)
+                    }
                 }
                 else -> setItemStatus(local.id, "completed")
             }
@@ -3670,7 +3681,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        // Not yet in Vault: add silently as Plan/Watching or open summary if movie isn't tracked
+        // Not yet in Vault: add directly as Completed (respecting unreleased guard above)
         val summary = UnifiedMediaSummary(
             source = node.source,
             providerId = node.providerId,
@@ -3685,7 +3696,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             isOngoing = false,
             releaseDate = node.releaseDate
         )
-        quickAddFromUniverse(summary)
+        viewModelScope.launch {
+            when (val outcome = repo.addFromSummary(summary, status = "completed")) {
+                is AddItemOutcome.Added -> {
+                    showToast("Marked ${node.title} watched", accent = CompletedMint)
+                    if (outcome.item.posterUrl.isNullOrBlank()) {
+                        resolveMissingArtwork(outcome.item)
+                    }
+                }
+                is AddItemOutcome.Duplicate -> showToast("Already in your Vault", accent = WatchlistGold)
+                is AddItemOutcome.InTrash -> showToast("Found in Trash", actionLabel = "Restore", accent = WatchlistGold) {
+                    restoreFromTrash(outcome.trashed.id)
+                }
+            }
+        }
     }
 
     fun jumpToTimelineEpisode(localItemId: String, targetEp: Int) {

@@ -143,6 +143,15 @@ interface NovaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProgressLogs(logs: List<ProgressLogEntity>)
 
+    @Query("DELETE FROM progress_log WHERE item_id = :itemId")
+    suspend fun deleteProgressLogsForItem(itemId: String)
+
+    @Query("DELETE FROM progress_log WHERE item_id NOT IN (SELECT id FROM items)")
+    suspend fun deleteOrphanProgressLogs()
+
+    @Query("DELETE FROM progress_log")
+    suspend fun clearAllProgressLogs()
+
     // --- Ghost Memory ---
     @Query("SELECT * FROM ghost_memory WHERE provider_key = :providerKey LIMIT 1")
     suspend fun getGhostMemory(providerKey: String): GhostMemoryEntity?
@@ -168,6 +177,9 @@ interface NovaDao {
 
     @Query("DELETE FROM drafts WHERE key = :key")
     suspend fun deleteDraft(key: String)
+
+    @Query("DELETE FROM drafts")
+    suspend fun clearAllDrafts()
 
     // --- Meta Cache ---
     @Query("SELECT * FROM meta_cache WHERE key = :key LIMIT 1")
@@ -211,6 +223,9 @@ interface NovaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFranchise(franchise: FranchiseEntity)
 
+    @Query("DELETE FROM franchises")
+    suspend fun clearAllFranchises()
+
     // --- Radar ---
     @Query("SELECT * FROM radar_state")
     suspend fun getAllRadarStates(): List<RadarStateEntity>
@@ -236,6 +251,9 @@ interface NovaDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSetting(setting: SettingEntity)
+
+    @Query("DELETE FROM settings WHERE key = :key")
+    suspend fun deleteSettingByKey(key: String)
 
     // --- Sync Queue ---
     @Query("SELECT * FROM sync_queue ORDER BY created_at ASC")

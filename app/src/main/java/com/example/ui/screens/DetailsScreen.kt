@@ -142,6 +142,7 @@ fun DetailsScreen(
     blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+    effectiveNotesPageLimit: Int? = null,
     onToggleFranchiseFiller: (String) -> Unit = {},
     onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
@@ -250,19 +251,16 @@ fun DetailsScreen(
     )
     val airingStatus = activeRemote?.summary?.airingStatus ?: localItem?.airingStatus ?: fallbackSummary?.airingStatus ?: "unknown"
     val studio = activeRemote?.summary?.studio?.takeIf { it.isNotBlank() } ?: localItem?.studio.orEmpty()
-    // Strictly bind INFO -> Count to the selected entry; when live remote matches, never leak stale local/other counts
-    val totalEpisodes = if (activeRemote != null) {
-        activeRemote.summary.totalEpisodes?.takeIf { it > 0 }
-    } else {
-        (localItem?.totalEpisodes ?: fallbackSummary?.totalEpisodes)?.takeIf { it > 0 }
-    }
-    val totalChapters = if (activeRemote != null) {
-        activeRemote.summary.totalChapters?.takeIf { it > 0 }
-    } else {
-        (localItem?.totalChapters ?: fallbackSummary?.totalChapters)?.takeIf { it > 0 }
-    }
+    // Single unified total source preferring the tracked item's stored/edited count across Info, Progress, and Pill
+    val totalEpisodes = localItem?.totalEpisodes?.takeIf { it > 0 }
+        ?: activeRemote?.summary?.totalEpisodes?.takeIf { it > 0 }
+        ?: fallbackSummary?.totalEpisodes?.takeIf { it > 0 }
+    val totalChapters = localItem?.totalChapters?.takeIf { it > 0 }
+        ?: activeRemote?.summary?.totalChapters?.takeIf { it > 0 }
+        ?: fallbackSummary?.totalChapters?.takeIf { it > 0 }
+    val resolvedPrimaryTotal = if (MediaTerminology.isReading(mediaType)) totalChapters else totalEpisodes
     val totalVolumes = activeRemote?.summary?.totalVolumes ?: fallbackSummary?.totalVolumes
-    val airedCount = if (activeRemote != null) activeRemote.airedCount else localItem?.airedCount
+    val airedCount = activeRemote?.airedCount ?: localItem?.airedCount
     val runtimeMin = localItem?.runtimeMin ?: activeRemote?.summary?.runtimeMin ?: 24
     val runtimeSource = localItem?.runtimeSource ?: if (activeRemote?.summary?.runtimeMin != null) "provider" else "estimated"
 
@@ -410,14 +408,14 @@ fun DetailsScreen(
                         val displayMovieWatched = if (isUnreleased) 0 else localItem.watchedMinutes
                         val accent = if (isUnreleased) WatchlistGold else statusAccentColor(displayStatus)
                         val remaining = if (isUnreleased) null else TrackingEngine.remainingCount(
-                            displayProgress, localItem.primaryTotal, airedCount, localItem.isOngoing
+                            displayProgress, resolvedPrimaryTotal, airedCount, localItem.isOngoing
                         )
                         val finishEstimate = if (isUnreleased || localItem.isMovie || isMovie) null else TrackingEngine.estimateFinishLabel(
                             remainingUnits = remaining,
                             recentEntriesLast14Days = stats.recentEntries14Days,
                             totalUnitsLast14Days = stats.recentUnits14Days
                         )
-                        val frac = if (isUnreleased) null else localItem.primaryTotal?.takeIf { it > 0 }?.let {
+                        val frac = if (isUnreleased) null else resolvedPrimaryTotal?.takeIf { it > 0 }?.let {
                             (displayProgress.toFloat() / it).coerceIn(0f, 1f)
                         }
                         val cardShape = RoundedCornerShape(20.dp)
@@ -556,7 +554,7 @@ fun DetailsScreen(
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), displayProgress.toString())
                                         StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), if (isUnreleased) "—" else airedCount?.toString() ?: "—")
-                                        StatMini("Total", localItem.primaryTotal?.toString() ?: if (isUnreleased) "TBA" else if (localItem.isOngoing) "Ongoing" else "TBA")
+                                        StatMini("Total", resolvedPrimaryTotal?.toString() ?: if (isUnreleased) "TBA" else if (localItem.isOngoing) "Ongoing" else "TBA")
                                         StatMini(fourthLabel, fourthValue)
                                     }
                                 }
@@ -680,10 +678,11 @@ fun DetailsScreen(
 
                     // Secret Notes Entry (when tracked)
                     if (localItem != null) {
+                        val resolvedNotesLimit = effectiveNotesPageLimit ?: localItem.notesPageLimit
                         SpatialGlassSurface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onOpenNotes(localItem.id, localItem.title, localItem.notesPageLimit) }
+                                .clickable { onOpenNotes(localItem.id, localItem.title, resolvedNotesLimit) }
                                 .testTag("open_notes_card"),
                             shape = RoundedCornerShape(20.dp)
                         ) {
@@ -696,7 +695,7 @@ fun DetailsScreen(
                                     Icon(Icons.Rounded.Book, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(22.dp))
                                     Column {
                                         Text("Secret Notes Diary", color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("${localItem.notesPageLimit} private plain-text pages", color = TextSecondary, fontSize = 12.sp)
+                                        Text("$resolvedNotesLimit private plain-text pages", color = TextSecondary, fontSize = 12.sp)
                                     }
                                 }
                                 Text("Open", color = FrostCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -1340,7 +1339,7 @@ fun DetailsScreen(
                     mediaType = localItem.mediaType,
                     airedCount = airedCount ?: localItem.airedCount,
                     nextAiringEp = localItem.nextAiringEp,
-                    total = localItem.primaryTotal,
+                    total = resolvedPrimaryTotal,
                     isOngoing = localItem.isOngoing,
                     airingStatus = airingStatus
                 )
@@ -1351,7 +1350,7 @@ fun DetailsScreen(
                     com.example.domain.TrackingEngine.isAtCompletionCap(
                         localItem.status,
                         localItem.primaryProgress,
-                        localItem.primaryTotal,
+                        resolvedPrimaryTotal,
                         localItem.isOngoing
                     )
                 }
@@ -1361,7 +1360,7 @@ fun DetailsScreen(
                 val isFinalStep = if (isUnreleased) false else if (localItem.isMovie) {
                     localItem.runtimeMin > 0 && !isCompletedOrCap && (localItem.watchedMinutes + 15) >= localItem.runtimeMin
                 } else {
-                    val tot = localItem.primaryTotal
+                    val tot = resolvedPrimaryTotal
                     !localItem.isOngoing && tot != null && tot > 0 && !isCompletedOrCap && (localItem.primaryProgress + 1) >= tot
                 }
                 val pillColor by animateColorAsState(
@@ -1449,7 +1448,7 @@ fun DetailsScreen(
                             }
                             else -> {
                                 val unit = MediaTerminology.unitShort(localItem.mediaType)
-                                val totalText = localItem.primaryTotal?.let { " / $unit $it" }.orEmpty()
+                                val totalText = resolvedPrimaryTotal?.let { " / $unit $it" }.orEmpty()
                                 when {
                                     isCompletedOrCap -> "Completed · $unit ${localItem.primaryProgress}$totalText · Edit"
                                     atAiredLimit -> MediaTerminology.caughtUpPill(localItem.mediaType, localItem.primaryProgress, effectiveAiredCount ?: localItem.primaryProgress)

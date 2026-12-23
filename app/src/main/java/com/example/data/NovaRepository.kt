@@ -98,6 +98,7 @@ class NovaRepository(
     suspend fun runStartupJanitor() {
         val now = NovaTextUtils.utcNowMs()
         dao.purgeExpiredTrash(now)
+        dao.deleteOrphanProgressLogs()
         dao.purgeExpiredMetaCache(now)
         dao.purgeOldReadLogs(now - 7L * 86_400_000L)
         dao.sweepOrphanTags()
@@ -653,7 +654,8 @@ class NovaRepository(
             userOverrideMin = restoredItem.runtimeUserOverride,
             source = restoredItem.source
         )
-        val noteCapacity = computeSmartNoteCapacity(normalizedType, restoredItem.totalEpisodes)
+        val notesMode = dao.getSetting(KEY_NOTES_CAPACITY) ?: "auto"
+        val noteCapacity = computeSmartNoteCapacity(normalizedType, restoredItem.totalEpisodes, notesMode)
         val finalItem = if (normalizedType == "movie") {
             val clampedMin = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(restoredItem.episode, resolved.runtimeMin)
             val nextStatus = when {
@@ -702,7 +704,7 @@ class NovaRepository(
                         mediaType = finalItem.mediaType,
                         delta = finalItem.primaryProgress,
                         runtimeMin = if (finalItem.isMovie) 1 else TodayWatchTimeEngine.safeRuntimeMinutes(finalItem.mediaType, finalItem.runtimeMin),
-                        kind = if (finalItem.isMovie) "live" else TodayWatchTimeEngine.INITIAL_IMPORT_KIND,
+                        kind = TodayWatchTimeEngine.INITIAL_IMPORT_KIND,
                         atUtc = finalItem.createdAt
                     )
                 )
@@ -851,7 +853,7 @@ class NovaRepository(
                 airedCount = item.airedCount,
                 total = item.primaryTotal
             )
-            val airedCap = if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true)) {
+            val airedCap = if (!item.isMovie) {
                 TrackingEngine.effectiveProgressCap(
                     mediaType = item.mediaType,
                     airedCount = item.airedCount,
@@ -861,8 +863,8 @@ class NovaRepository(
                     airingStatus = item.airingStatus
                 )
             } else null
-            val safeEpisode = if (isUnreleased) 0 else if (airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
-            val safeChapter = if (isUnreleased) 0 else item.chapter
+            val safeEpisode = if (isUnreleased) 0 else if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true) && airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
+            val safeChapter = if (isUnreleased) 0 else if (item.mediaType.equals("manga", ignoreCase = true) && airedCap != null) item.chapter.coerceIn(0, airedCap) else item.chapter
             val updatedItem = item.copy(
                 status = if (isUnreleased) "watchlist" else item.status,
                 episode = safeEpisode,
@@ -873,7 +875,8 @@ class NovaRepository(
             dao.upsertItem(updatedItem)
             if (previous != null) {
                 val sameUnitFamily = previous.isMovie == updatedItem.isMovie &&
-                    (previous.mediaType.equals("manga", ignoreCase = true) == updatedItem.mediaType.equals("manga", ignoreCase = true))
+                    (previous.mediaType.equals("manga", ignoreCase = true) == updatedItem.mediaType.equals("manga", ignoreCase = true)) &&
+                    previous.season == updatedItem.season
                 if (sameUnitFamily) {
                     val delta = updatedItem.primaryProgress - previous.primaryProgress
                     if (delta != 0) {
@@ -896,8 +899,33 @@ class NovaRepository(
                 }
             }
             if (tagNames != null) {
+                val existingTagIds = dao.getTagIdsForItem(item.id).toSet()
+                val existingTagsByLower = dao.getAllTags()
+                    .filter { it.id in existingTagIds }
+                    .associateBy { it.name.trim().lowercase() }
+                val preservedTags = mutableListOf<TagEntity>()
+                val newlyAddedUserNames = mutableListOf<String>()
+                for (raw in tagNames) {
+                    val expanded = CanonicalGenreNormalizer.expandAndNormalizeTagName(
+                        NovaTextUtils.sanitizePlainText(raw),
+                        allowFormatNames = false
+                    )
+                    for (clean in expanded) {
+                        if (clean.isEmpty()) continue
+                        val low = clean.lowercase()
+                        val prevTag = existingTagsByLower[low]
+                        if (prevTag != null) {
+                            preservedTags.add(prevTag)
+                        } else {
+                            newlyAddedUserNames.add(clean)
+                        }
+                    }
+                }
                 dao.clearTagsForItem(item.id)
-                attachTagsByNames(item.id, tagNames)
+                preservedTags.distinctBy { it.id }.forEach { dao.attachTag(ItemTagEntity(item.id, it.id)) }
+                if (newlyAddedUserNames.isNotEmpty()) {
+                    attachTagsByNames(item.id, newlyAddedUserNames, isUserCreated = true)
+                }
                 dao.sweepOrphanTags()
             }
         }
@@ -1122,7 +1150,8 @@ class NovaRepository(
                         airedCount = item.airedCount,
                         nextAiringEp = item.nextAiringEp,
                         total = item.primaryTotal,
-                        isOngoing = item.isOngoing
+                        isOngoing = item.isOngoing,
+                        airingStatus = item.airingStatus
                     )
                     val nextProgress = TrackingEngine.completedProgressFor(prevProgress, item.primaryTotal, cap)
                     val delta = nextProgress - prevProgress
@@ -1158,7 +1187,44 @@ class NovaRepository(
                     }
                 }
             } else {
-                dao.updateItem(item.copy(status = effectiveStatus, holdReason = holdReason, updatedAt = now))
+                val wasCompleted = item.status.equals("completed", ignoreCase = true)
+                val toWatchlist = effectiveStatus.equals("watchlist", ignoreCase = true)
+                if (item.isMovie && wasCompleted && toWatchlist) {
+                    val prevMin = item.watchedMinutes
+                    dao.updateItem(
+                        item.copy(
+                            status = effectiveStatus,
+                            holdReason = holdReason,
+                            episode = 0,
+                            watchCount = 0,
+                            updatedAt = now
+                        )
+                    )
+                    if (prevMin > 0) {
+                        dao.insertProgressLog(
+                            ProgressLogEntity(
+                                id = UUID.randomUUID().toString(),
+                                itemId = item.id,
+                                mediaType = "movie",
+                                delta = -prevMin,
+                                runtimeMin = 1,
+                                kind = "correction",
+                                atUtc = now
+                            )
+                        )
+                    }
+                } else if (item.isMovie && wasCompleted) {
+                    dao.updateItem(
+                        item.copy(
+                            status = effectiveStatus,
+                            holdReason = holdReason,
+                            watchCount = 0,
+                            updatedAt = now
+                        )
+                    )
+                } else {
+                    dao.updateItem(item.copy(status = effectiveStatus, holdReason = holdReason, updatedAt = now))
+                }
             }
             outcome = StatusUpdateOutcome.Updated(effectiveStatus, item.mediaType)
         }
@@ -1210,6 +1276,7 @@ class NovaRepository(
         db.withTransaction {
             dao.deleteLinksForItem(itemId)
             dao.deleteNotesForItem(itemId)
+            dao.deleteProgressLogsForItem(itemId)
             dao.clearTagsForItem(itemId)
             dao.deleteRadarState(itemId)
             dao.hardDeleteItem(itemId)
@@ -1250,6 +1317,21 @@ class NovaRepository(
         }
     }
 
+    private suspend fun removeUserCreatedTagNames(names: Collection<String>) {
+        if (names.isEmpty()) return
+        val existing = getUserCreatedTagNamesLower().toMutableSet()
+        var changed = false
+        for (name in names) {
+            val low = name.trim().lowercase()
+            if (low.isNotEmpty() && existing.remove(low)) changed = true
+        }
+        if (changed) {
+            val arr = JSONArray()
+            existing.sorted().forEach { arr.put(it) }
+            dao.upsertSetting(SettingEntity(KEY_USER_TAG_NAMES, arr.toString()))
+        }
+    }
+
     suspend fun attachTagsByNames(itemId: String, rawNames: List<String>, isUserCreated: Boolean = true) {
         val now = NovaTextUtils.utcNowMs()
         val recordedUserNames = mutableListOf<String>()
@@ -1278,14 +1360,17 @@ class NovaRepository(
     }
 
     suspend fun renameTag(tagId: String, newRawName: String): Boolean {
-        val clean = CanonicalGenreNormalizer.expandAndNormalizeTagName(
+        val expanded = CanonicalGenreNormalizer.expandAndNormalizeTagName(
             NovaTextUtils.sanitizePlainText(newRawName),
             allowFormatNames = false
-        ).firstOrNull()?.trim().orEmpty()
-        if (clean.isEmpty()) return false
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        // Reject empty or compound multi-tag names so a rename never silently drops secondary genres
+        if (expanded.size != 1) return false
+        val clean = expanded.first()
         return db.withTransaction {
             val all = dao.getAllTags()
             val target = all.firstOrNull { it.id == tagId } ?: return@withTransaction false
+            val oldNameLower = target.name.trim().lowercase()
             val collision = all.firstOrNull { it.id != tagId && it.name.equals(clean, ignoreCase = true) }
             if (collision != null) {
                 // Safe merge into existing tag with same name
@@ -1296,6 +1381,9 @@ class NovaRepository(
             } else {
                 dao.upsertTag(target.copy(name = clean))
             }
+            if (oldNameLower != clean.lowercase()) {
+                removeUserCreatedTagNames(listOf(oldNameLower))
+            }
             recordUserCreatedTagNames(listOf(clean))
             true
         }
@@ -1303,8 +1391,12 @@ class NovaRepository(
 
     suspend fun deleteTagCompletely(tagId: String): Boolean {
         return db.withTransaction {
+            val target = dao.getAllTags().firstOrNull { it.id == tagId }
             dao.deleteItemTagsByTagId(tagId)
             dao.deleteTagById(tagId)
+            if (target != null) {
+                removeUserCreatedTagNames(listOf(target.name))
+            }
             true
         }
     }
@@ -1312,10 +1404,20 @@ class NovaRepository(
     suspend fun mergeTagInto(sourceTagId: String, destinationTagId: String): Boolean {
         if (sourceTagId == destinationTagId) return false
         return db.withTransaction {
+            val all = dao.getAllTags()
+            val source = all.firstOrNull { it.id == sourceTagId }
+            val dest = all.firstOrNull { it.id == destinationTagId }
+            val sourceWasUser = source != null && source.name.trim().lowercase() in getUserCreatedTagNamesLower()
             val linkedItems = dao.getItemIdsForTag(sourceTagId)
             linkedItems.forEach { itemId -> dao.attachTag(ItemTagEntity(itemId, destinationTagId)) }
             dao.deleteItemTagsByTagId(sourceTagId)
             dao.deleteTagById(sourceTagId)
+            if (source != null) {
+                removeUserCreatedTagNames(listOf(source.name))
+            }
+            if (sourceWasUser && dest != null) {
+                recordUserCreatedTagNames(listOf(dest.name))
+            }
             true
         }
     }
@@ -1591,14 +1693,14 @@ class NovaRepository(
         }
 
         val payload = (parsed as BackupParseResult.Valid).payload
-        // Save rollback snapshot internally (exportBackupJson excludes pre_restore_snapshot to prevent 2^N bloat)
+        // Prepare rollback snapshot before opening transaction; persist atomically inside the transaction
         val snapshotJson = exportBackupJson()
-        setSetting(KEY_PRE_RESTORE_SNAPSHOT, snapshotJson)
 
         var merged = 0
         var added = 0
         var settingsApplied = 0
         db.withTransaction {
+            dao.upsertSetting(SettingEntity(KEY_PRE_RESTORE_SNAPSHOT, snapshotJson))
             val currentItems = dao.getAllItemsIncludingDeleted()
             val currentById = currentItems.associateBy { it.id }.toMutableMap()
             val currentByCanonical = mutableMapOf<String, MediaItemEntity>()
@@ -1661,17 +1763,26 @@ class NovaRepository(
                     tagIdRemap[incomingTag.id] = incomingTag.id
                 }
             }
+            val validTagIds = existingTagsByLower.values.map { it.id }.toSet()
             payload.itemTags.forEach { link ->
                 val mappedItemId = idRemap[link.itemId] ?: link.itemId
                 val mappedTagId = tagIdRemap[link.tagId] ?: link.tagId
-                if (mappedItemId in currentById) {
+                if (mappedItemId in currentById && mappedTagId in validTagIds) {
                     dao.attachTag(ItemTagEntity(mappedItemId, mappedTagId))
                 }
             }
             payload.links.forEach { link ->
                 val mappedFrom = idRemap[link.fromItemId] ?: link.fromItemId
                 val mappedTo = idRemap[link.toItemId] ?: link.toItemId
-                dao.upsertLink(link.copy(fromItemId = mappedFrom, toItemId = mappedTo))
+                if (mappedFrom in currentById && mappedTo in currentById && mappedFrom != mappedTo) {
+                    dao.upsertLink(
+                        link.copy(
+                            id = "${mappedFrom}_${mappedTo}_${link.relation}",
+                            fromItemId = mappedFrom,
+                            toItemId = mappedTo
+                        )
+                    )
+                }
             }
 
             val existingNotesByKey = dao.getAllNotes().associateBy { "${it.itemId}:${it.pageIndex}" }
@@ -1712,16 +1823,28 @@ class NovaRepository(
 
             payload.settings.forEach { s ->
                 if (!BackupEngine.isExportableSettingKey(s.key)) return@forEach
-                if (s.key == KEY_LAST_BACKUP_AT) {
-                    val currentTs = dao.getSetting(KEY_LAST_BACKUP_AT)?.toLongOrNull() ?: 0L
-                    val incomingTs = s.value.toLongOrNull() ?: 0L
-                    if (incomingTs >= currentTs) {
+                when (s.key) {
+                    KEY_LAST_BACKUP_AT -> {
+                        val currentTs = dao.getSetting(KEY_LAST_BACKUP_AT)?.toLongOrNull() ?: 0L
+                        val incomingTs = s.value.toLongOrNull() ?: 0L
+                        if (incomingTs >= currentTs) {
+                            dao.upsertSetting(s)
+                            settingsApplied++
+                        }
+                    }
+                    KEY_USER_TAG_NAMES -> {
+                        val localNames = getUserCreatedTagNamesLower()
+                        val incomingNames = parseJsonStringList(s.value).map { it.trim().lowercase() }.toSet()
+                        val mergedNames = (localNames + incomingNames).filter { it.isNotEmpty() }.sorted()
+                        val arr = JSONArray()
+                        mergedNames.forEach { arr.put(it) }
+                        dao.upsertSetting(SettingEntity(KEY_USER_TAG_NAMES, arr.toString()))
+                        settingsApplied++
+                    }
+                    else -> {
                         dao.upsertSetting(s)
                         settingsApplied++
                     }
-                } else {
-                    dao.upsertSetting(s)
-                    settingsApplied++
                 }
             }
             dao.sweepOrphanTags()
@@ -1758,13 +1881,21 @@ class NovaRepository(
                 dao.deleteItemTagsByTagId(it.id)
                 dao.deleteTagById(it.id)
             }
+            dao.clearAllProgressLogs()
+            dao.clearAllFranchises()
+            dao.clearAllDrafts()
+            dao.clearAllGhostMemory()
+            dao.getAllSettings().forEach { existingSetting ->
+                if (BackupEngine.isExportableSettingKey(existingSetting.key)) {
+                    dao.deleteSettingByKey(existingSetting.key)
+                }
+            }
             dao.upsertItems(payload.items)
             payload.tags.forEach { dao.upsertTag(it) }
             payload.itemTags.forEach { dao.attachTag(it) }
             payload.links.forEach { dao.upsertLink(it) }
             payload.notes.forEach { dao.upsertNotePage(it) }
             dao.insertProgressLogs(payload.progressLogs)
-            dao.clearAllGhostMemory()
             payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
             payload.franchises.forEach { dao.upsertFranchise(it) }
             payload.radarStates.forEach { dao.upsertRadarState(it) }
@@ -2345,11 +2476,23 @@ class NovaRepository(
         return coveredKeys
     }
 
-    fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?): Int = when {
-        mediaType.equals("movie", ignoreCase = true) -> 2
-        totalEpisodes == null || totalEpisodes <= 30 -> 5
-        totalEpisodes <= 150 -> 20
-        else -> 50
+    fun computeSmartNoteCapacity(mediaType: String, totalEpisodes: Int?, mode: String = "auto"): Int {
+        val isMovie = mediaType.equals("movie", ignoreCase = true)
+        return when (mode.lowercase()) {
+            "light" -> if (isMovie) 2 else 3
+            "detailed" -> when {
+                isMovie -> 10
+                totalEpisodes != null && totalEpisodes > 150 -> 35
+                else -> 25
+            }
+            "hoarder" -> if (isMovie) 25 else 50
+            else -> when {
+                isMovie -> 2
+                totalEpisodes == null || totalEpisodes <= 30 -> 5
+                totalEpisodes <= 150 -> 20
+                else -> 50
+            }
+        }
     }
 
     private fun parseJsonStringList(json: String): List<String> = runCatching {

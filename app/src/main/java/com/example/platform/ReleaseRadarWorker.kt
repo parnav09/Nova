@@ -90,7 +90,8 @@ class ReleaseRadarWorker(
                     allItems = activeItemsForHubs,
                     catalog = catalog,
                     orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
-                    globalSkipFiller = true,
+                    globalSkipFiller = repo.getTimelineSkipFiller(),
+                    perFranchiseSkipFiller = repo.getTimelineFillerOverrides(),
                     nowUtcMs = now
                 )
                 val alertedKeys = appliedPlans.map { it.blueprintKey }.toSet()

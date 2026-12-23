@@ -998,6 +998,7 @@ fun UniverseScreen(
                             InfiniteLoopPosterRail(
                                 section = section,
                                 vaultMap = vaultMap,
+                                vaultItems = vaultItems,
                                 isParentSettled = isVerticalSettled,
                                 showLoopProgress = section.id == rails.firstOrNull()?.id,
                                 onOpen = onOpenSummary,
@@ -1046,6 +1047,7 @@ fun UniverseScreen(
                             InfiniteLoopPosterRail(
                                 section = UnifiedSection("trending_now", "Trending Now", "${filteredTrending.size} looping", filteredTrending.take(TrendingLoopBuffer.MAX_TRENDING_POOL)),
                                 vaultMap = vaultMap,
+                                vaultItems = vaultItems,
                                 isParentSettled = isVerticalSettled,
                                 showLoopProgress = true,
                                 onOpen = onOpenSummary,
@@ -1138,6 +1140,7 @@ private fun SectionHeader(title: String, meta: String) {
 private fun InfiniteLoopPosterRail(
     section: UnifiedSection,
     vaultMap: Map<String, MediaItemEntity>,
+    vaultItems: List<MediaItemEntity>,
     isParentSettled: Boolean,
     showLoopProgress: Boolean,
     onOpen: (UnifiedMediaSummary) -> Unit,
@@ -1245,7 +1248,8 @@ private fun InfiniteLoopPosterRail(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     UniversePosterCard(
                         summary = item,
-                        inVaultItem = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)],
+                        inVaultItem = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
+                            ?: CanonicalMediaMatcher.findMatch(vaultItems, item),
                         onOpen = { onOpen(item) },
                         onQuickAdd = { onQuickAdd(item) },
                         allowNetworkLoad = allowLoad,

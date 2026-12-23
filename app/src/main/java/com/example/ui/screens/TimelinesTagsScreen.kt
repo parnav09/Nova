@@ -130,6 +130,7 @@ fun TimelinesTagsScreen(
     onOpenTimelineByKey: (String) -> Unit = {},
     franchiseLogos: Map<String, String> = emptyMap(),
     precomputedTagsModel: com.example.domain.TagsScreenModel? = null,
+    precomputedTimelineHubs: List<EnrichedTimelineHub>? = null,
     userCreatedTagNamesLower: Set<String> = emptySet(),
     onRenameTag: (String, String) -> Unit = { _, _ -> },
     onMergeTag: (String, String, String) -> Unit = { _, _, _ -> },
@@ -148,7 +149,7 @@ fun TimelinesTagsScreen(
     val expandedDurationKeys = remember { mutableStateMapOf<String, Boolean>() }
 
     // Unified Story Timeline hubs (includes completed/on-hold so prequels & watched movies stay anchored)
-    val timelineHubs = remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
+    val timelineHubs = precomputedTimelineHubs ?: remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
         StoryTimelineEngine.groupVaultItemsForTimelines(
             allItems = allItems,
             catalog = blueprintCatalog,
@@ -542,6 +543,16 @@ fun TimelinesTagsScreen(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                if (hub.droppedCount > 0) {
+                                                    Text("·", color = TextTertiary, fontSize = 12.sp)
+                                                    Text(
+                                                        text = "${hub.droppedCount} dropped",
+                                                        color = TextTertiary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1
+                                                    )
+                                                }
                                             }
                                         }
                                         if (selectedFranchiseKey == null) {

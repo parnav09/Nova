@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -137,6 +138,16 @@ fun TagsHubSection(
     // Obsidian Glass Tag Manager modal state
     var managingTagId by remember { mutableStateOf<String?>(null) }
     var showTagManagerPicker by remember { mutableStateOf(false) }
+
+    LaunchedEffect(tags) {
+        val valid = tags.map { it.id }.toSet()
+        if (globalSelectedTagIds.any { it !in valid }) {
+            globalSelectedTagIds = globalSelectedTagIds.intersect(valid)
+        }
+        if (hubSelectedTagIds.any { it !in valid }) {
+            hubSelectedTagIds = hubSelectedTagIds.intersect(valid)
+        }
+    }
 
     val model = precomputedModel ?: remember(allItems, tags, itemTags, blueprintCatalog, userCreatedTagNamesLower) {
         FranchiseTagHubBuilder.build(

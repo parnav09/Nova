@@ -344,7 +344,7 @@ fun PlusBottomSheet(
                     status = if (episode > 0) "watching" else "watchlist"
                 }
             }
-            if (!nextBounds.selectedSeasonPosterUrl.isNullOrBlank()) {
+            if (existingItem?.posterKind != "custom" && !nextBounds.selectedSeasonPosterUrl.isNullOrBlank()) {
                 posterUrl = nextBounds.selectedSeasonPosterUrl
             }
         }
@@ -383,12 +383,17 @@ fun PlusBottomSheet(
         if (season < 1) season = 1
     }
 
-    // Align totalEpisodes display with the active season's real episode count for multi-season series
+    var lastAutoFilledSeason by remember(state, existingItem) { mutableIntStateOf(initialSeason) }
+
+    // Align totalEpisodes display with the active season's real episode count only when switching seasons or unset
     LaunchedEffect(seasonBounds?.selectedSeasonEpisodes, mediaType, season) {
         val sEp = seasonBounds?.selectedSeasonEpisodes
         if (mediaType == "series" && sEp != null && seasonBounds.hasMultipleSeasons) {
-            totalEpisodes = sEp
-            totalInputText = sEp.toString()
+            if (season != lastAutoFilledSeason || totalEpisodes == null) {
+                totalEpisodes = sEp
+                totalInputText = sEp.toString()
+                lastAutoFilledSeason = season
+            }
         }
     }
 

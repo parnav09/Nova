@@ -303,6 +303,7 @@ fun ProfileScreen(
                         Text("Plan ${scopedItems.count { it.status == "watchlist" }}", color = WatchlistGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         Text("Done ${scopedItems.count { it.status == "completed" }}", color = CompletedMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         Text("Hold ${scopedItems.count { it.status == "onhold" }}", color = OnHoldAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Drop ${scopedItems.count { it.status == "dropped" }}", color = DroppedSoftRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
