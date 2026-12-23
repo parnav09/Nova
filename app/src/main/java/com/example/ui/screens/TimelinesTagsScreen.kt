@@ -193,7 +193,7 @@ fun TimelinesTagsScreen(
         }
     }
 
-    // Per-hub expand/collapse state; smart default opens up to first 2 hubs + any airing today
+    // Per-hub expand/collapse state: strictly collapsed by default until user taps or opens a focused hub
     val expandedOverrides = remember { mutableStateMapOf<String, Boolean>() }
     LaunchedEffect(pendingFocusFranchiseKey) {
         if (!pendingFocusFranchiseKey.isNullOrBlank()) {
@@ -207,7 +207,7 @@ fun TimelinesTagsScreen(
     }
     fun isGroupExpanded(hub: EnrichedTimelineHub, index: Int): Boolean {
         if (selectedFranchiseKey != null) return true
-        return expandedOverrides[hub.franchiseKey] ?: (hub.hasDropToday || index < 2 || statusFilteredHubs.size <= 2)
+        return expandedOverrides[hub.franchiseKey] ?: false
     }
 
     val visibleHubs = remember(statusFilteredHubs, selectedFranchiseKey) {

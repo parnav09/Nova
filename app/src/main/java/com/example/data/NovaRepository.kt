@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.util.Log
 import androidx.room.withTransaction
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
@@ -403,22 +404,10 @@ class NovaRepository(
             total = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else (summary.totalEpisodes ?: existing.totalEpisodes),
             isOngoing = summary.isOngoing
         )
-        val clampedNonMovieEpisode = if (
-            authoritativeType in setOf("anime", "series") &&
-            effectiveSyncCap != null
-        ) {
-            existing.episode.coerceIn(0, effectiveSyncCap)
-        } else {
-            existing.episode
-        }
-        val clampedChapter = if (
-            authoritativeType == "manga" &&
-            effectiveSyncCap != null
-        ) {
-            existing.chapter.coerceIn(0, effectiveSyncCap)
-        } else {
-            existing.chapter
-        }
+        // Vault protection: background syncs must NEVER silently clamp down user-logged progress
+        // when a transient or partial provider response reports a lower episode/chapter count.
+        val clampedNonMovieEpisode = existing.episode.coerceAtLeast(0)
+        val clampedChapter = existing.chapter.coerceAtLeast(0)
 
         val effectiveAiringStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus
         val syncUnreleased = TrackingEngine.isUnreleased(
@@ -583,14 +572,71 @@ class NovaRepository(
     }
 
     private suspend fun applyAutoPauseIfEnabled(now: Long) {
+        runInactivityLifecycleSweep(now)
+    }
+
+    /**
+     * Evaluates every active item individually against the confirmed lifecycle rules:
+     * - Ongoing / currently airing / unreleased titles are strictly EXEMPT.
+     * - Finished / fixed-total entries (including movies):
+     *   Watchlist -> On Hold at 90d idle, Dropped at 150d idle.
+     *   Watching  -> On Hold at 45d idle, Dropped at 150d idle.
+     *   On Hold   -> Dropped at 150d idle.
+     */
+    suspend fun runInactivityLifecycleSweep(now: Long = NovaTextUtils.utcNowMs()): Int {
         val autoPauseOn = dao.getSetting(KEY_AUTOPAUSE_ON)?.toBooleanStrictOrNull() ?: true
-        if (!autoPauseOn) return
+        if (!autoPauseOn) return 0
         val items = dao.getAllActiveItems()
+        var movedCount = 0
         for (item in items) {
-            if (StatusAutomationEngine.shouldAutoPause(item.status, item.lastProgressAt, true, now)) {
-                dao.updateItem(item.copy(status = "onhold", holdReason = "auto", updatedAt = now))
+            val decision = StatusAutomationEngine.evaluateLifecycleTransition(
+                status = item.status,
+                holdReason = item.holdReason,
+                mediaType = item.mediaType,
+                isOngoing = item.isOngoing,
+                airingStatus = item.airingStatus,
+                lastProgressAtUtc = item.lastProgressAt,
+                createdAtUtc = item.createdAt,
+                autoPauseEnabled = true,
+                airedCount = item.airedCount,
+                total = item.primaryTotal,
+                releaseDate = item.releaseDate,
+                nowUtcMs = now
+            ) ?: continue
+            dao.updateItem(
+                item.copy(
+                    status = decision.nextStatus,
+                    holdReason = decision.holdReason,
+                    updatedAt = now
+                )
+            )
+            movedCount++
+        }
+        return movedCount
+    }
+
+    /**
+     * Safely stamps missing `franchise_id` values from curated blueprints without altering
+     * user status, progress, or deleting any Vault records.
+     */
+    suspend fun backfillMissingFranchiseIds(catalog: StoryBlueprintCatalog): Int {
+        if (catalog.blueprints.isEmpty()) return 0
+        val items = dao.getAllActiveItems()
+        var stamped = 0
+        for (item in items) {
+            val resolvedKey = catalog.findForProvider(
+                source = item.source,
+                providerId = item.providerId,
+                franchiseKey = item.franchiseId,
+                title = item.title
+            )?.key ?: continue
+            val current = item.franchiseId?.trim()?.lowercase().orEmpty()
+            if (current != resolvedKey.lowercase() && (current.isBlank() || current == "marvel")) {
+                dao.updateItem(item.copy(franchiseId = resolvedKey))
+                stamped++
             }
         }
+        return stamped
     }
 
     suspend fun getItemById(id: String): MediaItemEntity? = dao.getItemById(id)
@@ -840,6 +886,7 @@ class NovaRepository(
             } else null,
             nextAiringAt = summary.nextAiringAtUtcMs,
             nextAiringEp = summary.nextAiringEp,
+            franchiseId = summary.franchiseKey?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { if (it == "marvel") "mcu" else it },
             createdAt = now,
             updatedAt = now,
             lastProgressAt = now
@@ -2251,13 +2298,16 @@ class NovaRepository(
             }
             rawResult
         }.also { result ->
-            if (result is ProviderResult.Error && result.category != "network") {
+            // Suppress alarming Health Inbox entries for offline/network errors and expected paced api_limit cooldowns
+            if (result is ProviderResult.Error && result.category != "network" && result.category != "api_limit") {
                 logSystemHealth(
                     category = result.category,
                     title = "Details Sync Notice",
                     humanText = "What happened: ${result.message}. Your data is safe on this device. Next step: retry when online.",
                     rawDetails = "$cacheKey (${result.code})"
                 )
+            } else if (result is ProviderResult.Error && result.category == "api_limit") {
+                Log.d("NOVA_LIMIT", "Quietly pacing $cacheKey: ${result.message}")
             }
         }
     }
@@ -2347,8 +2397,9 @@ class NovaRepository(
     }
 
     /**
-     * Resolves and caches an official franchise logo (Room meta_cache for 30 days)
-     * from blueprint URL or TMDB collection/title images endpoint.
+     * Resolves and caches ONLY a verified franchise-level logo (Room meta_cache v2 for 30 days).
+     * Never falls back to a single movie's or show's logo (e.g., Captain America for MCU).
+     * Returns null when no verified franchise emblem exists so the UI shows a crisp monogram badge.
      */
     suspend fun loadFranchiseLogoCached(
         franchiseKey: String,
@@ -2360,37 +2411,32 @@ class NovaRepository(
 
         blueprint?.logoUrl?.takeIf { it.isNotBlank() }?.let { return it }
 
-        val cacheKey = "franchise_logo:$normKey"
+        val cacheKey = "$FRANCHISE_LOGO_V2_PREFIX$normKey"
         val now = NovaTextUtils.utcNowMs()
         val cached = dao.getMetaCache(cacheKey)
         if (cached != null && cached.expiresAt > now) {
-            return cached.json.takeIf { it.isNotBlank() && it != "NONE" }
+            return cached.json.takeIf { it.isNotBlank() && it != "NONE" && it != LOGO_SENTINEL_MONOGRAM }
         }
 
+        val targetName = blueprint?.name ?: sampleItem?.franchiseId?.takeIf { it.isNotBlank() } ?: normKey
         val fetched: String? = singleFlight.run(cacheKey) {
-            if (!tmdb.isConfigured) return@run null
-            // Prefer TMDB collection logo if matched
-            val colId = blueprint?.matchCollectionIds?.firstOrNull { it.isNotBlank() }
-            val colLogo = if (!colId.isNullOrBlank()) tmdb.fetchFranchiseLogo("collection", colId) else null
-            if (!colLogo.isNullOrBlank()) return@run colLogo
-
-            // Otherwise use a representative TMDB item from the blueprint or user's Vault
-            val bpTmdbNode = blueprint?.nodes?.firstOrNull { it.source.equals("tmdb", ignoreCase = true) && it.providerId.isNotBlank() }
-            val pathType = when {
-                bpTmdbNode != null -> if (bpTmdbNode.mediaType == "movie") "movie" else "tv"
-                sampleItem != null && sampleItem.source.equals("tmdb", ignoreCase = true) -> if (sampleItem.isMovie) "movie" else "tv"
-                else -> null
+            if (!tmdb.isConfigured || blueprint == null) return@run null
+            val colIds = blueprint.matchCollectionIds.filter { it.isNotBlank() }
+            for (colId in colIds) {
+                val colName = tmdb.fetchCollectionName(colId)
+                if (isVerifiedFranchiseCollectionMatch(colName, normKey, targetName)) {
+                    val colLogo = tmdb.fetchFranchiseLogo("collection", colId)
+                    if (!colLogo.isNullOrBlank()) return@run colLogo
+                }
             }
-            val pid = bpTmdbNode?.providerId ?: sampleItem?.takeIf { it.source.equals("tmdb", ignoreCase = true) }?.providerId
-            if (pathType != null && !pid.isNullOrBlank()) {
-                tmdb.fetchFranchiseLogo(pathType, pid)
-            } else null
+            // Strictly refuse single-movie/episode logo fallbacks; UI renders a refined monogram badge instead.
+            null
         }
 
         dao.upsertMetaCache(
             MetaCacheEntity(
                 key = cacheKey,
-                json = fetched.orEmpty().ifBlank { "NONE" },
+                json = fetched.orEmpty().ifBlank { LOGO_SENTINEL_MONOGRAM },
                 fetchedAt = now,
                 expiresAt = now + TimelineBlueprintLoader.LOGO_CACHE_TTL_MS
             )
@@ -2547,27 +2593,38 @@ class NovaRepository(
                     }
                 }
 
-                // Re-wire neighbors around the verified replacement node
-                if (replacementId != null) {
-                    existingLinks.forEach { link ->
-                        val nextFrom = if (link.fromItemId == wrongItem.id) replacementId else link.fromItemId
-                        val nextTo = if (link.toItemId == wrongItem.id) replacementId else link.toItemId
-                        if (nextFrom != nextTo) {
-                            dao.upsertLink(
-                                ItemLinkEntity(
-                                    id = "${nextFrom}_${nextTo}_${link.relation}",
-                                    fromItemId = nextFrom,
-                                    toItemId = nextTo,
-                                    relation = link.relation,
-                                    createdAt = link.createdAt
-                                )
-                            )
-                        }
-                    }
-                    hydratedTargets.add(replacementId)
+                // Vault protection: NEVER delete a Vault entry if no verified replacement exists in Room.
+                val verifiedReplacement = replacementId?.let { dao.getItemById(it) }
+                if (replacementId == null || verifiedReplacement == null) {
+                    dao.upsertSetting(SettingEntity(com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + corr.normalizedWrongKey, ""))
+                    logSystemHealth(
+                        category = "integrity",
+                        title = "Kept Vault Entry Safe",
+                        humanText = "Skipped auto-replacing '${wrongItem.title}' (${corr.normalizedWrongKey}) because verified '${rightNode.title}' isn't active in your Vault. Your item was kept untouched.",
+                        rawDetails = corr.reason.ifBlank { "Catalog v${catalog.version} idCorrection deferred" }
+                    )
+                    continue
                 }
 
-                // Cleanly unlink & remove the wrong entry so it disappears immediately from Timeline & Vault
+                // Re-wire neighbors around the verified replacement node
+                existingLinks.forEach { link ->
+                    val nextFrom = if (link.fromItemId == wrongItem.id) replacementId else link.fromItemId
+                    val nextTo = if (link.toItemId == wrongItem.id) replacementId else link.toItemId
+                    if (nextFrom != nextTo) {
+                        dao.upsertLink(
+                            ItemLinkEntity(
+                                id = "${nextFrom}_${nextTo}_${link.relation}",
+                                fromItemId = nextFrom,
+                                toItemId = nextTo,
+                                relation = link.relation,
+                                createdAt = link.createdAt
+                            )
+                        )
+                    }
+                }
+                hydratedTargets.add(replacementId)
+
+                // Cleanly unlink & remove the duplicate wrong stub ONLY after verified replacement is persisted
                 dao.deleteLinksForItem(wrongItem.id)
                 dao.clearTagsForItem(wrongItem.id)
                 dao.deleteNotesForItem(wrongItem.id)
@@ -2769,5 +2826,158 @@ class NovaRepository(
         const val SEARCH_CACHE_FRESH_MS = 24L * 60L * 60_000L
         const val MANGADEX_CACHE_TTL_MS = 12L * 60L * 60_000L
         const val UPCOMING_DISCOVERY_TTL_MS = 24L * 60L * 60_000L
+        const val DAILY_FEED_TTL_MS = 24L * 60L * 60_000L
+        const val DAILY_FEED_PREFIX = "daily_feed_v2:"
+        const val FRANCHISE_LOGO_V2_PREFIX = "franchise_logo_v2:"
+        const val LOGO_SENTINEL_MONOGRAM = "MONOGRAM"
+        const val KEY_ONGOING_LAST_RUN_AT = "ongoing_tracker_last_run_at"
+        const val KEY_PENDING_OFFLINE_SYNC = "pending_offline_sync_flag"
+
+        /**
+         * Ensures a TMDB collection name truly represents the whole franchise hub
+         * (e.g., rejects "The Avengers Collection" as the logo for "Marvel Cinematic Universe").
+         */
+        fun isVerifiedFranchiseCollectionMatch(
+            collectionName: String?,
+            franchiseKey: String,
+            franchiseName: String
+        ): Boolean {
+            val col = collectionName?.trim()?.lowercase().orEmpty()
+                .replace("collection", "")
+                .replace("the ", "")
+                .trim()
+            if (col.length < 3) return false
+            val fName = franchiseName.trim().lowercase().replace("the ", "").trim()
+            val fKey = franchiseKey.trim().lowercase()
+            if (col == fName || col == fKey) return true
+            if (fName.length >= 6 && (col.contains(fName) || fName.contains(col) && col.length >= fName.length * 0.7)) {
+                return true
+            }
+            return false
+        }
+    }
+
+    data class DailyFeedPage(
+        val dayKey: String,
+        val page: Int,
+        val fetchedAtMs: Long,
+        val items: List<UnifiedMediaSummary>,
+        val hasMore: Boolean
+    )
+
+    suspend fun saveDailyFeedPage(
+        category: String,
+        dayKey: String,
+        page: Int,
+        items: List<UnifiedMediaSummary>,
+        hasMore: Boolean,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ) {
+        val cat = category.lowercase().trim()
+        val key = "$DAILY_FEED_PREFIX$cat:$dayKey:p$page"
+        val arr = JSONArray()
+        items.forEach { s ->
+            arr.put(
+                JSONObject().apply {
+                    put("source", s.source)
+                    put("providerId", s.providerId)
+                    put("mediaType", s.mediaType)
+                    put("title", s.title)
+                    put("posterUrl", s.posterUrl ?: "")
+                    put("backdropUrl", s.backdropUrl ?: "")
+                    put("accentHex", s.accentHex ?: "")
+                    s.publicRating?.let { put("publicRating", it.toDouble()) }
+                    s.totalEpisodes?.let { put("totalEpisodes", it) }
+                    s.totalChapters?.let { put("totalChapters", it) }
+                    s.runtimeMin?.let { put("runtimeMin", it) }
+                    put("originCountry", s.originCountry ?: "")
+                    put("providerFormat", s.providerFormat ?: "")
+                    put("airingStatus", s.airingStatus)
+                    put("isOngoing", s.isOngoing)
+                    put("releaseDate", s.releaseDate ?: "")
+                    put("synopsis", s.synopsis.take(260))
+                    put("studio", s.studio)
+                    put("genres", JSONArray(s.genres))
+                }
+            )
+        }
+        val payload = JSONObject().apply {
+            put("dayKey", dayKey)
+            put("page", page)
+            put("fetchedAtMs", nowMs)
+            put("hasMore", hasMore)
+            put("items", arr)
+        }.toString()
+        dao.upsertMetaCache(
+            MetaCacheEntity(
+                key = key,
+                json = payload,
+                fetchedAt = nowMs,
+                expiresAt = nowMs + DAILY_FEED_TTL_MS * 3L // Keep up to 3 days for offline resilience
+            )
+        )
+        // Store pointer to latest valid page-1 snapshot per category for seamless offline fallback
+        if (page == 1 && items.isNotEmpty()) {
+            dao.upsertMetaCache(
+                MetaCacheEntity(
+                    key = "${DAILY_FEED_PREFIX}latest:$cat",
+                    json = payload,
+                    fetchedAt = nowMs,
+                    expiresAt = nowMs + DAILY_FEED_TTL_MS * 7L
+                )
+            )
+        }
+    }
+
+    suspend fun loadDailyFeedPage(
+        category: String,
+        dayKey: String,
+        page: Int,
+        allowStaleFallback: Boolean = false
+    ): DailyFeedPage? {
+        val cat = category.lowercase().trim()
+        val exact = dao.getMetaCache("$DAILY_FEED_PREFIX$cat:$dayKey:p$page")
+        val row = exact ?: if (allowStaleFallback && page == 1) dao.getMetaCache("${DAILY_FEED_PREFIX}latest:$cat") else null
+        if (row == null || row.json.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(row.json)
+            val arr = root.optJSONArray("items") ?: JSONArray()
+            val list = mutableListOf<UnifiedMediaSummary>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val gArr = o.optJSONArray("genres") ?: JSONArray()
+                val genres = List(gArr.length()) { idx -> gArr.optString(idx) }.filter { it.isNotBlank() }
+                list.add(
+                    UnifiedMediaSummary(
+                        source = o.optString("source"),
+                        providerId = o.optString("providerId"),
+                        mediaType = o.optString("mediaType"),
+                        title = o.optString("title"),
+                        posterUrl = o.optString("posterUrl").takeIf { it.isNotBlank() },
+                        backdropUrl = o.optString("backdropUrl").takeIf { it.isNotBlank() },
+                        accentHex = o.optString("accentHex").takeIf { it.isNotBlank() },
+                        publicRating = if (o.has("publicRating")) o.optDouble("publicRating").toFloat() else null,
+                        totalEpisodes = if (o.has("totalEpisodes")) o.optInt("totalEpisodes") else null,
+                        totalChapters = if (o.has("totalChapters")) o.optInt("totalChapters") else null,
+                        runtimeMin = if (o.has("runtimeMin")) o.optInt("runtimeMin") else null,
+                        originCountry = o.optString("originCountry").takeIf { it.isNotBlank() },
+                        providerFormat = o.optString("providerFormat").takeIf { it.isNotBlank() },
+                        airingStatus = o.optString("airingStatus", "unknown"),
+                        isOngoing = o.optBoolean("isOngoing", false),
+                        releaseDate = o.optString("releaseDate", ""),
+                        synopsis = o.optString("synopsis"),
+                        studio = o.optString("studio"),
+                        genres = genres
+                    )
+                )
+            }
+            DailyFeedPage(
+                dayKey = root.optString("dayKey", dayKey),
+                page = root.optInt("page", page),
+                fetchedAtMs = root.optLong("fetchedAtMs", row.fetchedAt),
+                items = list,
+                hasMore = root.optBoolean("hasMore", true)
+            )
+        }.getOrNull()
     }
 }

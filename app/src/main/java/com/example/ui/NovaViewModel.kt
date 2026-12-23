@@ -153,7 +153,12 @@ data class UniverseState(
     val sectionWave: Int = 1,
     val isLoadingMoreSections: Boolean = false,
     val hasMoreSections: Boolean = true,
-    val offlineClearedNotice: Boolean = false
+    val offlineClearedNotice: Boolean = false,
+    val bentoItems: List<UnifiedMediaSummary> = emptyList(),
+    val bentoPage: Int = 1,
+    val isLoadingMoreBento: Boolean = false,
+    val hasMoreBento: Boolean = true,
+    val dailyCacheDayKey: String = ""
 )
 
 data class PlusSheetState(
@@ -373,7 +378,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         .flowOn(Dispatchers.Default)
         .stateIn(
             viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
+            SharingStarted.WhileSubscribed(stopTimeoutMillis = 120_000L, replayExpirationMillis = Long.MAX_VALUE),
             com.example.domain.TagsScreenModel(emptyList(), emptySet(), emptyList(), emptyList())
         )
 
@@ -469,7 +474,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(stopTimeoutMillis = 120_000L, replayExpirationMillis = Long.MAX_VALUE),
+            emptyList()
+        )
 
     // --- UI States ---
     private val _homeFilter = MutableStateFlow(HomeFilterState())
@@ -516,7 +525,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Silently hydrates missing posters and season counts for a batch of Timeline items (max 3 concurrent). */
+    /** Silently hydrates missing posters and season counts for a batch of Timeline items with gentle per-provider pacing. */
     private fun hydrateItemsArtworkAndSeasons(itemIds: List<String>) {
         if (itemIds.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -527,13 +536,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         item.providerId.isNotBlank() &&
                         (item.posterUrl.isNullOrBlank() || (item.mediaType == "series" && item.seasonCountsJson == "{}"))
                 }
-            for (chunk in targets.chunked(3)) {
+            val aniTargets = targets.filter { it.source.equals("anilist", ignoreCase = true) }
+            val tmdbTargets = targets.filterNot { it.source.equals("anilist", ignoreCase = true) }
+            // Pace AniList strictly sequentially to stay under 30 req/min; TMDB can do gentle pairs
+            for (target in aniTargets) {
+                checkedArtworkIds.add(target.id)
+                runCatching { repo.hydrateArtworkAndSeasons(target) }
+                    .onFailure { Log.w("NOVA_ANILIST", "Timeline hydration skipped for '${target.title}': ${it.message}") }
+                delay(220L)
+            }
+            for (chunk in tmdbTargets.chunked(2)) {
                 coroutineScope {
                     chunk.map { target ->
                         async {
                             checkedArtworkIds.add(target.id)
                             runCatching { repo.hydrateArtworkAndSeasons(target) }
-                                .onFailure { Log.w("NOVA_TMDB", "Timeline hydration failed for '${target.title}': ${it.message}") }
+                                .onFailure { Log.w("NOVA_TMDB", "Timeline hydration skipped for '${target.title}': ${it.message}") }
                         }
                     }.forEach { it.await() }
                 }
@@ -541,7 +559,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Backfills missing posters for any already-saved items visible in Timelines (skipped in Eco-Vault / metered). */
+    /** Backfills missing posters after the tab transition frame settles (skipped in Eco-Vault / metered). */
     fun backfillMissingTimelineArtwork() {
         if (!tierConfig.value.allowIdleBackfill) return
         val missingIds = activeItems.value
@@ -551,11 +569,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     it.posterUrl.isNullOrBlank() &&
                     checkedArtworkIds.add(it.id)
             }
-            .take(if (tierConfig.value.activeTier == PerformanceTier.APEX) 18 else 8)
+            .take(if (tierConfig.value.activeTier == PerformanceTier.APEX) 12 else 6)
             .map { it.id }
         if (missingIds.isNotEmpty()) {
             artworkBackfillJob?.cancel()
             artworkBackfillJob = viewModelScope.launch {
+                delay(450L) // Let first-frame Timelines layout render at 60–120Hz before any IO
                 hydrateItemsArtworkAndSeasons(missingIds)
             }
         }
@@ -616,7 +635,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val hasMoreSections: Boolean = true
     )
     private val universeSessionCache = mutableMapOf<String, CachedUniverseTab>()
-    private val universeCacheTtlMs = 10L * 60_000L
+    private val universeCacheTtlMs = NovaRepository.DAILY_FEED_TTL_MS // Daily TTL refresh (24h + local-day rollover)
+    private var bentoPaginationJob: Job? = null
 
     val tierConfig: StateFlow<NovaTierConfig> = combine(
         _hardwareSnapshot,
@@ -666,8 +686,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             // Hydrate saved settings silently
             hydrateSavedSettingsFromRepo()
 
-            // Schedule battery-friendly 12-hour unmetered Wi-Fi Release Radar (no foreground service)
+            // Schedule decoupled background workers:
+            // 1. Franchise Recheck & Blueprint Sync (12h, unmetered Wi-Fi + battery-not-low)
+            // 2. Ongoing Episode Tracker (6h, connected network, DST-safe per-ep dedup)
             com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+            com.example.platform.OngoingEpisodeTrackerWorker.schedulePeriodic(getApplication())
 
             // Immediately load bundled watch-order blueprints (0ms network wait), then silently sync edge updates
             launch(Dispatchers.IO) {
@@ -685,9 +708,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     if (healedIds.isNotEmpty()) {
                         hydrateItemsArtworkAndSeasons(healedIds)
                     }
+                    // Silently stamp missing franchise IDs from curated blueprints (non-destructive)
+                    runCatching { repo.backfillMissingFranchiseIds(effectiveCatalog) }
                     // Silently auto-append newly added phases/sagas/movies for already-tracked Timelines
                     runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
                     runCatching { repo.normalizeLegacyTagsIfNeeded(effectiveCatalog) }
+                    runCatching { repo.runInactivityLifecycleSweep() }
                     ensureFranchiseLogosLoaded(effectiveCatalog)
                 }
             }
@@ -1155,6 +1181,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val revertedFromCompleted = session.baseStatus == "completed" && updated.status == "watching"
 
                 if (updated.isMovie) {
+                    val startedFromWatchlist = session.baseStatus == "watchlist" && updated.status == "watching"
                     val movieMessage = when {
                         updated.status == "completed" && session.baseStatus != "completed" ->
                             "Completed ${item.title}"
@@ -1162,6 +1189,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             "Watching · ${updated.watchedMinutes} / ${updated.runtimeMin} min"
                         revertToWatchlist ->
                             "Moved to Watchlist · 0 min"
+                        startedFromWatchlist ->
+                            "Moved to Watching · ${item.title}"
                         netDelta > 0 ->
                             "${updated.watchedMinutes} / ${updated.runtimeMin} min (+${netDelta}m)"
                         netDelta < 0 ->
@@ -1187,10 +1216,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     val unit = if (item.mediaType == "manga") "Ch" else "Ep"
                     val isDone = updated.status == "completed" && session.baseStatus != "completed"
+                    val startedFromWatchlist = session.baseStatus == "watchlist" && updated.status == "watching"
                     val message = when {
                         isDone -> "Completed ${item.title} · $unit ${updated.primaryProgress}"
                         revertedFromCompleted -> "Moved back to Watching · $unit ${updated.primaryProgress}"
                         revertToWatchlist -> "Moved to Watchlist · $unit 0"
+                        startedFromWatchlist -> "Moved to Watching · ${item.title} · $unit ${updated.primaryProgress}"
                         netDelta > 1 -> "${item.title} · $unit ${updated.primaryProgress} (+$netDelta)"
                         netDelta == 1 -> "${item.title} · $unit ${updated.primaryProgress} (+1)"
                         netDelta < 0 -> "${item.title} · $unit ${updated.primaryProgress} ($netDelta)"
@@ -1436,27 +1467,60 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private fun evictEphemeralUniverseCacheOnOffline() {
         universeDiscoveryJob?.cancel()
         universeWaveJob?.cancel()
-        universeSessionCache.clear()
-        _universeState.value = _universeState.value.copy(
-            trending = emptyList(),
-            upcoming = emptyList(),
-            sections = emptyList(),
-            isLoading = false,
-            isLoadingMore = false,
-            isLoadingMoreSections = false,
-            isOffline = true,
-            offlineClearedNotice = true,
-            sectionWave = 1,
-            hasMoreSections = true
-        )
+        bentoPaginationJob?.cancel()
+        val current = _universeState.value
+        val hasSnapshot = current.trending.isNotEmpty() || current.bentoItems.isNotEmpty()
+        if (hasSnapshot) {
+            // Preserve last valid daily snapshot during brief offline blips so Universal stays silky & populated
+            _universeState.value = current.copy(
+                isLoading = false,
+                isLoadingMore = false,
+                isLoadingMoreSections = false,
+                isLoadingMoreBento = false,
+                isOffline = true,
+                offlineClearedNotice = false
+            )
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { repo.clearEphemeralUniverseCache() }
+            val cat = current.selectedCategory.lowercase(java.util.Locale.ROOT)
+            val fallback = repo.loadDailyFeedPage(
+                category = cat,
+                dayKey = com.example.domain.MediaTerminology.todayIsoDate(),
+                page = 1,
+                allowStaleFallback = true
+            )
+            if (fallback != null && fallback.items.isNotEmpty()) {
+                _universeState.value = _universeState.value.copy(
+                    trending = fallback.items.take(24),
+                    bentoItems = fallback.items,
+                    bentoPage = 1,
+                    hasMoreBento = false,
+                    dailyCacheDayKey = fallback.dayKey,
+                    isLoading = false,
+                    isLoadingMore = false,
+                    isLoadingMoreSections = false,
+                    isLoadingMoreBento = false,
+                    isOffline = true,
+                    offlineClearedNotice = false
+                )
+            } else {
+                _universeState.value = _universeState.value.copy(
+                    isLoading = false,
+                    isLoadingMore = false,
+                    isLoadingMoreSections = false,
+                    isLoadingMoreBento = false,
+                    isOffline = true,
+                    offlineClearedNotice = true
+                )
+            }
         }
     }
 
     fun loadUniverseDiscovery(category: String, resetPage: Boolean, forceRefresh: Boolean = false) {
         val normalizedCategory = category.lowercase(java.util.Locale.ROOT)
         val nowMs = NovaTextUtils.utcNowMs()
+        val todayKey = com.example.domain.MediaTerminology.todayIsoDate(nowMs)
         val tmdbReady = repo.tmdb.isConfigured
         val categoryExpectsTmdb = normalizedCategory in setOf("all", "movies", "series", "kdrama")
 
@@ -1465,19 +1529,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Session cache fast-path: skip refiring API calls within TTL,
-        // EXCEPT if TMDB is configured and previously returned zero/error notice for a TMDB-mixed tab.
+        // Daily session cache fast-path: refresh automatically once per calendar day (or on forceRefresh)
         if (resetPage && !forceRefresh) {
             val cached = universeSessionCache[normalizedCategory]
+            val cachedDayKey = cached?.let { com.example.domain.MediaTerminology.todayIsoDate(it.fetchedAtMs) }
             val staleBecauseMissingTmdb = categoryExpectsTmdb && tmdbReady && (
                 cached?.tmdbAuthNotice != null || cached?.trending?.none { it.source == "tmdb" } == true
                 )
-            if (cached != null && !staleBecauseMissingTmdb && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
+            if (cached != null && !staleBecauseMissingTmdb && cachedDayKey == todayKey && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
                 _universeState.value = _universeState.value.copy(
                     selectedCategory = normalizedCategory,
                     trending = cached.trending,
                     upcoming = cached.upcoming,
                     sections = cached.sections,
+                    bentoItems = cached.trending,
+                    bentoPage = 1,
+                    hasMoreBento = true,
+                    isLoadingMoreBento = false,
+                    dailyCacheDayKey = todayKey,
                     isLoading = false,
                     isLoadingMore = false,
                     isLoadingMoreSections = false,
@@ -1501,6 +1570,50 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         )
         universeDiscoveryJob?.cancel()
         universeDiscoveryJob = viewModelScope.launch {
+            val todayKey = com.example.domain.MediaTerminology.todayIsoDate()
+            // Persistent daily Room cache fast-path (0 network calls on app restart for the same calendar day!)
+            if (resetPage && !forceRefresh) {
+                val diskPage = withContext(Dispatchers.IO) {
+                    repo.loadDailyFeedPage(normalizedCategory, todayKey, page = 1, allowStaleFallback = false)
+                }
+                val diskValid = diskPage != null && diskPage.items.isNotEmpty() &&
+                    !(categoryExpectsTmdb && tmdbReady && diskPage.items.none { it.source == "tmdb" })
+                if (diskValid && diskPage != null) {
+                    val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, diskPage.items)
+                    val heroPool = pure.take(24)
+                    val sectionsRestored = listOf(
+                        UnifiedSection("${normalizedCategory}_daily_trending", "Trending Today", "Refreshed daily · $todayKey", pure.take(20))
+                    )
+                    universeSessionCache[normalizedCategory] = CachedUniverseTab(
+                        fetchedAtMs = diskPage.fetchedAtMs,
+                        trending = pure,
+                        upcoming = emptyList(),
+                        sections = sectionsRestored,
+                        tmdbAuthNotice = null,
+                        sectionWave = 1,
+                        hasMoreSections = true
+                    )
+                    _universeState.value = _universeState.value.copy(
+                        selectedCategory = normalizedCategory,
+                        trending = heroPool,
+                        bentoItems = pure,
+                        bentoPage = 1,
+                        hasMoreBento = diskPage.hasMore,
+                        isLoadingMoreBento = false,
+                        dailyCacheDayKey = todayKey,
+                        sections = sectionsRestored,
+                        isLoading = false,
+                        isLoadingMore = false,
+                        isLoadingMoreSections = false,
+                        isOffline = false,
+                        offlineClearedNotice = false,
+                        currentPage = 1,
+                        tmdbConfigured = tmdbReady,
+                        tmdbAuthNotice = null
+                    )
+                    return@launch
+                }
+            }
             val width = tierConfig.value.posterCardWidth
             val results = mutableListOf<UnifiedMediaSummary>()
             var upcomingList = if (resetPage) emptyList() else _universeState.value.upcoming
@@ -1848,15 +1961,6 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Ephemeral Universe cache persistence while online ONLY (offline clears immediately!)
-            if (resetPage && anySuccess) {
-                launch(Dispatchers.IO) {
-                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
-                    if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
-                    newSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
-                }
-            }
-
             val rawMerged = if (resetPage) {
                 UniverseMixer.dedupe(enrichAndDedupe(results))
             } else {
@@ -1872,12 +1976,29 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _universeState.value.sections
             }
 
+            // Persist daily feed snapshot in Room meta_cache for 24h TTL + offline resilience
+            if (resetPage && anySuccess && merged.isNotEmpty()) {
+                val todaySaveKey = com.example.domain.MediaTerminology.todayIsoDate()
+                val bentoSeed = UniverseMixer.dedupe(merged + finalSections.flatMap { it.items })
+                launch(Dispatchers.IO) {
+                    repo.saveDailyFeedPage(normalizedCategory, todaySaveKey, page = 1, items = bentoSeed, hasMore = true)
+                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
+                    if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
+                    finalSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
+                }
+            }
+
             // Do NOT lock session cache into AniList-only mode if TMDB is configured and errored!
+            val bentoSeedAll = if (resetPage) {
+                UniverseMixer.dedupe(merged + finalSections.flatMap { it.items })
+            } else {
+                UniverseMixer.dedupe(_universeState.value.bentoItems + merged)
+            }
             val cacheable = resetPage && anySuccess && merged.isNotEmpty() && !(categoryExpectsTmdb && tmdbReady && !anyTmdbSuccess && sawTmdbError)
             if (cacheable) {
                 universeSessionCache[normalizedCategory] = CachedUniverseTab(
                     fetchedAtMs = NovaTextUtils.utcNowMs(),
-                    trending = merged,
+                    trending = bentoSeedAll,
                     upcoming = upcomingList,
                     sections = finalSections,
                     tmdbAuthNotice = authNotice,
@@ -1891,9 +2012,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 evictEphemeralUniverseCacheOnOffline()
             } else {
                 _universeState.value = _universeState.value.copy(
+                    selectedCategory = normalizedCategory,
                     trending = merged,
                     upcoming = upcomingList,
                     sections = finalSections,
+                    bentoItems = bentoSeedAll,
+                    bentoPage = if (resetPage) 1 else _universeState.value.bentoPage,
+                    hasMoreBento = if (resetPage) true else _universeState.value.hasMoreBento,
+                    isLoadingMoreBento = false,
+                    dailyCacheDayKey = com.example.domain.MediaTerminology.todayIsoDate(),
                     isLoading = false,
                     isLoadingMore = false,
                     isLoadingMoreSections = false,
@@ -1904,6 +2031,103 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     hasMoreSections = if (resetPage) true else _universeState.value.hasMoreSections,
                     tmdbAuthNotice = authNotice
                 )
+            }
+        }
+    }
+
+    /**
+     * Unbounded infinite Bento grid pagination across every category tab (`All`, `Anime`, `Manga`, `Movies`, `Series`, `K-Drama`).
+     * Reuses per-day Room cache pages when available, deduplicates canonically, and respects provider rate limits.
+     */
+    fun loadMoreBentoItems() {
+        val current = _universeState.value
+        if (current.isLoading || current.isLoadingMoreBento || !current.hasMoreBento || current.isOffline) return
+        if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(getApplication())) return
+        val category = current.selectedCategory.lowercase(java.util.Locale.ROOT)
+        val nextPage = current.bentoPage + 1
+        val todayKey = com.example.domain.MediaTerminology.todayIsoDate()
+
+        _universeState.value = current.copy(isLoadingMoreBento = true)
+        bentoPaginationJob?.cancel()
+        bentoPaginationJob = viewModelScope.launch {
+            val cachedPage = withContext(Dispatchers.IO) {
+                repo.loadDailyFeedPage(category, todayKey, nextPage, allowStaleFallback = false)
+            }
+            val fetched: List<UnifiedMediaSummary> = if (cachedPage != null && cachedPage.items.isNotEmpty()) {
+                cachedPage.items
+            } else {
+                val width = tierConfig.value.posterCardWidth
+                val tmdbReady = repo.tmdb.isConfigured
+                val raw = mutableListOf<UnifiedMediaSummary>()
+                when (category) {
+                    "kdrama" -> if (tmdbReady) {
+                        val res = repo.tmdb.fetchKoreanDramas(page = nextPage, posterWidth = width, sortBy = "popularity.desc")
+                        if (res is ProviderResult.Success) raw.addAll(res.data)
+                    }
+                    "anime" -> {
+                        val res = repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", page = nextPage, perPage = 24)
+                        if (res is ProviderResult.Success) raw.addAll(enrichAndDedupe(UniverseMixer.strictlyAnime(res.data, 24)))
+                    }
+                    "manga" -> {
+                        val res = repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", page = nextPage, perPage = 24)
+                        if (res is ProviderResult.Success) raw.addAll(UniverseMixer.strictlyManga(res.data, 24))
+                    }
+                    "movies" -> {
+                        val mv = if (tmdbReady) {
+                            repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", page = nextPage, posterWidth = width, excludeJpAnimation = true)
+                                .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                        } else emptyList()
+                        val an = repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("MOVIE"), page = nextPage, perPage = 12)
+                            .let { if (it is ProviderResult.Success) it.data.map { m -> m.copy(mediaType = "movie") } else emptyList() }
+                        raw.addAll(UniverseMixer.mixMoviesTab(mv, an, targetCount = 24))
+                    }
+                    "series" -> {
+                        val tv = if (tmdbReady) {
+                            repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", page = nextPage, posterWidth = width, excludeJpAnimation = true)
+                                .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                        } else emptyList()
+                        val an = repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", formats = listOf("TV", "TV_SHORT", "ONA"), page = nextPage, perPage = 14)
+                            .let { if (it is ProviderResult.Success) enrichAndDedupe(UniverseMixer.strictlyAnime(it.data, 14)) else emptyList() }
+                        raw.addAll(UniverseMixer.mixSeriesTab(tv, an, targetCount = 24))
+                    }
+                    else -> {
+                        val mv = if (tmdbReady) {
+                            repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", page = nextPage, posterWidth = width, excludeJpAnimation = true)
+                                .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                        } else emptyList()
+                        val tv = if (tmdbReady) {
+                            repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", page = nextPage, posterWidth = width, excludeJpAnimation = true)
+                                .let { if (it is ProviderResult.Success) it.data else emptyList() }
+                        } else emptyList()
+                        val an = repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", page = nextPage, perPage = 14)
+                            .let { if (it is ProviderResult.Success) enrichAndDedupe(UniverseMixer.strictlyAnime(it.data, 14)) else emptyList() }
+                        val mg = repo.aniList.fetchDiscovery("MANGA", "POPULARITY_DESC", page = nextPage, perPage = 10)
+                            .let { if (it is ProviderResult.Success) UniverseMixer.strictlyManga(it.data, 10) else emptyList() }
+                        raw.addAll(UniverseMixer.mixAllTab(mv, tv, an, mg, targetCount = 24))
+                    }
+                }
+                val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(category, UniverseMixer.dedupe(raw))
+                if (pure.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        repo.saveDailyFeedPage(category, todayKey, nextPage, pure, hasMore = pure.size >= 8)
+                    }
+                }
+                pure
+            }
+
+            if (_universeState.value.selectedCategory == category) {
+                val existingKeys = _universeState.value.bentoItems
+                    .map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                    .toHashSet()
+                val uniqueNew = fetched.filter { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) !in existingKeys }
+                _universeState.value = _universeState.value.copy(
+                    bentoItems = _universeState.value.bentoItems + uniqueNew,
+                    bentoPage = nextPage,
+                    hasMoreBento = uniqueNew.isNotEmpty() || (fetched.size >= 12 && nextPage < 40),
+                    isLoadingMoreBento = false
+                )
+            } else {
+                _universeState.value = _universeState.value.copy(isLoadingMoreBento = false)
             }
         }
     }
@@ -3458,29 +3682,137 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrNull()
     }
 
-    // --- Suggested Path Batch Add (Blueprint 10.3, D-48) ---
-    fun addSuggestedPath(originItemId: String?, relations: List<UnifiedMediaSummary>) {
-        viewModelScope.launch {
-            var addedCount = 0
-            val linkedIds = mutableListOf<String>()
-            originItemId?.let { linkedIds.add(it) }
-            for (summary in relations) {
-                when (val outcome = repo.addFromSummary(summary, status = "watchlist")) {
-                    is AddItemOutcome.Added -> {
-                        addedCount++
-                        linkedIds.add(outcome.item.id)
+    // --- Suggested Path Batch Add (Unified through centered obsidian TimelineBuilderOverlay!) ---
+    fun addSuggestedPath(
+        originItemId: String?,
+        relations: List<UnifiedMediaSummary>,
+        franchiseKey: String? = null,
+        franchiseName: String? = null
+    ) {
+        val label = franchiseName?.takeIf { it.isNotBlank() }
+            ?: relations.firstOrNull()?.title?.take(28)
+            ?: "Story Timeline"
+        val distinctSummaries = relations.distinctBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+        val resolvedIdentity = SmartIdentityEngine.resolve(label)
+        val movieCount = distinctSummaries.count { it.mediaType.equals("movie", ignoreCase = true) }
+        val preview = FranchisePlaylistPreview(
+            universeKey = franchiseKey?.takeIf { it.isNotBlank() } ?: label.lowercase().replace(Regex("[^a-z0-9]+"), "_"),
+            universeName = label,
+            providerScope = distinctSummaries.firstOrNull()?.source?.uppercase() ?: "MIXED",
+            emblem = resolvedIdentity.emblem,
+            accentHex = "#67E8F9",
+            monogram = resolvedIdentity.monogram,
+            mainlineCount = (distinctSummaries.size - movieCount).coerceAtLeast(0),
+            movieCount = movieCount,
+            totalCanonCount = distinctSummaries.size,
+            inVaultCount = 0,
+            previewPosterUrls = distinctSummaries.mapNotNull { it.posterUrl?.takeIf { u -> u.isNotBlank() } }.take(4),
+            canonSummaries = distinctSummaries
+        )
+        timelineBuildJob?.cancel()
+        _timelineBuilderProgress.value = TimelineBuilderProgress(
+            visible = true,
+            franchiseName = label,
+            progress = 0.08f,
+            stageText = "Preparing $label...",
+            currentStep = 1,
+            totalSteps = 6
+        )
+        timelineBuildJob = viewModelScope.launch {
+            try {
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.20f,
+                    stageText = "Adding verified steps to your Vault...",
+                    currentStep = 2
+                )
+                var addedCount = 0
+                val linkedIds = mutableListOf<String>()
+                originItemId?.let { linkedIds.add(it) }
+                val total = preview.canonSummaries.size.coerceAtLeast(1)
+                preview.canonSummaries.forEachIndexed { idx, summary ->
+                    when (val outcome = repo.addFromSummary(summary, status = "watchlist")) {
+                        is AddItemOutcome.Added -> {
+                            addedCount++
+                            linkedIds.add(outcome.item.id)
+                        }
+                        is AddItemOutcome.Duplicate -> linkedIds.add(outcome.existing.id)
+                        is AddItemOutcome.InTrash -> Unit
                     }
-                    is AddItemOutcome.Duplicate -> linkedIds.add(outcome.existing.id)
-                    is AddItemOutcome.InTrash -> Unit
+                    _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                        progress = 0.20f + 0.25f * ((idx + 1).toFloat() / total.toFloat())
+                    )
                 }
+
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.50f,
+                    stageText = "Checking episodes, fillers & upcoming slate...",
+                    currentStep = 3
+                )
+                val catalog = _blueprintCatalog.value
+                val bp = catalog.blueprints.firstOrNull {
+                    it.key.equals(preview.universeKey, ignoreCase = true) ||
+                        it.name.equals(preview.universeName, ignoreCase = true)
+                }
+                if (bp != null) {
+                    val discovered = runCatching {
+                        repo.discoverUpcomingForFranchise(bp.key, bp, forceRefresh = false)
+                    }.getOrDefault(emptyList())
+                    if (discovered.isNotEmpty()) {
+                        _discoveredUpcomingByUniverse.value = _discoveredUpcomingByUniverse.value + (bp.key to discovered)
+                    }
+                }
+
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.68f,
+                    stageText = "Verifying posters & season counts...",
+                    currentStep = 4
+                )
+                val targetsNeedingPoster = activeItems.value
+                    .filter { it.id in linkedIds && (it.posterUrl.isNullOrBlank() || it.airedCount == null || it.isOngoing) }
+                    .take(6)
+                targetsNeedingPoster.forEachIndexed { idx, item ->
+                    runCatching { repo.hydrateArtworkAndSeasons(item, tierConfig.value.posterDetailWidth) }
+                    _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                        progress = 0.68f + 0.16f * ((idx + 1).toFloat() / targetsNeedingPoster.size.coerceAtLeast(1).toFloat())
+                    )
+                }
+                val remainingIds = linkedIds.filterNot { id -> targetsNeedingPoster.any { it.id == id } }
+                if (remainingIds.isNotEmpty()) {
+                    hydrateItemsArtworkAndSeasons(remainingIds)
+                }
+
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 0.88f,
+                    stageText = "Linking watch order & verifying franchise logo...",
+                    currentStep = 5
+                )
+                for (i in 0 until linkedIds.size - 1) {
+                    repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
+                }
+                if (bp != null) {
+                    val logo = runCatching { repo.loadFranchiseLogoCached(bp.key, bp, null) }.getOrNull()
+                    if (!logo.isNullOrBlank()) {
+                        _franchiseLogos.value = _franchiseLogos.value + (bp.key.lowercase() to logo) + (bp.name.lowercase() to logo)
+                    }
+                }
+
+                _timelineBuilderProgress.value = _timelineBuilderProgress.value.copy(
+                    progress = 1.0f,
+                    stageText = "Ready!",
+                    currentStep = 6
+                )
+                delay(160L)
+                _timelineBuilderProgress.value = TimelineBuilderProgress()
+                showToast(
+                    if (addedCount > 0) "Added $addedCount titles in order" else "All titles already in your Vault",
+                    accent = CompletedMint
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _timelineBuilderProgress.value = TimelineBuilderProgress()
+                showToast("Saved entries are safe. Retry when online.", accent = WatchlistGold)
             }
-            for (i in 0 until linkedIds.size - 1) {
-                repo.linkItems(linkedIds[i], linkedIds[i + 1], "suggested_path")
-            }
-            showToast(
-                if (addedCount > 0) "Added $addedCount titles in order" else "All titles already in your Vault",
-                accent = CompletedMint
-            )
         }
     }
 
@@ -3507,7 +3839,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoPauseOn(on: Boolean) {
         _autoPauseOn.value = on
-        viewModelScope.launch { repo.setSetting(NovaRepository.KEY_AUTOPAUSE_ON, on.toString()) }
+        viewModelScope.launch {
+            repo.setSetting(NovaRepository.KEY_AUTOPAUSE_ON, on.toString())
+            if (on) {
+                runCatching { repo.runInactivityLifecycleSweep() }
+            }
+        }
+    }
+
+    fun runLifecycleSweepNow() {
+        if (!_autoPauseOn.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.runInactivityLifecycleSweep() }
+        }
     }
 
     fun setNotifOn(on: Boolean) {

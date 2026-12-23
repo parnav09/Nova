@@ -151,6 +151,7 @@ fun HomeScreen(
     onGoToProfile: () -> Unit,
     onOpenStack: (HomeStackEntry.Stacked) -> Unit,
     onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
+    blueprintCatalog: com.example.domain.StoryBlueprintCatalog? = null,
     modifier: Modifier = Modifier
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
@@ -217,20 +218,28 @@ fun HomeScreen(
         filter.sortMode == "progress" -> "recent"
         else -> "smart" // Default: highest Episodes watched -> Minutes watched -> most recently updated
     }
-    val stackedEntries = remember(displayedItems, effectiveSortMode, isManualReorder) {
+    val stackedEntries = remember(displayedItems, effectiveSortMode, isManualReorder, filter.status, blueprintCatalog) {
         if (isManualReorder) {
             val ordered = displayedItems.sortedWith(
                 compareBy<MediaItemEntity> { !it.pinned }
                     .thenBy { it.sortOrder }
                     .thenByDescending { it.updatedAt }
             )
-            HomeStackEngine.build(ordered, sortMode = "manual", stackingEnabled = false)
-                .sortedWith(compareBy<HomeStackEntry> { !it.isPinned }.thenBy { it.coverItem.sortOrder })
+            HomeStackEngine.build(
+                items = ordered,
+                sortMode = "manual",
+                stackingEnabled = false,
+                blueprintCatalog = blueprintCatalog
+            ).sortedWith(compareBy<HomeStackEntry> { !it.isPinned }.thenBy { it.coverItem.sortOrder })
         } else {
+            // Keep Watching unstacked for instant single-tap +1 / +15m;
+            // stack Watchlist, Completed, On Hold, and Dropped at 2+ items per franchise.
+            val stackThisTab = !filter.status.equals("watching", ignoreCase = true)
             HomeStackEngine.build(
                 items = displayedItems,
                 sortMode = effectiveSortMode,
-                stackingEnabled = true
+                stackingEnabled = stackThisTab,
+                blueprintCatalog = blueprintCatalog
             )
         }
     }
@@ -264,33 +273,13 @@ fun HomeScreen(
         }.minByOrNull { it.nextAiringAt ?: Long.MAX_VALUE }
     }
 
-    // One-line section summary (Blueprint 10.2)
+    // Status-aware one-line section summary (never shows "0 left" on Completed/Dropped)
     val sectionSummary = remember(displayedItems, stackedEntries, filter.status) {
-        val stackCount = stackedEntries.count { it is HomeStackEntry.Stacked }
-        val totalLeftUnits = displayedItems.sumOf {
-            if (it.isMovie) 0
-            else TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
-        }
-        val totalMins = displayedItems.sumOf {
-            if (it.isMovie) (it.runtimeMin - it.watchedMinutes).coerceAtLeast(0)
-            else {
-                val left = TrackingEngine.remainingCount(it.primaryProgress, it.primaryTotal, it.airedCount, it.isOngoing) ?: 0
-                left * it.runtimeMin
-            }
-        }
-        val stackSuffix = when {
-            stackCount == 1 -> " · 1 stack"
-            stackCount > 1 -> " · $stackCount stacks"
-            else -> ""
-        }
-        when {
-            totalLeftUnits > 0 ->
-                "${displayedItems.size} titles$stackSuffix · $totalLeftUnits left · ${NovaTextUtils.formatMinutes(totalMins, true)}"
-            totalMins > 0 ->
-                "${displayedItems.size} titles$stackSuffix · ${NovaTextUtils.formatMinutes(totalMins, true)} left"
-            else ->
-                "${displayedItems.size} ${if (displayedItems.size == 1) "title" else "titles"}$stackSuffix"
-        }
+        HomeStackEngine.formatSectionSummary(
+            status = filter.status,
+            items = displayedItems,
+            entries = stackedEntries
+        )
     }
 
     Box(

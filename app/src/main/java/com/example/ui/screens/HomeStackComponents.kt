@@ -111,21 +111,10 @@ fun StackedVaultBentoCard(
     val emblemAccent = remember(entry.accentHex) {
         ChameleonColor.parseHexOrNull(entry.accentHex) ?: statusAccent
     }
-    val metricLine = remember(entry) { HomeStackEngine.formatStackMetric(entry) }
+    val metrics = entry.metrics
+    val metricLine = metrics.outerFooterMetric
     val statusLabel = statusSectionLabel(entry.status)
-
-    val stackProgressFraction = remember(entry.items) {
-        val withTotals = entry.items.mapNotNull { item ->
-            val t = item.primaryTotal
-            if (t != null && t > 0) item.primaryProgress.coerceAtMost(t) to t else null
-        }
-        if (withTotals.isEmpty()) null
-        else {
-            val done = withTotals.sumOf { it.first }
-            val total = withTotals.sumOf { it.second }
-            if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
-        }
-    }
+    val stackProgressFraction = metrics.progressFraction
 
     val coverHint = remember(entry.status, cover.title, entry.franchiseName) {
         val cleanPrefix = when (entry.status) {
@@ -370,7 +359,7 @@ fun StackedVaultBentoCard(
                     }
 
                     Text(
-                        text = "$statusLabel collection",
+                        text = metrics.breakdownLabel,
                         color = TextTertiary,
                         fontSize = 10.sp,
                         letterSpacing = 0.2.sp,
@@ -481,22 +470,15 @@ fun FranchiseStackDrawer(
     onIncrement: (MediaItemEntity) -> Unit,
     onDecrement: (MediaItemEntity) -> Unit,
     onOpenMiniPad: (MediaItemEntity) -> Unit,
-    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {}
+    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
+    metrics: com.example.domain.StackMetrics = HomeStackEngine.computeMetrics(status, items)
 ) {
     val tier = LocalNovaTier.current
     val statusAccent = statusAccentColor(status)
     val emblemAccent = remember(accentHex) {
         ChameleonColor.parseHexOrNull(accentHex) ?: statusAccent
     }
-    val totalEpisodes = remember(items) { items.sumOf { HomeStackEngine.episodesWatched(it) } }
-    val totalMinutes = remember(items) { items.sumOf { HomeStackEngine.minutesWatched(it) } }
-    val allMovies = remember(items) { items.isNotEmpty() && items.all { it.isMovie } }
-    val allManga = remember(items) { items.isNotEmpty() && items.all { it.mediaType.equals("manga", ignoreCase = true) } }
-    val countStatLabel = when {
-        allMovies -> "FILMS"
-        allManga -> "CHAPTERS"
-        else -> "EPISODES"
-    }
+    val liveMetrics = metrics
 
     if (visible) {
         BackHandler(onBack = onDismiss)
@@ -624,7 +606,7 @@ fun FranchiseStackDrawer(
                         }
                     }
 
-                    // Compact Bento Stats Strip inside the drawer
+                    // Status-aware compact Bento Stats Strip (shared SoT with outer stack card)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -632,22 +614,22 @@ fun FranchiseStackDrawer(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         StackBentoMetricTile(
-                            label = countStatLabel,
-                            value = totalEpisodes.toString(),
-                            accent = statusAccent,
-                            modifier = Modifier.weight(1f)
-                        )
-                        StackBentoMetricTile(
-                            label = "WATCH TIME",
-                            value = NovaTextUtils.formatMinutes(totalMinutes, true),
+                            label = liveMetrics.primaryTimeLabel,
+                            value = liveMetrics.primaryTimeValue,
                             accent = emblemAccent,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1.12f)
                         )
                         StackBentoMetricTile(
-                            label = "IN SECTION",
-                            value = items.size.toString(),
-                            accent = PureWhite.copy(alpha = 0.85f),
-                            modifier = Modifier.weight(0.85f)
+                            label = liveMetrics.secondaryCountLabel,
+                            value = liveMetrics.secondaryCountValue,
+                            accent = statusAccent,
+                            modifier = Modifier.weight(0.95f)
+                        )
+                        StackBentoMetricTile(
+                            label = liveMetrics.contentsLabel,
+                            value = liveMetrics.breakdownLabel,
+                            accent = PureWhite.copy(alpha = 0.86f),
+                            modifier = Modifier.weight(1.15f)
                         )
                     }
 
@@ -698,23 +680,25 @@ private fun StackBentoMetricTile(
         border = BorderStroke(1.dp, GlassBorder)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = label,
                 color = accent,
-                fontSize = 9.sp,
+                fontSize = 8.5.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.1.sp,
-                maxLines = 1
+                letterSpacing = 0.9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
                 color = PureWhite,
                 fontFamily = OutfitFontFamily,
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

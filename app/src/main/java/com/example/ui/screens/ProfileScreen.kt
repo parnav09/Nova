@@ -372,7 +372,7 @@ fun ProfileScreen(
                     haptics.selection(view, hapticsEnabled, activeTier)
                     onRemindersChange(it)
                 }
-                SettingsSwitchRow("45-Day Auto-Pause", "Moves quiet titles to On Hold", autoPauseOn) {
+                SettingsSwitchRow("Auto-Pause & Cleanup", "90d On Hold · 150d Dropped (Ongoing exempt)", autoPauseOn) {
                     haptics.selection(view, hapticsEnabled, activeTier)
                     onAutoPauseChange(it)
                 }

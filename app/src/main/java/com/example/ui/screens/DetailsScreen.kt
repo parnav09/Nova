@@ -155,7 +155,7 @@ fun DetailsScreen(
     onStepProgress: (MediaItemEntity, Int) -> Unit,
     onOpenNotes: (String, String, Int) -> Unit,
     onOpenRelation: (UnifiedMediaSummary) -> Unit,
-    onAddSuggestedPath: (String?, List<UnifiedMediaSummary>) -> Unit,
+    onAddSuggestedPath: (String?, List<UnifiedMediaSummary>, String?, String?) -> Unit,
     castChangeKindByKey: Map<String, com.example.domain.CastChangeKind> = emptyMap(),
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: (String, String) -> Unit = { _, _ -> }
@@ -165,7 +165,6 @@ fun DetailsScreen(
     val haptics = rememberNovaHaptics()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    var spoilerShattered by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(false) }
     var extrasExpanded by remember(localItem?.id, fallbackSummary?.providerId, remoteDetails?.summary?.providerId) { mutableStateOf(false) }
     var storyOrderMode by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(TimelineOrderMode.MY_ORDER) }
     var showFullStorySheet by remember { mutableStateOf(false) }
@@ -602,47 +601,13 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Synopsis Card with Spoiler Glass Red Shield (Blueprint 3.6)
+                    // Synopsis Card with interactive 3-tap "Tap to Shatter" Spoiler Shield
                     if (fullSynopsis.length > hook.length + 12) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(if (spoilerShattered) Onyx else SpoilerGlassRed)
-                                .border(
-                                    1.dp,
-                                    if (spoilerShattered) GlassBorder else AlertDotRed.copy(alpha = 0.45f),
-                                    RoundedCornerShape(20.dp)
-                                )
-                                .clickable {
-                                    if (!spoilerShattered) {
-                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                    }
-                                    spoilerShattered = true
-                                }
-                                .testTag("spoiler_shield_card")
-                        ) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (!spoilerShattered) {
-                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = PureWhite, modifier = Modifier.size(16.dp))
-                                    }
-                                    Text(
-                                        text = if (spoilerShattered) "FULL SYNOPSIS" else stringResource(R.string.spoiler_shield_title),
-                                        color = if (spoilerShattered) TextTertiary else PureWhite,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = if (spoilerShattered) 1.2.sp else 0.2.sp
-                                    )
-                                }
-                                AnimatedVisibility(visible = spoilerShattered) {
-                                    Text(fullSynopsis, color = TextSecondary, fontSize = 14.sp, lineHeight = 21.sp)
-                                }
-                            }
-                        }
+                        com.example.ui.components.SpoilerShatterShield(
+                            fullSynopsis = fullSynopsis,
+                            itemKey = localItem?.id ?: "${fallbackSummary?.source}:${fallbackSummary?.providerId}",
+                            soundEnabled = tier.hapticsEnabled
+                        )
                     }
 
                     // Micro-stats & Genre Pills
@@ -1132,7 +1097,9 @@ fun DetailsScreen(
                                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                             onAddSuggestedPath(
                                                 localItem?.id,
-                                                activeRemote.relations.map { it.summary }
+                                                activeRemote.relations.map { it.summary },
+                                                resolvedTimeline.universeKey,
+                                                resolvedTimeline.universeName
                                             )
                                         },
                                         shape = RoundedCornerShape(999.dp),

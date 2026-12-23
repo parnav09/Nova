@@ -179,10 +179,16 @@ object SmartIdentityEngine {
             listOf("stranger things")),
         EmblemRule("breakingbad", "Breaking Bad", "Heisenberg", EmblemKind.ATOM_RING, "#35C8FF",
             listOf("breaking bad", "better call saul")),
-        EmblemRule("marvel", "Marvel Cinematic Universe", "Marvel Cinematic Universe", EmblemKind.DELTA_SHIELD, "#FF4252",
-            listOf("avengers", "spider-man", "spiderman", "iron man", "guardians of the galaxy", "loki", "deadpool", "x-men", "visionquest", "thunderbolts", "captain america", "black panther", "doctor strange", "thor", "ant-man", "wanda", "hawkeye", "moon knight", "she-hulk", "daredevil", "agatha", "fantastic four", "shang-chi", "eternals", "marvel")),
         EmblemRule("mcu", "Marvel Cinematic Universe", "Marvel Cinematic Universe", EmblemKind.DELTA_SHIELD, "#FF4252",
-            listOf("mcu")),
+            listOf(
+                "mcu", "avengers", "spider-man", "spiderman", "iron man", "guardians of the galaxy",
+                "loki", "deadpool", "x-men", "visionquest", "thunderbolts", "captain america",
+                "black widow", "black panther", "doctor strange", "thor", "ant-man", "wanda",
+                "hawkeye", "moon knight", "she-hulk", "daredevil", "agatha", "fantastic four",
+                "shang-chi", "eternals", "echo", "secret invasion", "incredible hulk",
+                "falcon and the winter soldier", "captain marvel", "ms. marvel", "ms marvel",
+                "ironheart", "werewolf by night", "wonder man", "marvel"
+            )),
         EmblemRule("dc", "DC Universe", "DC Universe", EmblemKind.BOLT_SHIELD, "#4DE3FF",
             listOf("batman", "superman", "wonder woman", "aquaman", "justice league", "peacemaker", "suicide squad", "shazam", "black adam", "green lantern", "supergirl", "creature commandos", "penguin")),
         EmblemRule("johnwick", "John Wick", "John Wick", EmblemKind.BLADE_CRESCENT, "#D99B43",
@@ -239,6 +245,8 @@ object SmartIdentityEngine {
             map.putIfAbsent(rule.canonicalKey.lowercase(Locale.ROOT), rule)
             map.putIfAbsent(FuzzySearchEngine.compactKey(rule.franchiseName), rule)
         }
+        // Keep legacy "marvel" key mapped to unified "mcu" identity
+        map["mcu"]?.let { map.putIfAbsent("marvel", it) }
         map
     }
 

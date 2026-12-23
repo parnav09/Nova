@@ -327,11 +327,20 @@ data class StoryTimelineNode(
             formatBadge.equals("Special", ignoreCase = true)
 
     val rangeLabel: String?
-        get() = when {
-            episodeStart != null && episodeEnd != null -> if (episodeStart == episodeEnd) "Ep $episodeStart" else "Ep $episodeStart–$episodeEnd"
-            episodeStart != null -> "From Ep $episodeStart"
-            episodeEnd != null -> "Up to Ep $episodeEnd"
-            else -> null
+        get() {
+            val liveUpper = totalEpisodes?.takeIf { it > (episodeStart ?: 0) }
+                ?: wholeSeriesTotalEpisodes?.takeIf { it > (episodeStart ?: 0) }
+                ?: nextAiringEp?.takeIf { it > (episodeStart ?: 0) + 1 }?.minus(1)
+            return when {
+                episodeStart != null && episodeEnd != null ->
+                    if (episodeStart == episodeEnd) "Ep $episodeStart" else "Ep $episodeStart–$episodeEnd"
+                episodeStart != null && liveUpper != null ->
+                    if (nextAiringEp != null) "Ep $episodeStart–$liveUpper+" else "Ep $episodeStart–$liveUpper"
+                episodeStart != null ->
+                    if (nextAiringEp != null) "Ep $episodeStart+ · Live" else "Ep $episodeStart+"
+                episodeEnd != null -> "Up to Ep $episodeEnd"
+                else -> null
+            }
         }
 }
 

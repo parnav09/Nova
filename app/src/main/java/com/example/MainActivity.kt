@@ -207,6 +207,7 @@ fun NovaApp(viewModel: NovaViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshHardwareSnapshot()
+                viewModel.runLifecycleSweepNow()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -646,6 +647,7 @@ private fun HomeTabHost(viewModel: NovaViewModel) {
     val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
     val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
     val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
+    val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
 
     HomeScreen(
         allItems = activeItems,
@@ -671,7 +673,8 @@ private fun HomeTabHost(viewModel: NovaViewModel) {
         onGoToTimelines = { viewModel.selectTab(NovaTab.TIMELINES) },
         onGoToProfile = { viewModel.selectTab(NovaTab.PROFILE) },
         onOpenStack = viewModel::openStackDrawer,
-        onResolveMissingArtwork = viewModel::resolveMissingArtwork
+        onResolveMissingArtwork = viewModel::resolveMissingArtwork,
+        blueprintCatalog = blueprintCatalog
     )
 }
 
@@ -702,6 +705,7 @@ private fun UniverseTabHost(viewModel: NovaViewModel) {
         onCreateCustom = { viewModel.openPlusSheet() },
         onLoadMore = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = false) },
         onLoadMoreSections = viewModel::loadMoreUniverseSections,
+        onLoadMoreBento = viewModel::loadMoreBentoItems,
         onLoadMoreSearch = viewModel::loadMoreSearchResults,
         onGoToVault = { viewModel.selectTab(NovaTab.HOME) },
         onRetry = { viewModel.loadUniverseDiscovery(universeState.selectedCategory, resetPage = true, forceRefresh = true) }
@@ -1018,18 +1022,28 @@ private fun StackDrawerHost(viewModel: NovaViewModel) {
     val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
     val activeStackKey by viewModel.activeStackKey.collectAsStateWithLifecycle()
     val lastActiveStackMeta by viewModel.lastActiveStackMeta.collectAsStateWithLifecycle()
+    val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+    val homeFilter by viewModel.homeFilter.collectAsStateWithLifecycle()
     val tierConfig = LocalNovaTier.current
 
-    val activeStackItems = remember(activeItems, activeStackKey) {
-        activeStackKey?.let { key -> HomeStackEngine.resolveStackItems(activeItems, key) }.orEmpty()
+    val liveStackEntry = remember(activeItems, activeStackKey, blueprintCatalog, homeFilter.mediaType) {
+        activeStackKey?.let { key ->
+            HomeStackEngine.resolveStackEntry(
+                items = activeItems,
+                key = key,
+                blueprintCatalog = blueprintCatalog,
+                mediaTypeFilter = homeFilter.mediaType
+            )
+        }
     }
+    val activeStackItems = liveStackEntry?.items.orEmpty()
     LaunchedEffect(activeStackKey, activeStackItems.isEmpty()) {
         if (activeStackKey != null && activeStackItems.isEmpty()) {
             viewModel.closeStackDrawer()
         }
     }
 
-    val drawerMeta = lastActiveStackMeta
+    val drawerMeta = liveStackEntry ?: lastActiveStackMeta
     if (drawerMeta != null) {
         val view = LocalView.current
         val haptics = rememberNovaHaptics()
@@ -1041,6 +1055,7 @@ private fun StackDrawerHost(viewModel: NovaViewModel) {
             monogram = drawerMeta.monogram,
             status = activeStackKey?.status ?: drawerMeta.status,
             items = activeStackItems,
+            metrics = drawerMeta.metrics,
             onDismiss = {
                 haptics.tick(view, tierConfig.hapticsEnabled, tierConfig.activeTier)
                 viewModel.closeStackDrawer()

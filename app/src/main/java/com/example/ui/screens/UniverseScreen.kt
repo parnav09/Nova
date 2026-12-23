@@ -155,6 +155,7 @@ fun UniverseScreen(
     onLoadMore: () -> Unit,
     onLoadMoreSections: () -> Unit = {},
     onLoadMoreSearch: () -> Unit = {},
+    onLoadMoreBento: () -> Unit = {},
     onGoToVault: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
@@ -886,17 +887,32 @@ fun UniverseScreen(
                     }
                 }
 
-                // Infinite vertical scroll trigger: load next discovery wave when near bottom
-                LaunchedEffect(listState, state.selectedCategory, state.sections.size, state.hasMoreSections, state.isLoadingMoreSections, state.selectedSubFilter) {
-                    if (!state.hasMoreSections || state.isLoadingMoreSections || !state.selectedSubFilter.isNullOrBlank()) return@LaunchedEffect
+                // Infinite vertical scroll trigger: paginate Bento grid & discovery waves smoothly near bottom
+                LaunchedEffect(
+                    listState,
+                    state.selectedCategory,
+                    state.bentoItems.size,
+                    state.hasMoreBento,
+                    state.isLoadingMoreBento,
+                    state.hasMoreSections,
+                    state.isLoadingMoreSections,
+                    state.selectedSubFilter
+                ) {
+                    if (!state.selectedSubFilter.isNullOrBlank()) return@LaunchedEffect
                     snapshotFlow {
                         val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                         val total = listState.layoutInfo.totalItemsCount
-                        total > 0 && lastVisible >= total - 2
+                        total > 0 && lastVisible >= total - 3
                     }
                         .distinctUntilChanged()
                         .collect { nearEnd ->
-                            if (nearEnd) onLoadMoreSections()
+                            if (nearEnd) {
+                                if (state.hasMoreBento && !state.isLoadingMoreBento) {
+                                    onLoadMoreBento()
+                                } else if (state.hasMoreSections && !state.isLoadingMoreSections) {
+                                    onLoadMoreSections()
+                                }
+                            }
                         }
                 }
 
@@ -1095,29 +1111,78 @@ fun UniverseScreen(
                         }
                     }
 
-                    // Smooth shimmer skeleton tail while loading infinite discovery wave
-                    if (state.isLoadingMoreSections) {
+                    // Infinite-Scrolling Responsive Bento Grid directly below featured carousel
+                    val bentoRaw = if (state.bentoItems.isNotEmpty()) state.bentoItems else state.trending
+                    val bentoPool = com.example.domain.UniverseDiscoveryFeedEngine.applySubFilter(
+                        state.selectedCategory,
+                        state.selectedSubFilter,
+                        bentoRaw
+                    )
+                    if (bentoPool.isNotEmpty()) {
+                        item(key = "bento_grid_header_${state.selectedCategory}") {
+                            SectionHeader(
+                                title = "Explore More",
+                                meta = if (state.dailyCacheDayKey.isNotBlank()) "Daily Trending · ${state.bentoItems.size}" else "${bentoPool.size} titles"
+                            )
+                        }
+                        val bentoRows = bentoPool.chunked(2)
+                        items(
+                            items = bentoRows.indices.toList(),
+                            key = { rowIdx ->
+                                val pair = bentoRows[rowIdx]
+                                "bento_${state.selectedCategory}_${rowIdx}_${pair.firstOrNull()?.providerId.orEmpty()}"
+                            },
+                            contentType = { "universe_bento_row" }
+                        ) { rowIdx ->
+                            val rowItems = bentoRows[rowIdx]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                rowItems.forEach { cardItem ->
+                                    val cKey = CanonicalMediaMatcher.canonicalKey(cardItem.source, cardItem.providerId)
+                                    val inVault = vaultMap[cKey] ?: CanonicalMediaMatcher.findMatch(vaultItems, cardItem)
+                                    UniversePosterCard(
+                                        summary = cardItem,
+                                        inVaultItem = inVault,
+                                        onOpen = { onOpenSummary(cardItem) },
+                                        onQuickAdd = {
+                                            if (inVault == null && cardItem.mediaType == "movie") {
+                                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                            } else {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            }
+                                            onQuickAdd(cardItem)
+                                        },
+                                        allowNetworkLoad = isVerticalSettled || rowIdx < 4,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (rowItems.size == 1) {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    // Smooth shimmer skeleton tail while loading infinite Bento pages or discovery waves
+                    if (state.isLoadingMoreBento || state.isLoadingMoreSections) {
                         item(key = "universe_wave_shimmer") {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                SkeletonGloss(
-                                    modifier = Modifier
-                                        .padding(horizontal = 16.dp)
-                                        .width(172.dp)
-                                        .height(18.dp),
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(4) {
-                                        SkeletonGloss(
-                                            modifier = Modifier
-                                                .width(142.dp)
-                                                .height(213.dp),
-                                            shape = RoundedCornerShape(16.dp)
-                                        )
-                                    }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                repeat(2) {
+                                    SkeletonGloss(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(2f / 3f),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
                                 }
                             }
                         }

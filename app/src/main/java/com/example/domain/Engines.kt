@@ -93,22 +93,75 @@ object NovaTextUtils {
         return fmt.format(Date(epochMs))
     }
 
-    fun formatRelativeCountdown(targetUtcMs: Long, nowUtcMs: Long = utcNowMs()): String {
+    fun formatRelativeCountdown(
+        targetUtcMs: Long,
+        nowUtcMs: Long = utcNowMs(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
         val diffMs = targetUtcMs - nowUtcMs
         val absMs = abs(diffMs)
         val mins = absMs / 60_000L
         val hours = mins / 60L
-        val days = hours / 24L
+        val dayDelta = localCalendarDayDelta(nowUtcMs, targetUtcMs, timeZone)
         return when {
             diffMs in -3_600_000L..60_000L -> "Airing now"
             diffMs > 0 && hours < 1 -> "Drops in ${mins.coerceAtLeast(1)} min"
-            diffMs > 0 && hours < 24 -> "Drops in ${hours}h ${(mins % 60)}m"
-            diffMs > 0 && days == 1L -> "Drops tomorrow"
-            diffMs > 0 -> "Drops in $days days"
-            hours < 24 -> "Aired ${hours.coerceAtLeast(1)}h ago"
-            days == 1L -> "Aired yesterday"
-            else -> "Aired $days days ago"
+            diffMs > 0 && dayDelta == 0 -> "Drops in ${hours}h ${(mins % 60)}m"
+            diffMs > 0 && dayDelta == 1 && hours < 18 -> "Drops tomorrow (${hours}h)"
+            diffMs > 0 && dayDelta == 1 -> "Drops tomorrow"
+            diffMs > 0 -> "Drops in $dayDelta days"
+            hours < 24 && dayDelta == 0 -> "Aired ${hours.coerceAtLeast(1)}h ago"
+            dayDelta == -1 -> "Aired yesterday"
+            else -> "Aired ${abs(dayDelta).coerceAtLeast(2)} days ago"
         }
+    }
+
+    /**
+     * Ongoing-episode status helper handling delayed broadcasts and stale offline snapshots honestly.
+     */
+    fun formatOngoingCountdownStatus(
+        targetUtcMs: Long?,
+        nowUtcMs: Long = utcNowMs(),
+        lastCheckedAtMs: Long? = null,
+        isOffline: Boolean = false,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        if (targetUtcMs == null) {
+            return if (isOffline && lastCheckedAtMs != null) {
+                val ageH = ((nowUtcMs - lastCheckedAtMs).coerceAtLeast(0L) / 3_600_000L)
+                "Offline · checked ${ageH.coerceAtLeast(1)}h ago"
+            } else {
+                "Schedule TBA"
+            }
+        }
+        val diffMs = targetUtcMs - nowUtcMs
+        val staleOffline = isOffline && lastCheckedAtMs != null && (nowUtcMs - lastCheckedAtMs) > 12L * 3_600_000L
+        if (diffMs < -2L * 3_600_000L) {
+            return if (isOffline) "Delayed · check online" else "Delayed · checking"
+        }
+        val base = formatRelativeCountdown(targetUtcMs, nowUtcMs, timeZone)
+        return if (staleOffline) "$base (offline)" else base
+    }
+
+    /**
+     * Computes DST-safe calendar-day difference (`targetDay - nowDay`) in the supplied time zone.
+     */
+    fun localCalendarDayDelta(
+        nowUtcMs: Long,
+        targetUtcMs: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Int {
+        val nowCal = java.util.Calendar.getInstance(timeZone).apply { timeInMillis = nowUtcMs }
+        val tgtCal = java.util.Calendar.getInstance(timeZone).apply { timeInMillis = targetUtcMs }
+        val nowUtcMidnight = java.util.Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(nowCal.get(java.util.Calendar.YEAR), nowCal.get(java.util.Calendar.MONTH), nowCal.get(java.util.Calendar.DAY_OF_MONTH))
+        }.timeInMillis
+        val tgtUtcMidnight = java.util.Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(tgtCal.get(java.util.Calendar.YEAR), tgtCal.get(java.util.Calendar.MONTH), tgtCal.get(java.util.Calendar.DAY_OF_MONTH))
+        }.timeInMillis
+        return ((tgtUtcMidnight - nowUtcMidnight) / 86_400_000L).toInt()
     }
 
     fun formatMinutes(totalMinutes: Int, isEstimated: Boolean = false): String {
@@ -1359,7 +1412,86 @@ object TrackingEngine {
 object StatusAutomationEngine {
     const val INACTIVITY_REMINDER_MS = 7L * 86_400_000L
     const val AUTO_PAUSE_MS = 45L * 86_400_000L
+    const val WATCHLIST_AUTO_HOLD_MS = 90L * 86_400_000L
+    const val AUTO_DROP_MS = 150L * 86_400_000L
     const val TRASH_EXPIRY_MS = 60L * 86_400_000L
+
+    data class LifecycleDecision(
+        val nextStatus: String,
+        val holdReason: String
+    )
+
+    fun isExemptFromAutoLifecycle(
+        mediaType: String,
+        isOngoing: Boolean,
+        airingStatus: String,
+        airedCount: Int? = null,
+        total: Int? = null,
+        releaseDate: String = ""
+    ): Boolean {
+        val statusLower = airingStatus.trim().lowercase(Locale.ROOT)
+        if (!mediaType.equals("movie", ignoreCase = true) && isOngoing) return true
+        if (statusLower in setOf("airing", "releasing", "ongoing", "upcoming", "not_yet_released", "tba")) {
+            return true
+        }
+        return TrackingEngine.isUnreleased(
+            airingStatus = airingStatus,
+            isOngoing = isOngoing,
+            airedCount = airedCount,
+            total = total,
+            releaseDate = releaseDate
+        )
+    }
+
+    /**
+     * Exact per-entry inactivity lifecycle rules across Anime, Manga, Movies, Series, and K-Dramas:
+     * 1. Ongoing / currently airing / unreleased entries are strictly EXEMPT (never auto-paused/dropped).
+     * 2. Finished / fixed-total entries (including movies):
+     *    - Watchlist -> On Hold after 90 days idle; Dropped after 150 days idle.
+     *    - Watching  -> On Hold after 45 days idle; Dropped after 150 days idle.
+     *    - On Hold   -> Dropped after 150 days idle (skipping "awaiting_season").
+     */
+    fun evaluateLifecycleTransition(
+        status: String,
+        holdReason: String,
+        mediaType: String,
+        isOngoing: Boolean,
+        airingStatus: String,
+        lastProgressAtUtc: Long,
+        createdAtUtc: Long,
+        autoPauseEnabled: Boolean,
+        airedCount: Int? = null,
+        total: Int? = null,
+        releaseDate: String = "",
+        nowUtcMs: Long = NovaTextUtils.utcNowMs()
+    ): LifecycleDecision? {
+        if (!autoPauseEnabled) return null
+        val normStatus = status.trim().lowercase(Locale.ROOT)
+        if (normStatus == "completed" || normStatus == "dropped") return null
+        if (holdReason.equals("awaiting_season", ignoreCase = true)) return null
+        if (isExemptFromAutoLifecycle(mediaType, isOngoing, airingStatus, airedCount, total, releaseDate)) {
+            return null
+        }
+        val anchorMs = maxOf(lastProgressAtUtc, createdAtUtc)
+        val idleMs = (nowUtcMs - anchorMs).coerceAtLeast(0L)
+        return when (normStatus) {
+            "watchlist" -> when {
+                idleMs >= AUTO_DROP_MS -> LifecycleDecision("dropped", "auto_dropped")
+                idleMs >= WATCHLIST_AUTO_HOLD_MS -> LifecycleDecision("onhold", "auto")
+                else -> null
+            }
+            "onhold" -> when {
+                idleMs >= AUTO_DROP_MS -> LifecycleDecision("dropped", "auto_dropped")
+                else -> null
+            }
+            "watching" -> when {
+                idleMs >= AUTO_DROP_MS -> LifecycleDecision("dropped", "auto_dropped")
+                idleMs >= AUTO_PAUSE_MS -> LifecycleDecision("onhold", "auto")
+                else -> null
+            }
+            else -> null
+        }
+    }
 
     fun shouldShowInactivityReminder(
         status: String,

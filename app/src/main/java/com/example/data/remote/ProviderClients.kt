@@ -58,20 +58,50 @@ internal suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutin
 }
 
 /**
- * Gentle client-side rate limiter (Blueprint 4.7, D-13).
+ * Per-provider sliding-window + minimum-interval rate limiter.
+ * Keeps bursts safely below upstream ceilings (e.g., AniList ~26/min, TMDB ~32/10s)
+ * and prevents overlapping concurrent calls from triggering HTTP 429 cooldown walls.
  */
-class ProviderRateLimiter(private val minIntervalMs: Long) {
+class ProviderRateLimiter(
+    private val minIntervalMs: Long,
+    private val maxRequestsPerWindow: Int = Int.MAX_VALUE,
+    private val windowMs: Long = 60_000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val sleeper: suspend (Long) -> Unit = { delay(it) }
+) {
     private val mutex = Mutex()
+    private val timestamps = ArrayDeque<Long>()
     private var lastCallMs = 0L
 
     suspend fun awaitSlot() {
         mutex.withLock {
-            val now = System.currentTimeMillis()
-            val wait = minIntervalMs - (now - lastCallMs)
-            if (wait > 0) delay(wait)
-            lastCallMs = System.currentTimeMillis()
+            while (true) {
+                val now = clockMs()
+                while (timestamps.isNotEmpty() && now - timestamps.first() >= windowMs) {
+                    timestamps.removeFirst()
+                }
+                val intervalWait = if (lastCallMs == 0L) 0L else (minIntervalMs - (now - lastCallMs)).coerceAtLeast(0L)
+                val windowWait = if (timestamps.size >= maxRequestsPerWindow && timestamps.isNotEmpty()) {
+                    (windowMs - (now - timestamps.first()) + 25L).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val wait = maxOf(intervalWait, windowWait)
+                if (wait <= 0L) {
+                    val stamp = clockMs()
+                    lastCallMs = stamp
+                    if (maxRequestsPerWindow != Int.MAX_VALUE) {
+                        timestamps.addLast(stamp)
+                    }
+                    return
+                }
+                sleeper(wait)
+            }
         }
     }
+
+    fun recentCount(nowMs: Long = clockMs()): Int =
+        timestamps.count { nowMs - it < windowMs }
 }
 
 /**
@@ -142,7 +172,8 @@ class AniListClient(
 ) {
     private val endpoint = "https://graphql.anilist.co"
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val rateLimiter = ProviderRateLimiter(420L) // Respect ~90 req/min while keeping rails snappy
+    // Comfortably under AniList's strict public ceiling (30 req/min) to prevent 30s 429 walls during multi-step builds
+    private val rateLimiter = ProviderRateLimiter(minIntervalMs = 1_350L, maxRequestsPerWindow = 26, windowMs = 60_000L)
     private val franchiseNodeCache = ConcurrentHashMap<Int, FranchiseGraphNode>()
     private val etagBodyCache: MutableMap<String, Pair<String, String>> = java.util.Collections.synchronizedMap(
         object : java.util.LinkedHashMap<String, Pair<String, String>>(64, 0.75f, true) {
@@ -742,8 +773,9 @@ class AniListClient(
                         return@use
                     }
                     if (code == 429) {
-                        val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 4L
-                        val cooldownMs = (retryAfter * 1000L).coerceIn(3000L, 30000L)
+                        val retryAfter = response.header("Retry-After")?.toLongOrNull() ?: 8L
+                        val jitterMs = (Math.random() * 700.0).toLong()
+                        val cooldownMs = (retryAfter * 1000L + jitterMs).coerceIn(4_000L, 60_000L)
                         cooldownUntilMs = System.currentTimeMillis() + cooldownMs
                         return@withContext ProviderResult.Error("api_limit", "AniList rate limit reached", code)
                     }
@@ -996,7 +1028,7 @@ class TmdbClient(
         get() = TmdbEndpoints.apiBaseUrl
     private val imageBaseUrl: String
         get() = TmdbEndpoints.imageBaseUrl
-    private val rateLimiter = ProviderRateLimiter(180L)
+    private val rateLimiter = ProviderRateLimiter(minIntervalMs = 220L, maxRequestsPerWindow = 32, windowMs = 10_000L)
     private val logTag = "NOVA_TMDB"
 
     private fun logMisconfigured(endpoint: String) {
@@ -1219,12 +1251,40 @@ class TmdbClient(
     }
 
     /**
+     * Fetches the official collection title so franchise-logo resolution can confirm a collection
+     * truly represents the whole franchise rather than one sub-series (e.g., Avengers vs MCU).
+     */
+    suspend fun fetchCollectionName(collectionId: String): String? = withContext(Dispatchers.IO) {
+        if (!isConfigured || collectionId.isBlank() || isCoolingDown()) return@withContext null
+        rateLimiter.awaitSlot()
+        try {
+            val req = buildRequest("/collection/$collectionId?language=en-US")
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (res.code == 429) {
+                    val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 3L
+                    cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L).coerceIn(2_500L, 30_000L)
+                    return@withContext null
+                }
+                if (!res.isSuccessful) return@withContext null
+                val body = res.body?.string().orEmpty()
+                if (body.isBlank()) return@withContext null
+                JSONObject(body).optString("name", "").takeIf { it.isNotBlank() && it != "null" }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.d(logTag, "TMDB collection name check skipped for $collectionId: ${t.message}")
+            null
+        }
+    }
+
+    /**
      * Fetches the official transparent title/franchise logo from TMDB images endpoint
      * (`/collection/{id}/images`, `/tv/{id}/images`, or `/movie/{id}/images`).
-     * Prefers English logos, then language-neutral, returning a w500 PNG URL.
+     * Routed through the shared rate limiter and cooldown gate.
      */
     suspend fun fetchFranchiseLogo(pathType: String, providerId: String): String? = withContext(Dispatchers.IO) {
-        if (!isConfigured || providerId.isBlank()) return@withContext null
+        if (!isConfigured || providerId.isBlank() || isCoolingDown()) return@withContext null
         val safeType = when (pathType.lowercase()) {
             "collection" -> "collection"
             "tv", "series", "show" -> "tv"
@@ -1232,9 +1292,15 @@ class TmdbClient(
             else -> return@withContext null
         }
         val path = "/$safeType/$providerId/images?include_image_language=en,null"
+        rateLimiter.awaitSlot()
         try {
             val req = buildRequest(path)
-            httpClient.newCall(req).execute().use { res ->
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (res.code == 429) {
+                    val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 3L
+                    cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L).coerceIn(2_500L, 30_000L)
+                    return@withContext null
+                }
                 if (!res.isSuccessful) return@withContext null
                 val body = res.body?.string().orEmpty()
                 if (body.isBlank()) return@withContext null

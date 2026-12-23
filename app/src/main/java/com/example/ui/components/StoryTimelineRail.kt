@@ -556,14 +556,26 @@ private fun StoryNodeCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(modifier = Modifier.width(if (isIndentedBreakpoint) 38.dp else 42.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(if (isIndentedBreakpoint) 38.dp else 42.dp)
+                        .height(if (isIndentedBreakpoint) 57.dp else 63.dp)
+                ) {
                     NovaPosterImage(
                         title = node.title,
                         posterUrlOrPath = node.posterUrl,
                         accentHexA = node.accentHex,
                         accentHexB = null,
+                        aspectRatioValue = 2f / 3f,
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        targetWidthPx = 180,
+                        targetHeightPx = 270,
+                        onPrimaryLoadFailed = {
+                            if (node.posterUrl.isNullOrBlank()) {
+                                // Node poster missing: surface recovery handled by parent backfill
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
                     )
                     if (node.segmentCompleted) {
                         Box(
