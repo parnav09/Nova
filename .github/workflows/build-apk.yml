@@ -2,8 +2,8 @@ name: Build Android APK
 
 on:
   push:
-    tags-ignore:
-      - '**'
+    branches:
+      - main
   workflow_dispatch:
 
 concurrency:
