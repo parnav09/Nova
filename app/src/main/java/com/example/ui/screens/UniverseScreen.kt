@@ -19,6 +19,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -78,6 +79,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -93,6 +96,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
 import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.data.remote.UnifiedMediaSummary
@@ -100,6 +107,7 @@ import com.example.data.remote.UnifiedSection
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchisePlaylistPreview
+import com.example.domain.PosterUrlUpgrader
 import com.example.domain.TrendingLoopBuffer
 import com.example.domain.UniversalSearchEngine
 import com.example.ui.UniverseState
@@ -122,6 +130,7 @@ import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.Onyx
 import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PerformanceTier
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -886,6 +895,21 @@ fun UniverseScreen(
                         if (matching.isNotEmpty()) sec.copy(items = matching) else null
                     }
                 }
+                val heroItems = remember(
+                    state.selectedCategory,
+                    state.selectedSubFilter,
+                    filteredTrending,
+                    filteredSections,
+                    state.bentoItems
+                ) {
+                    val sectionOverflow = filteredSections.flatMap { it.items }
+                    val bentoOverflow = if (state.selectedSubFilter.isNullOrBlank()) state.bentoItems else emptyList()
+                    com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(
+                        primary = filteredTrending,
+                        overflow = sectionOverflow + bentoOverflow,
+                        maxCount = TrendingLoopBuffer.MAX_TRENDING_POOL
+                    )
+                }
 
                 // Infinite vertical scroll trigger: paginate Bento grid & discovery waves smoothly near bottom
                 LaunchedEffect(
@@ -961,54 +985,35 @@ fun UniverseScreen(
                         }
                     }
 
-                    val featured = filteredTrending.take(7)
-                    if (featured.isNotEmpty()) {
-                        item(key = "hero_carousel_${state.selectedCategory}_${state.selectedSubFilter.orEmpty()}") {
-                            val pagerState = rememberPagerState(initialPage = 0, pageCount = { featured.size })
-
-                            LaunchedEffect(pagerState.currentPage) {
-                                if (pagerState.currentPage > 0) {
-                                    haptics.snap(view, tier.hapticsEnabled, tier.activeTier)
+                    if (heroItems.isNotEmpty()) {
+                        item(
+                            key = "hero_carousel_${state.selectedCategory}_${state.selectedSubFilter.orEmpty()}",
+                            contentType = "universe_hero_carousel"
+                        ) {
+                            HeroInfiniteCarousel(
+                                poolKey = "${state.selectedCategory}_${state.selectedSubFilter.orEmpty()}",
+                                items = heroItems,
+                                vaultMap = vaultMap,
+                                vaultTitleMap = vaultTitleMap,
+                                onOpenSummary = onOpenSummary,
+                                onQuickAdd = { item, inVault ->
+                                    if (inVault == null && item.mediaType == "movie") {
+                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    } else {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    }
+                                    onQuickAdd(item)
                                 }
-                            }
-
-                            HorizontalPager(
-                                state = pagerState,
-                                contentPadding = PaddingValues(horizontal = 56.dp),
-                                pageSpacing = 12.dp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("universe_carousel")
-                            ) { page ->
-                                val item = featured[page]
-                                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue
-                                val scale = lerp(0.84f, 1.0f, (1f - pageOffset.coerceIn(0f, 1f)))
-                                val alpha = lerp(0.58f, 1.0f, (1f - pageOffset.coerceIn(0f, 1f)))
-                                val inVault = vaultMap[CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)]
-                                    ?: CanonicalMediaMatcher.findMatch(vaultItems, item)
-
-                                UniversePosterCard(
-                                    summary = item,
-                                    inVaultItem = inVault,
-                                    onOpen = { onOpenSummary(item) },
-                                    onQuickAdd = {
-                                        if (inVault == null && item.mediaType == "movie") {
-                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                                        } else {
-                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        }
-                                        onQuickAdd(item)
-                                    },
-                                    isHero = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .graphicsLayer {
-                                            scaleX = scale
-                                            scaleY = scale
-                                            this.alpha = alpha
-                                        }
-                                )
-                            }
+                            )
+                        }
+                    } else if (!state.isLoading && filteredSections.isEmpty() && state.bentoItems.isEmpty() && state.selectedSubFilter.isNullOrBlank()) {
+                        item(key = "universe_empty_retry") {
+                            EmptyUniverseState(
+                                title = "Couldn't load Universe right now",
+                                subtitle = state.tmdbAuthNotice ?: "Check your connection and try refreshing today's trending feed.",
+                                actionText = "Retry",
+                                onAction = onRetry
+                            )
                         }
                     }
 
@@ -1189,6 +1194,155 @@ fun UniverseScreen(
                     }
                 }
             }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroInfiniteCarousel(
+    poolKey: String,
+    items: List<UnifiedMediaSummary>,
+    vaultMap: Map<String, MediaItemEntity>,
+    vaultTitleMap: Map<String, MediaItemEntity>,
+    onOpenSummary: (UnifiedMediaSummary) -> Unit,
+    onQuickAdd: (UnifiedMediaSummary, MediaItemEntity?) -> Unit
+) {
+    if (items.isEmpty()) return
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = rememberNovaHaptics()
+
+    val itemCount = items.size
+    val virtualCount = remember(itemCount) { TrendingLoopBuffer.virtualCount(itemCount) }
+    val startIndex = remember(poolKey, itemCount) { TrendingLoopBuffer.startIndex(itemCount) }
+    val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { virtualCount })
+    val gapHalfPx = remember(density) { with(density) { 6.dp.toPx() } }
+
+    var wrapPulseActive by remember(poolKey) { mutableStateOf(false) }
+
+    // Wrap-only haptic pulse strictly when crossing the loop seam divider (respects haptics + Eco-Vault)
+    LaunchedEffect(pagerState, itemCount, tier.hapticsEnabled, tier.activeTier) {
+        var prev = pagerState.currentPage
+        snapshotFlow { pagerState.currentPage }
+            .distinctUntilChanged()
+            .collect { idx ->
+                val didWrap = TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                    previousVirtualIdx = prev,
+                    currentVirtualIdx = idx,
+                    itemCount = itemCount,
+                    hapticsEnabled = tier.hapticsEnabled,
+                    isEcoVault = tier.activeTier == PerformanceTier.ECO_VAULT
+                )
+                prev = idx
+                if (didWrap) {
+                    wrapPulseActive = true
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    delay(600L)
+                    wrapPulseActive = false
+                }
+            }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val maxTierDecodeW = when (tier.activeTier) {
+            PerformanceTier.APEX -> 1280
+            PerformanceTier.ADAPTIVE -> 840
+            PerformanceTier.ECO_VAULT -> 520
+        }
+        val cardWidthPx = with(density) { (maxWidth - 112.dp).coerceAtLeast(120.dp).toPx().toInt() }
+        val decodeW = maxOf(cardWidthPx, (780 * 0.9f).toInt()).coerceIn(96, maxTierDecodeW)
+        val decodeH = (decodeW / (2f / 3f)).toInt().coerceIn(96, (maxTierDecodeW * 1.6f).toInt())
+
+        // Lightweight adjacent-card Coil prefetch using exact NovaPosterImage cache keys
+        LaunchedEffect(pagerState, items, decodeW, decodeH, tier.activeTier, tier.isMeteredOrSlow) {
+            if (tier.activeTier == PerformanceTier.ECO_VAULT || tier.isMeteredOrSlow || itemCount <= 1) return@LaunchedEffect
+            val sizeBucket = PosterUrlUpgrader.cacheSizeBucket(decodeW)
+            snapshotFlow { pagerState.currentPage }
+                .distinctUntilChanged()
+                .collect { virtualIdx ->
+                    val offsets = intArrayOf(1, 2, 3, -1)
+                    for (delta in offsets) {
+                        val realIdx = TrendingLoopBuffer.realIndex(virtualIdx + delta, itemCount)
+                        val rawUrl = items[realIdx].posterUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: continue
+                        val upgraded = PosterUrlUpgrader.upgradeForWidth(rawUrl, decodeW, isBackdrop = false) ?: continue
+                        val req = ImageRequest.Builder(context)
+                            .data(upgraded)
+                            .memoryCacheKey("${upgraded}@$sizeBucket")
+                            .diskCacheKey(upgraded)
+                            .size(decodeW, decodeH)
+                            .scale(Scale.FILL)
+                            .precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                            .build()
+                        context.imageLoader.enqueue(req)
+                    }
+                }
+        }
+
+        HorizontalPager(
+            state = pagerState,
+            contentPadding = PaddingValues(horizontal = 56.dp),
+            pageSpacing = 12.dp,
+            beyondViewportPageCount = if (tier.activeTier == PerformanceTier.ECO_VAULT) 1 else 2,
+            key = { idx ->
+                val real = items[TrendingLoopBuffer.realIndex(idx, itemCount)]
+                TrendingLoopBuffer.compositeKey("hero_$poolKey", idx, real.source, real.providerId)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("universe_carousel")
+        ) { virtualIdx ->
+            val realIdx = TrendingLoopBuffer.realIndex(virtualIdx, itemCount)
+            val item = items[realIdx]
+            val isLoopSeam = TrendingLoopBuffer.isLoopSeamAfter(realIdx, itemCount)
+            val inVault = remember(vaultMap, vaultTitleMap, item.source, item.providerId, item.title, item.mediaType) {
+                val cKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                val fam = if (item.mediaType == "movie") "movie" else if (item.mediaType == "manga") "manga" else "show"
+                vaultMap[cKey] ?: vaultTitleMap["$fam:${CanonicalMediaMatcher.titleKey(item.title)}"]
+            }
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                UniversePosterCard(
+                    summary = item,
+                    inVaultItem = inVault,
+                    onOpen = { onOpenSummary(item) },
+                    onQuickAdd = { onQuickAdd(item, inVault) },
+                    isHero = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            val pageOffset = ((pagerState.currentPage - virtualIdx) + pagerState.currentPageOffsetFraction).absoluteValue
+                            val progress = 1f - pageOffset.coerceIn(0f, 1f)
+                            val scale = lerp(0.84f, 1.0f, progress)
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = lerp(0.58f, 1.0f, progress)
+                        }
+                )
+                if (isLoopSeam) {
+                    // Subtle vertical hairline centered in the 12.dp gap strictly at the last -> first loop seam
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .graphicsLayer { translationX = gapHalfPx }
+                            .width(1.dp)
+                            .height(148.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        FrostCyan.copy(alpha = if (wrapPulseActive) 0.72f else 0.28f),
+                                        FrostCyan.copy(alpha = if (wrapPulseActive) 0.85f else 0.36f),
+                                        FrostCyan.copy(alpha = if (wrapPulseActive) 0.72f else 0.28f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                            .testTag("hero_carousel_loop_divider")
+                    )
+                }
             }
         }
     }

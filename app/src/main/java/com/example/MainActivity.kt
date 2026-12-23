@@ -728,6 +728,10 @@ private fun UniverseTabHost(viewModel: NovaViewModel) {
     val universeState by viewModel.universeState.collectAsStateWithLifecycle()
     val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
 
+    LaunchedEffect(Unit) {
+        viewModel.ensureUniverseLoaded()
+    }
+
     UniverseScreen(
         state = universeState,
         vaultItems = activeItems,

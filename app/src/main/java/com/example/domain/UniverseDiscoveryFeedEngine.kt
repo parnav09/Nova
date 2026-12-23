@@ -167,6 +167,39 @@ object UniverseDiscoveryFeedEngine {
         }
     }
 
+    /**
+     * Builds a deduplicated Hero carousel pool capped at [maxCount] (~40-50 cards),
+     * preserving primary trending order while prioritizing items with real poster URLs.
+     */
+    fun buildHeroPool(
+        primary: List<UnifiedMediaSummary>,
+        overflow: List<UnifiedMediaSummary> = emptyList(),
+        maxCount: Int = TrendingLoopBuffer.MAX_TRENDING_POOL
+    ): List<UnifiedMediaSummary> {
+        if (maxCount <= 0) return emptyList()
+        val seen = HashSet<String>((primary.size + overflow.size).coerceAtLeast(16))
+        val withPoster = ArrayList<UnifiedMediaSummary>(maxCount)
+        val withoutPoster = ArrayList<UnifiedMediaSummary>(8)
+        fun offer(item: UnifiedMediaSummary) {
+            if (withPoster.size >= maxCount) return
+            val key = "${item.source.lowercase(Locale.ROOT)}:${item.providerId}"
+            if (!seen.add(key)) return
+            if (!item.posterUrl.isNullOrBlank()) {
+                withPoster.add(item)
+            } else if (withPoster.size + withoutPoster.size < maxCount) {
+                withoutPoster.add(item)
+            }
+        }
+        primary.forEach(::offer)
+        overflow.forEach(::offer)
+        val remaining = (maxCount - withPoster.size).coerceAtLeast(0)
+        return if (remaining == 0 || withoutPoster.isEmpty()) {
+            withPoster
+        } else {
+            withPoster + withoutPoster.take(remaining)
+        }
+    }
+
     private fun matchesGenreLoose(item: UnifiedMediaSummary, token: String): Boolean =
         item.genres.any { it.lowercase(Locale.ROOT).contains(token) }
 

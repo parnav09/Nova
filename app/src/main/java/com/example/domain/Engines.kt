@@ -830,6 +830,25 @@ object TrendingLoopBuffer {
         return forwardWrap || backwardWrap
     }
 
+    /** True only on the last real card when infinite looping is active (places loop seam divider). */
+    fun isLoopSeamAfter(realIdx: Int, itemCount: Int): Boolean =
+        isLoopEnabled(itemCount) && realIdx == itemCount - 1
+
+    /**
+     * Wrap-only haptic gate: fires strictly when crossing the loop seam divider,
+     * never on ordinary card snaps, and respects both haptics toggle and Eco-Vault.
+     */
+    fun shouldTriggerWrapHaptic(
+        previousVirtualIdx: Int,
+        currentVirtualIdx: Int,
+        itemCount: Int,
+        hapticsEnabled: Boolean,
+        isEcoVault: Boolean
+    ): Boolean {
+        if (!hapticsEnabled || isEcoVault) return false
+        return didWrapBoundary(previousVirtualIdx, currentVirtualIdx, itemCount)
+    }
+
     fun isInWarmBuffer(realIdx: Int, warmCount: Int = DEFAULT_WARM_BUFFER): Boolean =
         realIdx in 0 until warmCount
 

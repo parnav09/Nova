@@ -137,7 +137,7 @@ data class UniverseState(
     val hiddenCategoryCounts: Map<String, Int> = emptyMap(),
     val didYouMeanSuggestions: List<String> = emptyList(),
     val matchedAltTitles: Map<String, String> = emptyMap(),
-    val isLoading: Boolean = true,
+    val isLoading: Boolean = false,
     val isSearching: Boolean = false,
     val isRefreshingSearch: Boolean = false,
     val isShowingCachedSearch: Boolean = false,
@@ -730,6 +730,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val universeSessionCache = mutableMapOf<String, CachedUniverseTab>()
     private val universeCacheTtlMs = NovaRepository.DAILY_FEED_TTL_MS // Daily TTL refresh (24h + local-day rollover)
     private var bentoPaginationJob: Job? = null
+    private val universeDiscoverySeq = java.util.concurrent.atomic.AtomicInteger(0)
 
     val tierConfig: StateFlow<NovaTierConfig> = combine(
         _hardwareSnapshot,
@@ -892,7 +893,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 universeSearchJob?.cancel()
                 universeLocalFilterJob?.cancel()
                 universeDiscoveryJob?.cancel()
+                universeDiscoverySeq.incrementAndGet()
                 universeWaveJob?.cancel()
+                bentoPaginationJob?.cancel()
+                val u = _universeState.value
+                if (u.isLoading || u.isLoadingMore || u.isLoadingMoreSections || u.isLoadingMoreBento) {
+                    _universeState.value = u.copy(
+                        isLoading = false,
+                        isLoadingMore = false,
+                        isLoadingMoreSections = false,
+                        isLoadingMoreBento = false
+                    )
+                }
             }
             if (previousTab == NovaTab.TIMELINES) {
                 artworkBackfillJob?.cancel()
@@ -903,8 +915,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _currentTab.value = tab
-        if (tab == NovaTab.UNIVERSE && _universeState.value.trending.isEmpty() && !_universeState.value.isLoading) {
-            loadUniverseDiscovery(_universeState.value.selectedCategory, resetPage = true)
+        if (tab == NovaTab.UNIVERSE) {
+            ensureUniverseLoaded()
         }
         if (tab == NovaTab.TIMELINES && _franchiseLogos.value.isEmpty() && _blueprintCatalog.value.blueprints.isNotEmpty()) {
             ensureFranchiseLogosLoaded(_blueprintCatalog.value)
@@ -1622,6 +1634,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Cache-first loader invoked automatically when entering the Universe tab.
+     * Immediately renders any valid cached daily snapshot (zero skeleton flash),
+     * refreshes in the background if empty or stale, and preserves Home cold-start deferral.
+     */
+    fun ensureUniverseLoaded() {
+        val current = _universeState.value
+        val activeCat = current.selectedCategory.lowercase(java.util.Locale.ROOT)
+        val todayKey = com.example.domain.MediaTerminology.todayIsoDate()
+        val hasLoadedContent = current.trending.isNotEmpty() || current.bentoItems.isNotEmpty()
+        val isFreshToday = current.dailyCacheDayKey == todayKey && hasLoadedContent
+        if (isFreshToday && !current.isLoading) return
+        if (universeDiscoveryJob?.isActive == true) return
+        loadUniverseDiscovery(activeCat, resetPage = true)
+    }
+
     fun loadUniverseDiscovery(category: String, resetPage: Boolean, forceRefresh: Boolean = false) {
         val normalizedCategory = category.lowercase(java.util.Locale.ROOT)
         val nowMs = NovaTextUtils.utcNowMs()
@@ -1642,9 +1670,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 cached?.tmdbAuthNotice != null || cached?.trending?.none { it.source == "tmdb" } == true
                 )
             if (cached != null && !staleBecauseMissingTmdb && cachedDayKey == todayKey && (nowMs - cached.fetchedAtMs) < universeCacheTtlMs && cached.trending.isNotEmpty()) {
+                val heroPool = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(
+                    primary = cached.trending,
+                    overflow = cached.sections.flatMap { it.items }
+                )
                 _universeState.value = _universeState.value.copy(
                     selectedCategory = normalizedCategory,
-                    trending = cached.trending,
+                    trending = heroPool,
                     upcoming = cached.upcoming,
                     sections = cached.sections,
                     bentoItems = cached.trending,
@@ -1668,24 +1700,33 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val page = if (resetPage) 1 else _universeState.value.currentPage + 1
-        _universeState.value = _universeState.value.copy(
-            isLoading = resetPage,
-            isLoadingMore = !resetPage,
-            tmdbConfigured = tmdbReady
-        )
+        val seq = universeDiscoverySeq.incrementAndGet()
+        if (!resetPage) {
+            _universeState.value = _universeState.value.copy(
+                isLoadingMore = true,
+                tmdbConfigured = tmdbReady
+            )
+        } else {
+            _universeState.value = _universeState.value.copy(
+                selectedCategory = normalizedCategory,
+                tmdbConfigured = tmdbReady
+            )
+        }
         universeDiscoveryJob?.cancel()
         universeDiscoveryJob = viewModelScope.launch {
+            try {
             val todayKey = com.example.domain.MediaTerminology.todayIsoDate()
-            // Persistent daily Room cache fast-path (0 network calls on app restart for the same calendar day!)
+            // Persistent daily Room cache fast-path BEFORE showing skeleton (0 flash & 0 network on restart!)
             if (resetPage && !forceRefresh) {
                 val diskPage = withContext(Dispatchers.IO) {
                     repo.loadDailyFeedPage(normalizedCategory, todayKey, page = 1, allowStaleFallback = false)
                 }
+                if (universeDiscoverySeq.get() != seq) return@launch
                 val diskValid = diskPage != null && diskPage.items.isNotEmpty() &&
                     !(categoryExpectsTmdb && tmdbReady && diskPage.items.none { it.source == "tmdb" })
                 if (diskValid && diskPage != null) {
                     val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, diskPage.items)
-                    val heroPool = pure.take(24)
+                    val heroPool = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(pure)
                     val sectionsRestored = listOf(
                         UnifiedSection("${normalizedCategory}_daily_trending", "Trending Today", "Refreshed daily · $todayKey", pure.take(20))
                     )
@@ -1717,6 +1758,34 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         tmdbAuthNotice = null
                     )
                     return@launch
+                }
+            }
+            if (resetPage && universeDiscoverySeq.get() == seq) {
+                val stalePreview = if (!forceRefresh) {
+                    withContext(Dispatchers.IO) {
+                        repo.loadDailyFeedPage(normalizedCategory, todayKey, page = 1, allowStaleFallback = true)
+                    }
+                } else null
+                if (universeDiscoverySeq.get() != seq) return@launch
+                if (stalePreview != null && stalePreview.items.isNotEmpty()) {
+                    val pureStale = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, stalePreview.items)
+                    if (pureStale.isNotEmpty()) {
+                        _universeState.value = _universeState.value.copy(
+                            selectedCategory = normalizedCategory,
+                            trending = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(pureStale),
+                            bentoItems = pureStale,
+                            sections = listOf(
+                                UnifiedSection("${normalizedCategory}_daily_trending", "Trending Today", "Refreshing…", pureStale.take(20))
+                            ),
+                            isLoading = false,
+                            isOffline = false,
+                            offlineClearedNotice = false
+                        )
+                    } else {
+                        _universeState.value = _universeState.value.copy(isLoading = true)
+                    }
+                } else {
+                    _universeState.value = _universeState.value.copy(isLoading = true)
                 }
             }
             val width = tierConfig.value.posterCardWidth
@@ -2066,6 +2135,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            if (universeDiscoverySeq.get() != seq) return@launch
+
             val rawMerged = if (resetPage) {
                 UniverseMixer.dedupe(enrichAndDedupe(results))
             } else {
@@ -2081,13 +2152,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _universeState.value.sections
             }
 
+            // Build ~40-50 unique poster-prioritized items for the infinite Hero Carousel using already-fetched data
+            val heroPool = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(
+                primary = merged,
+                overflow = finalSections.flatMap { it.items }
+            )
+
             // Persist daily feed snapshot in Room meta_cache for 24h TTL + offline resilience
             if (resetPage && anySuccess && merged.isNotEmpty()) {
                 val todaySaveKey = com.example.domain.MediaTerminology.todayIsoDate()
-                val bentoSeed = UniverseMixer.dedupe(merged + finalSections.flatMap { it.items })
+                val bentoSeed = UniverseMixer.dedupe(heroPool + merged + finalSections.flatMap { it.items })
                 launch(Dispatchers.IO) {
                     repo.saveDailyFeedPage(normalizedCategory, todaySaveKey, page = 1, items = bentoSeed, hasMore = true)
-                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", results.take(TrendingLoopBuffer.MAX_TRENDING_POOL))
+                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", heroPool)
                     if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
                     finalSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
                 }
@@ -2095,7 +2172,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
             // Do NOT lock session cache into AniList-only mode if TMDB is configured and errored!
             val bentoSeedAll = if (resetPage) {
-                UniverseMixer.dedupe(merged + finalSections.flatMap { it.items })
+                UniverseMixer.dedupe(heroPool + merged + finalSections.flatMap { it.items })
             } else {
                 UniverseMixer.dedupe(_universeState.value.bentoItems + merged)
             }
@@ -2118,14 +2195,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _universeState.value = _universeState.value.copy(
                     selectedCategory = normalizedCategory,
-                    trending = merged,
+                    trending = heroPool.ifEmpty { merged },
                     upcoming = upcomingList,
                     sections = finalSections,
                     bentoItems = bentoSeedAll,
                     bentoPage = if (resetPage) 1 else _universeState.value.bentoPage,
                     hasMoreBento = if (resetPage) true else _universeState.value.hasMoreBento,
                     isLoadingMoreBento = false,
-                    dailyCacheDayKey = com.example.domain.MediaTerminology.todayIsoDate(),
+                    dailyCacheDayKey = if (anySuccess) com.example.domain.MediaTerminology.todayIsoDate() else _universeState.value.dailyCacheDayKey,
                     isLoading = false,
                     isLoadingMore = false,
                     isLoadingMoreSections = false,
@@ -2136,6 +2213,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     hasMoreSections = if (resetPage) true else _universeState.value.hasMoreSections,
                     tmdbAuthNotice = authNotice
                 )
+            }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("NOVA_UNIVERSE", "loadUniverseDiscovery failed on '$normalizedCategory': ${t.message}", t)
+                if (universeDiscoverySeq.get() == seq) {
+                    _universeState.value = _universeState.value.copy(
+                        isLoading = false,
+                        isLoadingMore = false,
+                        isLoadingMoreSections = false,
+                        isLoadingMoreBento = false,
+                        tmdbAuthNotice = if (categoryExpectsTmdb) "Could not refresh discovery feed. Tap Retry to try again." else _universeState.value.tmdbAuthNotice
+                    )
+                }
             }
         }
     }

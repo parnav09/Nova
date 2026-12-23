@@ -6,7 +6,10 @@ import com.example.data.local.MediaItemEntity
 import com.example.data.local.SettingEntity
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.TrackingEngine
+import com.example.domain.TrendingLoopBuffer
+import com.example.domain.UniverseDiscoveryFeedEngine
 import com.example.domain.UniversalSearchEngine
+import com.example.ui.UniverseState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -114,5 +117,98 @@ class V2AuditFixesTest {
                 releaseDate = "2020-05-01"
             )
         )
+    }
+
+    @Test
+    fun universeState_defaultsToNotLoadingSoDeferredColdStartNeverStalls() {
+        val state = UniverseState()
+        assertFalse(state.isLoading)
+    }
+
+    @Test
+    fun trendingLoopBuffer_placesSeamDividerAndGatesWrapHapticForEcoVaultAndToggle() {
+        val poolSize = 48
+        val start = TrendingLoopBuffer.startIndex(poolSize)
+        assertTrue(TrendingLoopBuffer.isLoopSeamAfter(poolSize - 1, poolSize))
+        assertFalse(TrendingLoopBuffer.isLoopSeamAfter(0, poolSize))
+        assertFalse(TrendingLoopBuffer.isLoopSeamAfter(20, poolSize))
+        assertFalse(TrendingLoopBuffer.isLoopSeamAfter(1, 2))
+
+        // Normal adjacent card swipe -> NEVER triggers haptic
+        assertFalse(
+            TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                previousVirtualIdx = start + 10,
+                currentVirtualIdx = start + 11,
+                itemCount = poolSize,
+                hapticsEnabled = true,
+                isEcoVault = false
+            )
+        )
+        // Crossing loop seam divider -> triggers once when enabled & not Eco-Vault
+        assertTrue(
+            TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                previousVirtualIdx = start + poolSize - 1,
+                currentVirtualIdx = start + poolSize,
+                itemCount = poolSize,
+                hapticsEnabled = true,
+                isEcoVault = false
+            )
+        )
+        // Backward seam wrap -> triggers when enabled & not Eco-Vault
+        assertTrue(
+            TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                previousVirtualIdx = start,
+                currentVirtualIdx = start - 1,
+                itemCount = poolSize,
+                hapticsEnabled = true,
+                isEcoVault = false
+            )
+        )
+        // Haptics disabled -> never triggers
+        assertFalse(
+            TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                previousVirtualIdx = start + poolSize - 1,
+                currentVirtualIdx = start + poolSize,
+                itemCount = poolSize,
+                hapticsEnabled = false,
+                isEcoVault = false
+            )
+        )
+        // Eco-Vault active -> never triggers
+        assertFalse(
+            TrendingLoopBuffer.shouldTriggerWrapHaptic(
+                previousVirtualIdx = start + poolSize - 1,
+                currentVirtualIdx = start + poolSize,
+                itemCount = poolSize,
+                hapticsEnabled = true,
+                isEcoVault = true
+            )
+        )
+    }
+
+    @Test
+    fun universeDiscoveryFeedEngine_buildHeroPoolDeduplicatesPrioritizesPostersAndCapsAt50() {
+        fun item(id: String, poster: String? = "https://img/$id.jpg") = UnifiedMediaSummary(
+            source = "tmdb",
+            providerId = id,
+            mediaType = "movie",
+            title = "Title $id",
+            posterUrl = poster,
+            publicRating = 8.0f
+        )
+
+        val primary = listOf(
+            item("no_poster", poster = null),
+            item("1"),
+            item("2"),
+            item("1") // duplicate
+        )
+        val overflow = (2..60).map { item(it.toString()) }
+
+        val pool = UniverseDiscoveryFeedEngine.buildHeroPool(primary = primary, overflow = overflow)
+        assertEquals(TrendingLoopBuffer.MAX_TRENDING_POOL, pool.size)
+        assertEquals("1", pool.first().providerId)
+        assertEquals(pool.size, pool.map { "${it.source}:${it.providerId}" }.toSet().size)
+        assertTrue(pool.all { !it.posterUrl.isNullOrBlank() })
     }
 }
