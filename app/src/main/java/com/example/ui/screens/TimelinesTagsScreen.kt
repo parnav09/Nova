@@ -136,7 +136,10 @@ fun TimelinesTagsScreen(
     onConsumePendingFocus: () -> Unit = {},
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+    perFranchiseContentFilters: Map<String, com.example.domain.TimelineContentFilter> = emptyMap(),
     onToggleFranchiseFiller: (String) -> Unit = {},
+    onSetContentFilter: (String, com.example.domain.TimelineContentCategory, Boolean) -> Unit = { _, _, _ -> },
+    onResetContentFilter: (String) -> Unit = {},
     onOpenDetails: (String) -> Unit,
     onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
@@ -823,7 +826,8 @@ fun TimelinesTagsScreen(
                                                 .padding(top = 2.dp, start = 4.dp),
                                             verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            // Single ultra-compact control row: All | Unwatched | Completed  +  Filler: Off/On
+                                            var showAddPopover by remember(hub.franchiseKey) { mutableStateOf(false) }
+                                            // Single ultra-compact control row: All | Unwatched | Completed  +  Add popover
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -881,54 +885,71 @@ fun TimelinesTagsScreen(
                                                     }
                                                 }
 
-                                                if (hub.timeline.hasFillerOption) {
-                                                    val isCanon = hub.timeline.canonMode == CanonMode.CANON_ONLY
-                                                    val dotColor = if (isCanon) FrostCyan else WatchlistGold
-                                                    val pillFill = if (isCanon) FrostCyan.copy(alpha = 0.08f) else WatchlistGold.copy(alpha = 0.10f)
-                                                    val pillStroke = if (isCanon) FrostCyan.copy(alpha = 0.30f) else WatchlistGold.copy(alpha = 0.36f)
+                                                val (coreCategories, optionalCategories) = remember(
+                                                    hub.timeline.mediaProfile,
+                                                    hub.timeline.availableOptionalCategories,
+                                                    hub.timeline.hasSeriesEntries,
+                                                    hub.timeline.hasMovieEntries
+                                                ) {
+                                                    com.example.domain.TimelineContentClassifier.menuOptionsFor(
+                                                        profile = hub.timeline.mediaProfile,
+                                                        optionalOverride = hub.timeline.availableOptionalCategories.takeIf { it.isNotEmpty() },
+                                                        hasSeriesEntries = hub.timeline.hasSeriesEntries,
+                                                        hasMovieEntries = hub.timeline.hasMovieEntries
+                                                    )
+                                                }
+                                                val activeContentFilter = perFranchiseContentFilters[hub.franchiseKey]
+                                                    ?: hub.timeline.contentFilter
+                                                val enabledOptionalCount = optionalCategories.count { activeContentFilter.isEnabled(it) }
+                                                val isCustomized = coreCategories.any { !activeContentFilter.isEnabled(it) } || enabledOptionalCount > 0
+                                                val addAccent = if (isCustomized) FrostCyan else Color(0xFFC9D1DC)
+
+                                                Box {
                                                     Box(
                                                         modifier = Modifier
                                                             .minimumInteractiveComponentSize()
                                                             .heightIn(min = 48.dp)
                                                             .clickable {
                                                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                                onToggleFranchiseFiller(hub.franchiseKey)
+                                                                showAddPopover = true
                                                             }
                                                             .drawBehind {
-                                                                val visH = 26.dp.toPx()
+                                                                val visH = 27.dp.toPx()
                                                                 val top = (size.height - visH) / 2f
-                                                                val cr = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                                                                val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
                                                                 drawRoundRect(
-                                                                    color = pillFill,
+                                                                    color = if (isCustomized) FrostCyan.copy(alpha = 0.11f) else Color(0xFF141722),
                                                                     topLeft = Offset(0f, top),
                                                                     size = Size(size.width, visH),
                                                                     cornerRadius = cr
                                                                 )
                                                                 drawRoundRect(
-                                                                    color = pillStroke,
+                                                                    color = if (isCustomized) FrostCyan.copy(alpha = 0.40f) else Color(0x28FFFFFF),
                                                                     topLeft = Offset(0f, top),
                                                                     size = Size(size.width, visH),
                                                                     cornerRadius = cr,
                                                                     style = Stroke(width = 0.75.dp.toPx())
                                                                 )
                                                             }
-                                                            .padding(horizontal = 9.dp)
-                                                            .testTag("timeline_hub_filler_${hub.franchiseKey}"),
+                                                            .padding(horizontal = 10.dp)
+                                                            .testTag("timeline_hub_add_${hub.franchiseKey}"),
                                                         contentAlignment = Alignment.Center
                                                     ) {
                                                         Row(
                                                             verticalAlignment = Alignment.CenterVertically,
                                                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                                                         ) {
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .size(5.dp)
-                                                                    .clip(CircleShape)
-                                                                    .background(dotColor)
+                                                            Text(
+                                                                text = "+",
+                                                                color = addAccent,
+                                                                fontFamily = OutfitFontFamily,
+                                                                fontSize = 13.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1
                                                             )
                                                             Text(
-                                                                text = if (isCanon) "Filler: Off" else "Filler: On",
-                                                                color = dotColor,
+                                                                text = if (enabledOptionalCount > 0) "Add · $enabledOptionalCount" else "Add",
+                                                                color = addAccent,
                                                                 fontFamily = InterFontFamily,
                                                                 fontSize = 10.5.sp,
                                                                 fontWeight = FontWeight.SemiBold,
@@ -936,6 +957,25 @@ fun TimelinesTagsScreen(
                                                             )
                                                         }
                                                     }
+
+                                                    TimelineAddContentPopover(
+                                                        expanded = showAddPopover,
+                                                        onDismiss = { showAddPopover = false },
+                                                        franchiseKey = hub.franchiseKey,
+                                                        coreCategories = coreCategories,
+                                                        optionalCategories = optionalCategories,
+                                                        filter = activeContentFilter,
+                                                        isCustomized = isCustomized,
+                                                        onToggle = { category, enabled ->
+                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                            onSetContentFilter(hub.franchiseKey, category, enabled)
+                                                        },
+                                                        onReset = {
+                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                            onResetContentFilter(hub.franchiseKey)
+                                                            showAddPopover = false
+                                                        }
+                                                    )
                                                 }
                                             }
 
@@ -945,7 +985,8 @@ fun TimelinesTagsScreen(
                                                 onOpenNodeDetails = onOpenTimelineNode,
                                                 onMarkNodeWatched = onMarkTimelineNodeWatched,
                                                 onJumpToEpisode = onJumpToTimelineEpisode,
-                                                onShowFiller = { onToggleFranchiseFiller(hub.franchiseKey) },
+                                                onShowFiller = { showAddPopover = true },
+                                                onResetFilters = { onResetContentFilter(hub.franchiseKey) },
                                                 stepFilter = currentStepFilter,
                                                 remindedKeys = remindedKeys,
                                                 onToggleRemindMe = onToggleRemindMe
@@ -1150,3 +1191,191 @@ private fun HubMetricPill(
         )
     }
 }
+
+@Composable
+private fun TimelineAddContentPopover(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    franchiseKey: String,
+    coreCategories: List<com.example.domain.TimelineContentCategory>,
+    optionalCategories: List<com.example.domain.TimelineContentCategory>,
+    filter: com.example.domain.TimelineContentFilter,
+    isCustomized: Boolean,
+    onToggle: (com.example.domain.TimelineContentCategory, Boolean) -> Unit,
+    onReset: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        modifier = Modifier
+            .width(238.dp)
+            .background(Color(0xF511141D))
+            .border(0.85.dp, Color(0x28C9D1DC), RoundedCornerShape(14.dp))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "TIMELINE CONTENT",
+                    color = TextTertiary,
+                    fontFamily = InterFontFamily,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp
+                )
+                if (isCustomized) {
+                    Text(
+                        text = "Reset",
+                        color = FrostCyan,
+                        fontFamily = InterFontFamily,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onReset)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("timeline_add_reset_$franchiseKey")
+                    )
+                }
+            }
+
+            if (coreCategories.isNotEmpty()) {
+                Text(
+                    text = "Core",
+                    color = Color(0xFF9EA8BC),
+                    fontFamily = InterFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                )
+                coreCategories.forEach { cat ->
+                    PopoverToggleRow(
+                        label = cat.label,
+                        subtitle = cat.subtitle,
+                        checked = filter.isEnabled(cat),
+                        accent = PureWhite,
+                        testTag = "timeline_toggle_${franchiseKey}_${cat.key}",
+                        onToggle = { onToggle(cat, !filter.isEnabled(cat)) }
+                    )
+                }
+            }
+
+            if (optionalCategories.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp)
+                        .height(0.5.dp)
+                        .background(DividerHairline)
+                )
+                Text(
+                    text = "Optional Extras",
+                    color = Color(0xFF9EA8BC),
+                    fontFamily = InterFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
+                optionalCategories.forEach { cat ->
+                    val accent = when (cat) {
+                        com.example.domain.TimelineContentCategory.FILLERS -> WatchlistGold
+                        com.example.domain.TimelineContentCategory.OVA -> FrostCyan
+                        com.example.domain.TimelineContentCategory.ONA -> Color(0xFF9FB8FF)
+                        com.example.domain.TimelineContentCategory.SPECIALS -> com.example.ui.theme.ChampagneGold
+                        com.example.domain.TimelineContentCategory.ONE_SHOTS,
+                        com.example.domain.TimelineContentCategory.SIDE_STORIES,
+                        com.example.domain.TimelineContentCategory.SPINOFFS -> Color(0xFFCDB4FF)
+                        else -> Color(0xFFC9D1DC)
+                    }
+                    PopoverToggleRow(
+                        label = cat.label,
+                        subtitle = cat.subtitle,
+                        checked = filter.isEnabled(cat),
+                        accent = accent,
+                        testTag = "timeline_toggle_${franchiseKey}_${cat.key}",
+                        onToggle = { onToggle(cat, !filter.isEnabled(cat)) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PopoverToggleRow(
+    label: String,
+    subtitle: String,
+    checked: Boolean,
+    accent: Color,
+    testTag: String,
+    onToggle: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (checked) accent.copy(alpha = 0.08f) else Color.Transparent)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag(testTag),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (checked) PureWhite else TextSecondary,
+                fontFamily = InterFontFamily,
+                fontSize = 12.5.sp,
+                fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                color = TextTertiary,
+                fontFamily = InterFontFamily,
+                fontSize = 10.sp,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        // Sleek dark-luxury capsule switch visual (parent row owns 48.dp touch target)
+        Box(
+            modifier = Modifier
+                .size(width = 34.dp, height = 19.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (checked) accent.copy(alpha = 0.28f) else Color(0xFF1A1E2A))
+                .border(
+                    width = 0.75.dp,
+                    color = if (checked) accent.copy(alpha = 0.78f) else Color(0x28FFFFFF),
+                    shape = RoundedCornerShape(999.dp)
+                )
+                .padding(2.dp),
+            contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(13.dp)
+                    .clip(CircleShape)
+                    .background(if (checked) accent else Color(0xFF6B7385))
+            )
+        }
+    }
+}
+

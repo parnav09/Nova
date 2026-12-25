@@ -194,34 +194,42 @@ class NinePillarStabilityTest {
         assertEquals("Ep 1031+ · Live", liveUnknown.rangeLabel)
     }
 
-    // --- Pillar 5: 3-tap shatterable Spoiler Shield state machine ---
+    // --- Pillar 5: 10-tap shatterable Spoiler Shield state machine ---
 
     @Test
-    fun `spoiler shield stays sealed for first two taps and shatters on third`() {
-        val s0 = SpoilerShieldState()
-        assertFalse(s0.isShattered)
-        assertEquals(3, s0.tapsRemaining)
-        assertEquals(0, s0.crackLevel)
+    fun `spoiler shield stays sealed for first nine taps and shatters on tenth`() {
+        var state = SpoilerShieldState()
+        assertFalse(state.isShattered)
+        assertEquals(10, state.tapsRemaining)
+        assertEquals(0, state.crackLevel)
 
-        val s1 = s0.registerTap(normX = 0.2f, normY = 0.3f)
-        assertFalse(s1.isShattered)
-        assertEquals(1, s1.crackLevel)
-        assertEquals(2, s1.tapsRemaining)
+        state = state.registerTap(normX = 0.2f, normY = 0.3f)
+        assertFalse(state.isShattered)
+        assertEquals(1, state.crackLevel)
+        assertEquals(9, state.tapsRemaining)
 
-        val s2 = s1.registerTap(normX = 1.5f, normY = -0.2f)
-        assertFalse(s2.isShattered)
-        assertEquals(2, s2.crackLevel)
-        assertEquals(1, s2.tapsRemaining)
-        assertEquals(0.88f, s2.impactNormX, 0.001f)
-        assertEquals(0.18f, s2.impactNormY, 0.001f)
+        state = state.registerTap(normX = 1.5f, normY = -0.2f)
+        assertFalse(state.isShattered)
+        assertEquals(2, state.crackLevel)
+        assertEquals(8, state.tapsRemaining)
+        assertEquals(0.92f, state.impactNormX, 0.001f)
+        assertEquals(0.16f, state.impactNormY, 0.001f)
 
-        val s3 = s2.registerTap(normX = 0.5f, normY = 0.5f)
-        assertTrue(s3.isShattered)
-        assertEquals(3, s3.crackLevel)
-        assertEquals(0, s3.tapsRemaining)
+        repeat(7) {
+            state = state.registerTap(normX = 0.5f, normY = 0.5f)
+            assertFalse(state.isShattered)
+        }
+        assertEquals(9, state.crackLevel)
+        assertEquals(1, state.tapsRemaining)
+
+        val shattered = state.registerTap(normX = 0.5f, normY = 0.5f)
+        assertTrue(shattered.isShattered)
+        assertEquals(10, shattered.crackLevel)
+        assertEquals(0, shattered.tapsRemaining)
+        assertEquals(10, shattered.impactHistory.size)
 
         // Idempotent after shatter
-        assertEquals(s3, s3.registerTap(0.9f, 0.9f))
+        assertEquals(shattered, shattered.registerTap(0.9f, 0.9f))
     }
 
     // --- Pillars 1 & 7: Persistent daily feed cache & Vault non-deletion guard ---

@@ -233,6 +233,7 @@ fun StoryTimelineRail(
     onMarkNodeWatched: ((StoryTimelineNode) -> Unit)? = null,
     onJumpToEpisode: ((String, Int) -> Unit)? = null,
     onShowFiller: (() -> Unit)? = null,
+    onResetFilters: (() -> Unit)? = null,
     stepFilter: TimelineStepFilter = TimelineStepFilter.ALL,
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: ((StoryTimelineNode) -> Unit)? = null,
@@ -269,18 +270,77 @@ fun StoryTimelineRail(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (filteredNodes.isEmpty()) {
-            val emptyMsg = when (stepFilter) {
-                TimelineStepFilter.UNWATCHED -> "All visible steps are completed."
-                TimelineStepFilter.COMPLETED -> "No completed steps yet."
-                TimelineStepFilter.ALL -> "No timeline entries available yet."
+            val isContentFiltered = stepFilter == TimelineStepFilter.ALL &&
+                timeline.contentFilter.isCustomizedFor(timeline.mediaProfile)
+            val emptyMsg = when {
+                isContentFiltered -> com.example.domain.TimelineContentClassifier.emptyStateMessage(
+                    timeline.contentFilter,
+                    timeline.mediaProfile
+                )
+                stepFilter == TimelineStepFilter.UNWATCHED -> "All visible steps are completed."
+                stepFilter == TimelineStepFilter.COMPLETED -> "No completed steps yet."
+                else -> "No timeline entries available yet."
             }
-            Text(
-                text = emptyMsg,
-                color = TextTertiary,
-                fontFamily = InterFontFamily,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(start = 24.dp, top = 8.dp, bottom = 10.dp)
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 18.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF0E1017))
+                    .border(0.75.dp, Color(0x1CFFFFFF), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 18.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = emptyMsg,
+                    color = TextSecondary,
+                    fontFamily = InterFontFamily,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                if (isContentFiltered && onResetFilters != null) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                onResetFilters()
+                            }
+                            .drawBehind {
+                                val visH = 30.dp.toPx().coerceAtMost(size.height)
+                                val top = (size.height - visH) / 2f
+                                val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                                drawRoundRect(
+                                    color = FrostCyan.copy(alpha = 0.10f),
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr
+                                )
+                                drawRoundRect(
+                                    color = FrostCyan.copy(alpha = 0.34f),
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, visH),
+                                    cornerRadius = cr,
+                                    style = Stroke(width = 0.75.dp.toPx())
+                                )
+                            }
+                            .padding(horizontal = 14.dp)
+                            .testTag("timeline_empty_reset_filters"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Reset defaults",
+                            color = FrostCyan,
+                            fontFamily = InterFontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
             return@Column
         }
 
@@ -425,11 +485,17 @@ fun StoryTimelineRail(
             }
         }
 
-        // Subtle collapsed filler footer when filler specials/movies are hidden
+        // Subtle collapsed optional-extras footer when extras/fillers are hidden
+        val hiddenCount = maxOf(timeline.hiddenExtraNodeCount, timeline.hiddenFillerNodeCount)
         if (stepFilter != TimelineStepFilter.COMPLETED &&
-            timeline.hiddenFillerNodeCount > 0 &&
+            hiddenCount > 0 &&
             timeline.orderMode == TimelineOrderMode.MY_ORDER
         ) {
+            val footerLabel = if (timeline.hiddenExtraNodeCount > timeline.hiddenFillerNodeCount) {
+                "$hiddenCount ${if (hiddenCount == 1) "extra" else "extras"} hidden · Add"
+            } else {
+                "$hiddenCount filler hidden · Add"
+            }
             Box(
                 modifier = Modifier
                     .padding(start = 22.dp, top = 2.dp)
@@ -447,7 +513,7 @@ fun StoryTimelineRail(
                             cornerRadius = corner
                         )
                         drawRoundRect(
-                            color = WatchlistGold.copy(alpha = 0.28f),
+                            color = Color(0x32C9D1DC),
                             topLeft = Offset(stroke / 2f, pillTop + stroke / 2f),
                             size = Size((size.width - stroke).coerceAtLeast(0f), (pillH - stroke).coerceAtLeast(0f)),
                             cornerRadius = corner,
@@ -470,12 +536,12 @@ fun StoryTimelineRail(
                     Icon(
                         imageVector = Icons.Rounded.FilterList,
                         contentDescription = null,
-                        tint = WatchlistGold.copy(alpha = 0.85f),
+                        tint = Color(0xFFC9D1DC),
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
-                        text = "${timeline.hiddenFillerNodeCount} filler hidden · Show",
-                        color = WatchlistGold.copy(alpha = 0.9f),
+                        text = footerLabel,
+                        color = Color(0xFFD5DCE8),
                         fontFamily = InterFontFamily,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -627,15 +693,32 @@ private fun StoryNodeCard(
                         } else if (node.isUpNext) {
                             TinyTagPill(label = "UP NEXT", color = FrostCyan, filled = false)
                         }
-                        TinyTagPill(
-                            label = node.formatBadge.uppercase(),
-                            color = if (node.isUpcoming) WatchlistGold else TextSecondary,
-                            filled = false
-                        )
-                        if (node.canonClass == StoryCanonClass.FILLER) {
-                            TinyTagPill(label = "FILLER", color = WatchlistGold, filled = false)
-                        } else if (node.canonClass == StoryCanonClass.ANIME_CANON) {
-                            TinyTagPill(label = "ANIME CANON", color = CompletedMint, filled = false)
+                        val fmtUpper = node.formatBadge.uppercase()
+                        val exactExtra = node.extraBadgeLabel
+                            ?: when {
+                                node.canonClass == StoryCanonClass.FILLER -> "FILLER"
+                                node.canonClass == StoryCanonClass.ANIME_CANON -> "ANIME CANON"
+                                else -> null
+                            }
+                        if (exactExtra == null || !exactExtra.equals(fmtUpper, ignoreCase = true)) {
+                            TinyTagPill(
+                                label = fmtUpper,
+                                color = if (node.isUpcoming) WatchlistGold else TextSecondary,
+                                filled = false
+                            )
+                        }
+                        if (!exactExtra.isNullOrBlank()) {
+                            val badgeColor = when (exactExtra.uppercase()) {
+                                "FILLER" -> WatchlistGold
+                                "ANIME CANON" -> CompletedMint
+                                "OVA", "OAD" -> FrostCyan
+                                "ONA" -> Color(0xFF9FB8FF)
+                                "SPECIAL", "RECAP" -> ChampagneGold
+                                "SHORT" -> Color(0xFFC9D1DC)
+                                "ONE-SHOT", "SIDE STORY", "SPIN-OFF" -> Color(0xFFCDB4FF)
+                                else -> TextSecondary
+                            }
+                            TinyTagPill(label = exactExtra.uppercase(), color = badgeColor, filled = false)
                         }
                     }
 

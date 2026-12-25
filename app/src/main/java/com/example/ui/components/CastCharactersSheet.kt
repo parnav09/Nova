@@ -367,32 +367,12 @@ private fun CastSheetRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(54.dp)
-                .clip(CircleShape)
-                .background(GlassFillBright)
-                .border(0.85.dp, GlassBorder, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            if (!member.imageUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = PosterUrlUpgrader.upgradeForWidth(member.imageUrl, 342, isBackdrop = false),
-                    contentDescription = member.name,
-                    contentScale = ContentScale.Crop,
-                    filterQuality = FilterQuality.High,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Text(
-                    text = member.name.take(1).uppercase(),
-                    fontFamily = OutfitFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    color = PureWhite
-                )
-            }
-        }
+        CastPortraitAvatar(
+            name = member.name,
+            imageUrl = member.imageUrl,
+            size = 54.dp,
+            contentDescription = member.name
+        )
 
         Column(
             modifier = Modifier.weight(1f),

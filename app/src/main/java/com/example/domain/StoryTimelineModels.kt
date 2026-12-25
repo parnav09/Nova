@@ -315,7 +315,9 @@ data class StoryTimelineNode(
     val isCurrentDetail: Boolean = false,
     val totalSeasons: Int? = null,
     val wholeSeriesTotalEpisodes: Int? = null,
-    val releaseStatusLabel: String? = null
+    val releaseStatusLabel: String? = null,
+    val contentCategory: TimelineContentCategory = TimelineContentCategory.SERIES,
+    val extraBadgeLabel: String? = null
 ) {
     val canonicalKey: String get() = CanonicalMediaMatcher.canonicalKey(source, providerId)
     val isLockedUpcoming: Boolean get() = isUpcoming
@@ -360,7 +362,13 @@ data class ResolvedStoryTimeline(
     val nextBreakpointCallout: String? = null,
     val progressFraction: Float = 0f,
     val sourceLabel: String = "Live Graph", // "Curated Order", "TMDB Collection", "Live Graph", "Release Date"
-    val logoUrl: String? = null
+    val logoUrl: String? = null,
+    val mediaProfile: TimelineMediaProfile = TimelineMediaProfile.ANIME,
+    val contentFilter: TimelineContentFilter = TimelineContentFilter.DEFAULT,
+    val availableOptionalCategories: Set<TimelineContentCategory> = emptySet(),
+    val hasSeriesEntries: Boolean = true,
+    val hasMovieEntries: Boolean = true,
+    val hiddenExtraNodeCount: Int = 0
 )
 
 /**

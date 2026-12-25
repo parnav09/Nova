@@ -88,15 +88,62 @@ object StoryTimelineEngine {
     private fun formatBadgeFor(format: String, mediaType: String): String {
         val fmt = format.uppercase(Locale.ROOT).trim()
         return when {
-            mediaType.equals("manga", ignoreCase = true) || fmt == "MANGA" || fmt == "ONE_SHOT" || fmt == "NOVEL" -> "Manga"
+            fmt == "ONE_SHOT" -> "One-Shot"
+            fmt == "LIGHT_NOVEL" || fmt == "NOVEL" -> "Novel"
+            mediaType.equals("manga", ignoreCase = true) || fmt == "MANGA" -> "Manga"
             fmt == "MOVIE" || mediaType.equals("movie", ignoreCase = true) -> "Movie"
             fmt == "OAD" -> "OAD"
             fmt == "OVA" -> "OVA"
             fmt == "ONA" -> "ONA"
-            fmt == "SPECIAL" || fmt == "TV_SHORT" -> "Special"
+            fmt == "RECAP" -> "Recap"
+            fmt == "TV_SHORT" -> "Short"
+            fmt == "SPECIAL" -> "Special"
             mediaType.equals("series", ignoreCase = true) -> "Series"
             else -> "Anime"
         }
+    }
+
+    private fun resolveEffectiveFilter(
+        groupKey: String,
+        globalSkipFiller: Boolean,
+        perFranchiseSkipFiller: Map<String, Boolean>,
+        perFranchiseContentFilters: Map<String, TimelineContentFilter>
+    ): TimelineContentFilter {
+        perFranchiseContentFilters[groupKey]?.let { return it }
+        val legacySkipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
+        return TimelineContentFilter(includeFillers = !legacySkipFiller)
+    }
+
+    private fun isVerifiedExtraCandidate(
+        franchiseName: String,
+        franchiseMediaTypes: List<String>,
+        title: String,
+        mediaType: String,
+        format: String,
+        totalEpisodes: Int?,
+        isBlueprintVerified: Boolean
+    ): Boolean {
+        val category = TimelineContentClassifier.classifyNodeCategory(
+            format = format,
+            mediaType = mediaType,
+            canonClass = StoryCanonClass.CANON,
+            title = title
+        )
+        if (category.isCore) return true
+        val expectedFamily = when {
+            franchiseMediaTypes.any { it.lowercase(Locale.ROOT) in setOf("manga", "manhwa", "manhua", "comic", "novel") } &&
+                franchiseMediaTypes.none { it.lowercase(Locale.ROOT) in setOf("anime", "series", "movie", "tv") } -> "manga"
+            else -> "video"
+        }
+        return IdentityIntegrityGate.verifyTimelineExtra(
+            franchiseName = franchiseName,
+            expectedMediaFamily = expectedFamily,
+            candidateTitle = title,
+            candidateFormat = format,
+            candidateMediaType = mediaType,
+            candidateEpisodeCount = totalEpisodes,
+            explicitBlueprintMember = isBlueprintVerified
+        ).isVerified
     }
 
     /**
@@ -108,7 +155,8 @@ object StoryTimelineEngine {
         catalog: StoryBlueprintCatalog,
         orderMode: TimelineOrderMode,
         canonMode: CanonMode,
-        collectionId: String? = null
+        collectionId: String? = null,
+        contentFilter: TimelineContentFilter? = null
     ): ResolvedStoryTimeline {
         val currentSummary = details.summary
         val currentKey = CanonicalMediaMatcher.canonicalKey(currentSummary.source, currentSummary.providerId)
@@ -135,14 +183,19 @@ object StoryTimelineEngine {
             title = currentSummary.title
         )
 
+        val effectiveFilter = contentFilter ?: TimelineContentFilter(
+            includeFillers = canonMode == CanonMode.INCLUDE_FILLER
+        )
+
         if (blueprint != null) {
             return resolveFromBlueprint(
                 blueprint = blueprint,
                 liveByKey = liveMap,
                 vaultItems = vaultItems,
                 orderMode = orderMode,
-                canonMode = canonMode,
-                currentDetailKey = currentKey
+                canonMode = CanonMode.fromSkipFiller(!effectiveFilter.includeFillers),
+                currentDetailKey = currentKey,
+                contentFilter = effectiveFilter
             )
         }
 
@@ -177,7 +230,8 @@ object StoryTimelineEngine {
             vaultItems = vaultItems,
             orderMode = orderMode,
             currentDetailKey = currentKey,
-            sourceLabel = sourceLabel
+            sourceLabel = sourceLabel,
+            contentFilter = effectiveFilter
         )
     }
 
@@ -192,7 +246,8 @@ object StoryTimelineEngine {
         globalSkipFiller: Boolean,
         perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
         nowUtcMs: Long = NovaTextUtils.utcNowMs(),
-        extraDiscoveredByUniverse: Map<String, List<UnifiedMediaSummary>> = emptyMap()
+        extraDiscoveredByUniverse: Map<String, List<UnifiedMediaSummary>> = emptyMap(),
+        perFranchiseContentFilters: Map<String, TimelineContentFilter> = emptyMap()
     ): List<EnrichedTimelineHub> {
         val eligible = allItems.filter { it.status != "dropped" }
         if (eligible.isEmpty()) return emptyList()
@@ -250,9 +305,16 @@ object StoryTimelineEngine {
             ) ?: items.first()
             val identity = SmartIdentityEngine.resolveForItem(lead, catalog)
             val blueprint = catalog.blueprints.firstOrNull { it.key == groupKey }
-            val skipFiller = perFranchiseSkipFiller[groupKey] ?: globalSkipFiller
-            val canonMode = CanonMode.fromSkipFiller(skipFiller)
+            val contentFilter = resolveEffectiveFilter(
+                groupKey = groupKey,
+                globalSkipFiller = globalSkipFiller,
+                perFranchiseSkipFiller = perFranchiseSkipFiller,
+                perFranchiseContentFilters = perFranchiseContentFilters
+            )
+            val canonMode = CanonMode.fromSkipFiller(!contentFilter.includeFillers)
 
+            val franchiseMediaTypes = items.map { it.mediaType }
+            val franchiseNameForGate = blueprint?.name ?: identity.franchiseName
             val discoveredExtras = extraDiscoveredByUniverse[groupKey].orEmpty()
                 .filter { cand ->
                     FranchiseCrossCheckGate.isVerifiedForFranchise(
@@ -260,6 +322,14 @@ object StoryTimelineEngine {
                         targetUniverseKey = groupKey,
                         targetBlueprint = blueprint,
                         knownCollectionIds = blueprint?.matchCollectionIds.orEmpty()
+                    ) && isVerifiedExtraCandidate(
+                        franchiseName = franchiseNameForGate,
+                        franchiseMediaTypes = franchiseMediaTypes,
+                        title = cand.title,
+                        mediaType = cand.mediaType,
+                        format = cand.providerFormat.orEmpty(),
+                        totalEpisodes = cand.totalEpisodes,
+                        isBlueprintVerified = false
                     )
                 }
 
@@ -297,10 +367,16 @@ object StoryTimelineEngine {
                     vaultItems = items,
                     orderMode = orderMode,
                     canonMode = canonMode,
-                    currentDetailKey = null
+                    currentDetailKey = null,
+                    contentFilter = contentFilter
                 )
             } else {
                 val itemEntries = items.map { item ->
+                    val inferredFmt = when {
+                        item.isMovie -> "MOVIE"
+                        item.mediaType.equals("manga", true) -> "MANGA"
+                        else -> "TV"
+                    }
                     val sum = UnifiedMediaSummary(
                         source = item.source,
                         providerId = item.providerId.ifBlank { item.id },
@@ -313,7 +389,7 @@ object StoryTimelineEngine {
                             item.runtimeSource.equals("provider", ignoreCase = true) ||
                                 item.runtimeSource.equals("user", ignoreCase = true)
                         },
-                        providerFormat = if (item.isMovie) "MOVIE" else if (item.mediaType == "series") "TV" else "TV",
+                        providerFormat = inferredFmt,
                         airingStatus = item.airingStatus,
                         releaseDate = item.releaseDate,
                         nextAiringAtUtcMs = item.nextAiringAt,
@@ -332,7 +408,8 @@ object StoryTimelineEngine {
                     vaultItems = items,
                     orderMode = orderMode,
                     currentDetailKey = null,
-                    sourceLabel = "Release Date"
+                    sourceLabel = "Release Date",
+                    contentFilter = contentFilter
                 )
             }
 
@@ -395,12 +472,39 @@ object StoryTimelineEngine {
         vaultItems: List<MediaItemEntity>,
         orderMode: TimelineOrderMode,
         canonMode: CanonMode,
-        currentDetailKey: String?
+        currentDetailKey: String?,
+        contentFilter: TimelineContentFilter = TimelineContentFilter(includeFillers = canonMode == CanonMode.INCLUDE_FILLER)
     ): ResolvedStoryTimeline {
         val vaultByKey = CanonicalMediaMatcher.buildVaultMap(vaultItems)
+        val profile = TimelineContentClassifier.resolveProfile(
+            mediaTypes = blueprint.nodes.map { it.mediaType },
+            sources = blueprint.nodes.map { it.source }
+        )
         var hiddenFillerCount = 0
+        var hiddenExtraCount = 0
         var totalCanonEps = 0
         var totalSkippedFillers = 0
+        val availableOptional = mutableSetOf<TimelineContentCategory>()
+        var hasSeries = false
+        var hasMovies = false
+
+        blueprint.nodes.forEach { bn ->
+            val live = liveByKey[bn.canonicalKey]
+            val effectiveFormat = bn.format.ifBlank { live?.providerFormat.orEmpty() }
+            val cat = TimelineContentClassifier.classifyNodeCategory(
+                format = effectiveFormat,
+                mediaType = bn.mediaType,
+                canonClass = bn.canonClass,
+                title = live?.title?.takeIf { it.isNotBlank() } ?: bn.title,
+                runtimeMin = live?.runtimeMin ?: bn.runtimeMin
+            )
+            if (cat == TimelineContentCategory.SERIES) hasSeries = true
+            if (cat == TimelineContentCategory.MOVIES) hasMovies = true
+            if (!cat.isCore) availableOptional.add(cat)
+        }
+        if (blueprint.hasFillerContent) availableOptional.add(TimelineContentCategory.FILLERS)
+
+        val effectiveCanonMode = CanonMode.fromSkipFiller(!contentFilter.includeFillers)
 
         val rawBuilt: List<StoryTimelineNode> = if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
             // Strictly one card per unique canonical entry, sorted oldest -> newest by real-world release date
@@ -435,11 +539,26 @@ object StoryTimelineEngine {
         } else {
             val filtered = mutableListOf<StoryTimelineNode>()
             blueprint.nodes.forEachIndexed { idx, bn ->
-                val isPureFillerNode = bn.canonClass.isPureFiller
-                if (canonMode == CanonMode.CANON_ONLY && isPureFillerNode) {
-                    hiddenFillerCount++
-                    if (bn.episodeStart != null && bn.episodeEnd != null) {
-                        totalSkippedFillers += (bn.episodeEnd - bn.episodeStart + 1).coerceAtLeast(0)
+                val live = liveByKey[bn.canonicalKey]
+                val effectiveFormat = bn.format.ifBlank { live?.providerFormat.orEmpty() }
+                val effectiveTitle = live?.title?.takeIf { it.isNotBlank() } ?: bn.title
+                val category = TimelineContentClassifier.classifyNodeCategory(
+                    format = effectiveFormat,
+                    mediaType = bn.mediaType,
+                    canonClass = bn.canonClass,
+                    title = effectiveTitle,
+                    runtimeMin = live?.runtimeMin ?: bn.runtimeMin
+                )
+                val visible = TimelineContentClassifier.isNodeVisible(category, contentFilter, profile)
+                if (!visible) {
+                    if (bn.canonClass.isPureFiller || category == TimelineContentCategory.FILLERS) {
+                        hiddenFillerCount++
+                        if (bn.episodeStart != null && bn.episodeEnd != null) {
+                            totalSkippedFillers += (bn.episodeEnd - bn.episodeStart + 1).coerceAtLeast(0)
+                        }
+                    }
+                    if (!category.isCore) {
+                        hiddenExtraCount++
                     }
                     return@forEachIndexed
                 }
@@ -447,15 +566,15 @@ object StoryTimelineEngine {
                 val node = buildNode(
                     nodeId = "my_${idx}_${bn.canonicalKey}_${bn.episodeStart ?: 0}",
                     bn = bn,
-                    live = liveByKey[bn.canonicalKey],
+                    live = live,
                     local = vaultByKey[bn.canonicalKey] ?: findFallbackVaultItem(vaultItems, bn),
                     fillerRanges = ranges,
-                    canonMode = canonMode,
+                    canonMode = effectiveCanonMode,
                     useFullSeriesBounds = false,
                     currentDetailKey = currentDetailKey
                 )
                 node.canonEpisodesInSegment?.let { totalCanonEps += it }
-                if (canonMode == CanonMode.CANON_ONLY) {
+                if (effectiveCanonMode == CanonMode.CANON_ONLY) {
                     totalSkippedFillers += node.skippedFillerCount
                 }
                 filtered.add(node)
@@ -474,7 +593,7 @@ object StoryTimelineEngine {
             universeKey = blueprint.key,
             universeName = blueprint.name,
             orderMode = orderMode,
-            canonMode = canonMode,
+            canonMode = effectiveCanonMode,
             isCuratedBlueprint = true,
             hasFillerOption = blueprint.hasFillerContent && orderMode == TimelineOrderMode.MY_ORDER,
             nodes = withUpNext,
@@ -486,7 +605,13 @@ object StoryTimelineEngine {
             nextBreakpointCallout = nextBp,
             progressFraction = frac.coerceIn(0f, 1f),
             sourceLabel = "Curated Order",
-            logoUrl = blueprint.logoUrl
+            logoUrl = blueprint.logoUrl,
+            mediaProfile = profile,
+            contentFilter = contentFilter,
+            availableOptionalCategories = availableOptional,
+            hasSeriesEntries = hasSeries,
+            hasMovieEntries = hasMovies,
+            hiddenExtraNodeCount = hiddenExtraCount
         )
     }
 
@@ -539,6 +664,23 @@ object StoryTimelineEngine {
             formatBadgeFor(live?.providerFormat.orEmpty(), bn.mediaType)
         }
 
+        val effectiveFormat = bn.format.ifBlank { live?.providerFormat.orEmpty() }
+        val resolvedRt = verifiedRuntimeOrNull(upcoming, live?.runtimeMin, local, bn.runtimeMin)
+        val contentCategory = TimelineContentClassifier.classifyNodeCategory(
+            format = effectiveFormat,
+            mediaType = bn.mediaType,
+            canonClass = bn.canonClass,
+            title = resolvedTitle,
+            runtimeMin = resolvedRt
+        )
+        val extraBadge = TimelineContentClassifier.verifiedExtraBadgeLabel(
+            format = effectiveFormat,
+            mediaType = bn.mediaType,
+            canonClass = bn.canonClass,
+            title = resolvedTitle,
+            runtimeMin = resolvedRt
+        )
+
         return StoryTimelineNode(
             nodeId = nodeId,
             source = bn.source,
@@ -553,7 +695,7 @@ object StoryTimelineEngine {
             episodeStart = epStart,
             episodeEnd = epEnd,
             totalEpisodes = totalEp,
-            runtimeMin = verifiedRuntimeOrNull(upcoming, live?.runtimeMin, local, bn.runtimeMin),
+            runtimeMin = resolvedRt,
             canonClass = bn.canonClass,
             isBreakpoint = if (useFullSeriesBounds) false else bn.isBreakpoint,
             breakpointNote = if (useFullSeriesBounds) null else bn.breakpointNote,
@@ -581,7 +723,9 @@ object StoryTimelineEngine {
                 !bn.releaseStatusLabel.isNullOrBlank() -> bn.releaseStatusLabel
                 resolvedRelease.isNotBlank() && MediaTerminology.isFutureReleaseDate(resolvedRelease) -> "SCHEDULED"
                 else -> "UPCOMING"
-            }
+            },
+            contentCategory = contentCategory,
+            extraBadgeLabel = extraBadge
         )
     }
 
@@ -592,13 +736,50 @@ object StoryTimelineEngine {
         vaultItems: List<MediaItemEntity>,
         orderMode: TimelineOrderMode,
         currentDetailKey: String?,
-        sourceLabel: String
+        sourceLabel: String,
+        contentFilter: TimelineContentFilter = TimelineContentFilter.DEFAULT
     ): ResolvedStoryTimeline {
         val vaultByKey = CanonicalMediaMatcher.buildVaultMap(vaultItems)
         val distinct = entries.distinctBy { CanonicalMediaMatcher.canonicalKey(it.first.source, it.first.providerId) }
+        val franchiseMediaTypes = distinct.map { it.first.mediaType }
+        val profile = TimelineContentClassifier.resolveProfile(
+            mediaTypes = franchiseMediaTypes,
+            sources = distinct.map { it.first.source },
+            originCountries = distinct.mapNotNull { it.first.originCountry?.takeIf { c -> c.isNotBlank() } }
+        )
+
+        // Verify live-graph extras through IdentityIntegrityGate so unrelated entries are silently skipped
+        val verifiedDistinct = distinct.filter { (s, relHint) ->
+            val cat = TimelineContentClassifier.classifyNodeCategory(
+                format = s.providerFormat.orEmpty(),
+                mediaType = s.mediaType,
+                canonClass = StoryCanonClass.CANON,
+                title = s.title,
+                relationHint = relHint,
+                runtimeMin = s.runtimeMin
+            )
+            if (cat.isCore || CanonicalMediaMatcher.canonicalKey(s.source, s.providerId) == currentDetailKey) {
+                true
+            } else {
+                val expectedFamily = when {
+                    franchiseMediaTypes.any { it.lowercase(Locale.ROOT) in setOf("manga", "manhwa", "manhua", "comic", "novel") } &&
+                        franchiseMediaTypes.none { it.lowercase(Locale.ROOT) in setOf("anime", "series", "movie", "tv") } -> "manga"
+                    else -> "video"
+                }
+                IdentityIntegrityGate.verifyTimelineExtra(
+                    franchiseName = universeName,
+                    expectedMediaFamily = expectedFamily,
+                    candidateTitle = s.title,
+                    candidateFormat = s.providerFormat.orEmpty(),
+                    candidateMediaType = s.mediaType,
+                    candidateEpisodeCount = s.totalEpisodes,
+                    explicitBlueprintMember = false
+                ).isVerified
+            }
+        }
 
         val sorted = if (orderMode == TimelineOrderMode.RELEASE_ORDER) {
-            distinct.sortedWith(
+            verifiedDistinct.sortedWith(
                 compareBy<Pair<UnifiedMediaSummary, String>>(
                     { if (isUpcomingNode(it.first.airingStatus, it.first.releaseDate)) 1 else 0 },
                     { sortableReleaseDate(it.first.releaseDate) },
@@ -607,7 +788,7 @@ object StoryTimelineEngine {
             )
         } else {
             // My Order fallback for uncurated titles: mainline spine first chronologically, side entries placed chronologically alongside
-            distinct.sortedWith(
+            verifiedDistinct.sortedWith(
                 compareBy<Pair<UnifiedMediaSummary, String>>(
                     { if (isUpcomingNode(it.first.airingStatus, it.first.releaseDate)) 1 else 0 },
                     { sortableReleaseDate(it.first.releaseDate) },
@@ -617,10 +798,38 @@ object StoryTimelineEngine {
             )
         }
 
-        val nodes = sorted.mapIndexed { idx, (s, relHint) ->
+        val availableOptional = mutableSetOf<TimelineContentCategory>()
+        var hasSeries = false
+        var hasMovies = false
+        var hiddenExtraCount = 0
+        var hiddenFillerCount = 0
+
+        val nodes = mutableListOf<StoryTimelineNode>()
+        sorted.forEachIndexed { idx, (s, relHint) ->
             val key = CanonicalMediaMatcher.canonicalKey(s.source, s.providerId)
             val local = vaultByKey[key]
             val upcoming = isUpcomingNode(s.airingStatus, s.releaseDate)
+            val resolvedRt = verifiedRuntimeOrNull(upcoming, s.runtimeMin, local)
+            val category = TimelineContentClassifier.classifyNodeCategory(
+                format = s.providerFormat.orEmpty(),
+                mediaType = s.mediaType,
+                canonClass = StoryCanonClass.CANON,
+                title = s.title,
+                relationHint = relHint,
+                runtimeMin = resolvedRt
+            )
+            if (category == TimelineContentCategory.SERIES) hasSeries = true
+            if (category == TimelineContentCategory.MOVIES) hasMovies = true
+            if (!category.isCore) availableOptional.add(category)
+
+            if (orderMode == TimelineOrderMode.MY_ORDER &&
+                !TimelineContentClassifier.isNodeVisible(category, contentFilter, profile)
+            ) {
+                if (!category.isCore) hiddenExtraCount++
+                if (category == TimelineContentCategory.FILLERS) hiddenFillerCount++
+                return@forEachIndexed
+            }
+
             val isMovie = s.mediaType.equals("movie", ignoreCase = true) || s.providerFormat.equals("MOVIE", ignoreCase = true)
             val completed = when {
                 upcoming || local == null -> false
@@ -630,36 +839,48 @@ object StoryTimelineEngine {
             val badge = FranchiseTimelineResolver.formatBadgeLabel(s, relHint)
                 .takeUnless { it == "Extra" || it.startsWith("SEASON") }
                 ?: formatBadgeFor(s.providerFormat.orEmpty(), s.mediaType)
-            StoryTimelineNode(
-                nodeId = "${orderMode.key}_${idx}_$key",
-                source = s.source,
-                providerId = s.providerId,
+            val extraBadge = TimelineContentClassifier.verifiedExtraBadgeLabel(
+                format = s.providerFormat.orEmpty(),
                 mediaType = s.mediaType,
-                title = s.title,
-                formatBadge = badge,
-                phase = null,
-                releaseDate = s.releaseDate,
-                posterUrl = s.posterUrl ?: local?.posterUrl,
-                accentHex = s.accentHex ?: local?.accentA,
-                totalEpisodes = s.totalEpisodes ?: local?.totalEpisodes,
-                runtimeMin = verifiedRuntimeOrNull(upcoming, s.runtimeMin, local),
                 canonClass = StoryCanonClass.CANON,
-                isBreakpoint = false,
-                isUpcoming = upcoming,
-                isInVault = local != null,
-                localItemId = local?.id,
-                localStatus = local?.status,
-                currentProgress = local?.primaryProgress ?: 0,
-                segmentCompleted = completed,
-                nextAiringAt = s.nextAiringAtUtcMs ?: local?.nextAiringAt,
-                nextAiringEp = s.nextAiringEp ?: local?.nextAiringEp,
-                isCurrentDetail = currentDetailKey != null && key == currentDetailKey,
-                releaseStatusLabel = when {
-                    !upcoming -> null
-                    !s.releaseStatusLabel.isNullOrBlank() -> s.releaseStatusLabel
-                    s.releaseDate.isNotBlank() && MediaTerminology.isFutureReleaseDate(s.releaseDate) -> "SCHEDULED"
-                    else -> "UPCOMING"
-                }
+                title = s.title,
+                relationHint = relHint,
+                runtimeMin = resolvedRt
+            )
+            nodes.add(
+                StoryTimelineNode(
+                    nodeId = "${orderMode.key}_${idx}_$key",
+                    source = s.source,
+                    providerId = s.providerId,
+                    mediaType = s.mediaType,
+                    title = s.title,
+                    formatBadge = badge,
+                    phase = null,
+                    releaseDate = s.releaseDate,
+                    posterUrl = s.posterUrl ?: local?.posterUrl,
+                    accentHex = s.accentHex ?: local?.accentA,
+                    totalEpisodes = s.totalEpisodes ?: local?.totalEpisodes,
+                    runtimeMin = resolvedRt,
+                    canonClass = StoryCanonClass.CANON,
+                    isBreakpoint = false,
+                    isUpcoming = upcoming,
+                    isInVault = local != null,
+                    localItemId = local?.id,
+                    localStatus = local?.status,
+                    currentProgress = local?.primaryProgress ?: 0,
+                    segmentCompleted = completed,
+                    nextAiringAt = s.nextAiringAtUtcMs ?: local?.nextAiringAt,
+                    nextAiringEp = s.nextAiringEp ?: local?.nextAiringEp,
+                    isCurrentDetail = currentDetailKey != null && key == currentDetailKey,
+                    releaseStatusLabel = when {
+                        !upcoming -> null
+                        !s.releaseStatusLabel.isNullOrBlank() -> s.releaseStatusLabel
+                        s.releaseDate.isNotBlank() && MediaTerminology.isFutureReleaseDate(s.releaseDate) -> "SCHEDULED"
+                        else -> "UPCOMING"
+                    },
+                    contentCategory = category,
+                    extraBadgeLabel = extraBadge
+                )
             )
         }
 
@@ -673,15 +894,22 @@ object StoryTimelineEngine {
             universeKey = universeKey,
             universeName = universeName,
             orderMode = orderMode,
-            canonMode = CanonMode.CANON_ONLY,
+            canonMode = CanonMode.fromSkipFiller(!contentFilter.includeFillers),
             isCuratedBlueprint = false,
-            hasFillerOption = false,
+            hasFillerOption = (TimelineContentCategory.FILLERS in availableOptional) && orderMode == TimelineOrderMode.MY_ORDER,
             nodes = withUpNext,
+            hiddenFillerNodeCount = hiddenFillerCount,
             completedNodeCount = completedCount,
             upNextNodeIndex = upNextIdx,
             nextBreakpointCallout = null,
             progressFraction = frac.coerceIn(0f, 1f),
-            sourceLabel = if (orderMode == TimelineOrderMode.RELEASE_ORDER) "Release Date" else sourceLabel
+            sourceLabel = if (orderMode == TimelineOrderMode.RELEASE_ORDER) "Release Date" else sourceLabel,
+            mediaProfile = profile,
+            contentFilter = contentFilter,
+            availableOptionalCategories = availableOptional,
+            hasSeriesEntries = hasSeries,
+            hasMovieEntries = hasMovies,
+            hiddenExtraNodeCount = hiddenExtraCount
         )
     }
 

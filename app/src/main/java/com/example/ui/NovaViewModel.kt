@@ -316,6 +316,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _timelineFillerOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val timelineFillerOverrides: StateFlow<Map<String, Boolean>> = _timelineFillerOverrides.asStateFlow()
 
+    private val _timelineContentFilters = MutableStateFlow<Map<String, com.example.domain.TimelineContentFilter>>(emptyMap())
+    val timelineContentFilters: StateFlow<Map<String, com.example.domain.TimelineContentFilter>> = _timelineContentFilters.asStateFlow()
+
     private val _pendingTimelineFocusKey = MutableStateFlow<String?>(null)
     val pendingTimelineFocusKey: StateFlow<String?> = _pendingTimelineFocusKey.asStateFlow()
 
@@ -553,17 +556,26 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         combine(activeItems, _blueprintCatalog, _timelineOrderMode) { items, catalog, orderMode ->
             Triple(items, catalog, orderMode)
         },
-        combine(_timelineSkipFiller, _timelineFillerOverrides, _discoveredUpcomingByUniverse) { skip, overrides, discovered ->
-            Triple(skip, overrides, discovered)
+        combine(_timelineSkipFiller, _timelineFillerOverrides, _discoveredUpcomingByUniverse, _timelineContentFilters) { skip, overrides, discovered, contentFilters ->
+            listOf(skip, overrides, discovered, contentFilters)
         }
-    ) { (items, catalog, orderMode), (skipFiller, fillerOverrides, discovered) ->
+    ) { (items, catalog, orderMode), packed ->
+        @Suppress("UNCHECKED_CAST")
+        val skipFiller = packed[0] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val fillerOverrides = packed[1] as Map<String, Boolean>
+        @Suppress("UNCHECKED_CAST")
+        val discovered = packed[2] as Map<String, List<UnifiedMediaSummary>>
+        @Suppress("UNCHECKED_CAST")
+        val contentFilters = packed[3] as Map<String, com.example.domain.TimelineContentFilter>
         com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
             allItems = items,
             catalog = catalog,
             orderMode = orderMode,
             globalSkipFiller = skipFiller,
             perFranchiseSkipFiller = fillerOverrides,
-            extraDiscoveredByUniverse = discovered
+            extraDiscoveredByUniverse = discovered,
+            perFranchiseContentFilters = contentFilters
         )
     }
         .flowOn(Dispatchers.Default)
@@ -766,6 +778,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _dismissedReminders.value = parseDismissals(repo.getSetting(NovaRepository.KEY_REMINDER_DISMISSALS, "{}"))
         _timelineSkipFiller.value = repo.getTimelineSkipFiller()
         _timelineFillerOverrides.value = repo.getTimelineFillerOverrides()
+        _timelineContentFilters.value = repo.getTimelineContentFilters()
         _hasPreRestoreSnapshot.value = repo.hasPreRestoreSnapshot()
         _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
         _remindMeKeys.value = repo.getRemindMeKeys()
@@ -4432,14 +4445,54 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleFranchiseFiller(franchiseKey: String) {
-        val current = _timelineFillerOverrides.value[franchiseKey] ?: _timelineSkipFiller.value
-        val updated = _timelineFillerOverrides.value.toMutableMap().apply {
-            put(franchiseKey, !current)
+        val currentFilter = _timelineContentFilters.value[franchiseKey]
+            ?: com.example.domain.TimelineContentFilter(
+                includeFillers = !(_timelineFillerOverrides.value[franchiseKey] ?: _timelineSkipFiller.value)
+            )
+        setFranchiseContentFilter(
+            franchiseKey = franchiseKey,
+            category = com.example.domain.TimelineContentCategory.FILLERS,
+            enabled = !currentFilter.includeFillers
+        )
+    }
+
+    fun setFranchiseContentFilter(
+        franchiseKey: String,
+        category: com.example.domain.TimelineContentCategory,
+        enabled: Boolean
+    ) {
+        val currentFilter = _timelineContentFilters.value[franchiseKey]
+            ?: com.example.domain.TimelineContentFilter(
+                includeFillers = !(_timelineFillerOverrides.value[franchiseKey] ?: _timelineSkipFiller.value)
+            )
+        val updatedFilter = currentFilter.withToggle(category, enabled)
+        val updatedFiltersMap = _timelineContentFilters.value.toMutableMap().apply {
+            put(franchiseKey, updatedFilter)
         }
-        _timelineFillerOverrides.value = updated
-        viewModelScope.launch { repo.saveTimelineFillerOverrides(updated) }
-        val msg = if (!current) "Showing canon episodes only" else "Showing filler episodes too"
-        showToast(msg, accent = FrostCyan, coalescingKey = "filler_toggle_$franchiseKey")
+        _timelineContentFilters.value = updatedFiltersMap
+        viewModelScope.launch { repo.saveTimelineContentFilters(updatedFiltersMap) }
+
+        if (category == com.example.domain.TimelineContentCategory.FILLERS) {
+            val updatedLegacy = _timelineFillerOverrides.value.toMutableMap().apply {
+                put(franchiseKey, !enabled)
+            }
+            _timelineFillerOverrides.value = updatedLegacy
+            viewModelScope.launch { repo.saveTimelineFillerOverrides(updatedLegacy) }
+        }
+    }
+
+    fun resetFranchiseContentFilter(franchiseKey: String) {
+        val updatedFiltersMap = _timelineContentFilters.value.toMutableMap().apply {
+            put(franchiseKey, com.example.domain.TimelineContentFilter.DEFAULT)
+        }
+        _timelineContentFilters.value = updatedFiltersMap
+        viewModelScope.launch { repo.saveTimelineContentFilters(updatedFiltersMap) }
+
+        val updatedLegacy = _timelineFillerOverrides.value.toMutableMap().apply {
+            put(franchiseKey, true)
+        }
+        _timelineFillerOverrides.value = updatedLegacy
+        viewModelScope.launch { repo.saveTimelineFillerOverrides(updatedLegacy) }
     }
 
     fun openTimelineNodeDetails(node: StoryTimelineNode) {

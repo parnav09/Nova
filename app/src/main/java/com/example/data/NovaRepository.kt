@@ -979,7 +979,23 @@ class NovaRepository(
             updatedAt = now,
             lastProgressAt = now
         )
-        return addItem(item)
+        val outcome = addItem(item)
+        if (outcome is AddItemOutcome.Added && summary.synopsis.isNotBlank()) {
+            runCatching {
+                val teaser = com.example.domain.SpoilerTeaserEngine.distill(
+                    title = summary.title,
+                    mediaType = authoritativeType,
+                    rawSynopsis = summary.synopsis,
+                    source = summary.source,
+                    providerId = summary.providerId,
+                    explicitSeason = summary.seasonNumber,
+                    genres = summary.genres,
+                    verified = true
+                )
+                saveSpoilerTeaser(teaser)
+            }
+        }
+        return outcome
     }
 
     suspend fun updateItemAndTags(item: MediaItemEntity, tagNames: List<String>? = null) {
@@ -2174,6 +2190,48 @@ class NovaRepository(
         dao.upsertSetting(SettingEntity(KEY_TIMELINE_FILLER_OVERRIDES, obj.toString()))
     }
 
+    suspend fun getTimelineContentFilters(): Map<String, com.example.domain.TimelineContentFilter> {
+        val storedRaw = dao.getSetting(KEY_TIMELINE_CONTENT_FILTERS)
+        val decoded = com.example.domain.TimelineContentFilter.decodeMap(storedRaw).toMutableMap()
+        // Auto-migrate any legacy filler-only overrides that haven't moved to the new schema yet
+        val legacyOverrides = getTimelineFillerOverrides()
+        var migrated = false
+        legacyOverrides.forEach { (key, skipFiller) ->
+            if (key !in decoded) {
+                decoded[key] = com.example.domain.TimelineContentFilter(includeFillers = !skipFiller)
+                migrated = true
+            }
+        }
+        if (migrated) {
+            saveTimelineContentFilters(decoded)
+        }
+        return decoded
+    }
+
+    suspend fun saveTimelineContentFilters(filters: Map<String, com.example.domain.TimelineContentFilter>) {
+        val encoded = com.example.domain.TimelineContentFilter.encodeMap(filters)
+        dao.upsertSetting(SettingEntity(KEY_TIMELINE_CONTENT_FILTERS, encoded))
+    }
+
+    suspend fun saveSpoilerTeaser(teaser: com.example.domain.SpoilerTeaserResult) {
+        if (teaser.verifiedKey.isBlank() || teaser.hookText.isBlank()) return
+        val now = NovaTextUtils.utcNowMs()
+        dao.upsertMetaCache(
+            MetaCacheEntity(
+                key = teaser.verifiedKey,
+                json = teaser.toJson(),
+                fetchedAt = now,
+                expiresAt = now + (30L * 24L * 3_600_000L)
+            )
+        )
+    }
+
+    suspend fun loadSpoilerTeaser(cacheKey: String): com.example.domain.SpoilerTeaserResult? {
+        if (cacheKey.isBlank()) return null
+        val row = dao.getMetaCache(cacheKey) ?: return null
+        return com.example.domain.SpoilerTeaserResult.fromJson(row.json)
+    }
+
     suspend fun getRemindMeKeys(): Set<String> = runCatching {
         val raw = dao.getSetting(KEY_REMIND_ME_KEYS) ?: return emptySet()
         parseJsonStringList(raw).map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
@@ -2385,11 +2443,18 @@ class NovaRepository(
         }.getOrDefault(emptyList())
     }
 
-    suspend fun loadDetailsWithCache(source: String, providerId: String, mediaType: String, width: Int): ProviderResult<UnifiedMediaDetails> {
-        val cacheKey = "details:$source:$providerId"
+    suspend fun loadDetailsWithCache(
+        source: String,
+        providerId: String,
+        mediaType: String,
+        width: Int,
+        seasonNumber: Int? = null
+    ): ProviderResult<UnifiedMediaDetails> {
+        val seasonSuffix = if (source == "tmdb" && seasonNumber != null && seasonNumber > 0) ":s$seasonNumber" else ""
+        val cacheKey = "details:$source:$providerId$seasonSuffix"
         return singleFlight.run(cacheKey) {
             val rawResult = when (source) {
-                "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width)
+                "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width, seasonNumber = seasonNumber)
                 else -> aniList.fetchDetails(providerId)
             }
             if (rawResult is ProviderResult.Success) {
@@ -2459,7 +2524,7 @@ class NovaRepository(
         val cleanSource = item.source.lowercase().trim()
         val cleanProviderId = item.providerId.trim()
         if (cleanSource in setOf("tmdb", "anilist") && cleanProviderId.isNotBlank()) {
-            when (val res = loadDetailsWithCache(cleanSource, cleanProviderId, item.mediaType, posterWidth)) {
+            when (val res = loadDetailsWithCache(cleanSource, cleanProviderId, item.mediaType, posterWidth, seasonNumber = item.season)) {
                 is ProviderResult.Success -> {
                     val synced = syncItemFromProviderSummary(
                         itemId = item.id,
@@ -2467,6 +2532,23 @@ class NovaRepository(
                         explicitAiredCount = res.data.airedCount,
                         remoteDetails = res.data
                     )
+                    // Silently distill & cache verified mystery spoiler teaser during add / Timeline Builder hydration
+                    val synopsisForTeaser = res.data.fullSynopsis.ifBlank { res.data.summary.synopsis }
+                    if (synopsisForTeaser.isNotBlank()) {
+                        runCatching {
+                            val teaser = com.example.domain.SpoilerTeaserEngine.distill(
+                                title = res.data.summary.title.ifBlank { item.title },
+                                mediaType = res.data.summary.mediaType.ifBlank { item.mediaType },
+                                rawSynopsis = synopsisForTeaser,
+                                source = cleanSource,
+                                providerId = cleanProviderId,
+                                explicitSeason = item.season,
+                                genres = res.data.summary.genres,
+                                verified = true
+                            )
+                            saveSpoilerTeaser(teaser)
+                        }
+                    }
                     if (synced != null && !synced.posterUrl.isNullOrBlank()) {
                         return synced
                     }
@@ -2927,6 +3009,7 @@ class NovaRepository(
         const val KEY_RECENT_SEARCHES = "universe_recent_searches_json"
         const val KEY_TIMELINE_SKIP_FILLER = "timeline_skip_filler"
         const val KEY_TIMELINE_FILLER_OVERRIDES = "timeline_filler_overrides_json"
+        const val KEY_TIMELINE_CONTENT_FILTERS = "timeline_content_filters_json"
         const val KEY_RADAR_LAST_RUN_AT = "radar_last_run_at"
         const val KEY_NOTIF_STATUS_WATCHING = "notif_status_watching"
         const val KEY_NOTIF_STATUS_WATCHLIST = "notif_status_watchlist"

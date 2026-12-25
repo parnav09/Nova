@@ -406,6 +406,7 @@ class AniListClient(
                 }
             }
             val castComplete = charEdges != null
+            val verifiedCast = com.example.domain.CastPortraitGate.verifyAndRankCast(cast, summary.mediaType)
 
             val directEdges = mutableListOf<FranchiseGraphEdge>()
             val nonFranchiseRelations = mutableListOf<UnifiedRelation>()
@@ -446,7 +447,7 @@ class AniListClient(
                 summary = summary,
                 fullSynopsis = fullSynopsis,
                 airedCount = airedCount,
-                cast = cast,
+                cast = verifiedCast,
                 castComplete = castComplete,
                 rootNode = rootNode,
                 initialFrontier = initialFrontier,
@@ -1450,7 +1451,12 @@ class TmdbClient(
         )
     }
 
-    suspend fun fetchDetails(providerId: String, mediaType: String, posterWidth: Int = 500): ProviderResult<UnifiedMediaDetails> =
+    suspend fun fetchDetails(
+        providerId: String,
+        mediaType: String,
+        posterWidth: Int = 500,
+        seasonNumber: Int? = null
+    ): ProviderResult<UnifiedMediaDetails> =
         withContext(Dispatchers.IO) {
             if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB key not configured")
             if (isCoolingDown()) {
@@ -1551,6 +1557,18 @@ class TmdbClient(
                                     )
                                 }
                             }
+                        }
+                        val verifiedCast = run {
+                            val resolvedCast = if (!isMovie && seasonNumber != null && seasonNumber > 0) {
+                                val seasonCast = fetchSeasonCreditsOrEmpty(providerId, seasonNumber)
+                                if (seasonCast.isNotEmpty()) seasonCast else cast
+                            } else {
+                                cast
+                            }
+                            com.example.domain.CastPortraitGate.verifyAndRankCast(
+                                resolvedCast,
+                                if (isMovie) "movie" else if (country.equals("KR", true)) "kdrama" else "series"
+                            )
                         }
 
                         val seasons = mutableListOf<UnifiedSeasonInfo>()
@@ -1662,7 +1680,7 @@ class TmdbClient(
                                 fullSynopsis = fullSynopsis,
                                 network = network,
                                 totalSeasons = totalSeasons,
-                                cast = cast,
+                                cast = verifiedCast,
                                 seasons = regularSeasons,
                                 extras = specialSeasonsExtras,
                                 belongsToCollectionId = belongsToCollectionId,
@@ -1683,6 +1701,40 @@ class TmdbClient(
             }
             lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
         }
+
+    /**
+     * Fetches season-scoped TMDB credits (`/tv/{id}/season/{s}/credits`) so K-Dramas and
+     * multi-season live-action series show the exact actors for the active season.
+     * Falls back silently to an empty list when unavailable.
+     */
+    private suspend fun fetchSeasonCreditsOrEmpty(providerId: String, seasonNumber: Int): List<UnifiedCastMember> =
+        runCatching {
+            rateLimiter.awaitSlot()
+            val req = buildRequest("/tv/$providerId/season/$seasonNumber/credits?language=en-US")
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (!res.isSuccessful) return@runCatching emptyList()
+                val obj = JSONObject(res.body?.string().orEmpty())
+                val arr = obj.optJSONArray("cast") ?: return@runCatching emptyList()
+                buildList {
+                    for (i in 0 until arr.length().coerceAtMost(80)) {
+                        val c = arr.optJSONObject(i) ?: continue
+                        val name = c.optString("name", "").trim()
+                        if (name.isBlank()) continue
+                        val pid = c.optInt("id", 0).takeIf { it > 0 }?.let { "tmdb_p:$it" }.orEmpty()
+                        add(
+                            UnifiedCastMember(
+                                name = name,
+                                role = c.optString("character", ""),
+                                imageUrl = imageUrl(c.optString("profile_path"), 780),
+                                id = pid,
+                                roleCategory = if (i < 6) "MAIN" else "CAST",
+                                order = c.optInt("order", i)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
 
     /**
      * Fetches a TMDB movie collection (`/collection/{id}`) so uncurated film franchises

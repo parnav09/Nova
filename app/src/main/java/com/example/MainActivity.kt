@@ -771,6 +771,7 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val pendingTimelineFocusKey by viewModel.pendingTimelineFocusKey.collectAsStateWithLifecycle()
     val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
     val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+    val timelineContentFilters by viewModel.timelineContentFilters.collectAsStateWithLifecycle()
     val franchiseLogos by viewModel.franchiseLogos.collectAsStateWithLifecycle()
     val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
     val timelineHubs by viewModel.timelineHubs.collectAsStateWithLifecycle()
@@ -788,7 +789,10 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onConsumePendingFocus = viewModel::consumePendingTimelineFocus,
         globalSkipFiller = timelineSkipFiller,
         perFranchiseSkipFiller = timelineFillerOverrides,
+        perFranchiseContentFilters = timelineContentFilters,
         onToggleFranchiseFiller = viewModel::toggleFranchiseFiller,
+        onSetContentFilter = viewModel::setFranchiseContentFilter,
+        onResetContentFilter = viewModel::resetFranchiseContentFilter,
         onOpenDetails = viewModel::openDetailsForItem,
         onOpenTimelineNode = viewModel::openTimelineNodeDetails,
         onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,

@@ -607,10 +607,33 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Synopsis Card with interactive 3-tap "Tap to Shatter" Spoiler Shield
+                    // Synopsis Card with interactive 10-tap mysterious Spoilers Ahead shatter shield
                     if (fullSynopsis.length > hook.length + 12) {
+                        val teaserSource = localItem?.source ?: fallbackSummary?.source.orEmpty()
+                        val teaserProviderId = localItem?.providerId ?: fallbackSummary?.providerId.orEmpty()
+                        val teaserSeason = localItem?.season ?: fallbackSummary?.seasonNumber
+                        val spoilerTeaser = remember(
+                            title,
+                            mediaType,
+                            fullSynopsis,
+                            teaserSource,
+                            teaserProviderId,
+                            teaserSeason,
+                            genres
+                        ) {
+                            com.example.domain.SpoilerTeaserEngine.distill(
+                                title = title,
+                                mediaType = mediaType,
+                                rawSynopsis = fullSynopsis,
+                                source = teaserSource,
+                                providerId = teaserProviderId,
+                                explicitSeason = teaserSeason,
+                                genres = genres,
+                                verified = true
+                            )
+                        }
                         com.example.ui.components.SpoilerShatterShield(
-                            fullSynopsis = fullSynopsis,
+                            teaser = spoilerTeaser,
                             itemKey = localItem?.id ?: "${fallbackSummary?.source}:${fallbackSummary?.providerId}",
                             soundEnabled = tier.hapticsEnabled
                         )
@@ -982,49 +1005,34 @@ fun DetailsScreen(
                                 }
                             }
                         }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             items(previewCast, key = { com.example.domain.CastSyncEngine.memberKey(it) }) { member ->
                                 Column(
                                     modifier = Modifier
-                                        .width(84.dp)
+                                        .width(78.dp)
                                         .clickable {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                             showCastSheet = true
                                         },
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(66.dp)
-                                            .clip(CircleShape)
-                                            .background(GlassFillBright)
-                                            .border(0.85.dp, GlassBorder, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (!member.imageUrl.isNullOrBlank()) {
-                                            AsyncImage(
-                                                model = PosterUrlUpgrader.upgradeForWidth(member.imageUrl, 342, isBackdrop = false),
-                                                contentDescription = member.name,
-                                                contentScale = ContentScale.Crop,
-                                                filterQuality = FilterQuality.High,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            Text(member.name.take(1), color = PureWhite, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    Text(member.name, color = TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(member.role, color = TextTertiary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (member.secondaryLabel.isNotBlank()) {
-                                        Text(
-                                            member.secondaryLabel,
-                                            color = FrostCyan.copy(alpha = 0.78f),
-                                            fontSize = 9.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                                    com.example.ui.components.CastPortraitAvatar(
+                                        name = member.name,
+                                        imageUrl = member.imageUrl,
+                                        size = 66.dp,
+                                        contentDescription = member.name
+                                    )
+                                    Text(
+                                        text = member.name,
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        lineHeight = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }

@@ -43,25 +43,28 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
+import com.example.domain.SpoilerTeaserResult
 import com.example.ui.design.rememberNovaHaptics
-import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.FrostCyan
-import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.InterFontFamily
+import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.Onyx
 import com.example.ui.theme.PerformanceTier
-import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SpoilerGlassRed
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import kotlinx.coroutines.Dispatchers
@@ -71,15 +74,23 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
+/** Normalized tap impact coordinate inside the Spoilers Ahead glass bar. */
+data class ImpactPoint(
+    val normX: Float,
+    val normY: Float,
+    val stage: Int
+)
+
 /**
- * Pure state machine governing the 3-tap shatterable Spoiler Shield.
- * Easy to unit-test independently of Compose rendering.
+ * Pure state machine governing the fixed 10-tap mysterious glass-shatter shield.
+ * Keeps multi-point impact history so fractures accumulate organically where the user taps.
  */
 data class SpoilerShieldState(
     val tapCount: Int = 0,
     val requiredTaps: Int = DEFAULT_REQUIRED_TAPS,
     val impactNormX: Float = 0.5f,
-    val impactNormY: Float = 0.5f
+    val impactNormY: Float = 0.5f,
+    val impactHistory: List<ImpactPoint> = emptyList()
 ) {
     val isShattered: Boolean get() = tapCount >= requiredTaps
     val crackLevel: Int get() = tapCount.coerceIn(0, requiredTaps)
@@ -87,33 +98,44 @@ data class SpoilerShieldState(
 
     fun registerTap(normX: Float = impactNormX, normY: Float = impactNormY): SpoilerShieldState {
         if (isShattered) return this
+        val nextCount = (tapCount + 1).coerceAtMost(requiredTaps)
+        val cx = normX.coerceIn(0.08f, 0.92f)
+        val cy = normY.coerceIn(0.16f, 0.84f)
         return copy(
-            tapCount = (tapCount + 1).coerceAtMost(requiredTaps),
-            impactNormX = normX.coerceIn(0.12f, 0.88f),
-            impactNormY = normY.coerceIn(0.18f, 0.82f)
+            tapCount = nextCount,
+            impactNormX = cx,
+            impactNormY = cy,
+            impactHistory = impactHistory + ImpactPoint(cx, cy, nextCount)
         )
     }
 
     companion object {
-        const val DEFAULT_REQUIRED_TAPS = 3
+        const val DEFAULT_REQUIRED_TAPS = 10
     }
 }
 
+private val GlassObsidian = Color(0xFF0E1017)
+private val GlassObsidianStrained = Color(0xFF141824)
+private val GlassEdgeSilver = Color(0xFFD5DCE8)
+private val GlassIceLeak = Color(0xFF9AC8E8)
+private val HighlightChampagne = Color(0xFFE5C996)
+
 /**
- * Interactive 3-tap "Tap to Shatter" Spoiler Shield with:
- * - Procedural radiating glass fracture lines escalating across taps 1 -> 2 -> 3
- * - Recoil shake & subtle crimson-cyan tension tint shift
- * - Outward glass shard/spark burst on final shatter (gracefully simplified in Eco-Vault)
- * - Progressive haptics and subtle crack audio (respects system mute & app settings)
+ * Mysterious 10-tap "Spoilers Ahead" glass-shatter shield.
+ *
+ * Strictly displays ONLY the lock icon + "Spoilers Ahead" while locked/cracking
+ * (no hint text, no tap countdown, no progress dashes/dots).
+ * Shattering on tap 10 reveals the verified, season-scoped mystery teaser with
+ * 1-2 subtly emphasized intrigue phrases.
  */
 @Composable
 fun SpoilerShatterShield(
-    fullSynopsis: String,
+    teaser: SpoilerTeaserResult,
     itemKey: Any?,
     soundEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    val tier = com.example.ui.theme.LocalNovaTier.current
+    val tier = LocalNovaTier.current
     val view = LocalView.current
     val context = LocalContext.current
     val haptics = rememberNovaHaptics()
@@ -121,56 +143,105 @@ fun SpoilerShatterShield(
 
     var shieldState by remember(itemKey) { mutableStateOf(SpoilerShieldState()) }
     val shakeX = remember(itemKey) { Animatable(0f) }
+    val shakeY = remember(itemKey) { Animatable(0f) }
+    val lockRotation = remember(itemKey) { Animatable(0f) }
     val flashAlpha = remember(itemKey) { Animatable(0f) }
-    val burstProgress = remember(itemKey) { Animatable(0f) }
+    val shatterProgress = remember(itemKey) { Animatable(0f) }
 
     val isEcoVault = tier.activeTier == PerformanceTier.ECO_VAULT || tier.reducedMotion
     val cardShape = RoundedCornerShape(20.dp)
 
     LaunchedEffect(shieldState.tapCount) {
-        if (shieldState.tapCount == 0) return@LaunchedEffect
-        val intensity = when (shieldState.tapCount) {
-            1 -> 5.5f
-            2 -> 10.5f
-            else -> 14f
-        }
+        val stage = shieldState.crackLevel
+        if (stage == 0) return@LaunchedEffect
+
         if (!isEcoVault) {
-            flashAlpha.snapTo(if (shieldState.isShattered) 0.55f else 0.24f)
-            launch { flashAlpha.animateTo(0f, tween(if (shieldState.isShattered) 340 else 190)) }
-            if (shieldState.isShattered) {
-                burstProgress.snapTo(0f)
-                launch { burstProgress.animateTo(1f, tween(420)) }
+            val horizIntensity = when {
+                shieldState.isShattered -> 16f
+                stage >= 7 -> 7.5f + (stage - 7) * 2.2f
+                stage >= 4 -> 3.8f + (stage - 4) * 1.1f
+                else -> 1.4f + stage * 0.6f
             }
+            val vertIntensity = if (stage >= 7 || shieldState.isShattered) horizIntensity * 0.28f else 0f
+
+            // Restrained silver/ice sheen pulse (no loud neon flash)
+            flashAlpha.snapTo(
+                when {
+                    shieldState.isShattered -> 0.34f
+                    stage >= 7 -> 0.16f
+                    stage >= 4 -> 0.09f
+                    else -> 0.05f
+                }
+            )
+            launch { flashAlpha.animateTo(0f, tween(if (shieldState.isShattered) 360 else 160)) }
+
+            if (shieldState.isShattered) {
+                shatterProgress.snapTo(0f)
+                launch { shatterProgress.animateTo(1f, tween(520)) }
+            }
+
             launch {
-                shakeX.snapTo(intensity)
-                shakeX.animateTo(-intensity * 0.7f, tween(42))
-                shakeX.animateTo(intensity * 0.45f, tween(42))
+                shakeX.snapTo(horizIntensity)
+                shakeX.animateTo(-horizIntensity * 0.72f, tween(38))
+                shakeX.animateTo(horizIntensity * 0.44f, tween(36))
+                if (stage >= 7) {
+                    shakeX.animateTo(-horizIntensity * 0.24f, tween(32))
+                }
                 shakeX.animateTo(0f, spring(stiffness = Spring.StiffnessHigh))
+            }
+            if (vertIntensity > 0f) {
+                launch {
+                    shakeY.snapTo(-vertIntensity)
+                    shakeY.animateTo(vertIntensity * 0.65f, tween(36))
+                    shakeY.animateTo(0f, spring(stiffness = Spring.StiffnessHigh))
+                }
+            }
+            if (stage >= 5 && !shieldState.isShattered) {
+                val jitter = (stage - 4) * 2.4f * if (stage % 2 == 0) 1f else -1f
+                launch {
+                    lockRotation.snapTo(jitter)
+                    lockRotation.animateTo(-jitter * 0.55f, tween(45))
+                    lockRotation.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                }
             }
         }
     }
 
-    val glassTint = when {
-        shieldState.isShattered -> Onyx
-        shieldState.crackLevel == 2 -> Color(0xFF28121B)
-        shieldState.crackLevel == 1 -> Color(0xFF241219)
-        else -> SpoilerGlassRed
+    val stageFraction = shieldState.crackLevel.toFloat() / shieldState.requiredTaps.toFloat()
+    val glassBrush = if (shieldState.isShattered) {
+        Brush.verticalGradient(listOf(Onyx, Onyx))
+    } else {
+        Brush.linearGradient(
+            listOf(
+                lerpColor(GlassObsidian, GlassObsidianStrained, stageFraction),
+                Color(0xFF0A0C12),
+                lerpColor(Color(0xFF10121B), Color(0xFF182030), stageFraction * 0.85f)
+            )
+        )
     }
-    val borderTint = when {
-        shieldState.isShattered -> GlassBorder
-        shieldState.crackLevel == 2 -> FrostCyan.copy(alpha = 0.55f)
-        shieldState.crackLevel == 1 -> AlertDotRed.copy(alpha = 0.65f)
-        else -> AlertDotRed.copy(alpha = 0.45f)
+    val borderColor = when {
+        shieldState.isShattered -> Color(0x1EFFFFFF)
+        shieldState.crackLevel >= 7 -> GlassIceLeak.copy(alpha = 0.44f + (shieldState.crackLevel - 7) * 0.08f)
+        shieldState.crackLevel >= 4 -> GlassEdgeSilver.copy(alpha = 0.28f + (shieldState.crackLevel - 4) * 0.05f)
+        shieldState.crackLevel >= 1 -> GlassEdgeSilver.copy(alpha = 0.20f)
+        else -> Color(0x28FFFFFF)
+    }
+
+    val annotatedHook = remember(teaser.hookText, teaser.highlightedPhrases) {
+        buildHighlightedTeaser(teaser.hookText, teaser.highlightedPhrases)
     }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .graphicsLayer { translationX = shakeX.value }
+            .graphicsLayer {
+                translationX = shakeX.value
+                translationY = shakeY.value
+            }
             .clip(cardShape)
-            .background(glassTint)
-            .border(1.dp, borderTint, cardShape)
-            .pointerInput(itemKey, shieldState.isShattered, soundEnabled, tier.hapticsEnabled) {
+            .background(glassBrush)
+            .border(width = if (shieldState.crackLevel >= 7 && !shieldState.isShattered) 1.dp else 0.85.dp, color = borderColor, shape = cardShape)
+            .pointerInput(itemKey, shieldState.isShattered, soundEnabled, tier.hapticsEnabled, isEcoVault) {
                 detectTapGestures { offset ->
                     if (!shieldState.isShattered) {
                         val nx = if (size.width > 0) offset.x / size.width else 0.5f
@@ -179,7 +250,8 @@ fun SpoilerShatterShield(
                         shieldState = next
                         when {
                             next.isShattered -> haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                            next.crackLevel >= 2 -> haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            next.crackLevel >= 8 -> haptics.thud(view, tier.hapticsEnabled, tier.activeTier)
+                            next.crackLevel >= 5 -> haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             else -> haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                         }
                         if (soundEnabled && tier.hapticsEnabled) {
@@ -192,143 +264,302 @@ fun SpoilerShatterShield(
             }
             .testTag("spoiler_shield_card")
     ) {
-        // Procedural glass crack fracture & spark burst Canvas overlay
+        // Multi-point progressive fracture artwork (stages 1 -> 9)
         if (!shieldState.isShattered && shieldState.crackLevel > 0) {
             Canvas(modifier = Modifier.matchParentSize()) {
-                val origin = Offset(size.width * shieldState.impactNormX, size.height * shieldState.impactNormY)
-                val maxR = size.width.coerceAtLeast(size.height) * 0.9f
-                val rng = Random(itemKey.hashCode() * 31 + 17)
-                val primaryRays = if (shieldState.crackLevel == 1) 5 else 9
-                val crackColor = if (shieldState.crackLevel >= 2) {
-                    Color(0xD8E8FAFF)
-                } else {
-                    Color(0xB8FFFFFF)
-                }
-                val glowColor = if (shieldState.crackLevel >= 2) {
-                    FrostCyan.copy(alpha = 0.28f)
-                } else {
-                    AlertDotRed.copy(alpha = 0.26f)
-                }
-                repeat(primaryRays) { i ->
-                    val angle = (2.0 * PI * i / primaryRays) + (rng.nextFloat() - 0.5f) * 0.45
-                    val reach = maxR * (if (shieldState.crackLevel == 1) 0.36f else 0.78f) * (0.65f + rng.nextFloat() * 0.45f)
-                    val mid = Offset(
-                        origin.x + cos(angle).toFloat() * reach * 0.46f + (rng.nextFloat() - 0.5f) * 14f,
-                        origin.y + sin(angle).toFloat() * reach * 0.46f + (rng.nextFloat() - 0.5f) * 14f
-                    )
-                    val tip = Offset(
-                        origin.x + cos(angle).toFloat() * reach,
-                        origin.y + sin(angle).toFloat() * reach
-                    )
-                    val path = Path().apply {
-                        moveTo(origin.x, origin.y)
-                        lineTo(mid.x, mid.y)
-                        lineTo(tip.x, tip.y)
-                    }
-                    drawPath(path, color = glowColor, style = Stroke(width = 3.2f, cap = StrokeCap.Round))
-                    drawPath(path, color = crackColor, style = Stroke(width = 1.25f, cap = StrokeCap.Round))
+                val stage = shieldState.crackLevel
+                val w = size.width
+                val h = size.height
+                val maxSpan = w.coerceAtLeast(h)
 
-                    if (shieldState.crackLevel >= 2) {
-                        val branchAngle = angle + (if (rng.nextBoolean()) 0.55 else -0.55)
-                        val branchEnd = Offset(
-                            mid.x + cos(branchAngle).toFloat() * reach * 0.32f,
-                            mid.y + sin(branchAngle).toFloat() * reach * 0.32f
+                // Subtle internal backlight leaking through cracks starting at stage 4
+                if (stage >= 4) {
+                    val leakAlpha = ((stage - 3) / 7f) * 0.24f
+                    val lastOrigin = Offset(w * shieldState.impactNormX, h * shieldState.impactNormY)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(GlassIceLeak.copy(alpha = leakAlpha), Color.Transparent),
+                            center = lastOrigin,
+                            radius = maxSpan * (0.28f + stage * 0.045f)
+                        ),
+                        radius = maxSpan * (0.28f + stage * 0.045f),
+                        center = lastOrigin
+                    )
+                }
+
+                // Draw cumulative fractures anchored at every actual impact point
+                shieldState.impactHistory.forEachIndexed { idx, impact ->
+                    val origin = Offset(w * impact.normX, h * impact.normY)
+                    val rng = Random(itemKey.hashCode() * 97 + impact.stage * 31 + idx * 13)
+                    val age = stage - impact.stage
+                    val rayCount = when {
+                        impact.stage <= 3 -> 3 + impact.stage
+                        impact.stage <= 6 -> 5 + (impact.stage - 3)
+                        else -> 7 + (impact.stage - 6)
+                    }.coerceAtMost(10)
+                    val reachFactor = when {
+                        impact.stage <= 3 -> 0.14f + impact.stage * 0.055f + age * 0.018f
+                        impact.stage <= 6 -> 0.26f + (impact.stage - 3) * 0.075f + age * 0.024f
+                        else -> 0.44f + (impact.stage - 6) * 0.09f
+                    }.coerceAtMost(0.95f)
+                    val strokeW = when {
+                        stage >= 7 -> 1.35f
+                        stage >= 4 -> 1.05f
+                        else -> 0.8f
+                    }
+                    val primaryAlpha = (0.34f + stage * 0.055f).coerceAtMost(0.88f)
+                    val crackColor = GlassEdgeSilver.copy(alpha = primaryAlpha)
+                    val edgeGlow = GlassIceLeak.copy(alpha = if (stage >= 4) (0.08f + (stage - 3) * 0.032f) else 0f)
+
+                    repeat(rayCount) { r ->
+                        val angle = (2.0 * PI * r / rayCount) + (rng.nextFloat() - 0.5f) * 0.52
+                        val reach = maxSpan * reachFactor * (0.52f + rng.nextFloat() * 0.58f)
+                        val p1 = Offset(
+                            origin.x + cos(angle).toFloat() * reach * 0.36f + (rng.nextFloat() - 0.5f) * 10f,
+                            origin.y + sin(angle).toFloat() * reach * 0.36f + (rng.nextFloat() - 0.5f) * 10f
                         )
-                        drawLine(crackColor.copy(alpha = 0.7f), mid, branchEnd, strokeWidth = 0.9f, cap = StrokeCap.Round)
+                        val p2 = Offset(
+                            origin.x + cos(angle).toFloat() * reach * 0.72f + (rng.nextFloat() - 0.5f) * 16f,
+                            origin.y + sin(angle).toFloat() * reach * 0.72f + (rng.nextFloat() - 0.5f) * 16f
+                        )
+                        val tip = Offset(
+                            origin.x + cos(angle).toFloat() * reach,
+                            origin.y + sin(angle).toFloat() * reach
+                        )
+                        val path = Path().apply {
+                            moveTo(origin.x, origin.y)
+                            lineTo(p1.x, p1.y)
+                            lineTo(p2.x, p2.y)
+                            lineTo(tip.x, tip.y)
+                        }
+                        if (edgeGlow.alpha > 0.01f) {
+                            drawPath(path, color = edgeGlow, style = Stroke(width = strokeW + 2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        }
+                        drawPath(path, color = crackColor, style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
+
+                        // Branching spider-web fractures (mid & late stages)
+                        if (stage >= 4 && (r % 2 == 0 || stage >= 7)) {
+                            val bAngle = angle + (if (rng.nextBoolean()) 0.58 else -0.58)
+                            val bTip = Offset(
+                                p1.x + cos(bAngle).toFloat() * reach * 0.36f,
+                                p1.y + sin(bAngle).toFloat() * reach * 0.36f
+                            )
+                            drawLine(
+                                color = crackColor.copy(alpha = primaryAlpha * 0.72f),
+                                start = p1,
+                                end = bTip,
+                                strokeWidth = strokeW * 0.72f,
+                                cap = StrokeCap.Round
+                            )
+                            if (stage >= 7) {
+                                val crossAngle = angle + (if (rng.nextBoolean()) -0.78 else 0.78)
+                                val crossTip = Offset(
+                                    p2.x + cos(crossAngle).toFloat() * reach * 0.28f,
+                                    p2.y + sin(crossAngle).toFloat() * reach * 0.28f
+                                )
+                                drawLine(
+                                    color = GlassIceLeak.copy(alpha = 0.55f),
+                                    start = p2,
+                                    end = crossTip,
+                                    strokeWidth = strokeW * 0.65f,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                    }
+
+                    // Crisp micro impact star
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.White.copy(alpha = 0.24f + stage * 0.025f), Color.Transparent),
+                            center = origin,
+                            radius = 12f + stage * 2.4f
+                        ),
+                        radius = 12f + stage * 2.4f,
+                        center = origin
+                    )
+                }
+
+                // Subtle concentric webbing connecting nearby impacts in late tension stages (7-9)
+                if (stage >= 7 && shieldState.impactHistory.size >= 2) {
+                    val tensionAlpha = 0.28f + (stage - 7) * 0.10f
+                    for (i in 1 until shieldState.impactHistory.size) {
+                        val a = Offset(w * shieldState.impactHistory[i - 1].normX, h * shieldState.impactHistory[i - 1].normY)
+                        val b = Offset(w * shieldState.impactHistory[i].normX, h * shieldState.impactHistory[i].normY)
+                        val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f + if (i % 2 == 0) 6f else -6f)
+                        val bridge = Path().apply {
+                            moveTo(a.x, a.y)
+                            lineTo(mid.x, mid.y)
+                            lineTo(b.x, b.y)
+                        }
+                        drawPath(bridge, color = GlassIceLeak.copy(alpha = tensionAlpha), style = Stroke(width = 1.0f, cap = StrokeCap.Round))
                     }
                 }
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        listOf(Color.White.copy(alpha = if (shieldState.crackLevel >= 2) 0.35f else 0.2f), Color.Transparent),
-                        center = origin,
-                        radius = if (shieldState.crackLevel >= 2) 48f else 28f
-                    ),
-                    radius = if (shieldState.crackLevel >= 2) 48f else 28f,
-                    center = origin
-                )
             }
         }
 
-        // Shatter flash & lightweight glass shard particles (skipped in Eco-Vault)
-        if (!isEcoVault && (flashAlpha.value > 0.01f || (shieldState.isShattered && burstProgress.value in 0.01f..0.99f))) {
+        // Refined dark-luxury polygonal glass shard break on final tap 10 (skipped in Eco-Vault)
+        if (!isEcoVault && (flashAlpha.value > 0.01f || (shieldState.isShattered && shatterProgress.value in 0.01f..0.99f))) {
             Canvas(modifier = Modifier.matchParentSize()) {
                 if (flashAlpha.value > 0.01f) {
                     drawRect(
-                        color = (if (shieldState.isShattered) FrostCyan else PureWhite).copy(alpha = flashAlpha.value)
+                        color = (if (shieldState.isShattered) GlassIceLeak else GlassEdgeSilver).copy(alpha = flashAlpha.value)
                     )
                 }
-                if (shieldState.isShattered && burstProgress.value < 1f) {
-                    val t = burstProgress.value
+                if (shieldState.isShattered && shatterProgress.value < 1f) {
+                    val t = shatterProgress.value
+                    val eased = 1f - (1f - t) * (1f - t)
+                    val fade = (1f - t).coerceIn(0f, 1f)
                     val origin = Offset(size.width * shieldState.impactNormX, size.height * shieldState.impactNormY)
-                    val rng = Random(42)
-                    repeat(14) { i ->
-                        val angle = (2.0 * PI * i / 14) + rng.nextFloat() * 0.3
-                        val dist = (45f + rng.nextFloat() * 165f) * t
-                        val px = origin.x + cos(angle).toFloat() * dist
-                        val py = origin.y + sin(angle).toFloat() * dist + t * t * 38f
-                        val shardR = (6f + rng.nextFloat() * 5f) * (1f - t * 0.6f)
-                        val color = if (i % 2 == 0) FrostCyan.copy(alpha = (1f - t) * 0.85f) else PureWhite.copy(alpha = (1f - t) * 0.75f)
-                        drawCircle(color = color, radius = shardR, center = Offset(px, py))
+                    val rng = Random(itemKey.hashCode() * 17 + 10)
+                    repeat(18) { i ->
+                        val angle = (2.0 * PI * i / 18.0) + (rng.nextFloat() - 0.5f) * 0.28
+                        val dist = (28f + rng.nextFloat() * 185f) * eased
+                        val cx = origin.x + cos(angle).toFloat() * dist
+                        val cy = origin.y + sin(angle).toFloat() * dist + t * t * 52f
+                        val sLen = (8f + rng.nextFloat() * 14f) * (1f - t * 0.35f)
+                        val sWid = sLen * (0.42f + rng.nextFloat() * 0.35f)
+                        val rotDeg = (rng.nextFloat() * 360f) + t * (if (i % 2 == 0) 95f else -95f)
+                        val shardPath = Path().apply {
+                            moveTo(cx, cy - sLen * 0.6f)
+                            lineTo(cx + sWid * 0.6f, cy - sLen * 0.1f)
+                            lineTo(cx + sWid * 0.2f, cy + sLen * 0.55f)
+                            lineTo(cx - sWid * 0.5f, cy + sLen * 0.2f)
+                            close()
+                        }
+                        rotate(degrees = rotDeg, pivot = Offset(cx, cy)) {
+                            drawPath(
+                                path = shardPath,
+                                color = if (i % 3 == 0) Color(0xFF1A2232).copy(alpha = fade * 0.9f)
+                                else Color(0xFF10131C).copy(alpha = fade * 0.85f)
+                            )
+                            drawPath(
+                                path = shardPath,
+                                color = (if (i % 2 == 0) GlassEdgeSilver else GlassIceLeak).copy(alpha = fade * 0.78f),
+                                style = Stroke(width = 1.0f, join = StrokeJoin.Round)
+                            )
+                        }
                     }
                 }
             }
         }
 
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            if (!shieldState.isShattered) {
+                // Strictly lock icon + "Spoilers Ahead" — zero hints, zero countdowns, zero dashes.
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    if (!shieldState.isShattered) {
-                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = PureWhite, modifier = Modifier.size(16.dp))
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = "Spoilers Ahead",
+                        tint = if (shieldState.crackLevel >= 7) GlassIceLeak else GlassEdgeSilver,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .graphicsLayer {
+                                rotationZ = lockRotation.value
+                                val scale = 1f + (shieldState.crackLevel / 10f) * 0.08f
+                                scaleX = scale
+                                scaleY = scale
+                            }
+                    )
                     Text(
-                        text = when {
-                            shieldState.isShattered -> "FULL SYNOPSIS"
-                            shieldState.crackLevel == 0 -> stringResource(R.string.spoiler_shield_title)
-                            shieldState.tapsRemaining == 1 -> "1 tap left to shatter…"
-                            else -> "${shieldState.tapsRemaining} taps left to shatter"
-                        },
-                        color = if (shieldState.isShattered) TextTertiary else PureWhite,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = if (shieldState.isShattered) 1.2.sp else 0.2.sp
+                        text = "Spoilers Ahead",
+                        color = GlassEdgeSilver.copy(alpha = (0.92f + stageFraction * 0.08f).coerceAtMost(1f)),
+                        fontFamily = InterFontFamily,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.25.sp
                     )
                 }
-                if (!shieldState.isShattered) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        repeat(shieldState.requiredTaps) { idx ->
-                            val cracked = idx < shieldState.crackLevel
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 10.dp, height = 3.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(if (cracked) FrostCyan else Color(0x45FFFFFF))
-                            )
-                        }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "MYSTERY TEASER",
+                        color = TextTertiary,
+                        fontFamily = InterFontFamily,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp
+                    )
+                    if (teaser.scopeLabel.isNotBlank()) {
+                        Text(
+                            text = teaser.scopeLabel.uppercase(),
+                            color = ChampagneGold.copy(alpha = 0.85f),
+                            fontFamily = InterFontFamily,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.1.sp
+                        )
                     }
                 }
-            }
-            AnimatedVisibility(
-                visible = shieldState.isShattered,
-                enter = fadeIn(tween(if (isEcoVault) 120 else 240)) + expandVertically()
-            ) {
-                Text(fullSynopsis, color = TextSecondary, fontSize = 14.sp, lineHeight = 21.sp)
+                AnimatedVisibility(
+                    visible = shieldState.isShattered,
+                    enter = fadeIn(tween(if (isEcoVault) 120 else 320)) + expandVertically()
+                ) {
+                    Text(
+                        text = annotatedHook,
+                        color = TextSecondary,
+                        fontFamily = InterFontFamily,
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp
+                    )
+                }
             }
         }
     }
 }
 
+private fun buildHighlightedTeaser(hookText: String, phrases: List<String>): AnnotatedString {
+    if (hookText.isBlank() || phrases.isEmpty()) return AnnotatedString(hookText)
+    return buildAnnotatedString {
+        append(hookText)
+        val lower = hookText.lowercase()
+        var applied = 0
+        for (rawPhrase in phrases) {
+            if (applied >= 2) break
+            val p = rawPhrase.trim()
+            if (p.length < 3) continue
+            val start = lower.indexOf(p.lowercase())
+            if (start >= 0) {
+                val end = (start + p.length).coerceAtMost(hookText.length)
+                addStyle(
+                    style = SpanStyle(
+                        color = if (applied == 0) HighlightChampagne else FrostCyan.copy(alpha = 0.88f),
+                        fontWeight = FontWeight.Medium
+                    ),
+                    start = start,
+                    end = end
+                )
+                applied++
+            }
+        }
+    }
+}
+
+private fun lerpColor(start: Color, end: Color, fraction: Float): Color {
+    val t = fraction.coerceIn(0f, 1f)
+    return Color(
+        red = start.red + (end.red - start.red) * t,
+        green = start.green + (end.green - start.green) * t,
+        blue = start.blue + (end.blue - start.blue) * t,
+        alpha = start.alpha + (end.alpha - start.alpha) * t
+    )
+}
+
 /**
- * Synthesizes ultra-short, subtle glass-crack / shatter PCM ticks without bundling binary audio files.
+ * Escalating 10-stage procedural PCM glass-crack audio synthesizer.
  * Strictly respects device ringer mode (silent/vibrate) and media volume.
  */
 object GlassCrackAudio {
@@ -340,30 +571,41 @@ object GlassCrackAudio {
 
     fun play(context: Context, stage: Int) {
         if (!shouldPlay(context)) return
+        val s = stage.coerceIn(1, 10)
         runCatching {
             val sampleRate = 22_050
-            val durationMs = when (stage) {
-                1 -> 42
-                2 -> 68
-                else -> 130
-            }
+            val isShatter = s >= 10
+            val durationMs = if (isShatter) 220 else (34 + s * 6)
             val numSamples = (sampleRate * durationMs) / 1000
             val pcm = ShortArray(numSamples)
-            val rng = Random(stage * 997)
-            val baseFreq = when (stage) {
-                1 -> 2600.0
-                2 -> 3400.0
-                else -> 4100.0
-            }
+            val rng = Random(s * 997 + 13)
+
+            // Progressively sharper tone, louder amplitude, richer fracture density
+            val baseFreq = 2100.0 + s * 220.0
+            val noiseWeight = (0.28 + s * 0.048).coerceAtMost(0.76)
+            val toneWeight = 1.0 - noiseWeight
+            val amp = if (isShatter) 0.28 else (0.08 + s * 0.015).coerceAtMost(0.22)
+            val burstCount = if (isShatter) 5 else (1 + s / 3)
+
             for (i in 0 until numSamples) {
                 val t = i.toDouble() / numSamples
-                val env = (1.0 - t) * (1.0 - t)
-                val tone = sin(2.0 * PI * baseFreq * (i.toDouble() / sampleRate))
-                val noise = (rng.nextDouble() * 2.0 - 1.0)
-                val mix = if (stage >= 3) (tone * 0.45 + noise * 0.55) else (tone * 0.6 + noise * 0.4)
-                val amp = if (stage >= 3) 0.22 else 0.14
-                pcm[i] = (mix * env * amp * Short.MAX_VALUE).toInt().toShort()
+                var env = (1.0 - t) * (1.0 - t)
+                if (isShatter) {
+                    // Multi-shard layered crackle decay
+                    val shimmer = 0.55 + 0.45 * sin(2.0 * PI * 38.0 * t)
+                    env *= shimmer
+                } else if (burstCount > 1) {
+                    val slot = (t * burstCount).toInt().coerceAtMost(burstCount - 1)
+                    val localT = (t * burstCount) - slot
+                    env *= (0.45 + 0.55 * (1.0 - localT))
+                }
+                val freqShift = if (isShatter) (1.0 + 0.25 * rng.nextDouble()) else (1.0 + 0.06 * sin(2.0 * PI * 18.0 * t))
+                val tone = sin(2.0 * PI * baseFreq * freqShift * (i.toDouble() / sampleRate))
+                val noise = rng.nextDouble() * 2.0 - 1.0
+                val mix = tone * toneWeight + noise * noiseWeight
+                pcm[i] = (mix * env * amp * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             }
+
             val minBuf = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,

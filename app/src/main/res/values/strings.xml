@@ -43,6 +43,6 @@
 
     <!-- Backup Errors -->
     <string name="backup_invalid_message">This backup file is invalid or damaged. Nothing was changed.</string>
-    <string name="spoiler_shield_title">Spoilers Ahead. Tap to Shatter</string>
+    <string name="spoiler_shield_title">Spoilers Ahead</string>
     <string name="draft_found_message">Unsaved draft found.</string>
 </resources>

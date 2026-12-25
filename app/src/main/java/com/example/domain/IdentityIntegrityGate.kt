@@ -182,6 +182,92 @@ object IdentityIntegrityGate {
         }
     }
 
+    /**
+     * Strict gate for optional timeline extras (OVA, OAD, ONA, Special, Recap, Filler, One-Shot, Side Story).
+     * Rejects unrelated franchises, wrong media families, suspicious episode counts, or blank titles
+     * rather than silently attaching bad data to a franchise timeline.
+     */
+    fun verifyTimelineExtra(
+        franchiseName: String,
+        franchiseAliases: List<String> = emptyList(),
+        expectedMediaFamily: String,
+        candidateTitle: String,
+        candidateFormat: String,
+        candidateMediaType: String,
+        candidateEpisodeCount: Int? = null,
+        explicitBlueprintMember: Boolean = false
+    ): IdentityCheckResult {
+        val cleanTitle = candidateTitle.trim()
+        if (cleanTitle.isBlank()) {
+            return IdentityCheckResult(
+                isVerified = false,
+                confidence = 0f,
+                reason = IdentityRejectReason.TITLE_MISMATCH,
+                detail = "Extra has blank title"
+            )
+        }
+        // Reject impossible episode counts for known short extra formats (e.g. an OVA with 500 eps is bad data)
+        val fmt = candidateFormat.trim().uppercase(Locale.ROOT)
+        if (candidateEpisodeCount != null && fmt in setOf("OVA", "OAD", "SPECIAL", "RECAP", "ONE_SHOT") && candidateEpisodeCount > 120) {
+            return IdentityCheckResult(
+                isVerified = false,
+                confidence = 0f,
+                reason = IdentityRejectReason.MEDIA_TYPE_MISMATCH,
+                detail = "Suspicious episode count ($candidateEpisodeCount) for $fmt '$cleanTitle'"
+            )
+        }
+        val candFamily = broadFamily(candidateMediaType)
+        val expFamily = broadFamily(expectedMediaFamily)
+        // Movies may belong inside show/anime timelines and series inside movie franchises; block manga <-> video mix-ups
+        if ((expFamily == "manga") != (candFamily == "manga")) {
+            return IdentityCheckResult(
+                isVerified = false,
+                confidence = 0f,
+                reason = IdentityRejectReason.MEDIA_TYPE_MISMATCH,
+                detail = "Extra media family mismatch: expected $expFamily, got $candFamily for '$cleanTitle'"
+            )
+        }
+        if (explicitBlueprintMember) {
+            return IdentityCheckResult(
+                isVerified = true,
+                confidence = 0.96f,
+                detail = "Verified blueprint member '$cleanTitle'"
+            )
+        }
+        // For live-graph extras, require recognizable franchise token overlap against parent franchise name/aliases
+        val franchisePool = (listOf(franchiseName) + franchiseAliases)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        if (franchisePool.isEmpty()) {
+            return IdentityCheckResult(isVerified = false, confidence = 0f, reason = IdentityRejectReason.TITLE_MISMATCH, detail = "Missing franchise identity")
+        }
+        val candNorm = UniversalSearchEngine.normalizeForMatch(cleanTitle)
+        val candTokens = significantTokens(candNorm)
+        var best = 0f
+        for (fp in franchisePool) {
+            val sim = titleSimilarity(fp, cleanTitle)
+            if (sim > best) best = sim
+            val fpNorm = UniversalSearchEngine.normalizeForMatch(fp)
+            val fpTokens = significantTokens(fpNorm)
+            if (fpTokens.isNotEmpty() && candTokens.isNotEmpty()) {
+                val overlap = fpTokens.intersect(candTokens).size.toFloat() / fpTokens.size.toFloat()
+                val contained = candNorm.contains(fpNorm) && fpNorm.length >= 4
+                if (contained) best = maxOf(best, 0.85f)
+                else if (overlap >= 0.6f) best = maxOf(best, 0.68f)
+            }
+        }
+        return if (best >= 0.55f) {
+            IdentityCheckResult(isVerified = true, confidence = best, detail = "Verified extra '$cleanTitle' for '$franchiseName'")
+        } else {
+            IdentityCheckResult(
+                isVerified = false,
+                confidence = best,
+                reason = IdentityRejectReason.TITLE_MISMATCH,
+                detail = "Unverified extra '$cleanTitle' rejected for franchise '$franchiseName' (score=${"%.2f".format(Locale.US, best)})"
+            )
+        }
+    }
+
     fun broadFamily(rawMediaType: String): String = when (rawMediaType.trim().lowercase(Locale.ROOT)) {
         "movie", "film" -> "movie"
         "manga", "manhwa", "manhua", "novel", "light_novel" -> "manga"
