@@ -244,6 +244,27 @@ fun isFirebaseInitialized(context: Context): Boolean {
     }
 }
 
+private const val DEBUG_LOG_TAG = "AppCheckDebug"
+
+/**
+ * Reads the persisted App Check debug secret for the active [FirebaseApp], if any.
+ * Returns null in release builds so debug tokens are never exposed.
+ */
+fun getStoredAppCheckDebugToken(context: Context): String? {
+    if (!BuildConfig.DEBUG) return null
+    return try {
+        val firebaseApp = ensureFirebaseApp(context) ?: return null
+        val prefs = context.applicationContext.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX${firebaseApp.persistenceKey}",
+            Context.MODE_PRIVATE
+        )
+        prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        Log.w(DEBUG_LOG_TAG, "Unable to read stored App Check debug token", e)
+        null
+    }
+}
+
 /**
  * Configures Firebase App Check before any UI or Firebase AI Logic operations.
  * Must be called in MainActivity.onCreate() with the launch Intent so debug tokens
@@ -261,21 +282,28 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
         val appCheck = FirebaseAppCheck.getInstance(firebaseApp)
         if (BuildConfig.DEBUG) {
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
-            if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = firebaseApp.persistenceKey
-                val prefs = context.getSharedPreferences(
-                    "$DEBUG_STORE_PREFIX$persistenceKey",
-                    Context.MODE_PRIVATE
-                )
-                // Synchronous commit() avoids racing DebugAppCheckProviderFactory startup.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
-                Log.d(TAG, "App Check debug secret configured successfully.")
-            } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+            val prefs = context.getSharedPreferences(
+                "$DEBUG_STORE_PREFIX${firebaseApp.persistenceKey}",
+                Context.MODE_PRIVATE
+            )
+            val intentToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.takeIf { it.isNotBlank() }
+            val existingToken = prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
+            val activeToken = when {
+                intentToken != null -> {
+                    // Synchronous commit() avoids racing DebugAppCheckProviderFactory startup.
+                    prefs.edit().putString(DEBUG_SECRET_KEY, intentToken).commit()
+                    Log.d(TAG, "App Check debug secret persisted from Intent extra.")
+                    intentToken
+                }
+                existingToken != null -> existingToken
+                else -> {
+                    val generated = java.util.UUID.randomUUID().toString()
+                    prefs.edit().putString(DEBUG_SECRET_KEY, generated).commit()
+                    Log.d(TAG, "Generated and persisted local App Check debug secret.")
+                    generated
+                }
             }
+            Log.d(DEBUG_LOG_TAG, "Firebase App Check debug token: $activeToken")
 
             appCheck.installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()

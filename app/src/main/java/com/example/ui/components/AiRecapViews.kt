@@ -450,41 +450,87 @@ fun AiRecapPanel(
         // Inline recoverable error banner (preserves all saved checkpoints)
         val err = recapState.errorMessage
         if (!isCurrentItemGenerating && !err.isNullOrBlank()) {
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val debugTokenToCopy = if (
+                com.example.BuildConfig.DEBUG && err.contains("App Check", ignoreCase = true)
+            ) {
+                remember(err) { com.example.platform.getStoredAppCheckDebugToken(context) }
+            } else null
+
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = Color(HighlightCategory.CRITICAL.bgArgb),
                 border = BorderStroke(1.dp, Color(HighlightCategory.CRITICAL.fgArgb).copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = err,
                         color = TextPrimary,
                         fontSize = 12.sp,
                         lineHeight = 16.sp,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    if (currentProgress > 0) {
-                        Surface(
-                            onClick = { onTriggerRecap(false) },
-                            shape = RoundedCornerShape(999.dp),
-                            color = GlassFillBright,
-                            modifier = Modifier.heightIn(min = 32.dp)
+                    if (debugTokenToCopy != null || currentProgress > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = if (maxCovered > 0) "Continue" else "Retry",
-                                    color = ChampagneGold,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                            if (debugTokenToCopy != null) {
+                                Surface(
+                                    onClick = {
+                                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(
+                                            android.content.ClipData.newPlainText("App Check Debug Token", debugTokenToCopy)
+                                        )
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Debug token copied",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = GlassFillBright,
+                                    modifier = Modifier
+                                        .heightIn(min = 32.dp)
+                                        .testTag("copy_appcheck_debug_token")
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Copy Token",
+                                            color = FrostCyan,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                            if (currentProgress > 0) {
+                                Surface(
+                                    onClick = { onTriggerRecap(false) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = GlassFillBright,
+                                    modifier = Modifier.heightIn(min = 32.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (maxCovered > 0) "Continue" else "Retry",
+                                            color = ChampagneGold,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

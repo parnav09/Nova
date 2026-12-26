@@ -4746,6 +4746,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     e.message?.contains("Default FirebaseApp is not initialized", ignoreCase = true) == true ||
                         e.message?.startsWith(com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE) == true ->
                         e.message ?: com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
+                    e.message?.contains("App Check", ignoreCase = true) == true -> {
+                        val debugToken = com.example.platform.getStoredAppCheckDebugToken(getApplication<Application>())
+                        if (com.example.BuildConfig.DEBUG && !debugToken.isNullOrBlank()) {
+                            "App Check debug token is not registered.\nRegister this token in Firebase Console → App Check → Apps → Manage debug tokens:\n$debugToken"
+                        } else if (com.example.BuildConfig.DEBUG) {
+                            "Firebase App Check token is invalid (debug build). Filter logcat for 'AppCheckDebug' / 'DebugAppCheckProvider' and register the token in Firebase Console."
+                        } else {
+                            "Firebase App Check verification failed. Please update the app or try again later."
+                        }
+                    }
                     lastSavedEp > 0 -> "Saved safely through $unitWord $lastSavedEp. Tap Continue to resume (${e.message?.take(70) ?: "network pause"})."
                     e.message?.contains("429", true) == true || e.message?.contains("quota", true) == true ->
                         "Rate limit reached. Wait a moment and tap Retry."
