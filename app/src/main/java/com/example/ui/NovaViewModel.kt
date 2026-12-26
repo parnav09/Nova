@@ -232,7 +232,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val db = NovaDatabase.getInstance(application)
     val repo = NovaRepository(db)
     val actionMutex = ActionMutex(350L)
-    private val aiRecapEngine by lazy { com.example.ai.AiRecapEngine() }
+    private val aiRecapEngine by lazy { com.example.ai.AiRecapEngine(getApplication<Application>()) }
     private var recapJob: Job? = null
     private val _recapUiState = MutableStateFlow(com.example.ui.components.RecapUiState())
     val recapUiState: StateFlow<com.example.ui.components.RecapUiState> = _recapUiState.asStateFlow()
@@ -4555,6 +4555,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         forceRestart: Boolean = false
     ) {
         if (_recapUiState.value.isGenerating) return
+        val appContext = getApplication<Application>()
+        if (com.example.platform.ensureFirebaseApp(appContext) == null) {
+            _recapUiState.value = com.example.ui.components.RecapUiState(
+                isGenerating = false,
+                activeItemId = itemId,
+                activeLanguage = language,
+                errorMessage = com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
+            )
+            return
+        }
         recapJob?.cancel()
         recapJob = viewModelScope.launch {
             var lastSavedEp = 0
@@ -4726,6 +4736,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 android.util.Log.e("NovaViewModel", "AI Recap failed at $unitWord $lastSavedEp", e)
                 val friendly = when {
+                    e.message?.contains("Default FirebaseApp is not initialized", ignoreCase = true) == true ||
+                        e.message == com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE ->
+                        com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
                     lastSavedEp > 0 -> "Saved safely through $unitWord $lastSavedEp. Tap Continue to resume (${e.message?.take(70) ?: "network pause"})."
                     e.message?.contains("429", true) == true || e.message?.contains("quota", true) == true ->
                         "Rate limit reached. Wait a moment and tap Retry."

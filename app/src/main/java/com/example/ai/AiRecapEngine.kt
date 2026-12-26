@@ -1,9 +1,12 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.data.remote.VerifiedEpisodeInfo
+import com.example.platform.ensureFirebaseApp
+import com.example.platform.isFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -88,7 +91,7 @@ data class ArcChunkPlan(
  * - Enforces exact JSON output schema, exact substring highlights, non-overlapping spans,
  *   and tie-breaker priority (CRITICAL > TWIST > POWER > CHARACTER > LOCATION).
  */
-class AiRecapEngine {
+class AiRecapEngine(private val appContext: Context? = null) {
 
     private val highlightSchema: Schema = Schema.obj(
         mapOf(
@@ -179,6 +182,10 @@ class AiRecapEngine {
         verifiedEpisodes: List<VerifiedEpisodeInfo>,
         previousRecapSummary: String?
     ): RecapPagePayload {
+        val ctx = appContext
+        if (ctx != null && !isFirebaseInitialized(ctx) && ensureFirebaseApp(ctx) == null) {
+            throw IllegalStateException(FIREBASE_NOT_READY_MESSAGE)
+        }
         val prompt = RecapPromptConfig.buildArcPrompt(
             title = title,
             source = source,
@@ -273,7 +280,13 @@ class AiRecapEngine {
                 TRANSIENT_PHRASES.any { it in msg }
         }
         val genericMsg = e.message.orEmpty().lowercase()
-        if ("app check" in genericMsg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg)) {
+        if (
+            "app check" in genericMsg ||
+            "default firebaseapp is not initialized" in genericMsg ||
+            "isn't initialized" in genericMsg ||
+            "isn't configured" in genericMsg ||
+            NON_TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg)
+        ) {
             return false
         }
         return TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg) ||
@@ -448,6 +461,9 @@ class AiRecapEngine {
     }
 
     companion object {
+        const val FIREBASE_NOT_READY_MESSAGE =
+            "AI Recap is unavailable because Firebase isn't initialized for this build. Your manual notes are safe."
+
         /**
          * Stable pageIndex namespaces guarantee AI recaps NEVER collide with Manual notes
          * (pageIndex >= 0) or with another language's cached recap.
