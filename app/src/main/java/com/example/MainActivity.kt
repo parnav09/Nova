@@ -145,7 +145,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Must run before setContent, ViewModels, or any Firebase AI Logic call.
+        // Must run before App Check, setContent, ViewModels, or any Firebase AI Logic call.
+        com.example.platform.ensureFirebaseAppWithDiagnostics(applicationContext)
         com.example.platform.configureAppCheck(this, intent)
         viewModel.configureLaunchSplash(hasSavedInstanceState = savedInstanceState != null)
         // Transparent dark system bars let #010028 launch canvas and #000000 live app flow edge-to-edge with zero seam

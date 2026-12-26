@@ -16,20 +16,131 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+/** Result of attempting to obtain or initialize the default [FirebaseApp]. */
+data class FirebaseInitResult(
+    val app: FirebaseApp?,
+    val reason: String? = null
+)
+
+@Volatile
+var lastFirebaseInitReason: String? = null
+    private set
+
+private fun currentProcessNameSafe(context: Context): String {
+    return try {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else {
+            val pid = android.os.Process.myPid()
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName ?: "unknown"
+        }
+    } catch (_: Exception) {
+        "unknown"
+    }
+}
+
+private fun readStringResAcrossPackages(
+    context: Context,
+    name: String,
+    packages: List<String>
+): String? {
+    val res = context.resources
+    for (pkg in packages) {
+        if (pkg.isBlank()) continue
+        val id = res.getIdentifier(name, "string", pkg)
+        if (id != 0) {
+            val value = runCatching { res.getString(id) }.getOrNull()?.trim()
+            if (!value.isNullOrEmpty()) return value
+        }
+    }
+    return null
+}
+
+/**
+ * Safely returns an existing [FirebaseApp] or attempts to initialize the default app.
+ * Falls back to building [com.google.firebase.FirebaseOptions] directly from merged
+ * string resources if [FirebaseApp.initializeApp] returns null (e.g. package-lookup mismatch).
+ * Always re-checks live state (never caches a stale false boolean) and records the exact cause.
+ */
+fun ensureFirebaseAppWithDiagnostics(context: Context): FirebaseInitResult {
+    val appContext = context.applicationContext ?: context
+    val candidatePackages = listOf(
+        appContext.packageName,
+        context.packageName,
+        BuildConfig.APPLICATION_ID,
+        "com.example"
+    ).distinct()
+    val proc = currentProcessNameSafe(appContext)
+
+    return try {
+        FirebaseApp.getApps(appContext).firstOrNull()?.let { existing ->
+            lastFirebaseInitReason = null
+            return FirebaseInitResult(existing, null)
+        }
+
+        // 1. Standard resource-based Firebase initialization.
+        val standardApp = FirebaseApp.initializeApp(appContext)
+        if (standardApp != null) {
+            lastFirebaseInitReason = null
+            Log.i(TAG, "FirebaseApp initialized via default resources (name=${standardApp.name}, proc=$proc).")
+            return FirebaseInitResult(standardApp, null)
+        }
+
+        // 2. Fallback: read generated google-services string resources directly across candidate packages.
+        val appId = readStringResAcrossPackages(appContext, "google_app_id", candidatePackages)
+        val apiKey = readStringResAcrossPackages(appContext, "google_api_key", candidatePackages)
+        val projectId = readStringResAcrossPackages(appContext, "project_id", candidatePackages)
+        val senderId = readStringResAcrossPackages(appContext, "gcm_defaultSenderId", candidatePackages)
+        val storageBucket = readStringResAcrossPackages(appContext, "google_storage_bucket", candidatePackages)
+        val databaseUrl = readStringResAcrossPackages(appContext, "firebase_database_url", candidatePackages)
+
+        if (!appId.isNullOrBlank() && !apiKey.isNullOrBlank()) {
+            val builder = com.google.firebase.FirebaseOptions.Builder()
+                .setApplicationId(appId)
+                .setApiKey(apiKey)
+            if (!projectId.isNullOrBlank()) builder.setProjectId(projectId)
+            if (!senderId.isNullOrBlank()) builder.setGcmSenderId(senderId)
+            if (!storageBucket.isNullOrBlank()) builder.setStorageBucket(storageBucket)
+            if (!databaseUrl.isNullOrBlank()) builder.setDatabaseUrl(databaseUrl)
+
+            val fallbackApp = FirebaseApp.initializeApp(appContext, builder.build())
+            lastFirebaseInitReason = null
+            Log.i(TAG, "FirebaseApp initialized via explicit FirebaseOptions fallback (pkg=${appContext.packageName}, proj=$projectId, proc=$proc).")
+            return FirebaseInitResult(fallbackApp, null)
+        }
+
+        val reason = buildString {
+            append("Missing Firebase resources in running APK ")
+            append("(google_app_id=${!appId.isNullOrBlank()}, ")
+            append("google_api_key=${!apiKey.isNullOrBlank()}, ")
+            append("project_id=${!projectId.isNullOrBlank()}, ")
+            append("pkg=${appContext.packageName}, ")
+            append("appId=${BuildConfig.APPLICATION_ID}, ")
+            append("proc=$proc)")
+        }
+        lastFirebaseInitReason = reason
+        Log.e(TAG, "FirebaseApp.initializeApp returned null: $reason")
+        FirebaseInitResult(null, reason)
+    } catch (e: Exception) {
+        val reason = "${e::class.java.simpleName}: ${e.message ?: "unknown"} (pkg=${appContext.packageName}, proc=$proc)"
+        lastFirebaseInitReason = reason
+        Log.e(TAG, "FirebaseApp initialization threw Exception: $reason", e)
+        FirebaseInitResult(null, reason)
+    } catch (e: LinkageError) {
+        val reason = "${e::class.java.simpleName}: ${e.message ?: "linkage failure"} (pkg=${appContext.packageName}, proc=$proc)"
+        lastFirebaseInitReason = reason
+        Log.e(TAG, "FirebaseApp initialization threw LinkageError: $reason", e)
+        FirebaseInitResult(null, reason)
+    }
+}
+
 /**
  * Safely returns an existing FirebaseApp or attempts to initialize the default app.
  * Returns null (never throws) when Firebase configuration is missing or mismatched.
  */
-fun ensureFirebaseApp(context: Context): FirebaseApp? {
-    return try {
-        val appContext = context.applicationContext ?: context
-        FirebaseApp.getApps(appContext).firstOrNull()
-            ?: FirebaseApp.initializeApp(appContext)
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize FirebaseApp", e)
-        null
-    }
-}
+fun ensureFirebaseApp(context: Context): FirebaseApp? =
+    ensureFirebaseAppWithDiagnostics(context).app
 
 /** True when at least one FirebaseApp is initialized in this process. */
 fun isFirebaseInitialized(context: Context): Boolean {
@@ -50,9 +161,10 @@ fun isFirebaseInitialized(context: Context): Boolean {
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        val firebaseApp = ensureFirebaseApp(context)
+        val initResult = ensureFirebaseAppWithDiagnostics(context)
+        val firebaseApp = initResult.app
         if (firebaseApp == null) {
-            Log.w(TAG, "Default FirebaseApp unavailable (missing/mismatched google-services.json); skipping App Check setup.")
+            Log.w(TAG, "Skipping App Check setup; FirebaseApp unavailable: ${initResult.reason}")
             return
         }
 

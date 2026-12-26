@@ -5,7 +5,7 @@ import android.util.Log
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.data.remote.VerifiedEpisodeInfo
-import com.example.platform.ensureFirebaseApp
+import com.example.platform.ensureFirebaseAppWithDiagnostics
 import com.example.platform.isFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -183,8 +183,13 @@ class AiRecapEngine(private val appContext: Context? = null) {
         previousRecapSummary: String?
     ): RecapPagePayload {
         val ctx = appContext
-        if (ctx != null && !isFirebaseInitialized(ctx) && ensureFirebaseApp(ctx) == null) {
-            throw IllegalStateException(FIREBASE_NOT_READY_MESSAGE)
+        if (ctx != null && !isFirebaseInitialized(ctx)) {
+            val initResult = ensureFirebaseAppWithDiagnostics(ctx)
+            if (initResult.app == null) {
+                val detail = initResult.reason?.takeIf { it.isNotBlank() }
+                val msg = if (detail != null) "$FIREBASE_NOT_READY_MESSAGE ($detail)" else FIREBASE_NOT_READY_MESSAGE
+                throw IllegalStateException(msg)
+            }
         }
         val prompt = RecapPromptConfig.buildArcPrompt(
             title = title,
@@ -283,8 +288,10 @@ class AiRecapEngine(private val appContext: Context? = null) {
         if (
             "app check" in genericMsg ||
             "default firebaseapp is not initialized" in genericMsg ||
+            "firebase isn't initialized" in genericMsg ||
             "isn't initialized" in genericMsg ||
             "isn't configured" in genericMsg ||
+            "missing firebase resources" in genericMsg ||
             NON_TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg)
         ) {
             return false

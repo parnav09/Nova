@@ -4556,12 +4556,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (_recapUiState.value.isGenerating) return
         val appContext = getApplication<Application>()
-        if (com.example.platform.ensureFirebaseApp(appContext) == null) {
+        val firebaseInit = com.example.platform.ensureFirebaseAppWithDiagnostics(appContext)
+        if (firebaseInit.app == null) {
+            val detail = firebaseInit.reason?.takeIf { it.isNotBlank() }
+            val message = if (detail != null) {
+                "${com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE}\n$detail"
+            } else {
+                com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
+            }
             _recapUiState.value = com.example.ui.components.RecapUiState(
                 isGenerating = false,
                 activeItemId = itemId,
                 activeLanguage = language,
-                errorMessage = com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
+                errorMessage = message
             )
             return
         }
@@ -4737,8 +4744,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 android.util.Log.e("NovaViewModel", "AI Recap failed at $unitWord $lastSavedEp", e)
                 val friendly = when {
                     e.message?.contains("Default FirebaseApp is not initialized", ignoreCase = true) == true ||
-                        e.message == com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE ->
-                        com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
+                        e.message?.startsWith(com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE) == true ->
+                        e.message ?: com.example.ai.AiRecapEngine.FIREBASE_NOT_READY_MESSAGE
                     lastSavedEp > 0 -> "Saved safely through $unitWord $lastSavedEp. Tap Continue to resume (${e.message?.take(70) ?: "network pause"})."
                     e.message?.contains("429", true) == true || e.message?.contains("quota", true) == true ->
                         "Rate limit reached. Wait a moment and tap Retry."
