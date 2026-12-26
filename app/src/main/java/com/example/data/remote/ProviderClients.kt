@@ -104,6 +104,29 @@ class ProviderRateLimiter(
         timestamps.count { nowMs - it < windowMs }
 }
 
+data class LightweightAiringSchedule(
+    val nextAiringAtUtcMs: Long?,
+    val nextAiringEp: Int?,
+    val airedCount: Int?,
+    val airingStatus: String,
+    val isOngoing: Boolean,
+    val totalEpisodes: Int?,
+    val releaseDate: String = ""
+)
+
+data class VerifiedEpisodeInfo(
+    val number: Int,
+    val title: String,
+    val overview: String = "",
+    val season: Int = 1
+)
+
+data class VerifiedRecapContext(
+    val providerTitle: String,
+    val seriesSynopsis: String,
+    val episodes: List<VerifiedEpisodeInfo>
+)
+
 /**
  * Coalesces identical concurrent in-flight network requests into a single HTTP call
  * while preserving instant socket cancellation when the last waiter cancels (e.g. fast typing).
@@ -547,6 +570,137 @@ class AniListClient(
                 castFetchedComplete = payload.castComplete
             )
         )
+    }
+
+    /**
+     * Lightweight radar-only GraphQL query: fetches only airing schedule & status fields
+     * (no cast, images, relations, or synopsis) to protect AniList rate limits.
+     */
+    suspend fun fetchScheduleLight(
+        providerId: String,
+        mediaType: String
+    ): ProviderResult<LightweightAiringSchedule> {
+        val idInt = providerId.toIntOrNull()
+            ?: return ProviderResult.Error("anomaly", "Invalid AniList ID: $providerId")
+        val type = if (mediaType.equals("manga", ignoreCase = true)) "MANGA" else "ANIME"
+        val query = """
+            query (${'$'}id: Int, ${'$'}type: MediaType) {
+              Media(id: ${'$'}id, type: ${'$'}type) {
+                id
+                status
+                episodes
+                chapters
+                startDate { year month day }
+                nextAiringEpisode { airingAt episode }
+              }
+            }
+        """.trimIndent()
+        val vars = JSONObject().put("id", idInt).put("type", type)
+        return executeGraphQl(query, vars) { data ->
+            val media = data.optJSONObject("Media") ?: throw IllegalStateException("Missing Media")
+            val rawStatus = media.optString("status", "")
+            val status = when (rawStatus.uppercase()) {
+                "RELEASING" -> "airing"
+                "NOT_YET_RELEASED" -> "upcoming"
+                "FINISHED" -> "finished"
+                "CANCELLED" -> "cancelled"
+                "HIATUS" -> "hiatus"
+                else -> "unknown"
+            }
+            val nextAir = media.optJSONObject("nextAiringEpisode")
+            val nextAt = nextAir?.optLong("airingAt", -1L)?.takeIf { it > 0L }?.times(1000L)
+            val nextEp = nextAir?.optInt("episode", 0)?.takeIf { it > 0 }
+            val total = if (type == "MANGA") {
+                media.optInt("chapters", 0).takeIf { it > 0 }
+            } else {
+                media.optInt("episodes", 0).takeIf { it > 0 }
+            }
+            val aired = when {
+                nextEp != null && nextEp > 1 -> nextEp - 1
+                status == "finished" -> total
+                else -> null
+            }
+            val sd = media.optJSONObject("startDate")
+            val releaseDate = sd?.optInt("year", 0)?.takeIf { it > 0 }?.let { y ->
+                val m = sd.optInt("month", 0)
+                val d = sd.optInt("day", 0)
+                when {
+                    m > 0 && d > 0 -> "%04d-%02d-%02d".format(y, m, d)
+                    m > 0 -> "%04d-%02d".format(y, m)
+                    else -> "%04d".format(y)
+                }
+            }.orEmpty()
+            LightweightAiringSchedule(
+                nextAiringAtUtcMs = nextAt,
+                nextAiringEp = nextEp,
+                airedCount = aired,
+                airingStatus = status,
+                isOngoing = status == "airing",
+                totalEpisodes = total,
+                releaseDate = releaseDate
+            )
+        }
+    }
+
+    /**
+     * Fetches verified AniList metadata and streaming episode titles strictly capped at [maxEp]
+     * so recap prompts never receive titles/info past the user's logged progress.
+     */
+    suspend fun fetchVerifiedEpisodesUpTo(
+        providerId: String,
+        mediaType: String,
+        maxEp: Int
+    ): ProviderResult<VerifiedRecapContext> {
+        val idInt = providerId.toIntOrNull()
+            ?: return ProviderResult.Error("anomaly", "Invalid AniList ID: $providerId")
+        val type = if (mediaType.equals("manga", ignoreCase = true)) "MANGA" else "ANIME"
+        val safeMax = maxEp.coerceAtLeast(1)
+        val query = """
+            query (${'$'}id: Int, ${'$'}type: MediaType) {
+              Media(id: ${'$'}id, type: ${'$'}type) {
+                title { english romaji }
+                description(asHtml: false)
+                streamingEpisodes { title }
+              }
+            }
+        """.trimIndent()
+        val vars = JSONObject().put("id", idInt).put("type", type)
+        return executeGraphQl(query, vars) { data ->
+            val media = data.optJSONObject("Media") ?: throw IllegalStateException("Missing Media")
+            val tObj = media.optJSONObject("title")
+            val title = tObj?.optString("english", "")?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                ?: tObj?.optString("romaji", "")?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                ?: ""
+            val rawDesc = media.optString("description", "").takeIf { !it.equals("null", true) }.orEmpty()
+            val cleanSynopsis = NovaTextUtils.sanitizePlainText(rawDesc).take(900)
+            val epRegex = Regex("""^\s*(?:Episode|Ep\.?)\s*(\d+)\s*[-–:.]?\s*(.*)$""", RegexOption.IGNORE_CASE)
+            val parsedEps = mutableListOf<VerifiedEpisodeInfo>()
+            val arr = media.optJSONArray("streamingEpisodes")
+            if (arr != null && type != "MANGA") {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val rawTitle = item.optString("title", "").trim()
+                    if (rawTitle.isBlank()) continue
+                    val m = epRegex.find(rawTitle)
+                    val epNum = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    if (epNum != null) {
+                        if (epNum in 1..safeMax) {
+                            parsedEps.add(
+                                VerifiedEpisodeInfo(
+                                    number = epNum,
+                                    title = m.groupValues.getOrNull(2)?.trim().orEmpty().ifBlank { rawTitle }
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            VerifiedRecapContext(
+                providerTitle = title,
+                seriesSynopsis = cleanSynopsis,
+                episodes = parsedEps.distinctBy { it.number }.sortedBy { it.number }
+            )
+        }
     }
 
     private data class BaseDetailPayload(
@@ -1280,6 +1434,193 @@ class TmdbClient(
     }
 
     /**
+     * Lightweight radar-only TMDB fetch: omits credits/images/videos/recommendations
+     * to keep payload tiny and minimize rate-limit pressure.
+     */
+    suspend fun fetchScheduleLight(
+        providerId: String,
+        mediaType: String
+    ): ProviderResult<LightweightAiringSchedule> = withContext(Dispatchers.IO) {
+        if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB not configured")
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+        }
+        val isMovie = mediaType.equals("movie", ignoreCase = true)
+        val path = if (isMovie) "/movie/$providerId?language=en-US" else "/tv/$providerId?language=en-US"
+        rateLimiter.awaitSlot()
+        try {
+            val req = buildRequest(path)
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (res.code == 429) {
+                    val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 5L
+                    val jitterMs = (Math.random() * 600.0).toLong()
+                    cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L + jitterMs).coerceIn(3_000L, 60_000L)
+                    return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", 429)
+                }
+                if (res.code == 404) {
+                    return@withContext ProviderResult.Error("not_found", "TMDB entry not found", 404)
+                }
+                if (!res.isSuccessful) {
+                    return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                }
+                val root = JSONObject(res.body?.string().orEmpty())
+                if (isMovie) {
+                    val relDate = root.optString("release_date", "").takeIf { !it.equals("null", true) }.orEmpty()
+                    val rawStatus = root.optString("status", "").lowercase()
+                    val isUpcoming = rawStatus in setOf("planned", "in production", "post production", "rumored") ||
+                        com.example.domain.MediaTerminology.isFutureReleaseDate(relDate)
+                    return@withContext ProviderResult.Success(
+                        LightweightAiringSchedule(
+                            nextAiringAtUtcMs = null,
+                            nextAiringEp = null,
+                            airedCount = if (isUpcoming) 0 else 1,
+                            airingStatus = if (isUpcoming) "upcoming" else "finished",
+                            isOngoing = false,
+                            totalEpisodes = 1,
+                            releaseDate = relDate
+                        )
+                    )
+                }
+                val rawStatus = root.optString("status", "").lowercase()
+                val nextObj = root.optJSONObject("next_episode_to_air")
+                val lastObj = root.optJSONObject("last_episode_to_air")
+                val nextAirDate = nextObj?.optString("air_date", "")?.takeIf { !it.equals("null", true) }.orEmpty()
+                val nextEpNum = nextObj?.optInt("episode_number", 0)?.takeIf { it > 0 }
+                val nextAirUtcMs = nextAirDate.takeIf { it.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) }?.let { d ->
+                    runCatching {
+                        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+                            timeZone = java.util.TimeZone.getTimeZone("UTC")
+                        }
+                        // Default midday UTC so date-only TV schedules align cleanly across timezones
+                        (fmt.parse(d)?.time ?: return@runCatching null) + 12L * 3_600_000L
+                    }.getOrNull()
+                }
+                val totalEps = root.optInt("number_of_episodes", 0).takeIf { it > 0 }
+                val airedCount = when {
+                    lastObj != null && lastObj.optInt("episode_number", 0) > 0 && lastObj.optInt("season_number", 1) == 1 ->
+                        lastObj.optInt("episode_number", 0)
+                    else -> null
+                }
+                val airingStatus = when {
+                    rawStatus.contains("returning") || nextObj != null -> "airing"
+                    rawStatus.contains("ended") || rawStatus.contains("canceled") -> "finished"
+                    rawStatus.contains("in production") || rawStatus.contains("planned") -> "upcoming"
+                    else -> "unknown"
+                }
+                val firstAir = root.optString("first_air_date", "").takeIf { !it.equals("null", true) }.orEmpty()
+                ProviderResult.Success(
+                    LightweightAiringSchedule(
+                        nextAiringAtUtcMs = nextAirUtcMs,
+                        nextAiringEp = nextEpNum,
+                        airedCount = airedCount,
+                        airingStatus = airingStatus,
+                        isOngoing = airingStatus == "airing",
+                        totalEpisodes = totalEps,
+                        releaseDate = firstAir
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (io: IOException) {
+            ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+        } catch (t: Throwable) {
+            ProviderResult.Error("anomaly", t.message ?: "TMDB schedule error")
+        }
+    }
+
+    /**
+     * Fetches verified TMDB season episode titles/overviews (or movie overview) strictly capped
+     * at [maxEp] so recap generation never sees episodes beyond the user's current progress.
+     */
+    suspend fun fetchVerifiedEpisodesUpTo(
+        providerId: String,
+        mediaType: String,
+        seasonNumber: Int,
+        maxEp: Int
+    ): ProviderResult<VerifiedRecapContext> = withContext(Dispatchers.IO) {
+        if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB not configured")
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
+        }
+        val isMovie = mediaType.equals("movie", ignoreCase = true)
+        val safeSeason = seasonNumber.coerceAtLeast(1)
+        val safeMax = maxEp.coerceAtLeast(1)
+        val path = if (isMovie) {
+            "/movie/$providerId?language=en-US"
+        } else {
+            "/tv/$providerId/season/$safeSeason?language=en-US"
+        }
+        rateLimiter.awaitSlot()
+        try {
+            val req = buildRequest(path)
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (res.code == 429) {
+                    val retryAfter = res.header("Retry-After")?.toLongOrNull() ?: 5L
+                    val jitterMs = (Math.random() * 600.0).toLong()
+                    cooldownUntilMs = System.currentTimeMillis() + (retryAfter * 1000L + jitterMs).coerceIn(3_000L, 60_000L)
+                    return@withContext ProviderResult.Error("api_limit", "TMDB rate limit reached", 429)
+                }
+                if (!res.isSuccessful) {
+                    return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                }
+                val root = JSONObject(res.body?.string().orEmpty())
+                if (isMovie) {
+                    val title = root.optString("title", "").takeIf { !it.equals("null", true) }.orEmpty()
+                    val overview = NovaTextUtils.sanitizePlainText(
+                        root.optString("overview", "").takeIf { !it.equals("null", true) }.orEmpty()
+                    ).take(1200)
+                    return@withContext ProviderResult.Success(
+                        VerifiedRecapContext(
+                            providerTitle = title,
+                            seriesSynopsis = overview,
+                            episodes = emptyList()
+                        )
+                    )
+                }
+                val seasonName = root.optString("name", "").takeIf { !it.equals("null", true) }.orEmpty()
+                val overview = NovaTextUtils.sanitizePlainText(
+                    root.optString("overview", "").takeIf { !it.equals("null", true) }.orEmpty()
+                ).take(900)
+                val eps = mutableListOf<VerifiedEpisodeInfo>()
+                val arr = root.optJSONArray("episodes")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val epObj = arr.optJSONObject(i) ?: continue
+                        val epNum = epObj.optInt("episode_number", 0)
+                        if (epNum !in 1..safeMax) continue
+                        val epName = epObj.optString("name", "").takeIf { !it.equals("null", true) }.orEmpty()
+                        val epOv = NovaTextUtils.sanitizePlainText(
+                            epObj.optString("overview", "").takeIf { !it.equals("null", true) }.orEmpty()
+                        ).take(320)
+                        eps.add(
+                            VerifiedEpisodeInfo(
+                                number = epNum,
+                                title = epName.ifBlank { "Episode $epNum" },
+                                overview = epOv,
+                                season = safeSeason
+                            )
+                        )
+                    }
+                }
+                ProviderResult.Success(
+                    VerifiedRecapContext(
+                        providerTitle = seasonName,
+                        seriesSynopsis = overview,
+                        episodes = eps.sortedBy { it.number }
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (io: IOException) {
+            ProviderResult.Error("network", "Offline or timeout reaching TMDB")
+        } catch (t: Throwable) {
+            ProviderResult.Error("anomaly", t.message ?: "TMDB episode fetch error")
+        }
+    }
+
+    /**
      * Fetches the official transparent title/franchise logo from TMDB images endpoint
      * (`/collection/{id}/images`, `/tv/{id}/images`, or `/movie/{id}/images`).
      * Routed through the shared rate limiter and cooldown gate.
@@ -1560,7 +1901,10 @@ class TmdbClient(
                         }
                         val verifiedCast = run {
                             val resolvedCast = if (!isMovie && seasonNumber != null && seasonNumber > 0) {
-                                val seasonCast = fetchSeasonCreditsOrEmpty(providerId, seasonNumber)
+                                val epLabelsById = cast
+                                    .filter { it.id.isNotBlank() && it.secondaryLabel.isNotBlank() }
+                                    .associate { it.id to it.secondaryLabel }
+                                val seasonCast = fetchSeasonCreditsOrEmpty(providerId, seasonNumber, epLabelsById)
                                 if (seasonCast.isNotEmpty()) seasonCast else cast
                             } else {
                                 cast
@@ -1707,7 +2051,11 @@ class TmdbClient(
      * multi-season live-action series show the exact actors for the active season.
      * Falls back silently to an empty list when unavailable.
      */
-    private suspend fun fetchSeasonCreditsOrEmpty(providerId: String, seasonNumber: Int): List<UnifiedCastMember> =
+    private suspend fun fetchSeasonCreditsOrEmpty(
+        providerId: String,
+        seasonNumber: Int,
+        fallbackSecondaryByPersonId: Map<String, String> = emptyMap()
+    ): List<UnifiedCastMember> =
         runCatching {
             rateLimiter.awaitSlot()
             val req = buildRequest("/tv/$providerId/season/$seasonNumber/credits?language=en-US")
@@ -1721,12 +2069,19 @@ class TmdbClient(
                         val name = c.optString("name", "").trim()
                         if (name.isBlank()) continue
                         val pid = c.optInt("id", 0).takeIf { it > 0 }?.let { "tmdb_p:$it" }.orEmpty()
+                        val epCount = c.optInt("total_episode_count", 0)
+                        val secondaryLabel = if (epCount > 0) {
+                            "$epCount ${if (epCount == 1) "ep" else "eps"}"
+                        } else {
+                            fallbackSecondaryByPersonId[pid].orEmpty()
+                        }
                         add(
                             UnifiedCastMember(
                                 name = name,
                                 role = c.optString("character", ""),
                                 imageUrl = imageUrl(c.optString("profile_path"), 780),
                                 id = pid,
+                                secondaryLabel = secondaryLabel,
                                 roleCategory = if (i < 6) "MAIN" else "CAST",
                                 order = c.optInt("order", i)
                             )
@@ -1780,7 +2135,7 @@ class TmdbClient(
                             )
                             if (title.isBlank()) continue
                             val releaseDate = p.optString("release_date", "").takeIf { !it.equals("null", true) }.orEmpty()
-                            val airingStatus = if (releaseDate.isBlank() || releaseDate > java.time.LocalDate.now().toString()) {
+                            val airingStatus = if (releaseDate.isBlank() || releaseDate > com.example.domain.MediaTerminology.todayIsoDate()) {
                                 "upcoming"
                             } else {
                                 "finished"
@@ -1831,7 +2186,7 @@ class TmdbClient(
     suspend fun discoverUpcomingByCompany(
         companyId: Int,
         isMovie: Boolean,
-        minReleaseDateIso: String = java.time.LocalDate.now().toString(),
+        minReleaseDateIso: String = com.example.domain.MediaTerminology.todayIsoDate(),
         posterWidth: Int = 780
     ): ProviderResult<List<UnifiedMediaSummary>> = withContext(Dispatchers.IO) {
         if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB not configured")

@@ -147,7 +147,7 @@ object FranchiseCrossCheckGate {
     fun normalizeTmdbStatus(
         rawStatus: String?,
         releaseDate: String?,
-        todayIsoDate: String = java.time.LocalDate.now().toString()
+        todayIsoDate: String = MediaTerminology.todayIsoDate()
     ): Pair<String, String?> {
         val statusLower = rawStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val cleanDate = releaseDate?.trim()?.takeIf { !it.equals("null", true) }.orEmpty()

@@ -110,6 +110,7 @@ sealed class SubRoute {
     data object DataSources : SubRoute()
     data object DevLogs : SubRoute()
     data object DesignLab : SubRoute()
+    data object UpcomingReleases : SubRoute()
 }
 
 data class VaultStats(
@@ -217,7 +218,8 @@ data class PendingExternalRestore(
     val franchiseCount: Int,
     val exportTimeUtc: Long,
     val isLegacyV1: Boolean,
-    val backupId: String
+    val backupId: String,
+    val includesNotes: Boolean = true
 )
 
 private data class ScopedStatsBundle(
@@ -230,6 +232,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val db = NovaDatabase.getInstance(application)
     val repo = NovaRepository(db)
     val actionMutex = ActionMutex(350L)
+    private val aiRecapEngine by lazy { com.example.ai.AiRecapEngine() }
+    private var recapJob: Job? = null
+    private val _recapUiState = MutableStateFlow(com.example.ui.components.RecapUiState())
+    val recapUiState: StateFlow<com.example.ui.components.RecapUiState> = _recapUiState.asStateFlow()
 
     // --- Navigation ---
     private val _currentTab = MutableStateFlow(NovaTab.UNIVERSE)
@@ -251,6 +257,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _hapticsEnabled = MutableStateFlow(true)
     val hapticsEnabled: StateFlow<Boolean> = _hapticsEnabled.asStateFlow()
 
+    private val _spoilerShatterSoundEnabled = MutableStateFlow(true)
+    val spoilerShatterSoundEnabled: StateFlow<Boolean> = _spoilerShatterSoundEnabled.asStateFlow()
+
     private val _toastSpeed = MutableStateFlow(ToastSpeed.NORMAL)
     val toastSpeed: StateFlow<ToastSpeed> = _toastSpeed.asStateFlow()
 
@@ -260,8 +269,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoPauseOn = MutableStateFlow(true)
     val autoPauseOn: StateFlow<Boolean> = _autoPauseOn.asStateFlow()
 
-    private val _notifOn = MutableStateFlow(false)
+    private val _notifOn = MutableStateFlow(true)
     val notifOn: StateFlow<Boolean> = _notifOn.asStateFlow()
+
+    private val _mutedReleaseItemIds = MutableStateFlow<Set<String>>(emptySet())
+    val mutedReleaseItemIds: StateFlow<Set<String>> = _mutedReleaseItemIds.asStateFlow()
 
     private val _statusNotifPrefs = MutableStateFlow(
         mapOf(
@@ -276,6 +288,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _radarLastRunAt = MutableStateFlow<Long?>(null)
     val radarLastRunAt: StateFlow<Long?> = _radarLastRunAt.asStateFlow()
+
+    private val _ongoingLastRunAt = MutableStateFlow<Long?>(null)
+    val ongoingLastRunAt: StateFlow<Long?> = _ongoingLastRunAt.asStateFlow()
 
     private val _timelineSagaNotifOn = MutableStateFlow(true)
     val timelineSagaNotifOn: StateFlow<Boolean> = _timelineSagaNotifOn.asStateFlow()
@@ -764,13 +779,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun hydrateSavedSettingsFromRepo() {
         _tierPref.value = TierPreference.fromKey(repo.getSetting(NovaRepository.KEY_TIER_PREF, "auto"))
         _hapticsEnabled.value = repo.getSetting(NovaRepository.KEY_HAPTICS_ON, "true").toBooleanStrictOrNull() ?: true
+        _spoilerShatterSoundEnabled.value = repo.getSetting("spoiler_shatter_sound_on", "true").toBooleanStrictOrNull() ?: true
         _toastSpeed.value = ToastSpeed.fromKey(repo.getSetting(NovaRepository.KEY_TOAST_SPEED, "normal"))
         _remindersOn.value = repo.getSetting(NovaRepository.KEY_REMINDERS_ON, "true").toBooleanStrictOrNull() ?: true
         _autoPauseOn.value = repo.getSetting(NovaRepository.KEY_AUTOPAUSE_ON, "true").toBooleanStrictOrNull() ?: true
-        _notifOn.value = repo.getSetting(NovaRepository.KEY_NOTIF_ON, "false").toBooleanStrictOrNull() ?: false
+        _notifOn.value = repo.getSetting(NovaRepository.KEY_NOTIF_ON, "true").toBooleanStrictOrNull() ?: true
+        _mutedReleaseItemIds.value = com.example.domain.UpcomingReleasesEngine.parseMutedItemIds(
+            repo.getSetting(com.example.domain.UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS, "[]")
+        )
         _timelineSagaNotifOn.value = repo.getTimelineSagaNotifEnabled()
         _statusNotifPrefs.value = repo.getAllStatusNotifPrefs()
         _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
+        _ongoingLastRunAt.value = repo.getSetting(NovaRepository.KEY_ONGOING_LAST_RUN_AT, "").toLongOrNull()
         _showBacklog.value = repo.getSetting(NovaRepository.KEY_SHOW_BACKLOG, "true").toBooleanStrictOrNull() ?: true
         _notesCapacityMode.value = repo.getSetting(NovaRepository.KEY_NOTES_CAPACITY, "auto")
         _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
@@ -793,11 +813,29 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             // Hydrate saved settings silently
             hydrateSavedSettingsFromRepo()
 
+            // Reactively track background worker completion timestamps without fake polling delays
+            launch {
+                repo.settings.collect { rows ->
+                    rows.firstOrNull { it.key == NovaRepository.KEY_RADAR_LAST_RUN_AT }
+                        ?.value?.toLongOrNull()
+                        ?.let { _radarLastRunAt.value = it }
+                    rows.firstOrNull { it.key == NovaRepository.KEY_ONGOING_LAST_RUN_AT }
+                        ?.value?.toLongOrNull()
+                        ?.let { _ongoingLastRunAt.value = it }
+                }
+            }
+
             // Schedule decoupled background workers:
             // 1. Franchise Recheck & Blueprint Sync (12h, unmetered Wi-Fi + battery-not-low)
             // 2. Ongoing Episode Tracker (6h, connected network, DST-safe per-ep dedup)
             com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
             com.example.platform.OngoingEpisodeTrackerWorker.schedulePeriodic(getApplication())
+            com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                context = getApplication(),
+                items = activeItems.value,
+                masterEnabled = _notifOn.value,
+                mutedItemIds = _mutedReleaseItemIds.value
+            )
 
             // Immediately load bundled watch-order blueprints (0ms network wait), then silently sync edge updates
             launch(Dispatchers.IO) {
@@ -3511,7 +3549,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         airingStatus = effectiveAiringStatus,
                         isOngoing = safeEditOngoing,
                         airedCount = airedCount ?: existing.airedCount,
-                        total = editTotal
+                        total = editTotal,
+                        releaseDate = releaseDate.ifBlank { existing.releaseDate }
                     )
                     val (guardedStatus, blockedStatus) = TrackingEngine.enforceStatusTransition(
                         mediaType = normalizedType,
@@ -3666,7 +3705,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 airingStatus = airingStatus,
                 isOngoing = safeNewOngoing,
                 airedCount = airedCount,
-                total = newTotal
+                total = newTotal,
+                releaseDate = releaseDate
             )
             val (guardedNewStatus, blockedNewStatus) = TrackingEngine.enforceStatusTransition(
                 mediaType = normalizedType,
@@ -4036,6 +4076,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.setSetting(NovaRepository.KEY_HAPTICS_ON, enabled.toString()) }
     }
 
+    fun setSpoilerShatterSoundEnabled(enabled: Boolean) {
+        _spoilerShatterSoundEnabled.value = enabled
+        viewModelScope.launch { repo.setSetting("spoiler_shatter_sound_on", enabled.toString()) }
+    }
+
     fun setToastSpeed(speed: ToastSpeed) {
         _toastSpeed.value = speed
         viewModelScope.launch { repo.setSetting(NovaRepository.KEY_TOAST_SPEED, speed.key) }
@@ -4065,10 +4110,65 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setNotifOn(on: Boolean) {
         _notifOn.value = on
-        viewModelScope.launch { repo.setSetting(NovaRepository.KEY_NOTIF_ON, on.toString()) }
-        if (on) {
-            com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+        viewModelScope.launch {
+            repo.setSetting(NovaRepository.KEY_NOTIF_ON, on.toString())
+            val ctx = getApplication<Application>()
+            if (on) {
+                com.example.platform.ReleaseRadarWorker.schedulePeriodic(ctx)
+                com.example.platform.OngoingEpisodeTrackerWorker.schedulePeriodic(ctx)
+                com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                    context = ctx,
+                    items = activeItems.value,
+                    masterEnabled = true,
+                    mutedItemIds = _mutedReleaseItemIds.value
+                )
+            } else {
+                com.example.platform.ReleaseDropAlertScheduler.cancelAllPending(
+                    context = ctx,
+                    extraItemIds = activeItems.value.map { it.id }
+                )
+            }
         }
+    }
+
+    fun toggleReleaseMute(itemId: String, itemTitle: String) {
+        val current = _mutedReleaseItemIds.value.toMutableSet()
+        val nowMuted = if (itemId in current) {
+            current.remove(itemId)
+            false
+        } else {
+            current.add(itemId)
+            true
+        }
+        val updated = current.toSet()
+        _mutedReleaseItemIds.value = updated
+        viewModelScope.launch {
+            repo.setSetting(
+                com.example.domain.UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS,
+                com.example.domain.UpcomingReleasesEngine.encodeMutedItemIds(updated)
+            )
+            val ctx = getApplication<Application>()
+            if (nowMuted) {
+                com.example.platform.ReleaseDropAlertScheduler.cancelForItem(ctx, itemId)
+                showToast("Alerts muted for $itemTitle")
+            } else {
+                com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                    context = ctx,
+                    items = activeItems.value,
+                    masterEnabled = _notifOn.value,
+                    mutedItemIds = updated
+                )
+                showToast("Alerts on for $itemTitle")
+            }
+        }
+    }
+
+    fun refreshUpcomingReleasesIfStale(force: Boolean = false) {
+        val last = _ongoingLastRunAt.value ?: 0L
+        val ageMs = NovaTextUtils.utcNowMs() - last
+        if (!force && ageMs < 30L * 60_000L) return
+        com.example.platform.OngoingEpisodeTrackerWorker.enqueueCheckNow(getApplication())
+        showToast("Checking upcoming schedule…")
     }
 
     fun setStatusNotifEnabled(status: String, enabled: Boolean) {
@@ -4082,10 +4182,6 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         com.example.platform.ReleaseRadarWorker.enqueueCheckNow(ctx)
         com.example.platform.OngoingEpisodeTrackerWorker.enqueueCheckNow(ctx)
         showToast("Checking ongoing episodes & saved franchises…", accent = FrostCyan)
-        viewModelScope.launch {
-            delay(3000L)
-            _radarLastRunAt.value = repo.getSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, "").toLongOrNull()
-        }
     }
 
     fun setTimelineSagaNotifOn(on: Boolean) {
@@ -4207,8 +4303,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.clearHealthLogs() }
     }
 
-    suspend fun createBackupFile(): File = withContext(Dispatchers.IO) {
-        val json = repo.exportBackupJson()
+    suspend fun createBackupFile(includeNotes: Boolean = true): File = withContext(Dispatchers.IO) {
+        val json = repo.exportBackupJson(includeNotes = includeNotes)
         val dir = File(getApplication<Application>().filesDir, "backups").apply { mkdirs() }
         val fileName = "NOVA-Backup-${NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs())}.nova.json"
         val out = File(dir, fileName)
@@ -4283,7 +4379,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         franchiseCount = p.franchises.size,
                         exportTimeUtc = p.exportTimeUtc,
                         isLegacyV1 = p.isLegacyV1,
-                        backupId = p.backupId
+                        backupId = p.backupId,
+                        includesNotes = p.includesNotes
                     )
                 }
                 is com.example.data.local.BackupParseResult.Invalid -> {
@@ -4394,6 +4491,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     hydrateSavedSettingsFromRepo()
                     refreshHardwareSnapshot()
                     com.example.platform.ReleaseRadarWorker.schedulePeriodic(getApplication())
+                    com.example.platform.OngoingEpisodeTrackerWorker.schedulePeriodic(getApplication())
                     showToast("Reverted to pre-restore Vault (${res.addedCount} titles)", accent = CompletedMint)
                 }
                 is RestoreOutcome.Invalid -> showToast(res.message, accent = DroppedSoftRed)
@@ -4433,6 +4531,214 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveNotePage(itemId: String, pageIndex: Int, text: String) {
         viewModelScope.launch { repo.saveNotePage(itemId, pageIndex, text) }
+    }
+
+    fun cancelAiRecap() {
+        recapJob?.cancel()
+        recapJob = null
+        _recapUiState.value = _recapUiState.value.copy(
+            isGenerating = false,
+            stepText = "",
+            progressFraction = 0f
+        )
+    }
+
+    /**
+     * Manually triggered, spoiler-safe, checkpointed AI Recap runner.
+     * - Strictly NO auto-trigger on +1 progress changes.
+     * - Never modifies or deletes manual note pages.
+     * - Persists every completed arc chunk immediately to Room so interrupted runs resume cleanly.
+     */
+    fun startAiRecap(
+        itemId: String,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        forceRestart: Boolean = false
+    ) {
+        if (_recapUiState.value.isGenerating) return
+        recapJob?.cancel()
+        recapJob = viewModelScope.launch {
+            var lastSavedEp = 0
+            var unitWord = "Ep"
+            try {
+                val item = withContext(Dispatchers.IO) { repo.getItemById(itemId) }
+                if (item == null) {
+                    _recapUiState.value = com.example.ui.components.RecapUiState(
+                        errorMessage = "Title not found in Vault."
+                    )
+                    return@launch
+                }
+                val isManga = item.mediaType.equals("manga", ignoreCase = true) ||
+                    item.mediaType.equals("manhwa", ignoreCase = true)
+                unitWord = if (isManga) "Ch" else "Ep"
+                val cutoffEp = if (item.isMovie) {
+                    if (item.status.equals("completed", ignoreCase = true) || item.watchCount >= 1 || item.episode > 0) 1 else 0
+                } else {
+                    item.primaryProgress.coerceAtLeast(0)
+                }
+                if (cutoffEp <= 0) {
+                    _recapUiState.value = com.example.ui.components.RecapUiState(
+                        errorMessage = "Log at least $unitWord 1 before generating a recap."
+                    )
+                    return@launch
+                }
+
+                // Step 1: Checking progress
+                _recapUiState.value = com.example.ui.components.RecapUiState(
+                    isGenerating = true,
+                    activeItemId = itemId,
+                    activeLanguage = language,
+                    stepIndex = 1,
+                    stepText = "Checking progress ($unitWord 1–$cutoffEp)...",
+                    progressFraction = 0.14f,
+                    errorMessage = null
+                )
+
+                if (forceRestart) {
+                    withContext(Dispatchers.IO) { repo.clearAiNotesForLanguage(itemId, language) }
+                }
+
+                val existingChunks = withContext(Dispatchers.IO) {
+                    repo.getAiNotes(itemId, language.code)
+                }
+                lastSavedEp = existingChunks.mapNotNull { it.coveredToEp }.maxOrNull() ?: 0
+                val resumeFromEp = lastSavedEp + 1
+                val startPageOffset = existingChunks.size
+                val previousRecapSummary = existingChunks.lastOrNull()?.let { last ->
+                    val meta = com.example.ai.AiRecapEngine.decodeHighlightsMetadata(
+                        last.highlightsJson,
+                        ""
+                    )
+                    meta.nextCheckpointSummary.ifBlank { meta.statusLine.ifBlank { meta.arcTitle } }
+                        .takeIf { it.isNotBlank() }
+                }
+
+                if (resumeFromEp > cutoffEp) {
+                    _recapUiState.value = com.example.ui.components.RecapUiState(isGenerating = false)
+                    showToast("AI Recap is already up to $unitWord $cutoffEp", accent = CompletedMint)
+                    return@launch
+                }
+
+                // Step 2: Fetching verified episode data (strictly capped at cutoffEp)
+                _recapUiState.value = _recapUiState.value.copy(
+                    stepIndex = 2,
+                    stepText = "Fetching verified episode data...",
+                    progressFraction = 0.26f
+                )
+                val verifiedCtx = withContext(Dispatchers.IO) {
+                    repo.fetchVerifiedRecapContext(item, cutoffEp)
+                }
+
+                // Step 3: Grouping story arcs with strict cutoff
+                _recapUiState.value = _recapUiState.value.copy(
+                    stepIndex = 3,
+                    stepText = "Grouping story arcs (strict cutoff at $unitWord $cutoffEp)...",
+                    progressFraction = 0.36f
+                )
+                val plannedChunks = com.example.ai.AiRecapEngine.planArcChunks(
+                    startFromEp = resumeFromEp,
+                    targetEp = cutoffEp,
+                    startingPageOffset = startPageOffset
+                )
+                if (plannedChunks.isEmpty()) {
+                    _recapUiState.value = com.example.ui.components.RecapUiState(isGenerating = false)
+                    return@launch
+                }
+
+                var rollingCheckpointSummary = previousRecapSummary
+                plannedChunks.forEachIndexed { idx, chunk ->
+                    kotlinx.coroutines.currentCoroutineContext().let { ctx ->
+                        if (!kotlinx.coroutines.Job::class.java.isInstance(ctx[kotlinx.coroutines.Job])) return@let
+                        if (ctx[kotlinx.coroutines.Job]?.isActive == false) throw kotlinx.coroutines.CancellationException()
+                    }
+                    if (idx > 0) {
+                        delay(com.example.ai.RecapPromptConfig.POLITE_CHUNK_DELAY_MS)
+                    }
+                    val baseFrac = 0.40f + (idx.toFloat() / plannedChunks.size.toFloat()) * 0.50f
+                    val rangeLabel = if (chunk.fromEp == chunk.toEp) {
+                        "$unitWord ${chunk.fromEp}"
+                    } else {
+                        "$unitWord ${chunk.fromEp}–${chunk.toEp}"
+                    }
+                    val isPartial = chunk.toEp < cutoffEp
+
+                    // Step 4: Generating recap in EN / HING
+                    _recapUiState.value = _recapUiState.value.copy(
+                        stepIndex = 4,
+                        stepText = if (plannedChunks.size > 1) {
+                            "Generating recap in ${language.badge} ($rangeLabel)..."
+                        } else {
+                            "Generating recap in ${language.badge}..."
+                        },
+                        progressFraction = baseFrac
+                    )
+
+                    val result = aiRecapEngine.generateArcChunk(
+                        title = verifiedCtx.providerTitle.ifBlank { item.title },
+                        source = item.source,
+                        providerId = item.providerId,
+                        mediaType = item.mediaType,
+                        originCountry = item.originCountry,
+                        seasonNumber = item.season,
+                        fromEp = chunk.fromEp,
+                        toEp = chunk.toEp,
+                        overallCutoffEp = cutoffEp,
+                        isPartial = isPartial,
+                        unitWord = unitWord,
+                        language = language,
+                        seriesSynopsis = verifiedCtx.seriesSynopsis,
+                        verifiedEpisodes = verifiedCtx.episodes,
+                        previousRecapSummary = rollingCheckpointSummary
+                    )
+
+                    // Step 5: Applying highlights & saving checkpoint immediately
+                    _recapUiState.value = _recapUiState.value.copy(
+                        stepIndex = 5,
+                        stepText = "Applying highlights & saving...",
+                        progressFraction = (baseFrac + (0.48f / plannedChunks.size.toFloat())).coerceAtMost(0.98f)
+                    )
+                    withContext(Dispatchers.IO) {
+                        repo.saveAiRecapChunk(
+                            itemId = itemId,
+                            language = language,
+                            pageOffset = chunk.pageOffset,
+                            coveredFromEp = result.fromEp,
+                            coveredToEp = result.toEp,
+                            text = result.formattedText,
+                            highlightsJson = result.highlightsJson,
+                            isPartial = isPartial
+                        )
+                    }
+                    lastSavedEp = result.toEp
+                    rollingCheckpointSummary = result.nextCheckpointSummary
+                        .ifBlank { result.statusLine.ifBlank { result.arcTitle } }
+                }
+
+                _recapUiState.value = com.example.ui.components.RecapUiState(isGenerating = false)
+                showToast("AI Recap saved through $unitWord $cutoffEp (${language.badge})", accent = CompletedMint)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                _recapUiState.value = com.example.ui.components.RecapUiState(
+                    isGenerating = false,
+                    errorMessage = if (lastSavedEp > 0) {
+                        "Paused safely — saved through $unitWord $lastSavedEp. Tap Continue to resume."
+                    } else null
+                )
+                throw ce
+            } catch (e: Exception) {
+                android.util.Log.e("NovaViewModel", "AI Recap failed at $unitWord $lastSavedEp", e)
+                val friendly = when {
+                    lastSavedEp > 0 -> "Saved safely through $unitWord $lastSavedEp. Tap Continue to resume (${e.message?.take(70) ?: "network pause"})."
+                    e.message?.contains("429", true) == true || e.message?.contains("quota", true) == true ->
+                        "Rate limit reached. Wait a moment and tap Retry."
+                    else -> e.message?.take(140) ?: "Could not generate recap right now."
+                }
+                _recapUiState.value = com.example.ui.components.RecapUiState(
+                    isGenerating = false,
+                    activeItemId = itemId,
+                    activeLanguage = language,
+                    errorMessage = friendly
+                )
+            }
+        }
     }
 
     fun setTimelineOrderMode(mode: TimelineOrderMode) {
@@ -4493,6 +4799,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
         _timelineFillerOverrides.value = updatedLegacy
         viewModelScope.launch { repo.saveTimelineFillerOverrides(updatedLegacy) }
+    }
+
+    suspend fun loadSpoilerTeaser(cacheKey: String): com.example.domain.SpoilerTeaserResult? {
+        return repo.loadSpoilerTeaser(cacheKey)
     }
 
     fun openTimelineNodeDetails(node: StoryTimelineNode) {

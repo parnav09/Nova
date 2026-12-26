@@ -794,7 +794,8 @@ private fun StackDrawerItemRow(
             nextAiringEp = item.nextAiringEp,
             total = item.primaryTotal,
             isOngoing = item.isOngoing,
-            airingStatus = item.airingStatus
+            airingStatus = item.airingStatus,
+            releaseDate = item.releaseDate
         ))
     val isFinalStep = if (isUnreleased) false else if (item.isMovie) {
         item.runtimeMin > 0 && !isCompletedOrCap && (safeWatchedMin + 15) >= item.runtimeMin

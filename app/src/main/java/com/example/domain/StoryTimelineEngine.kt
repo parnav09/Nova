@@ -524,18 +524,48 @@ object StoryTimelineEngine {
                         { it.title.lowercase(Locale.ROOT) }
                     )
                 )
-            distinctNodes.mapIndexed { idx, bn ->
-                buildNode(
+            val filteredRelease = mutableListOf<StoryTimelineNode>()
+            distinctNodes.forEachIndexed { idx, bn ->
+                val live = liveByKey[bn.canonicalKey]
+                val effectiveFormat = bn.format.ifBlank { live?.providerFormat.orEmpty() }
+                val effectiveTitle = live?.title?.takeIf { it.isNotBlank() } ?: bn.title
+                val category = TimelineContentClassifier.classifyNodeCategory(
+                    format = effectiveFormat,
+                    mediaType = bn.mediaType,
+                    canonClass = bn.canonClass,
+                    title = effectiveTitle,
+                    runtimeMin = live?.runtimeMin ?: bn.runtimeMin
+                )
+                val visible = TimelineContentClassifier.isNodeVisible(category, contentFilter, profile)
+                if (!visible) {
+                    if (bn.canonClass.isPureFiller || category == TimelineContentCategory.FILLERS) {
+                        hiddenFillerCount++
+                        if (bn.episodeStart != null && bn.episodeEnd != null) {
+                            totalSkippedFillers += (bn.episodeEnd - bn.episodeStart + 1).coerceAtLeast(0)
+                        }
+                    }
+                    if (!category.isCore) {
+                        hiddenExtraCount++
+                    }
+                    return@forEachIndexed
+                }
+                val node = buildNode(
                     nodeId = "rel_${idx}_${bn.canonicalKey}",
                     bn = bn,
-                    live = liveByKey[bn.canonicalKey],
+                    live = live,
                     local = vaultByKey[bn.canonicalKey] ?: findFallbackVaultItem(vaultItems, bn),
                     fillerRanges = blueprint.fillerRangesByKey[bn.canonicalKey].orEmpty(),
-                    canonMode = CanonMode.INCLUDE_FILLER,
+                    canonMode = effectiveCanonMode,
                     useFullSeriesBounds = true,
                     currentDetailKey = currentDetailKey
                 )
+                node.canonEpisodesInSegment?.let { totalCanonEps += it }
+                if (effectiveCanonMode == CanonMode.CANON_ONLY) {
+                    totalSkippedFillers += node.skippedFillerCount
+                }
+                filteredRelease.add(node)
             }
+            filteredRelease
         } else {
             val filtered = mutableListOf<StoryTimelineNode>()
             blueprint.nodes.forEachIndexed { idx, bn ->
@@ -822,9 +852,7 @@ object StoryTimelineEngine {
             if (category == TimelineContentCategory.MOVIES) hasMovies = true
             if (!category.isCore) availableOptional.add(category)
 
-            if (orderMode == TimelineOrderMode.MY_ORDER &&
-                !TimelineContentClassifier.isNodeVisible(category, contentFilter, profile)
-            ) {
+            if (!TimelineContentClassifier.isNodeVisible(category, contentFilter, profile)) {
                 if (!category.isCore) hiddenExtraCount++
                 if (category == TimelineContentCategory.FILLERS) hiddenFillerCount++
                 return@forEachIndexed

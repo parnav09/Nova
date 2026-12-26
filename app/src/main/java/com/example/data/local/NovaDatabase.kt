@@ -25,7 +25,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncQueueEntity::class,
         SettingEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class NovaDatabase : RoomDatabase() {
@@ -42,6 +42,17 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `is_auto_generated` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `covered_from_ep` INTEGER")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `covered_to_ep` INTEGER")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `language` TEXT")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `is_partial` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `highlights_json` TEXT")
+            }
+        }
+
         @Volatile
         private var INSTANCE: NovaDatabase? = null
 
@@ -52,7 +63,7 @@ abstract class NovaDatabase : RoomDatabase() {
                     NovaDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

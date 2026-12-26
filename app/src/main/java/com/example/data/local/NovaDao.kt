@@ -55,9 +55,6 @@ interface NovaDao {
     @Query("DELETE FROM items WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
     suspend fun purgeExpiredTrash(nowUtc: Long)
 
-    @Query("DELETE FROM items WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
-    suspend fun purgeExpiredTrashCount(nowUtc: Long): Int
-
     // --- Tags ---
     @Query("SELECT * FROM tags ORDER BY name ASC")
     fun observeTags(): Flow<List<TagEntity>>
@@ -121,6 +118,15 @@ interface NovaDao {
     @Query("SELECT * FROM notes WHERE item_id = :itemId ORDER BY page_index ASC")
     fun observeNotesForItem(itemId: String): Flow<List<NotePageEntity>>
 
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 0 ORDER BY page_index ASC")
+    fun observeManualNotesForItem(itemId: String): Flow<List<NotePageEntity>>
+
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language ORDER BY covered_from_ep ASC, page_index DESC")
+    fun observeAiNotesForItemAndLanguage(itemId: String, language: String): Flow<List<NotePageEntity>>
+
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language ORDER BY covered_from_ep ASC, page_index DESC")
+    suspend fun getAiNotesForItemAndLanguage(itemId: String, language: String): List<NotePageEntity>
+
     @Query("SELECT * FROM notes")
     suspend fun getAllNotes(): List<NotePageEntity>
 
@@ -129,6 +135,12 @@ interface NovaDao {
 
     @Query("DELETE FROM notes WHERE item_id = :itemId")
     suspend fun deleteNotesForItem(itemId: String)
+
+    @Query("DELETE FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language")
+    suspend fun deleteAiNotesForItemAndLanguage(itemId: String, language: String)
+
+    @Query("DELETE FROM notes WHERE item_id = :itemId AND is_auto_generated = 0")
+    suspend fun deleteManualNotesForItem(itemId: String)
 
     // --- Progress Log ---
     @Query("SELECT * FROM progress_log ORDER BY at_utc DESC")
@@ -190,6 +202,9 @@ interface NovaDao {
 
     @Query("DELETE FROM meta_cache WHERE expires_at <= :nowUtc")
     suspend fun purgeExpiredMetaCache(nowUtc: Long)
+
+    @Query("DELETE FROM meta_cache WHERE key = :key")
+    suspend fun deleteMetaCacheByKey(key: String)
 
     @Query("DELETE FROM meta_cache WHERE key LIKE :prefix || '%'")
     suspend fun deleteMetaCacheByPrefix(prefix: String)

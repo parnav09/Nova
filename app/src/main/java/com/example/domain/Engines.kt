@@ -1166,13 +1166,14 @@ object TrackingEngine {
         total: Int?,
         runtimeMin: Int?,
         isOngoing: Boolean,
-        airingStatus: String? = null
+        airingStatus: String? = null,
+        releaseDate: String? = null
     ): Int {
-        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return 0
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total, releaseDate = releaseDate)) return 0
         if (MediaTerminology.isMovie(mediaType)) {
             return ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(progress, runtimeMin)
         }
-        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus)
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus, releaseDate = releaseDate)
         return if (cap != null) progress.coerceIn(0, cap) else progress.coerceIn(0, ONGOING_MAX)
     }
 
@@ -1195,10 +1196,11 @@ object TrackingEngine {
         nextAiringEp: Int?,
         total: Int?,
         isOngoing: Boolean,
-        airingStatus: String? = null
+        airingStatus: String? = null,
+        releaseDate: String? = null
     ): Boolean {
-        if (isUnreleased(airingStatus, isOngoing, airedCount, total)) return true
-        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus) ?: return false
+        if (isUnreleased(airingStatus, isOngoing, airedCount, total, releaseDate = releaseDate)) return true
+        val cap = effectiveProgressCap(mediaType, airedCount, nextAiringEp, total, isOngoing, airingStatus, releaseDate = releaseDate) ?: return false
         return progress >= cap
     }
 

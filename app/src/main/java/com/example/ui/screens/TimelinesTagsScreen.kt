@@ -137,7 +137,6 @@ fun TimelinesTagsScreen(
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
     perFranchiseContentFilters: Map<String, com.example.domain.TimelineContentFilter> = emptyMap(),
-    onToggleFranchiseFiller: (String) -> Unit = {},
     onSetContentFilter: (String, com.example.domain.TimelineContentCategory, Boolean) -> Unit = { _, _, _ -> },
     onResetContentFilter: (String) -> Unit = {},
     onOpenDetails: (String) -> Unit,
@@ -168,13 +167,14 @@ fun TimelinesTagsScreen(
     val stepFilters = remember { mutableStateMapOf<String, TimelineStepFilter>() }
 
     // Unified Story Timeline hubs (includes completed/on-hold so prequels & watched movies stay anchored)
-    val timelineHubs = precomputedTimelineHubs ?: remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller) {
+    val timelineHubs = precomputedTimelineHubs ?: remember(allItems, blueprintCatalog, orderMode, globalSkipFiller, perFranchiseSkipFiller, perFranchiseContentFilters) {
         StoryTimelineEngine.groupVaultItemsForTimelines(
             allItems = allItems,
             catalog = blueprintCatalog,
             orderMode = orderMode,
             globalSkipFiller = globalSkipFiller,
-            perFranchiseSkipFiller = perFranchiseSkipFiller
+            perFranchiseSkipFiller = perFranchiseSkipFiller,
+            perFranchiseContentFilters = perFranchiseContentFilters
         )
     }
 
@@ -454,13 +454,18 @@ fun TimelinesTagsScreen(
                                     )
                                 }
                             }
+                            val orderMenuShape = RoundedCornerShape(14.dp)
                             DropdownMenu(
                                 expanded = orderMenuExpanded,
                                 onDismissRequest = { orderMenuExpanded = false },
+                                containerColor = Color(0xF511141D),
+                                shape = orderMenuShape,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                border = BorderStroke(0.85.dp, Color(0x28C9D1DC)),
                                 modifier = Modifier
-                                    .background(MenuSurface)
-                                    .border(0.75.dp, Color(0x24FFFFFF), RoundedCornerShape(8.dp))
                                     .widthIn(min = 160.dp)
+                                    .clip(orderMenuShape)
                             ) {
                                 listOf(TimelineOrderMode.MY_ORDER, TimelineOrderMode.RELEASE_ORDER).forEach { opt ->
                                     val selected = orderMode == opt
@@ -755,13 +760,13 @@ fun TimelinesTagsScreen(
                                                     ) {
                                                         if (hub.watchedMinutes > 0) {
                                                             HubMetricPill(
-                                                                text = "Watched ${NovaTextUtils.formatMinutesCompact(hub.watchedMinutes)}",
+                                                                text = "Verified ${NovaTextUtils.formatMinutesCompact(hub.watchedMinutes)}",
                                                                 tint = CompletedMint
                                                             )
                                                         }
                                                         if (hub.remainingMinutes > 0) {
                                                             HubMetricPill(
-                                                                text = "Left ${NovaTextUtils.formatMinutesCompact(hub.remainingMinutes)}",
+                                                                text = "Verified Left ${NovaTextUtils.formatMinutesCompact(hub.remainingMinutes)}",
                                                                 tint = accent
                                                             )
                                                         }
@@ -900,83 +905,25 @@ fun TimelinesTagsScreen(
                                                 }
                                                 val activeContentFilter = perFranchiseContentFilters[hub.franchiseKey]
                                                     ?: hub.timeline.contentFilter
-                                                val enabledOptionalCount = optionalCategories.count { activeContentFilter.isEnabled(it) }
-                                                val isCustomized = coreCategories.any { !activeContentFilter.isEnabled(it) } || enabledOptionalCount > 0
-                                                val addAccent = if (isCustomized) FrostCyan else Color(0xFFC9D1DC)
 
-                                                Box {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .minimumInteractiveComponentSize()
-                                                            .heightIn(min = 48.dp)
-                                                            .clickable {
-                                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                                showAddPopover = true
-                                                            }
-                                                            .drawBehind {
-                                                                val visH = 27.dp.toPx()
-                                                                val top = (size.height - visH) / 2f
-                                                                val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
-                                                                drawRoundRect(
-                                                                    color = if (isCustomized) FrostCyan.copy(alpha = 0.11f) else Color(0xFF141722),
-                                                                    topLeft = Offset(0f, top),
-                                                                    size = Size(size.width, visH),
-                                                                    cornerRadius = cr
-                                                                )
-                                                                drawRoundRect(
-                                                                    color = if (isCustomized) FrostCyan.copy(alpha = 0.40f) else Color(0x28FFFFFF),
-                                                                    topLeft = Offset(0f, top),
-                                                                    size = Size(size.width, visH),
-                                                                    cornerRadius = cr,
-                                                                    style = Stroke(width = 0.75.dp.toPx())
-                                                                )
-                                                            }
-                                                            .padding(horizontal = 10.dp)
-                                                            .testTag("timeline_hub_add_${hub.franchiseKey}"),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Row(
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = "+",
-                                                                color = addAccent,
-                                                                fontFamily = OutfitFontFamily,
-                                                                fontSize = 13.sp,
-                                                                fontWeight = FontWeight.SemiBold,
-                                                                maxLines = 1
-                                                            )
-                                                            Text(
-                                                                text = if (enabledOptionalCount > 0) "Add · $enabledOptionalCount" else "Add",
-                                                                color = addAccent,
-                                                                fontFamily = InterFontFamily,
-                                                                fontSize = 10.5.sp,
-                                                                fontWeight = FontWeight.SemiBold,
-                                                                maxLines = 1
-                                                            )
-                                                        }
+                                                TimelineAddContentButton(
+                                                    expanded = showAddPopover,
+                                                    onExpandedChange = { showAddPopover = it },
+                                                    franchiseKey = hub.franchiseKey,
+                                                    coreCategories = coreCategories,
+                                                    optionalCategories = optionalCategories,
+                                                    filter = activeContentFilter,
+                                                    testTag = "timeline_hub_add_${hub.franchiseKey}",
+                                                    onToggle = { category, enabled ->
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onSetContentFilter(hub.franchiseKey, category, enabled)
+                                                    },
+                                                    onReset = {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onResetContentFilter(hub.franchiseKey)
+                                                        showAddPopover = false
                                                     }
-
-                                                    TimelineAddContentPopover(
-                                                        expanded = showAddPopover,
-                                                        onDismiss = { showAddPopover = false },
-                                                        franchiseKey = hub.franchiseKey,
-                                                        coreCategories = coreCategories,
-                                                        optionalCategories = optionalCategories,
-                                                        filter = activeContentFilter,
-                                                        isCustomized = isCustomized,
-                                                        onToggle = { category, enabled ->
-                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                            onSetContentFilter(hub.franchiseKey, category, enabled)
-                                                        },
-                                                        onReset = {
-                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                            onResetContentFilter(hub.franchiseKey)
-                                                            showAddPopover = false
-                                                        }
-                                                    )
-                                                }
+                                                )
                                             }
 
                                             StoryTimelineRail(
@@ -1193,7 +1140,108 @@ private fun HubMetricPill(
 }
 
 @Composable
-private fun TimelineAddContentPopover(
+internal fun TimelineAddContentButton(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    franchiseKey: String,
+    coreCategories: List<com.example.domain.TimelineContentCategory>,
+    optionalCategories: List<com.example.domain.TimelineContentCategory>,
+    filter: com.example.domain.TimelineContentFilter,
+    testTag: String,
+    onToggle: (com.example.domain.TimelineContentCategory, Boolean) -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tier = LocalNovaTier.current
+    val view = LocalView.current
+    val haptics = rememberNovaHaptics()
+    val enabledOptionalCount = optionalCategories.count { filter.isEnabled(it) }
+    val disabledCoreCount = coreCategories.count { !filter.isEnabled(it) }
+    val isCustomized = disabledCoreCount > 0 || enabledOptionalCount > 0
+    val addAccent = if (isCustomized) FrostCyan else Color(0xFFC9D1DC)
+
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .heightIn(min = 48.dp)
+                .clickable {
+                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                    onExpandedChange(!expanded)
+                }
+                .drawBehind {
+                    val visH = 27.dp.toPx()
+                    val top = (size.height - visH) / 2f
+                    val cr = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+                    drawRoundRect(
+                        color = if (isCustomized) FrostCyan.copy(alpha = 0.11f) else Color(0xFF141722),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width, visH),
+                        cornerRadius = cr
+                    )
+                    drawRoundRect(
+                        color = if (isCustomized) FrostCyan.copy(alpha = 0.40f) else Color(0x28FFFFFF),
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width, visH),
+                        cornerRadius = cr,
+                        style = Stroke(width = 0.75.dp.toPx())
+                    )
+                }
+                .padding(horizontal = 10.dp)
+                .testTag(testTag),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = "+",
+                    color = addAccent,
+                    fontFamily = OutfitFontFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Text(
+                    text = when {
+                        enabledOptionalCount > 0 -> "Add · $enabledOptionalCount"
+                        disabledCoreCount > 0 -> "Add"
+                        else -> "Add"
+                    },
+                    color = addAccent,
+                    fontFamily = InterFontFamily,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                if (disabledCoreCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(FrostCyan)
+                    )
+                }
+            }
+        }
+
+        TimelineAddContentPopover(
+            expanded = expanded,
+            onDismiss = { onExpandedChange(false) },
+            franchiseKey = franchiseKey,
+            coreCategories = coreCategories,
+            optionalCategories = optionalCategories,
+            filter = filter,
+            isCustomized = isCustomized,
+            onToggle = onToggle,
+            onReset = onReset
+        )
+    }
+}
+
+@Composable
+internal fun TimelineAddContentPopover(
     expanded: Boolean,
     onDismiss: () -> Unit,
     franchiseKey: String,
@@ -1204,24 +1252,29 @@ private fun TimelineAddContentPopover(
     onToggle: (com.example.domain.TimelineContentCategory, Boolean) -> Unit,
     onReset: () -> Unit
 ) {
+    val popoverShape = RoundedCornerShape(14.dp)
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
+        containerColor = Color(0xF511141D),
+        shape = popoverShape,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(0.85.dp, Color(0x28C9D1DC)),
         modifier = Modifier
             .width(238.dp)
-            .background(Color(0xF511141D))
-            .border(0.85.dp, Color(0x28C9D1DC), RoundedCornerShape(14.dp))
+            .clip(popoverShape)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 4.dp),
+                    .padding(bottom = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1234,19 +1287,23 @@ private fun TimelineAddContentPopover(
                     letterSpacing = 1.2.sp
                 )
                 if (isCustomized) {
-                    Text(
-                        text = "Reset",
-                        color = FrostCyan,
-                        fontFamily = InterFontFamily,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Box(
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
+                            .heightIn(min = 28.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable(onClick = onReset)
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("timeline_add_reset_$franchiseKey")
-                    )
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("timeline_add_reset_$franchiseKey"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Reset",
+                            color = FrostCyan,
+                            fontFamily = InterFontFamily,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
 

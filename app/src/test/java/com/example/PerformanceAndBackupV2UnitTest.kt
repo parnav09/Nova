@@ -203,13 +203,20 @@ class PerformanceAndBackupV2UnitTest {
         val jsonOverrides = """{"mcu":true,"naruto":[26,97]}"""
         val settings = listOf(
             SettingEntity("tier_pref", "apex"),
-            SettingEntity("timeline_filler_overrides_json", jsonOverrides),
-            // Volatile/bloat keys must be excluded from export!
+            SettingEntity("timeline_content_filters_json", jsonOverrides),
+            // Volatile/bloat/legacy keys must be excluded from export!
             SettingEntity("pre_restore_snapshot", "{\"huge\":true}"),
             SettingEntity("last_healed_catalog_ver", "3"),
             SettingEntity("quarantine_213305", "true"),
             SettingEntity("radar_fp:u-1", "abc"),
-            SettingEntity("timeline_blueprints_etag", "W/\"123\"")
+            SettingEntity("timeline_blueprints_etag", "W/\"123\""),
+            SettingEntity("radar_last_run_at", "1734000000000"),
+            SettingEntity("tag_schema_ver", "2"),
+            SettingEntity("first_launch_done", "true"),
+            SettingEntity("reminder_dismissals", "{}"),
+            SettingEntity("last_backup_at", "1734000000000"),
+            SettingEntity("timeline_skip_filler", "true"),
+            SettingEntity("timeline_filler_overrides_json", jsonOverrides)
         )
 
         val serialized = BackupEngine.serialize(
@@ -258,15 +265,22 @@ class PerformanceAndBackupV2UnitTest {
         // Bloat/volatile settings excluded & JSON-encoded setting preserved verbatim
         val keys = payload.settings.map { it.key }.toSet()
         assertTrue("tier_pref" in keys)
-        assertTrue("timeline_filler_overrides_json" in keys)
+        assertTrue("timeline_content_filters_json" in keys)
         assertFalse("pre_restore_snapshot" in keys)
         assertFalse("last_healed_catalog_ver" in keys)
         assertFalse("quarantine_213305" in keys)
         assertFalse("radar_fp:u-1" in keys)
         assertFalse("timeline_blueprints_etag" in keys)
+        assertFalse("radar_last_run_at" in keys)
+        assertFalse("tag_schema_ver" in keys)
+        assertFalse("first_launch_done" in keys)
+        assertFalse("reminder_dismissals" in keys)
+        assertFalse("last_backup_at" in keys)
+        assertFalse("timeline_skip_filler" in keys)
+        assertFalse("timeline_filler_overrides_json" in keys)
         assertEquals(
             jsonOverrides,
-            payload.settings.first { it.key == "timeline_filler_overrides_json" }.value
+            payload.settings.first { it.key == "timeline_content_filters_json" }.value
         )
     }
 

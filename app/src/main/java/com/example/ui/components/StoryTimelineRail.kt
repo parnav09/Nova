@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Lock
@@ -58,7 +57,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.minimumInteractiveComponentSize
-import com.example.domain.CanonMode
 import com.example.domain.NovaTextUtils
 import com.example.domain.ResolvedStoryTimeline
 import com.example.domain.StoryCanonClass
@@ -66,7 +64,6 @@ import com.example.domain.StoryTimelineNode
 import com.example.domain.TimelineOrderMode
 import com.example.domain.TimelineSyncEngine
 import com.example.ui.design.NovaPosterImage
-import com.example.ui.design.SlidingSegmentedControl
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CompletedMint
@@ -89,135 +86,6 @@ enum class TimelineStepFilter(val key: String, val label: String) {
     ALL("all", "All"),
     UNWATCHED("unwatched", "Unwatched"),
     COMPLETED("completed", "Completed")
-}
-
-/**
- * Shared control header for Details Franchise Timeline sheet.
- * Displays the sliding My Order / Release Order switcher, optional contextual Canon Only /
- * Include Filler pill, and compact source & episode summary metadata.
- */
-@Composable
-fun TimelineControlHeader(
-    orderMode: TimelineOrderMode,
-    onOrderModeChange: (TimelineOrderMode) -> Unit,
-    hasFillerOption: Boolean,
-    canonMode: CanonMode,
-    onToggleFiller: () -> Unit,
-    sourceLabel: String? = null,
-    totalCanonEpisodes: Int = 0,
-    totalSkippedFillerEpisodes: Int = 0,
-    compact: Boolean = false,
-    tagPrefix: String = "story_timeline",
-    modifier: Modifier = Modifier
-) {
-    val tier = LocalNovaTier.current
-    val view = LocalView.current
-    val haptics = rememberNovaHaptics()
-
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        SlidingSegmentedControl(
-            options = listOf(
-                TimelineOrderMode.MY_ORDER.key to TimelineOrderMode.MY_ORDER.label,
-                TimelineOrderMode.RELEASE_ORDER.key to TimelineOrderMode.RELEASE_ORDER.label
-            ),
-            selected = orderMode.key,
-            onSelect = { key -> onOrderModeChange(TimelineOrderMode.fromKey(key)) },
-            compact = compact,
-            tagPrefix = "${tagPrefix}_order"
-        )
-
-        if (hasFillerOption || !sourceLabel.isNullOrBlank() || totalCanonEpisodes > 0) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (hasFillerOption) {
-                    val isCanonOnly = canonMode == CanonMode.CANON_ONLY
-                    val accent = if (isCanonOnly) FrostCyan else WatchlistGold
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .heightIn(min = 48.dp)
-                            .drawBehind {
-                                val pillH = 28.dp.toPx().coerceAtMost(size.height)
-                                val pillTop = (size.height - pillH) / 2f
-                                val corner = CornerRadius(8.dp.toPx(), 8.dp.toPx())
-                                val stroke = 0.75.dp.toPx()
-                                drawRoundRect(
-                                    color = accent.copy(alpha = 0.12f),
-                                    topLeft = Offset(0f, pillTop),
-                                    size = Size(size.width, pillH),
-                                    cornerRadius = corner
-                                )
-                                drawRoundRect(
-                                    color = accent.copy(alpha = 0.38f),
-                                    topLeft = Offset(stroke / 2f, pillTop + stroke / 2f),
-                                    size = Size((size.width - stroke).coerceAtLeast(0f), (pillH - stroke).coerceAtLeast(0f)),
-                                    cornerRadius = corner,
-                                    style = Stroke(width = stroke)
-                                )
-                            }
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                onToggleFiller()
-                            }
-                            .padding(horizontal = 10.dp)
-                            .testTag("${tagPrefix}_filler_toggle"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isCanonOnly) Icons.Rounded.AutoAwesome else Icons.Rounded.FilterList,
-                                contentDescription = null,
-                                tint = accent,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (isCanonOnly) "Canon Only" else "Include Filler",
-                                color = accent,
-                                fontFamily = InterFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                } else {
-                    Spacer(Modifier.width(1.dp))
-                }
-
-                val summaryMeta = buildString {
-                    if (totalCanonEpisodes > 0 && orderMode == TimelineOrderMode.MY_ORDER) {
-                        append("$totalCanonEpisodes canon ep")
-                        if (canonMode == CanonMode.CANON_ONLY && totalSkippedFillerEpisodes > 0) {
-                            append(" · $totalSkippedFillerEpisodes skipped")
-                        }
-                    } else if (!sourceLabel.isNullOrBlank()) {
-                        append(sourceLabel)
-                    }
-                }
-                if (summaryMeta.isNotBlank()) {
-                    Text(
-                        text = summaryMeta,
-                        color = TextTertiary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-            }
-        }
-    }
 }
 
 /**

@@ -2,15 +2,20 @@ package com.example
 
 import com.example.data.local.BackupEngine
 import com.example.data.remote.UnifiedCastMember
+import com.example.domain.BlueprintNode
+import com.example.domain.CanonMode
 import com.example.domain.CastPortraitGate
 import com.example.domain.IdentityIntegrityGate
 import com.example.domain.SpoilerTeaserEngine
 import com.example.domain.SpoilerTeaserResult
 import com.example.domain.StoryCanonClass
+import com.example.domain.StoryOrderBlueprint
+import com.example.domain.StoryTimelineEngine
 import com.example.domain.TimelineContentCategory
 import com.example.domain.TimelineContentClassifier
 import com.example.domain.TimelineContentFilter
 import com.example.domain.TimelineMediaProfile
+import com.example.domain.TimelineOrderMode
 import com.example.ui.components.SpoilerShieldState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -272,5 +277,112 @@ class TimelinesSpoilerCastUpgradeTest {
         assertEquals("VA: Junko Takeuchi", ranked[0].secondaryLabel)
         assertEquals("Sasuke Uchiha", ranked[1].name)
         assertNull(ranked[2].imageUrl)
+    }
+
+    @Test
+    fun spoilerTeaser_wordBoundariesAllSpoilerFallbackAndMangaScope() {
+        val noFalseHighlight = SpoilerTeaserEngine.extractHighlights(
+            hookText = "A fateful impact echoes between two silent rivals.",
+            title = "Rivals"
+        )
+        assertFalse("Should not match 'bet' inside 'between'", noFalseHighlight.any { it.equals("bet", true) })
+        assertFalse("Should not match 'pact' inside 'impact'", noFalseHighlight.any { it.equals("pact", true) })
+        assertFalse("Should not match 'fate' inside 'fateful'", noFalseHighlight.any { it.equals("fate", true) })
+
+        val allSpoilerRaw = "The hero dies in the final battle. The mentor betrays everyone in the end."
+        val safeResult = SpoilerTeaserEngine.distill(
+            title = "Blade Chronicle",
+            mediaType = "manga",
+            rawSynopsis = allSpoilerRaw,
+            genres = listOf("Action", "Drama")
+        )
+        assertEquals("Manga", safeResult.scopeLabel)
+        assertFalse("Must never leak twist sentence", safeResult.hookText.contains("dies", ignoreCase = true))
+        assertFalse("Must never leak betrayal sentence", safeResult.hookText.contains("betrays", ignoreCase = true))
+        assertTrue(safeResult.hookText.isNotBlank())
+
+        assertEquals("Story", SpoilerTeaserEngine.scopeLabelFor("light_novel", "Arc One"))
+    }
+
+    @Test
+    fun timelineContentFilter_optionalOverrideAndOptionalEmptyStates() {
+        val (_, animeFilteredOpt) = TimelineContentClassifier.menuOptionsFor(
+            profile = TimelineMediaProfile.ANIME,
+            optionalOverride = setOf(TimelineContentCategory.FILLERS, TimelineContentCategory.OVA)
+        )
+        assertEquals(listOf(TimelineContentCategory.FILLERS, TimelineContentCategory.OVA), animeFilteredOpt)
+
+        assertEquals(
+            "No OVAs in this timeline",
+            TimelineContentClassifier.emptyStateMessage(
+                TimelineContentFilter(includeSeries = false, includeMovies = false, includeOva = true),
+                TimelineMediaProfile.ANIME
+            )
+        )
+        assertEquals(
+            "No specials in this timeline",
+            TimelineContentClassifier.emptyStateMessage(
+                TimelineContentFilter(includeSeries = false, includeMovies = false, includeSpecials = true),
+                TimelineMediaProfile.LIVE_ACTION_SERIES
+            )
+        )
+        assertEquals(
+            "No movies in this timeline",
+            TimelineContentClassifier.emptyStateMessage(
+                TimelineContentFilter(includeSeries = false, includeMovies = true),
+                TimelineMediaProfile.LIVE_ACTION_SERIES
+            )
+        )
+    }
+
+    @Test
+    fun releaseOrder_appliesContentFilterOnBlueprint() {
+        val blueprint = StoryOrderBlueprint(
+            key = "release_filter_test",
+            name = "Filter Test",
+            providerScope = "anilist",
+            nodes = listOf(
+                BlueprintNode(
+                    source = "anilist",
+                    providerId = "1",
+                    mediaType = "anime",
+                    title = "Main TV",
+                    format = "TV",
+                    releaseDate = "2020-01-01",
+                    canonClass = StoryCanonClass.CANON
+                ),
+                BlueprintNode(
+                    source = "anilist",
+                    providerId = "2",
+                    mediaType = "movie",
+                    title = "Test Movie",
+                    format = "MOVIE",
+                    releaseDate = "2021-01-01",
+                    canonClass = StoryCanonClass.CANON
+                ),
+                BlueprintNode(
+                    source = "anilist",
+                    providerId = "3",
+                    mediaType = "anime",
+                    title = "Test OVA",
+                    format = "OVA",
+                    releaseDate = "2022-01-01",
+                    canonClass = StoryCanonClass.CANON
+                )
+            )
+        )
+        val moviesHidden = StoryTimelineEngine.resolveFromBlueprint(
+            blueprint = blueprint,
+            liveByKey = emptyMap(),
+            vaultItems = emptyList(),
+            orderMode = TimelineOrderMode.RELEASE_ORDER,
+            canonMode = CanonMode.CANON_ONLY,
+            currentDetailKey = null,
+            contentFilter = TimelineContentFilter(includeSeries = true, includeMovies = false, includeOva = true)
+        )
+        val titles = moviesHidden.nodes.map { it.title }
+        assertTrue(titles.contains("Main TV"))
+        assertTrue(titles.contains("Test OVA"))
+        assertFalse("Movies must be filtered out in RELEASE_ORDER too", titles.contains("Test Movie"))
     }
 }

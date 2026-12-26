@@ -102,7 +102,63 @@ class NovaRepository(
 
     fun observeItem(id: String): Flow<MediaItemEntity?> = dao.observeItemById(id)
     fun observeNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeNotesForItem(itemId)
+    fun observeManualNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeManualNotesForItem(itemId)
+    fun observeAiNotes(itemId: String, language: String): Flow<List<NotePageEntity>> =
+        dao.observeAiNotesForItemAndLanguage(itemId, language)
+    suspend fun getAiNotes(itemId: String, language: String): List<NotePageEntity> =
+        dao.getAiNotesForItemAndLanguage(itemId, language)
     fun observeLinksForItem(itemId: String): Flow<List<ItemLinkEntity>> = dao.observeLinksForItem(itemId)
+
+    /**
+     * Fetches verified episode titles/overviews strictly capped at [maxEp] for AI recap grounding.
+     * Falls back cleanly to local synopsis when offline or provider is unavailable.
+     */
+    suspend fun fetchVerifiedRecapContext(
+        item: MediaItemEntity,
+        maxEp: Int
+    ): com.example.data.remote.VerifiedRecapContext {
+        val fallback = com.example.data.remote.VerifiedRecapContext(
+            providerTitle = item.title,
+            seriesSynopsis = item.synopsis,
+            episodes = emptyList()
+        )
+        val normSrc = item.source.trim().lowercase()
+        val pid = item.providerId.trim()
+        if (pid.isBlank() || normSrc == "custom") return fallback
+        val result = when (normSrc) {
+            "anilist" -> aniList.fetchVerifiedEpisodesUpTo(pid, item.mediaType, maxEp)
+            "tmdb" -> tmdb.fetchVerifiedEpisodesUpTo(pid, item.mediaType, item.season, maxEp)
+            else -> return fallback
+        }
+        return when (result) {
+            is ProviderResult.Success -> {
+                val ctx = result.data
+                ctx.copy(
+                    providerTitle = ctx.providerTitle.ifBlank { item.title },
+                    seriesSynopsis = ctx.seriesSynopsis.ifBlank { item.synopsis }
+                )
+            }
+            is ProviderResult.Error -> fallback
+        }
+    }
+
+    /** Deduplicated lightweight schedule fetch for radar checks (no cast/images/relations payload). */
+    suspend fun fetchScheduleLightCoalesced(
+        source: String,
+        providerId: String,
+        mediaType: String
+    ): ProviderResult<com.example.data.remote.LightweightAiringSchedule> {
+        val normSrc = source.trim().lowercase()
+        val cleanId = providerId.trim()
+        if (cleanId.isBlank()) return ProviderResult.Error("anomaly", "Missing provider ID")
+        return singleFlight.run("sched_light:$normSrc:$cleanId") {
+            when (normSrc) {
+                "anilist" -> aniList.fetchScheduleLight(cleanId, mediaType)
+                "tmdb" -> tmdb.fetchScheduleLight(cleanId, mediaType)
+                else -> ProviderResult.Error("unsupported", "Schedule lookup unsupported for $normSrc")
+            }
+        }
+    }
 
     /** Hidden startup janitor (Blueprint 3.2, D-22): purges expired Trash, meta cache, read logs, stale alert keys, orphans. */
     suspend fun runStartupJanitor() {
@@ -893,7 +949,8 @@ class NovaRepository(
             airingStatus = summary.airingStatus,
             isOngoing = safeIsOngoing,
             airedCount = null,
-            total = summaryTotal
+            total = summaryTotal,
+            releaseDate = summary.releaseDate
         )
         val (effectiveStatus, _) = TrackingEngine.enforceStatusTransition(
             mediaType = authoritativeType,
@@ -1006,7 +1063,8 @@ class NovaRepository(
                 airingStatus = item.airingStatus,
                 isOngoing = item.isOngoing,
                 airedCount = item.airedCount,
-                total = item.primaryTotal
+                total = item.primaryTotal,
+                releaseDate = item.releaseDate
             )
             val airedCap = if (!item.isMovie) {
                 TrackingEngine.effectiveProgressCap(
@@ -1015,7 +1073,8 @@ class NovaRepository(
                     nextAiringEp = item.nextAiringEp,
                     total = item.primaryTotal,
                     isOngoing = item.isOngoing,
-                    airingStatus = item.airingStatus
+                    airingStatus = item.airingStatus,
+                    releaseDate = item.releaseDate
                 )
             } else null
             val safeEpisode = if (isUnreleased) 0 else if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true) && airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
@@ -1095,7 +1154,7 @@ class NovaRepository(
         val item = dao.getItemById(itemId) ?: return null
         val now = NovaTextUtils.utcNowMs()
 
-        if (TrackingEngine.isUnreleased(item.airingStatus, item.isOngoing, item.airedCount, item.primaryTotal)) {
+        if (TrackingEngine.isUnreleased(item.airingStatus, item.isOngoing, item.airedCount, item.primaryTotal, releaseDate = item.releaseDate)) {
             val sanitized = item.copy(
                 status = "watchlist",
                 episode = 0,
@@ -1243,7 +1302,8 @@ class NovaRepository(
                 airingStatus = item.airingStatus,
                 isOngoing = item.isOngoing,
                 airedCount = item.airedCount,
-                total = item.primaryTotal
+                total = item.primaryTotal,
+                releaseDate = item.releaseDate
             )
             val (effectiveStatus, blocked) = TrackingEngine.enforceStatusTransition(
                 mediaType = item.mediaType,
@@ -1429,6 +1489,7 @@ class NovaRepository(
 
     suspend fun deleteForever(itemId: String) {
         db.withTransaction {
+            val item = dao.getItemById(itemId)
             dao.deleteLinksForItem(itemId)
             dao.deleteNotesForItem(itemId)
             dao.deleteProgressLogsForItem(itemId)
@@ -1436,6 +1497,36 @@ class NovaRepository(
             dao.deleteRadarState(itemId)
             dao.hardDeleteItem(itemId)
             dao.sweepOrphanTags()
+            dao.deleteSettingByKey("radar_fp:$itemId")
+            dao.getSettingsByPrefix("ongoing_alert:$itemId:").forEach { row ->
+                dao.deleteSettingByKey(row.key)
+            }
+            if (item != null && item.providerId.isNotBlank() && !item.source.equals("custom", ignoreCase = true)) {
+                val canonicalKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
+                val sharedByAnother = dao.getAllItemsIncludingDeleted().any { other ->
+                    other.id != itemId &&
+                        other.providerId.isNotBlank() &&
+                        !other.source.equals("custom", ignoreCase = true) &&
+                        CanonicalMediaMatcher.canonicalKey(other.source, other.providerId) == canonicalKey
+                }
+                if (!sharedByAnother) {
+                    val rawReminders = dao.getSetting(KEY_REMIND_ME_KEYS)
+                    if (!rawReminders.isNullOrBlank()) {
+                        val current = parseJsonStringList(rawReminders)
+                            .map { it.trim().lowercase() }
+                            .filter { it.isNotBlank() }
+                            .toMutableSet()
+                        if (current.remove(canonicalKey)) {
+                            val arr = JSONArray().apply { current.sorted().forEach { put(it) } }
+                            dao.upsertSetting(SettingEntity(KEY_REMIND_ME_KEYS, arr.toString()))
+                        }
+                    }
+                    val spoilerBase = com.example.domain.SpoilerTeaserEngine.cacheKeyFor(item.source, item.providerId)
+                    dao.deleteMetaCacheByKey(spoilerBase)
+                    dao.deleteMetaCacheByPrefix("$spoilerBase:s")
+                    dao.deleteMetaCacheByKey(CastSyncEngine.cacheKeyFor(item.source, item.providerId))
+                }
+            }
         }
     }
 
@@ -1582,16 +1673,58 @@ class NovaRepository(
     }
 
     suspend fun saveNotePage(itemId: String, pageIndex: Int, text: String) {
+        val safePageIndex = pageIndex.coerceAtLeast(0)
         val clean = NovaTextUtils.sanitizePlainText(text)
         dao.upsertNotePage(
             NotePageEntity(
-                id = "${itemId}_p$pageIndex",
+                id = "${itemId}_p$safePageIndex",
                 itemId = itemId,
-                pageIndex = pageIndex,
+                pageIndex = safePageIndex,
                 text = clean,
-                updatedAt = NovaTextUtils.utcNowMs()
+                updatedAt = NovaTextUtils.utcNowMs(),
+                isAutoGenerated = false
             )
         )
+    }
+
+    /**
+     * Saves a single checkpointed AI recap arc chunk into Room without ever colliding with
+     * or overwriting manual note pages (uses isolated negative pageIndex offsets per language).
+     */
+    suspend fun saveAiRecapChunk(
+        itemId: String,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        pageOffset: Int,
+        coveredFromEp: Int,
+        coveredToEp: Int,
+        text: String,
+        highlightsJson: String,
+        isPartial: Boolean
+    ) {
+        val pageIndex = com.example.ai.AiRecapEngine.aiPageIndexFor(language, pageOffset)
+        val id = com.example.ai.AiRecapEngine.aiNoteId(itemId, language, pageOffset)
+        dao.upsertNotePage(
+            NotePageEntity(
+                id = id,
+                itemId = itemId,
+                pageIndex = pageIndex,
+                text = text,
+                updatedAt = NovaTextUtils.utcNowMs(),
+                isAutoGenerated = true,
+                coveredFromEp = coveredFromEp,
+                coveredToEp = coveredToEp,
+                language = language.code,
+                isPartial = isPartial,
+                highlightsJson = highlightsJson
+            )
+        )
+    }
+
+    suspend fun clearAiNotesForLanguage(
+        itemId: String,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage
+    ) {
+        dao.deleteAiNotesForItemAndLanguage(itemId, language.code)
     }
 
     suspend fun forgetGhostMemory() = dao.clearAllGhostMemory()
@@ -1808,7 +1941,7 @@ class NovaRepository(
     suspend fun clearHealthLogs() = dao.clearAllLogs()
 
     /** Export complete library as tamper-evident NOVA-VAULT-BACKUP-V2 JSON string. */
-    suspend fun exportBackupJson(): String {
+    suspend fun exportBackupJson(includeNotes: Boolean = true): String {
         return BackupEngine.serialize(
             items = dao.getAllItemsIncludingDeleted(),
             tags = dao.getAllTags(),
@@ -1820,7 +1953,8 @@ class NovaRepository(
             settings = dao.getAllSettings(),
             franchises = dao.getAllFranchises(),
             radarStates = dao.getAllRadarStates(),
-            drafts = dao.getAllDrafts()
+            drafts = dao.getAllDrafts(),
+            includeNotes = includeNotes
         )
     }
 
@@ -1856,6 +1990,10 @@ class NovaRepository(
         var settingsApplied = 0
         db.withTransaction {
             dao.upsertSetting(SettingEntity(KEY_PRE_RESTORE_SNAPSHOT, snapshotJson))
+            val preservedLocalNotes = if (replaceVault && !payload.includesNotes) dao.getAllNotes() else emptyList()
+            val preservedLocalItemsById = if (replaceVault && !payload.includesNotes) {
+                dao.getAllItemsIncludingDeleted().associateBy { it.id }
+            } else emptyMap()
             if (replaceVault) {
                 dao.getAllItemsIncludingDeleted().forEach {
                     dao.clearTagsForItem(it.id)
@@ -1963,16 +2101,35 @@ class NovaRepository(
                 }
             }
 
-            val existingNotesByKey = dao.getAllNotes().associateBy { "${it.itemId}:${it.pageIndex}" }
-            payload.notes.forEach { note ->
-                val mappedItemId = idRemap[note.itemId] ?: note.itemId
-                if (mappedItemId !in currentById) return@forEach
-                val key = "$mappedItemId:${note.pageIndex}"
-                val prev = existingNotesByKey[key]
-                if (prev == null || note.updatedAt >= prev.updatedAt) {
-                    val targetId = prev?.id ?: note.id
-                    dao.upsertNotePage(note.copy(id = targetId, itemId = mappedItemId))
+            if (payload.includesNotes) {
+                val existingNotesByKey = dao.getAllNotes().associateBy { "${it.itemId}:${it.pageIndex}" }
+                payload.notes.forEach { note ->
+                    val mappedItemId = idRemap[note.itemId] ?: note.itemId
+                    if (mappedItemId !in currentById) return@forEach
+                    val key = "$mappedItemId:${note.pageIndex}"
+                    val prev = existingNotesByKey[key]
+                    if (prev == null || note.updatedAt >= prev.updatedAt) {
+                        val targetId = prev?.id ?: note.id
+                        dao.upsertNotePage(note.copy(id = targetId, itemId = mappedItemId))
+                    }
                 }
+            } else if (replaceVault && preservedLocalNotes.isNotEmpty()) {
+                val remappedNotes = mutableMapOf<String, NotePageEntity>()
+                preservedLocalNotes.forEach { note ->
+                    val oldItem = preservedLocalItemsById[note.itemId] ?: return@forEach
+                    val canonicalKey = BackupEngine.canonicalProviderKey(oldItem.source, oldItem.providerId)
+                    val customKey = BackupEngine.canonicalCustomKey(oldItem.source, oldItem.titleNorm, oldItem.mediaType)
+                    val targetItem = currentById[oldItem.id]
+                        ?: canonicalKey?.let { currentByCanonical[it] }
+                        ?: customKey?.let { currentByCustom[it] }
+                        ?: return@forEach
+                    val key = "${targetItem.id}:${note.pageIndex}"
+                    val prev = remappedNotes[key]
+                    if (prev == null || note.updatedAt >= prev.updatedAt) {
+                        remappedNotes[key] = note.copy(itemId = targetItem.id)
+                    }
+                }
+                remappedNotes.values.forEach { dao.upsertNotePage(it) }
             }
 
             val remappedLogs = payload.progressLogs.mapNotNull { log ->
@@ -2256,7 +2413,11 @@ class NovaRepository(
     suspend fun getCachedCast(source: String, providerId: String): List<UnifiedCastMember> {
         val key = CastSyncEngine.cacheKeyFor(source, providerId)
         val cached = dao.getMetaCache(key) ?: return emptyList()
-        return CastSyncEngine.decodeFromJson(cached.json)
+        val castMediaType = if (source.equals("anilist", ignoreCase = true)) "anime" else "series"
+        return com.example.domain.CastPortraitGate.verifyAndRankCast(
+            CastSyncEngine.decodeFromJson(cached.json),
+            castMediaType
+        )
     }
 
     suspend fun syncCastWithCache(
@@ -2266,24 +2427,36 @@ class NovaRepository(
         castComplete: Boolean
     ): CastDiffResult {
         val key = CastSyncEngine.cacheKeyFor(source, providerId)
-        val existing = getCachedCast(source, providerId)
+        val castMediaType = if (source.equals("anilist", ignoreCase = true)) "anime" else "series"
+        val existing = com.example.domain.CastPortraitGate.verifyAndRankCast(
+            getCachedCast(source, providerId),
+            castMediaType
+        )
+        val sanitizedFresh = com.example.domain.CastPortraitGate.verifyAndRankCast(
+            freshCast,
+            castMediaType
+        )
         val diff = CastSyncEngine.diffAndMerge(
             cached = existing,
-            fresh = freshCast,
+            fresh = sanitizedFresh,
             isComplete = castComplete
         )
-        if (!diff.skippedDueToIncompleteResponse && diff.mergedCast.isNotEmpty()) {
+        val verifiedMerged = com.example.domain.CastPortraitGate.verifyAndRankCast(
+            diff.mergedCast,
+            castMediaType
+        )
+        if (!diff.skippedDueToIncompleteResponse && verifiedMerged.isNotEmpty()) {
             val now = NovaTextUtils.utcNowMs()
             dao.upsertMetaCache(
                 MetaCacheEntity(
                     key = key,
-                    json = CastSyncEngine.encodeToJson(diff.mergedCast),
+                    json = CastSyncEngine.encodeToJson(verifiedMerged),
                     fetchedAt = now,
                     expiresAt = now + CastSyncEngine.CAST_TTL_MS
                 )
             )
         }
-        return diff
+        return diff.copy(mergedCast = verifiedMerged)
     }
 
     suspend fun getDiscoveredUpcomingFor(universeKey: String): List<UnifiedMediaSummary> {
@@ -2326,7 +2499,7 @@ class NovaRepository(
             return cached?.let { decodeUpcomingSummaries(it.json) }.orEmpty()
         }
         return singleFlight.run("discover_up:$norm") {
-            val todayIso = java.time.LocalDate.now().toString()
+            val todayIso = com.example.domain.MediaTerminology.todayIsoDate()
             val merged = LinkedHashMap<String, UnifiedMediaSummary>()
             var fetchedAny = false
             for (cid in companies.take(2)) {
@@ -3043,7 +3216,6 @@ class NovaRepository(
         const val FRANCHISE_LOGO_V2_PREFIX = "franchise_logo_v2:"
         const val LOGO_SENTINEL_MONOGRAM = "MONOGRAM"
         const val KEY_ONGOING_LAST_RUN_AT = "ongoing_tracker_last_run_at"
-        const val KEY_PENDING_OFFLINE_SYNC = "pending_offline_sync_flag"
         const val KEY_LAST_AUTO_SWEEP_AT = "last_auto_sweep_at"
         const val KEY_SMART_TAG_BACKFILL_VER = "smart_tag_backfill_ver"
         const val TARGET_SMART_TAG_BACKFILL_VER = 2

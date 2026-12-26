@@ -19,7 +19,7 @@ import com.example.data.local.NovaDatabase
 import com.example.data.local.RadarStateEntity
 import com.example.data.remote.ProviderResult
 import com.example.domain.NovaTextUtils
-import com.example.domain.SeasonMetadataCodec
+import com.example.domain.UpcomingReleasesEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.util.TimeZone
@@ -46,15 +46,20 @@ class OngoingEpisodeTrackerWorker(
         val now = NovaTextUtils.utcNowMs()
 
         return try {
-            val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)?.toBooleanStrictOrNull() ?: false
+            val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)?.toBooleanStrictOrNull() ?: true
             val statusPrefs = repo.getAllStatusNotifPrefs()
+            val mutedItemIds = UpcomingReleasesEngine.parseMutedItemIds(
+                dao.getSetting(UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS)
+            )
+            val allActive = dao.getAllActiveItems()
 
             val ongoingCandidates = selectOngoingCandidates(
-                items = dao.getAllActiveItems(),
+                items = allActive,
                 nowMs = now
             )
 
             if (ongoingCandidates.isEmpty()) {
+                ReleaseDropAlertScheduler.syncUpcomingAlerts(applicationContext, allActive, masterNotifOn, mutedItemIds, now)
                 repo.setSetting(NovaRepository.KEY_ONGOING_LAST_RUN_AT, now.toString())
                 return Result.success()
             }
@@ -63,120 +68,141 @@ class OngoingEpisodeTrackerWorker(
                 dao.getRadarState(item.id)?.let { item.id to it }
             }.toMap()
 
-            // Prioritize titles airing soonest or overdue/delayed, capped to stay gentle on providers
-            val queue = ongoingCandidates
+            // Deduplicate by (source, providerId) and skip recently checked items unless approaching drop or forced
+            val groupedByProvider = ongoingCandidates.groupBy {
+                "${it.source.trim().lowercase()}:${it.providerId.trim()}"
+            }
+            val queue = groupedByProvider.entries
+                .filter { (_, groupItems) ->
+                    if (forceCheckAll) return@filter true
+                    val lead = groupItems.first()
+                    val lastChecked = groupItems.maxOfOrNull { radarByItemId[it.id]?.lastCheckedAt ?: 0L } ?: 0L
+                    val next = lead.nextAiringAt
+                    val approaching = next != null && next <= now + 24L * 3_600_000L
+                    val staleMs = if (approaching) 90L * 60_000L else 4L * 3_600_000L
+                    (now - lastChecked) >= staleMs
+                }
                 .sortedWith(
-                    compareBy<MediaItemEntity> { item ->
-                        val next = item.nextAiringAt
+                    compareBy<Map.Entry<String, List<MediaItemEntity>>> { (_, groupItems) ->
+                        val next = groupItems.mapNotNull { it.nextAiringAt }.minOrNull()
                         when {
                             next != null && next <= now + 12L * 3_600_000L -> 0
-                            next != null -> 1
-                            else -> 2
+                            next != null && next <= now + UpcomingReleasesEngine.SEVEN_DAYS_MS -> 1
+                            next != null -> 2
+                            else -> 3
                         }
-                    }.thenBy { radarByItemId[it.id]?.lastCheckedAt ?: 0L }
+                    }.thenBy { (_, groupItems) ->
+                        groupItems.minOfOrNull { radarByItemId[it.id]?.lastCheckedAt ?: 0L } ?: 0L
+                    }
                 )
-                .take(if (forceCheckAll) ongoingCandidates.size else MAX_BATCH_PER_RUN)
+                .take(if (forceCheckAll) groupedByProvider.size else MAX_BATCH_PER_RUN)
 
-            val pendingAlerts = mutableListOf<RadarDiffEvent>()
+            val rateLimitedSources = mutableSetOf<String>()
             var transientFailures = 0
 
-            for (item in queue) {
+            for ((_, groupItems) in queue) {
+                val lead = groupItems.first()
+                val src = lead.source.trim().lowercase()
+                if (src in rateLimitedSources) {
+                    // Respect provider cooldown; keep last known good schedule untouched
+                    transientFailures++
+                    continue
+                }
                 try {
-                    when (val res = repo.loadDetailsWithCache(item.source, item.providerId, item.mediaType, width = 780)) {
+                    when (val res = repo.fetchScheduleLightCoalesced(src, lead.providerId, lead.mediaType)) {
                         is ProviderResult.Success -> {
-                            val details = res.data
-                            val prevRadar = radarByItemId[item.id]
-                            val fpKey = "radar_fp:${item.id}"
-                            val lastFp = dao.getSetting(fpKey)
+                            val sched = res.data
+                            for (item in groupItems) {
+                                val prevRadar = radarByItemId[item.id]
+                                val oldNextAt = item.nextAiringAt
+                                val nextAt = sched.nextAiringAtUtcMs ?: oldNextAt
+                                val nextEp = sched.nextAiringEp ?: item.nextAiringEp
+                                val nextAired = sched.airedCount ?: item.airedCount
+                                val nextStatus = sched.airingStatus.takeIf { it != "unknown" } ?: item.airingStatus
+                                val nextTotal = sched.totalEpisodes ?: item.totalEpisodes
+                                val nextRelDate = sched.releaseDate.ifBlank { item.releaseDate }
 
-                            val diff = ReleaseRadarDiffEngine.computeDiff(
-                                item = item,
-                                previousRadar = prevRadar,
-                                details = details,
-                                lastNotifiedFingerprint = lastFp
-                            )
+                                val changed = nextAt != item.nextAiringAt ||
+                                    nextEp != item.nextAiringEp ||
+                                    nextAired != item.airedCount ||
+                                    nextStatus != item.airingStatus ||
+                                    sched.isOngoing != item.isOngoing ||
+                                    nextTotal != item.totalEpisodes ||
+                                    nextRelDate != item.releaseDate
 
-                            val syncOutcome = repo.syncItemFromProviderSummaryWithOutcome(
-                                itemId = item.id,
-                                summary = details.summary,
-                                explicitAiredCount = details.airedCount,
-                                remoteDetails = details
-                            )
-                            if (syncOutcome.quarantined) {
-                                Log.w(TAG, "Skipped radar advance/alert for '${item.title}' — provider match quarantined")
-                                continue
-                            }
+                                if (changed) {
+                                    dao.updateItem(
+                                        item.copy(
+                                            nextAiringAt = nextAt,
+                                            nextAiringEp = nextEp,
+                                            airedCount = nextAired,
+                                            airingStatus = nextStatus,
+                                            isOngoing = sched.isOngoing,
+                                            totalEpisodes = nextTotal,
+                                            releaseDate = nextRelDate,
+                                            providerSyncedAt = now,
+                                            updatedAt = now
+                                        )
+                                    )
+                                    if (oldNextAt != null && nextAt != null && kotlin.math.abs(nextAt - oldNextAt) > 10L * 60_000L) {
+                                        // Delayed or rescheduled drop — clear stale pending alert so sync re-arms cleanly
+                                        ReleaseDropAlertScheduler.cancelForItem(applicationContext, item.id)
+                                    }
+                                }
 
-                            val bounds = SeasonMetadataCodec.resolveBounds(
-                                requestedSeason = item.season,
-                                storedTotalSeasons = details.totalSeasons ?: details.seasons.count { it.seasonNumber > 0 }.takeIf { it > 0 } ?: item.totalSeasons,
-                                storedSeasonCountsJson = if (details.seasons.isNotEmpty()) SeasonMetadataCodec.encode(details.seasons) else item.seasonCountsJson,
-                                storedTotalEpisodes = details.summary.totalEpisodes ?: item.totalEpisodes,
-                                storedAiringStatus = details.summary.airingStatus.takeIf { it != "unknown" } ?: item.airingStatus,
-                                remoteSeasons = details.seasons
-                            )
-                            val updatedEpCount = details.airedCount
-                                ?: details.summary.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-                                ?: bounds.wholeSeriesTotalEpisodes
-                                ?: details.summary.totalEpisodes
-                                ?: item.airedCount
-                                ?: item.totalEpisodes
-                                ?: 0
-
-                            val dedupEpKey = buildEpisodeDedupKey(
-                                itemId = item.id,
-                                episode = details.summary.nextAiringEp ?: updatedEpCount,
-                                airDateUtcMs = details.summary.nextAiringAtUtcMs ?: item.nextAiringAt
-                            )
-                            val alreadyAlertedThisEp = dao.getSetting(dedupEpKey) == "1"
-
-                            val willNotify = diff != null &&
-                                !alreadyAlertedThisEp &&
-                                ReleaseRadarDiffEngine.shouldNotify(
+                                val updatedEpCount = nextAired
+                                    ?: nextEp?.takeIf { it > 1 }?.minus(1)
+                                    ?: nextTotal
+                                    ?: 0
+                                val canNotify = ReleaseRadarDiffEngine.shouldNotify(
                                     masterEnabled = masterNotifOn,
                                     statusPrefs = statusPrefs,
                                     itemStatus = item.status
-                                )
+                                ) && item.id !in mutedItemIds
 
-                            dao.upsertRadarState(
-                                RadarStateEntity(
-                                    itemId = item.id,
-                                    lastCheckedAt = now,
-                                    lastKnownEpisodeCount = updatedEpCount,
-                                    lastKnownSeasonCount = bounds.seasonCount,
-                                    lastNotifiedAt = if (willNotify) now else prevRadar?.lastNotifiedAt
+                                dao.upsertRadarState(
+                                    RadarStateEntity(
+                                        itemId = item.id,
+                                        lastCheckedAt = now,
+                                        lastKnownEpisodeCount = updatedEpCount,
+                                        lastKnownSeasonCount = prevRadar?.lastKnownSeasonCount ?: (item.totalSeasons ?: 1),
+                                        lastNotifiedAt = if (canNotify) prevRadar?.lastNotifiedAt else prevRadar?.lastNotifiedAt
+                                    )
                                 )
-                            )
-
-                            if (willNotify) {
-                                repo.setSetting(fpKey, diff.fingerprint)
-                                repo.setSetting(dedupEpKey, "1")
-                                pendingAlerts.add(diff)
                             }
                         }
                         is ProviderResult.Error -> {
-                            if (res.code == 429 || res.code >= 500) {
+                            if (res.code == 429) {
+                                Log.w(TAG, "Provider '$src' returned 429; halting remaining '$src' checks this run")
+                                rateLimitedSources.add(src)
+                                transientFailures++
+                            } else if (res.code >= 500 || res.category == "network") {
                                 transientFailures++
                             }
                         }
                     }
-                    // Gentle pacing so ongoing checks never collide with upstream limits
-                    delay(if (item.source.equals("anilist", ignoreCase = true)) 450L else 220L)
+                    // Polite spacing so AniList and TMDB never throttle background radar syncs
+                    delay(if (src == "anilist") 650L else 300L)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    Log.w(TAG, "Ongoing check skipped '${item.title}': ${e.message}")
+                    Log.w(TAG, "Ongoing check skipped '${lead.title}': ${e.message}")
                     transientFailures++
                 }
             }
 
+            // Re-sync local drop alerts against the latest DB rows (arms new drops, cancels delayed/muted ones)
+            val refreshedItems = dao.getAllActiveItems()
+            ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                context = applicationContext,
+                items = refreshedItems,
+                masterEnabled = masterNotifOn,
+                mutedItemIds = mutedItemIds,
+                nowUtcMs = NovaTextUtils.utcNowMs()
+            )
             repo.setSetting(NovaRepository.KEY_ONGOING_LAST_RUN_AT, now.toString())
 
-            if (pendingAlerts.isNotEmpty()) {
-                NotificationHelper.postRadarEvents(applicationContext, pendingAlerts)
-            }
-
-            if (transientFailures > 0 && transientFailures >= queue.size && queue.isNotEmpty()) {
+            if ((rateLimitedSources.isNotEmpty() || transientFailures >= queue.size) && queue.isNotEmpty()) {
                 Result.retry()
             } else {
                 Result.success()

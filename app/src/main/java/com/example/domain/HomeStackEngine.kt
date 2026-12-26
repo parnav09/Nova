@@ -309,7 +309,7 @@ object HomeStackEngine {
         when (normStatus) {
             "completed" -> {
                 contentsLabel = "COMPLETED"
-                primaryTimeLabel = "TIME WATCHED"
+                primaryTimeLabel = "EST. WATCHED"
                 primaryTimeValue = formatScaledDuration(minsWatched, "watched")
                 when {
                     isMovieOnly -> {
@@ -340,7 +340,7 @@ object HomeStackEngine {
             }
             "onhold" -> {
                 contentsLabel = "CONTENTS"
-                primaryTimeLabel = "TIME LEFT"
+                primaryTimeLabel = "EST. LEFT"
                 primaryTimeValue = if (minsLeft > 0) formatScaledDuration(minsLeft, "left") else "Paused"
                 when {
                     isMovieOnly -> {
@@ -368,7 +368,7 @@ object HomeStackEngine {
             }
             "dropped" -> {
                 contentsLabel = "DROPPED"
-                primaryTimeLabel = "TIME WATCHED"
+                primaryTimeLabel = "EST. WATCHED"
                 primaryTimeValue = if (minsWatched > 0) formatScaledDuration(minsWatched, "watched") else "0m"
                 when {
                     isMovieOnly -> {
@@ -390,7 +390,7 @@ object HomeStackEngine {
             }
             else -> { // "watchlist" (and fallback)
                 contentsLabel = "CONTENTS"
-                primaryTimeLabel = "TIME LEFT"
+                primaryTimeLabel = "EST. LEFT"
                 primaryTimeValue = formatScaledDuration(minsLeft, "left")
                 when {
                     isMovieOnly -> {

@@ -87,6 +87,9 @@ object SpoilerTeaserEngine {
         "shifting balance", "unseen enemy", "high price", "point of no return",
         "shadow", "curse", "conspiracy", "mystery", "reckoning", "bet", "pact", "fate"
     )
+    private val STAKES_WORD_REGEXES = STAKES_WORDS.map { word ->
+        Regex("\\b${Regex.escape(word)}\\b", RegexOption.IGNORE_CASE)
+    }
 
     fun cacheKeyFor(source: String, providerId: String, seasonNumber: Int? = null): String {
         val base = "$CACHE_PREFIX${source.trim().lowercase(Locale.ROOT)}:${providerId.trim()}"
@@ -103,7 +106,8 @@ object SpoilerTeaserEngine {
         val mt = mediaType.trim().lowercase(Locale.ROOT)
         return when (mt) {
             "movie", "film" -> "Film"
-            "manga", "manhwa", "manhua", "comic", "novel", "light_novel" -> "Series"
+            "manga", "manhwa", "manhua", "comic" -> "Manga"
+            "novel", "light_novel" -> "Story"
             else -> {
                 val season = inferSeasonNumber(title, explicitSeason)
                 if (season != null) "Season $season" else "Series"
@@ -157,10 +161,11 @@ object SpoilerTeaserEngine {
             true
         }
 
-        val picked = (if (safeSentences.isNotEmpty()) safeSentences else rawSentences.take(1))
-            .take(3)
-            .joinToString(" ")
-            .let { trimToMysteryLength(it) }
+        val picked = if (safeSentences.isNotEmpty()) {
+            safeSentences.take(3).joinToString(" ").let { trimToMysteryLength(it) }
+        } else {
+            ""
+        }
 
         val finalHook = if (picked.isNotBlank()) picked else buildAtmosphericFallback(title, scope, genres)
         val highlights = extractHighlights(finalHook, title)
@@ -204,17 +209,13 @@ object SpoilerTeaserEngine {
         val found = mutableListOf<String>()
         val titleNorm = title.trim().lowercase(Locale.ROOT)
 
-        // 1. Prefer atmospheric stakes keywords if present verbatim
-        val lower = hookText.lowercase(Locale.ROOT)
-        for (word in STAKES_WORDS) {
-            val idx = lower.indexOf(word)
-            if (idx >= 0) {
-                val end = idx + word.length
-                val originalSlice = hookText.substring(idx, end)
-                if (originalSlice.lowercase(Locale.ROOT) != titleNorm && found.none { it.equals(originalSlice, true) }) {
-                    found.add(originalSlice)
-                    if (found.size >= 2) return found
-                }
+        // 1. Prefer atmospheric stakes keywords with strict word boundaries (never match mid-word)
+        for (regex in STAKES_WORD_REGEXES) {
+            val match = regex.find(hookText) ?: continue
+            val originalSlice = match.value
+            if (originalSlice.lowercase(Locale.ROOT) != titleNorm && found.none { it.equals(originalSlice, true) }) {
+                found.add(originalSlice)
+                if (found.size >= 2) return found
             }
         }
 

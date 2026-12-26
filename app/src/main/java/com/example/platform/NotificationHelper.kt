@@ -129,4 +129,41 @@ object NotificationHelper {
             .build()
         runCatching { nm.notify(("timeline_${plan.blueprintKey}_${plan.newNodes.size}").hashCode(), notification) }
     }
+
+    /**
+     * Posts an exact-time drop alert for a single vault release.
+     * Tapping opens that item's DetailsScreen directly via EXTRA_OPEN_ITEM_ID.
+     */
+    fun postSingleDropAlert(
+        context: Context,
+        itemId: String,
+        title: String,
+        body: String,
+        fingerprint: String
+    ) {
+        if (itemId.isBlank() || !canPost(context)) return
+        ensureChannel(context)
+        val nm = NotificationManagerCompat.from(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ITEM_ID, itemId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            ("drop_$itemId").hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_nova)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setGroup(GROUP_KEY)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(("drop_$fingerprint").hashCode(), notification) }
+    }
 }

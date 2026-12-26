@@ -152,6 +152,7 @@ fun HomeScreen(
     onOpenStack: (HomeStackEntry.Stacked) -> Unit,
     onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
     blueprintCatalog: com.example.domain.StoryBlueprintCatalog? = null,
+    onOpenUpcomingReleases: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
@@ -264,14 +265,15 @@ fun HomeScreen(
         }
     }
 
-    // Upcoming timeline preview item
-    val nextDropItem = remember(allItems) {
-        val now = NovaTextUtils.utcNowMs()
-        allItems.filter {
-            (it.status == "watching" || it.status == "watchlist") &&
-                it.nextAiringAt != null && it.nextAiringAt > now
-        }.minByOrNull { it.nextAiringAt ?: Long.MAX_VALUE }
+    // Next 7 days upcoming drops (strictly 0–168h, active Watching/Reading/Watchlist)
+    val sevenDayDrops = remember(allItems) {
+        com.example.domain.UpcomingReleasesEngine.resolveSevenDayDrops(
+            items = allItems,
+            nowUtcMs = NovaTextUtils.utcNowMs()
+        )
     }
+    val nextDropEntry = sevenDayDrops.firstOrNull()
+    val nextDropItem = nextDropEntry?.item
 
     // Status-aware one-line section summary (never shows "0 left" on Completed/Dropped)
     val sectionSummary = remember(displayedItems, stackedEntries, filter.status) {
@@ -480,7 +482,8 @@ fun HomeScreen(
                                         modifier = Modifier
                                             .weight(1.45f)
                                             .heightIn(min = 82.dp)
-                                            .clickable { onGoToTimelines() },
+                                            .clickable { onOpenUpcomingReleases() }
+                                            .testTag("home_timeline_card"),
                                         shape = RoundedCornerShape(18.dp),
                                         auroraAccent = FrostCyan
                                     ) {
@@ -488,7 +491,29 @@ fun HomeScreen(
                                             modifier = Modifier.padding(14.dp),
                                             verticalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Text("TIMELINE", color = FrostCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text("TIMELINE", color = FrostCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.2.sp)
+                                                if (sevenDayDrops.size > 1) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .background(Color(0x18C9D1DC), RoundedCornerShape(999.dp))
+                                                            .border(0.5.dp, Color(0x30C9D1DC), RoundedCornerShape(999.dp))
+                                                            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "• ${sevenDayDrops.size}",
+                                                            color = TextSecondary,
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            style = TabularCounterStyle
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Spacer(Modifier.height(6.dp))
                                             Text(
                                                 text = nextDropItem?.title ?: "No upcoming drops",
@@ -500,8 +525,9 @@ fun HomeScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = nextDropItem?.nextAiringAt?.let { NovaTextUtils.formatRelativeCountdown(it) }
-                                                    ?: "Tap to view schedule",
+                                                text = nextDropEntry?.let {
+                                                    NovaTextUtils.formatRelativeCountdown(it.releaseAtUtcMs)
+                                                } ?: "No drops this week",
                                                 color = TextSecondary,
                                                 fontSize = 11.sp,
                                                 maxLines = 1
@@ -1064,7 +1090,8 @@ private fun VaultBentoCard(
             nextAiringEp = item.nextAiringEp,
             total = item.primaryTotal,
             isOngoing = item.isOngoing,
-            airingStatus = item.airingStatus
+            airingStatus = item.airingStatus,
+            releaseDate = item.releaseDate
         ))
     val isFinalStep = if (isUnreleased) false else if (item.isMovie) {
         item.runtimeMin > 0 && !isCompletedOrCap && (safeDisplayWatchedMin + 15) >= item.runtimeMin

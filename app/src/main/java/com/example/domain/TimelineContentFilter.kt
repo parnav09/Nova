@@ -77,13 +77,31 @@ data class TimelineContentFilter(
         TimelineContentCategory.SPINOFFS -> copy(includeSpinoffs = enabled)
     }
 
-    fun isCustomizedFor(profile: TimelineMediaProfile): Boolean {
-        val (core, optional) = TimelineContentClassifier.menuOptionsFor(profile, optionalOverride = null)
+    fun isCustomizedFor(
+        profile: TimelineMediaProfile,
+        hasSeriesEntries: Boolean = true,
+        hasMovieEntries: Boolean = true
+    ): Boolean {
+        val (core, optional) = TimelineContentClassifier.menuOptionsFor(
+            profile = profile,
+            optionalOverride = null,
+            hasSeriesEntries = hasSeriesEntries,
+            hasMovieEntries = hasMovieEntries
+        )
         return core.any { !isEnabled(it) } || optional.any { isEnabled(it) }
     }
 
-    fun enabledOptionalCount(profile: TimelineMediaProfile): Int {
-        val (_, optional) = TimelineContentClassifier.menuOptionsFor(profile, optionalOverride = null)
+    fun enabledOptionalCount(
+        profile: TimelineMediaProfile,
+        hasSeriesEntries: Boolean = true,
+        hasMovieEntries: Boolean = true
+    ): Int {
+        val (_, optional) = TimelineContentClassifier.menuOptionsFor(
+            profile = profile,
+            optionalOverride = null,
+            hasSeriesEntries = hasSeriesEntries,
+            hasMovieEntries = hasMovieEntries
+        )
         return optional.count { isEnabled(it) }
     }
 
@@ -239,9 +257,7 @@ object TimelineContentClassifier {
                 )
             }
         }
-        val filteredOptional = if (optionalOverride != null && profile != TimelineMediaProfile.ANIME && profile != TimelineMediaProfile.MANGA) {
-            defaultOptional.filter { it in optionalOverride }
-        } else if (profile == TimelineMediaProfile.MOVIE_FRANCHISE && !hasMovieEntries && optionalOverride != null) {
+        val filteredOptional = if (optionalOverride != null && optionalOverride.isNotEmpty()) {
             defaultOptional.filter { it in optionalOverride }
         } else {
             defaultOptional
@@ -348,21 +364,31 @@ object TimelineContentClassifier {
     fun emptyStateMessage(
         filter: TimelineContentFilter,
         profile: TimelineMediaProfile
-    ): String = when {
-        profile == TimelineMediaProfile.MANGA && !filter.includeMainStory ->
-            "Main story is hidden in this timeline"
-        filter.includeMovies && !filter.includeSeries && !filter.includeFillers &&
-            !filter.includeOva && !filter.includeOna && !filter.includeSpecials && !filter.includeShorts ->
-            "No movies in this timeline"
-        filter.includeSeries && !filter.includeMovies && !filter.includeFillers &&
-            !filter.includeOva && !filter.includeOna && !filter.includeSpecials && !filter.includeShorts ->
-            "No series in this timeline"
-        !filter.includeSeries && !filter.includeMovies && !filter.includeMainStory &&
-            !filter.includeFillers && !filter.includeOva && !filter.includeOna &&
-            !filter.includeSpecials && !filter.includeShorts && !filter.includeOneShots &&
-            !filter.includeSideStories && !filter.includeSpinoffs ->
-            "All categories are hidden"
-        else -> "No items match your active filters"
+    ): String {
+        val enabledCategories = TimelineContentCategory.entries.filter { filter.isEnabled(it) }
+        val activeForProfile = TimelineContentClassifier.menuOptionsFor(profile).let { (c, o) -> (c + o).toSet() }
+        val activeEnabled = enabledCategories.filter { it in activeForProfile }
+        return when {
+            activeEnabled.isEmpty() -> "All categories are hidden"
+            activeEnabled.size == 1 -> when (activeEnabled.first()) {
+                TimelineContentCategory.MOVIES -> "No movies in this timeline"
+                TimelineContentCategory.SERIES -> "No series in this timeline"
+                TimelineContentCategory.MAIN_STORY -> "No main story entries in this timeline"
+                TimelineContentCategory.FILLERS -> "No filler episodes in this timeline"
+                TimelineContentCategory.OVA -> "No OVAs in this timeline"
+                TimelineContentCategory.ONA -> "No ONAs in this timeline"
+                TimelineContentCategory.SPECIALS -> "No specials in this timeline"
+                TimelineContentCategory.SHORTS -> "No shorts in this timeline"
+                TimelineContentCategory.ONE_SHOTS -> "No one-shots in this timeline"
+                TimelineContentCategory.SIDE_STORIES -> "No side stories in this timeline"
+                TimelineContentCategory.SPINOFFS -> "No spin-offs in this timeline"
+            }
+            profile == TimelineMediaProfile.MANGA && !filter.includeMainStory ->
+                "Main story is hidden in this timeline"
+            !filter.includeSeries && !filter.includeMovies && !filter.includeMainStory ->
+                "No extras match your active filters"
+            else -> "No items match your active filters"
+        }
     }
 
     /** True when a node should be visible under the active [filter] and [profile]. */

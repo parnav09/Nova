@@ -40,7 +40,7 @@ class ReleaseRadarWorker(
         val now = NovaTextUtils.utcNowMs()
 
         return try {
-            val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)?.toBooleanStrictOrNull() ?: false
+            val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)?.toBooleanStrictOrNull() ?: true
             val timelineSagaNotifOn = repo.getTimelineSagaNotifEnabled()
 
             // Step 1: Try compact edge-cached Worker Radar Digest (1 HTTP call per phone per 12h)
@@ -84,13 +84,15 @@ class ReleaseRadarWorker(
                 }
                 val remindedKeys = repo.getRemindMeKeys()
                 val activeItemsForHubs = dao.getAllActiveItems()
+                val timelineContentFilters = repo.getTimelineContentFilters()
                 val preliminaryHubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
                     allItems = activeItemsForHubs,
                     catalog = catalog,
                     orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
                     globalSkipFiller = repo.getTimelineSkipFiller(),
                     perFranchiseSkipFiller = repo.getTimelineFillerOverrides(),
-                    nowUtcMs = now
+                    nowUtcMs = now,
+                    perFranchiseContentFilters = timelineContentFilters
                 )
                 val recordsByKey = preliminaryHubs.mapNotNull { h ->
                     val recKey = com.example.domain.TimelineRecheckScheduler.settingsKeyFor(h.franchiseKey)
@@ -126,7 +128,8 @@ class ReleaseRadarWorker(
                         globalSkipFiller = repo.getTimelineSkipFiller(),
                         perFranchiseSkipFiller = repo.getTimelineFillerOverrides(),
                         nowUtcMs = now,
-                        extraDiscoveredByUniverse = discoveredByUniverse
+                        extraDiscoveredByUniverse = discoveredByUniverse,
+                        perFranchiseContentFilters = timelineContentFilters
                     )
                 }.associateBy { it.franchiseKey }
 
@@ -182,6 +185,16 @@ class ReleaseRadarWorker(
 
             // Step 3 (Ongoing Episode Tracking) is now cleanly decoupled into OngoingEpisodeTrackerWorker
             // running every 6 hours on connected network with its own budget and DST-safe dedup keys.
+            val mutedItemIds = com.example.domain.UpcomingReleasesEngine.parseMutedItemIds(
+                dao.getSetting(com.example.domain.UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS)
+            )
+            ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                context = applicationContext,
+                items = dao.getAllActiveItems(),
+                masterEnabled = masterNotifOn,
+                mutedItemIds = mutedItemIds,
+                nowUtcMs = now
+            )
             repo.setSetting(NovaRepository.KEY_RADAR_LAST_RUN_AT, now.toString())
             Result.success()
         } catch (ce: CancellationException) {

@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -103,7 +104,7 @@ import com.example.domain.TimelineOrderMode
 import com.example.domain.TrackingEngine
 import com.example.ui.VaultStats
 import com.example.ui.components.StoryTimelineRail
-import com.example.ui.components.TimelineControlHeader
+import com.example.ui.design.SlidingSegmentedControl
 import com.example.ui.design.BackChevronButton
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.PulsingLiveDot
@@ -122,7 +123,6 @@ import com.example.ui.theme.Onyx
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SpoilerGlassRed
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
@@ -144,8 +144,11 @@ fun DetailsScreen(
     blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
+    perFranchiseContentFilters: Map<String, com.example.domain.TimelineContentFilter> = emptyMap(),
     effectiveNotesPageLimit: Int? = null,
-    onToggleFranchiseFiller: (String) -> Unit = {},
+    onSetContentFilter: (String, com.example.domain.TimelineContentCategory, Boolean) -> Unit = { _, _, _ -> },
+    onResetContentFilter: (String) -> Unit = {},
+    onLoadSpoilerTeaser: suspend (String) -> com.example.domain.SpoilerTeaserResult? = { null },
     onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
     onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
@@ -158,7 +161,8 @@ fun DetailsScreen(
     onAddSuggestedPath: (String?, List<UnifiedMediaSummary>, String?, String?) -> Unit,
     castChangeKindByKey: Map<String, com.example.domain.CastChangeKind> = emptyMap(),
     remindedKeys: Set<String> = emptySet(),
-    onToggleRemindMe: (String, String) -> Unit = { _, _ -> }
+    onToggleRemindMe: (String, String) -> Unit = { _, _ -> },
+    spoilerShatterSoundEnabled: Boolean = true
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -169,6 +173,8 @@ fun DetailsScreen(
     var storyOrderMode by remember(localItem?.id, fallbackSummary?.providerId) { mutableStateOf(TimelineOrderMode.MY_ORDER) }
     var showFullStorySheet by remember { mutableStateOf(false) }
     var showCastSheet by remember { mutableStateOf(false) }
+    var showDetailsAddPopover by remember { mutableStateOf(false) }
+    var showSheetAddPopover by remember { mutableStateOf(false) }
     var actionLocked by remember { mutableStateOf(false) }
 
     val remoteMatchesCurrent = remember(localItem?.source, localItem?.providerId, fallbackSummary?.source, fallbackSummary?.providerId, remoteDetails?.summary?.source, remoteDetails?.summary?.providerId) {
@@ -608,14 +614,24 @@ fun DetailsScreen(
                     }
 
                     // Synopsis Card with interactive 10-tap mysterious Spoilers Ahead shatter shield
-                    if (fullSynopsis.length > hook.length + 12) {
+                    val hasLongSynopsis = fullSynopsis.length > hook.length + 12
+                    val canShowAtmosphericFallback = fullSynopsis.isNotBlank() || genres.isNotEmpty() || isUnreleased
+                    if (hasLongSynopsis || canShowAtmosphericFallback) {
                         val teaserSource = localItem?.source ?: fallbackSummary?.source.orEmpty()
                         val teaserProviderId = localItem?.providerId ?: fallbackSummary?.providerId.orEmpty()
                         val teaserSeason = localItem?.season ?: fallbackSummary?.seasonNumber
-                        val spoilerTeaser = remember(
+                        val teaserCacheKey = remember(teaserSource, teaserProviderId, teaserSeason) {
+                            if (teaserProviderId.isNotBlank()) {
+                                com.example.domain.SpoilerTeaserEngine.cacheKeyFor(teaserSource, teaserProviderId, teaserSeason)
+                            } else {
+                                ""
+                            }
+                        }
+                        val synopsisInput = if (hasLongSynopsis) fullSynopsis else ""
+                        val fallbackTeaser = remember(
                             title,
                             mediaType,
-                            fullSynopsis,
+                            synopsisInput,
                             teaserSource,
                             teaserProviderId,
                             teaserSeason,
@@ -624,18 +640,32 @@ fun DetailsScreen(
                             com.example.domain.SpoilerTeaserEngine.distill(
                                 title = title,
                                 mediaType = mediaType,
-                                rawSynopsis = fullSynopsis,
+                                rawSynopsis = synopsisInput,
                                 source = teaserSource,
                                 providerId = teaserProviderId,
                                 explicitSeason = teaserSeason,
                                 genres = genres,
-                                verified = true
+                                verified = hasLongSynopsis
                             )
+                        }
+                        val spoilerTeaser by produceState(
+                            initialValue = fallbackTeaser,
+                            key1 = teaserCacheKey,
+                            key2 = fallbackTeaser
+                        ) {
+                            if (teaserCacheKey.isNotBlank()) {
+                                val cached = runCatching { onLoadSpoilerTeaser(teaserCacheKey) }.getOrNull()
+                                if (cached != null && cached.hookText.isNotBlank()) {
+                                    value = cached
+                                    return@produceState
+                                }
+                            }
+                            value = fallbackTeaser
                         }
                         com.example.ui.components.SpoilerShatterShield(
                             teaser = spoilerTeaser,
                             itemKey = localItem?.id ?: "${fallbackSummary?.source}:${fallbackSummary?.providerId}",
-                            soundEnabled = tier.hapticsEnabled
+                            soundEnabled = spoilerShatterSoundEnabled
                         )
                     }
 
@@ -1057,10 +1087,17 @@ fun DetailsScreen(
                             title = s.title
                         )
                     }
-                    val skipFillerForDetail = matchedBlueprint?.let { bp ->
-                        perFranchiseSkipFiller[bp.key] ?: globalSkipFiller
+                    val detailUniverseKey = matchedBlueprint?.key
+                        ?: activeRemote?.summary?.franchiseKey
+                        ?: activeRemote?.summary?.let { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+                    val skipFillerForDetail = detailUniverseKey?.let { key ->
+                        perFranchiseSkipFiller[key] ?: globalSkipFiller
                     } ?: globalSkipFiller
-                    val resolvedTimeline = remember(activeRemote, allItems, blueprintCatalog, storyOrderMode, skipFillerForDetail) {
+                    val detailContentFilter = remember(detailUniverseKey, perFranchiseContentFilters, skipFillerForDetail) {
+                        detailUniverseKey?.let { perFranchiseContentFilters[it] }
+                            ?: com.example.domain.TimelineContentFilter(includeFillers = !skipFillerForDetail)
+                    }
+                    val resolvedTimeline = remember(activeRemote, allItems, blueprintCatalog, storyOrderMode, detailContentFilter, skipFillerForDetail) {
                         activeRemote?.let { rd ->
                             StoryTimelineEngine.resolveForDetails(
                                 details = rd,
@@ -1068,7 +1105,8 @@ fun DetailsScreen(
                                 catalog = blueprintCatalog,
                                 orderMode = storyOrderMode,
                                 canonMode = CanonMode.fromSkipFiller(skipFillerForDetail),
-                                collectionId = rd.belongsToCollectionId
+                                collectionId = rd.belongsToCollectionId,
+                                contentFilter = detailContentFilter
                             )
                         }
                     }
@@ -1127,18 +1165,54 @@ fun DetailsScreen(
                                     }
                                 }
 
-                                TimelineControlHeader(
-                                    orderMode = storyOrderMode,
-                                    onOrderModeChange = { storyOrderMode = it },
-                                    hasFillerOption = resolvedTimeline.hasFillerOption,
-                                    canonMode = resolvedTimeline.canonMode,
-                                    onToggleFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
-                                    sourceLabel = null,
-                                    totalCanonEpisodes = resolvedTimeline.totalCanonEpisodes,
-                                    totalSkippedFillerEpisodes = resolvedTimeline.totalSkippedFillerEpisodes,
-                                    compact = true,
-                                    tagPrefix = "details_timeline"
-                                )
+                                val (detailCoreCats, detailOptionalCats) = remember(
+                                    resolvedTimeline.mediaProfile,
+                                    resolvedTimeline.availableOptionalCategories,
+                                    resolvedTimeline.hasSeriesEntries,
+                                    resolvedTimeline.hasMovieEntries
+                                ) {
+                                    com.example.domain.TimelineContentClassifier.menuOptionsFor(
+                                        profile = resolvedTimeline.mediaProfile,
+                                        optionalOverride = resolvedTimeline.availableOptionalCategories.takeIf { it.isNotEmpty() },
+                                        hasSeriesEntries = resolvedTimeline.hasSeriesEntries,
+                                        hasMovieEntries = resolvedTimeline.hasMovieEntries
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SlidingSegmentedControl(
+                                        options = listOf(
+                                            TimelineOrderMode.MY_ORDER.key to TimelineOrderMode.MY_ORDER.label,
+                                            TimelineOrderMode.RELEASE_ORDER.key to TimelineOrderMode.RELEASE_ORDER.label
+                                        ),
+                                        selected = storyOrderMode.key,
+                                        onSelect = { key -> storyOrderMode = TimelineOrderMode.fromKey(key) },
+                                        compact = true,
+                                        tagPrefix = "details_timeline_order",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TimelineAddContentButton(
+                                        expanded = showDetailsAddPopover,
+                                        onExpandedChange = { showDetailsAddPopover = it },
+                                        franchiseKey = resolvedTimeline.universeKey,
+                                        coreCategories = detailCoreCats,
+                                        optionalCategories = detailOptionalCats,
+                                        filter = detailContentFilter,
+                                        testTag = "details_timeline_add_${resolvedTimeline.universeKey}",
+                                        onToggle = { cat, enabled ->
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onSetContentFilter(resolvedTimeline.universeKey, cat, enabled)
+                                        },
+                                        onReset = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onResetContentFilter(resolvedTimeline.universeKey)
+                                            showDetailsAddPopover = false
+                                        }
+                                    )
+                                }
 
                                 // Inline Next Breakpoint callout when in My Order
                                 if (storyOrderMode == TimelineOrderMode.MY_ORDER && !resolvedTimeline.nextBreakpointCallout.isNullOrBlank()) {
@@ -1319,17 +1393,54 @@ fun DetailsScreen(
                                             fontSize = 12.sp
                                         )
                                     }
-                                    TimelineControlHeader(
-                                        orderMode = storyOrderMode,
-                                        onOrderModeChange = { storyOrderMode = it },
-                                        hasFillerOption = resolvedTimeline.hasFillerOption,
-                                        canonMode = resolvedTimeline.canonMode,
-                                        onToggleFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
-                                        totalCanonEpisodes = resolvedTimeline.totalCanonEpisodes,
-                                        totalSkippedFillerEpisodes = resolvedTimeline.totalSkippedFillerEpisodes,
-                                        compact = true,
-                                        tagPrefix = "details_sheet_timeline"
-                                    )
+                                    val (sheetCoreCats, sheetOptionalCats) = remember(
+                                        resolvedTimeline.mediaProfile,
+                                        resolvedTimeline.availableOptionalCategories,
+                                        resolvedTimeline.hasSeriesEntries,
+                                        resolvedTimeline.hasMovieEntries
+                                    ) {
+                                        com.example.domain.TimelineContentClassifier.menuOptionsFor(
+                                            profile = resolvedTimeline.mediaProfile,
+                                            optionalOverride = resolvedTimeline.availableOptionalCategories.takeIf { it.isNotEmpty() },
+                                            hasSeriesEntries = resolvedTimeline.hasSeriesEntries,
+                                            hasMovieEntries = resolvedTimeline.hasMovieEntries
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        SlidingSegmentedControl(
+                                            options = listOf(
+                                                TimelineOrderMode.MY_ORDER.key to TimelineOrderMode.MY_ORDER.label,
+                                                TimelineOrderMode.RELEASE_ORDER.key to TimelineOrderMode.RELEASE_ORDER.label
+                                            ),
+                                            selected = storyOrderMode.key,
+                                            onSelect = { key -> storyOrderMode = TimelineOrderMode.fromKey(key) },
+                                            compact = true,
+                                            tagPrefix = "details_sheet_timeline_order",
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TimelineAddContentButton(
+                                            expanded = showSheetAddPopover,
+                                            onExpandedChange = { showSheetAddPopover = it },
+                                            franchiseKey = resolvedTimeline.universeKey,
+                                            coreCategories = sheetCoreCats,
+                                            optionalCategories = sheetOptionalCats,
+                                            filter = detailContentFilter,
+                                            testTag = "details_sheet_timeline_add_${resolvedTimeline.universeKey}",
+                                            onToggle = { cat, enabled ->
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                onSetContentFilter(resolvedTimeline.universeKey, cat, enabled)
+                                            },
+                                            onReset = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                onResetContentFilter(resolvedTimeline.universeKey)
+                                                showSheetAddPopover = false
+                                            }
+                                        )
+                                    }
                                     LazyColumn(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1346,7 +1457,8 @@ fun DetailsScreen(
                                                 },
                                                 onMarkNodeWatched = onMarkTimelineNodeWatched,
                                                 onJumpToEpisode = onJumpToTimelineEpisode,
-                                                onShowFiller = { onToggleFranchiseFiller(resolvedTimeline.universeKey) },
+                                                onShowFiller = { showSheetAddPopover = true },
+                                                onResetFilters = { onResetContentFilter(resolvedTimeline.universeKey) },
                                                 remindedKeys = remindedKeys,
                                                 onToggleRemindMe = { node -> onToggleRemindMe(node.canonicalKey, node.title) }
                                             )

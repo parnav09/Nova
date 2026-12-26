@@ -109,10 +109,22 @@ fun ExternalBackupRestoreDialog(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "${pending.itemCount} titles · ${pending.noteCount} notes · ${pending.tagCount} tags · ${pending.logCount} logs",
+                            text = if (pending.includesNotes) {
+                                "${pending.itemCount} titles · ${pending.noteCount} notes · ${pending.tagCount} tags · ${pending.logCount} logs"
+                            } else {
+                                "${pending.itemCount} titles · ${pending.tagCount} tags · ${pending.logCount} logs"
+                            },
                             color = PureWhite,
                             fontSize = 12.sp
                         )
+                        if (!pending.includesNotes) {
+                            Text(
+                                text = "Notes excluded — existing local notes will be preserved",
+                                color = FrostCyan,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                         if (pending.franchiseCount > 0) {
                             Text(
                                 text = "${pending.franchiseCount} franchise hubs included",

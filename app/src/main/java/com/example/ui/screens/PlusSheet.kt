@@ -673,7 +673,8 @@ fun PlusBottomSheet(
                                             airingStatus = result.airingStatus,
                                             isOngoing = nextOngoing,
                                             airedCount = null,
-                                            total = nextTotal
+                                            total = nextTotal,
+                                            releaseDate = result.releaseDate
                                         )
                                         airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
                                             TrackingEngine.effectiveAiredCount(null, result.nextAiringEp, result.isOngoing)

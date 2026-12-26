@@ -122,7 +122,7 @@ fun ProfileScreen(
     onNotifChange: (Boolean) -> Unit,
     onShowBacklogChange: (Boolean) -> Unit,
     onNotesCapacityChange: (String) -> Unit,
-    onCreateBackup: suspend () -> File,
+    onCreateBackup: suspend (includeNotes: Boolean) -> File,
     onRestoreUri: (android.net.Uri) -> Unit,
     onForgetGhostMemory: () -> Unit,
     onClearCache: () -> Unit,
@@ -147,6 +147,8 @@ fun ProfileScreen(
     franchiseItemIds: Set<String> = emptySet(),
     hasPreRestoreSnapshot: Boolean = false,
     onUndoLastRestore: () -> Unit = {},
+    spoilerShatterSoundEnabled: Boolean = true,
+    onSpoilerShatterSoundChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -158,6 +160,8 @@ fun ProfileScreen(
     var nameDraft by remember(displayName) { mutableStateOf(displayName) }
     var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var confirmUndoRestore by remember { mutableStateOf(false) }
+    var showBackupOptionsDialog by remember { mutableStateOf(false) }
+    var includeNotesInBackup by remember { mutableStateOf(true) }
     var backupBusy by remember { mutableStateOf(false) }
     var statsScope by remember { mutableStateOf("all") } // "all", "personal", "franchise"
 
@@ -262,23 +266,23 @@ fun ProfileScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             ProfileStat(
-                                "Watch Time",
+                                "Logged Watch",
                                 if (showExactHours) NovaTextUtils.formatExactHours(activeStats.totalWatchMinutes)
                                 else NovaTextUtils.formatMinutes(activeStats.totalWatchMinutes)
                             )
                             ProfileStat(
-                                "Today",
+                                "Logged Today",
                                 if (showExactHours) NovaTextUtils.formatExactHours(activeStats.todayWatchMinutes)
                                 else NovaTextUtils.formatMinutes(activeStats.todayWatchMinutes)
                             )
                             ProfileStat(
-                                "Reading",
+                                "Logged Reading",
                                 if (showExactHours) NovaTextUtils.formatExactHours(activeStats.totalReadingMinutes)
                                 else NovaTextUtils.formatMinutes(activeStats.totalReadingMinutes)
                             )
                         }
                         Text(
-                            text = if (showExactHours) "Showing exact hours · Tap to auto-scale" else "Tap totals for exact hours",
+                            text = if (showExactHours) "From activity log · Showing exact hours · Tap to auto-scale" else "From activity log · Tap totals for exact hours",
                             color = TextTertiary,
                             fontSize = 10.sp
                         )
@@ -290,7 +294,7 @@ fun ProfileScreen(
                             NovaTextUtils.formatMinutes(activeStats.backlogMinutes, true)
                         }
                         Text(
-                            text = "Backlog: $backlogText across Watching & Watchlist",
+                            text = "Est. Backlog: $backlogText across Watching & Watchlist",
                             color = TextSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier
@@ -353,6 +357,10 @@ fun ProfileScreen(
                 SettingsSwitchRow("Haptics", "Tactile ticks and confirm feedback", hapticsEnabled) { enabled ->
                     if (enabled) haptics.selection(view, enabled = true, tier = activeTier)
                     onHapticsChange(enabled)
+                }
+                SettingsSwitchRow("Spoiler Shatter Sound", "Glass crack & chime audio on Spoiler Shield", spoilerShatterSoundEnabled) { enabled ->
+                    haptics.selection(view, hapticsEnabled, activeTier)
+                    onSpoilerShatterSoundChange(enabled)
                 }
             }
         }
@@ -491,22 +499,7 @@ fun ProfileScreen(
                     Button(
                         onClick = {
                             if (backupBusy) return@Button
-                            backupBusy = true
-                            scope.launch {
-                                val file = onCreateBackup()
-                                backupBusy = false
-                                runCatching {
-                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                                    val intent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/json"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        putExtra(Intent.EXTRA_TITLE, file.name)
-                                        clipData = android.content.ClipData.newRawUri(file.name, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(intent, "Save NOVA Backup"))
-                                }
-                            }
+                            showBackupOptionsDialog = true
                         },
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
@@ -551,6 +544,103 @@ fun ProfileScreen(
                             )
                         }
                     }
+                }
+                if (showBackupOptionsDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showBackupOptionsDialog = false },
+                        containerColor = Color(0xF511121A),
+                        titleContentColor = PureWhite,
+                        textContentColor = TextSecondary,
+                        title = { Text("Export Backup", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    "Choose whether to include your Manual notes and AI Recaps inside this backup file.",
+                                    fontSize = 12.5.sp,
+                                    color = TextSecondary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0x221A1C26),
+                                    border = BorderStroke(1.dp, GlassBorder),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { includeNotesInBackup = !includeNotesInBackup }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Include Notes",
+                                                color = PureWhite,
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = if (includeNotesInBackup) {
+                                                    "Exports manual pages & AI recaps"
+                                                } else {
+                                                    "Skips notes (keeps restore smaller)"
+                                                },
+                                                color = TextTertiary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        Switch(
+                                            checked = includeNotesInBackup,
+                                            onCheckedChange = { includeNotesInBackup = it },
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = VoidBlack,
+                                                checkedTrackColor = FrostCyan
+                                            ),
+                                            modifier = Modifier.testTag("backup_include_notes_switch")
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { showBackupOptionsDialog = false },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) { Text("Cancel", color = TextSecondary) }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val withNotes = includeNotesInBackup
+                                    showBackupOptionsDialog = false
+                                    backupBusy = true
+                                    scope.launch {
+                                        val file = onCreateBackup(withNotes)
+                                        backupBusy = false
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/json"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_TITLE, file.name)
+                                                clipData = android.content.ClipData.newRawUri(file.name, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Save NOVA Backup"))
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("backup_confirm_export_button")
+                            ) {
+                                Text("Export", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    )
                 }
                 if (confirmUndoRestore) {
                     AlertDialog(

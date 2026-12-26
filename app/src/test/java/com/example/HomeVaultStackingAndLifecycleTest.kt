@@ -106,7 +106,7 @@ class HomeVaultStackingAndLifecycleTest {
         val metrics = HomeStackEngine.computeMetrics("watchlist", items)
         assertEquals(9, metrics.episodesLeft)
         assertEquals(119 + 9 * 45 + 105, metrics.minutesLeft)
-        assertEquals("TIME LEFT", metrics.primaryTimeLabel)
+        assertEquals("EST. LEFT", metrics.primaryTimeLabel)
         assertEquals("EP LEFT", metrics.secondaryCountLabel)
         assertEquals("9 ep", metrics.secondaryCountValue)
         assertEquals("CONTENTS", metrics.contentsLabel)
@@ -144,7 +144,7 @@ class HomeVaultStackingAndLifecycleTest {
             item("c2", mediaType = "series", title = "Loki", status = "completed", episode = 12, totalEpisodes = 12, runtimeMin = 48)
         )
         val doneMetrics = HomeStackEngine.computeMetrics("completed", completed)
-        assertEquals("TIME WATCHED", doneMetrics.primaryTimeLabel)
+        assertEquals("EST. WATCHED", doneMetrics.primaryTimeLabel)
         assertEquals("EP WATCHED", doneMetrics.secondaryCountLabel)
         assertEquals("COMPLETED", doneMetrics.contentsLabel)
         assertEquals("1 Movie · 1 Series", doneMetrics.breakdownLabel)
@@ -155,7 +155,7 @@ class HomeVaultStackingAndLifecycleTest {
         val dropped = HomeStackEngine.computeMetrics("dropped", listOf(
             item("d1", mediaType = "series", title = "Secret Invasion", status = "dropped", episode = 2, totalEpisodes = 6, runtimeMin = 45)
         ))
-        assertEquals("TIME WATCHED", dropped.primaryTimeLabel)
+        assertEquals("EST. WATCHED", dropped.primaryTimeLabel)
         assertEquals("DROPPED", dropped.contentsLabel)
         assertEquals(90, dropped.minutesWatched)
     }

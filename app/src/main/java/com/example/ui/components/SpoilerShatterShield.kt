@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +68,10 @@ import com.example.ui.theme.Onyx
 import com.example.ui.theme.PerformanceTier
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
@@ -147,6 +151,14 @@ fun SpoilerShatterShield(
     val lockRotation = remember(itemKey) { Animatable(0f) }
     val flashAlpha = remember(itemKey) { Animatable(0f) }
     val shatterProgress = remember(itemKey) { Animatable(0f) }
+    var crackAudioJob by remember(itemKey) { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(itemKey) {
+        onDispose {
+            crackAudioJob?.cancel()
+            crackAudioJob = null
+        }
+    }
 
     val isEcoVault = tier.activeTier == PerformanceTier.ECO_VAULT || tier.reducedMotion
     val cardShape = RoundedCornerShape(20.dp)
@@ -254,8 +266,9 @@ fun SpoilerShatterShield(
                             next.crackLevel >= 5 -> haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             else -> haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                         }
-                        if (soundEnabled && tier.hapticsEnabled) {
-                            scope.launch(Dispatchers.IO) {
+                        if (soundEnabled) {
+                            crackAudioJob?.cancel()
+                            crackAudioJob = scope.launch(Dispatchers.IO) {
                                 GlassCrackAudio.play(context, stage = next.crackLevel)
                             }
                         }
@@ -479,35 +492,39 @@ fun SpoilerShatterShield(
                         letterSpacing = 0.25.sp
                     )
                 }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
+            }
+            AnimatedVisibility(
+                visible = shieldState.isShattered,
+                enter = fadeIn(tween(if (isEcoVault) 120 else 340)) + expandVertically(tween(if (isEcoVault) 120 else 320))
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "MYSTERY TEASER",
-                        color = TextTertiary,
-                        fontFamily = InterFontFamily,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp
-                    )
-                    if (teaser.scopeLabel.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text(
-                            text = teaser.scopeLabel.uppercase(),
-                            color = ChampagneGold.copy(alpha = 0.85f),
+                            text = "MYSTERY TEASER",
+                            color = TextTertiary,
                             fontFamily = InterFontFamily,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.1.sp
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp
                         )
+                        if (teaser.scopeLabel.isNotBlank()) {
+                            Text(
+                                text = teaser.scopeLabel.uppercase(),
+                                color = ChampagneGold.copy(alpha = 0.85f),
+                                fontFamily = InterFontFamily,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.1.sp
+                            )
+                        }
                     }
-                }
-                AnimatedVisibility(
-                    visible = shieldState.isShattered,
-                    enter = fadeIn(tween(if (isEcoVault) 120 else 320)) + expandVertically()
-                ) {
                     Text(
                         text = annotatedHook,
                         color = TextSecondary,
@@ -569,49 +586,50 @@ object GlassCrackAudio {
         return am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0
     }
 
-    fun play(context: Context, stage: Int) {
+    suspend fun play(context: Context, stage: Int) {
         if (!shouldPlay(context)) return
         val s = stage.coerceIn(1, 10)
-        runCatching {
-            val sampleRate = 22_050
-            val isShatter = s >= 10
-            val durationMs = if (isShatter) 220 else (34 + s * 6)
-            val numSamples = (sampleRate * durationMs) / 1000
-            val pcm = ShortArray(numSamples)
-            val rng = Random(s * 997 + 13)
+        val sampleRate = 22_050
+        val isShatter = s >= 10
+        val durationMs = if (isShatter) 220 else (34 + s * 6)
+        val numSamples = (sampleRate * durationMs) / 1000
+        val pcm = ShortArray(numSamples)
+        val rng = Random(s * 997 + 13)
 
-            // Progressively sharper tone, louder amplitude, richer fracture density
-            val baseFreq = 2100.0 + s * 220.0
-            val noiseWeight = (0.28 + s * 0.048).coerceAtMost(0.76)
-            val toneWeight = 1.0 - noiseWeight
-            val amp = if (isShatter) 0.28 else (0.08 + s * 0.015).coerceAtMost(0.22)
-            val burstCount = if (isShatter) 5 else (1 + s / 3)
+        // Progressively sharper tone, louder amplitude, richer fracture density
+        val baseFreq = 2100.0 + s * 220.0
+        val noiseWeight = (0.28 + s * 0.048).coerceAtMost(0.76)
+        val toneWeight = 1.0 - noiseWeight
+        val amp = if (isShatter) 0.28 else (0.08 + s * 0.015).coerceAtMost(0.22)
+        val burstCount = if (isShatter) 5 else (1 + s / 3)
 
-            for (i in 0 until numSamples) {
-                val t = i.toDouble() / numSamples
-                var env = (1.0 - t) * (1.0 - t)
-                if (isShatter) {
-                    // Multi-shard layered crackle decay
-                    val shimmer = 0.55 + 0.45 * sin(2.0 * PI * 38.0 * t)
-                    env *= shimmer
-                } else if (burstCount > 1) {
-                    val slot = (t * burstCount).toInt().coerceAtMost(burstCount - 1)
-                    val localT = (t * burstCount) - slot
-                    env *= (0.45 + 0.55 * (1.0 - localT))
-                }
-                val freqShift = if (isShatter) (1.0 + 0.25 * rng.nextDouble()) else (1.0 + 0.06 * sin(2.0 * PI * 18.0 * t))
-                val tone = sin(2.0 * PI * baseFreq * freqShift * (i.toDouble() / sampleRate))
-                val noise = rng.nextDouble() * 2.0 - 1.0
-                val mix = tone * toneWeight + noise * noiseWeight
-                pcm[i] = (mix * env * amp * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        for (i in 0 until numSamples) {
+            val t = i.toDouble() / numSamples
+            var env = (1.0 - t) * (1.0 - t)
+            if (isShatter) {
+                // Multi-shard layered crackle decay
+                val shimmer = 0.55 + 0.45 * sin(2.0 * PI * 38.0 * t)
+                env *= shimmer
+            } else if (burstCount > 1) {
+                val slot = (t * burstCount).toInt().coerceAtMost(burstCount - 1)
+                val localT = (t * burstCount) - slot
+                env *= (0.45 + 0.55 * (1.0 - localT))
             }
+            val freqShift = if (isShatter) (1.0 + 0.25 * rng.nextDouble()) else (1.0 + 0.06 * sin(2.0 * PI * 18.0 * t))
+            val tone = sin(2.0 * PI * baseFreq * freqShift * (i.toDouble() / sampleRate))
+            val noise = rng.nextDouble() * 2.0 - 1.0
+            val mix = tone * toneWeight + noise * noiseWeight
+            pcm[i] = (mix * env * amp * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
 
-            val minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(numSamples * 2)
-            val track = AudioTrack.Builder()
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(numSamples * 2)
+        var track: AudioTrack? = null
+        try {
+            track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
@@ -630,8 +648,14 @@ object GlassCrackAudio {
                 .build()
             track.write(pcm, 0, numSamples)
             track.play()
-            Thread.sleep((durationMs + 40).toLong())
-            track.release()
+            delay((durationMs + 40).toLong())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // AudioTrack initialization/playback errors must never crash the UI
+        } finally {
+            runCatching { track?.stop() }
+            runCatching { track?.release() }
         }
     }
 }
