@@ -4,13 +4,20 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,6 +55,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -72,6 +80,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -108,6 +118,9 @@ import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
 import com.example.ui.theme.WatchlistGold
 import com.example.data.remote.UnifiedMediaDetails
+import com.example.domain.CanonicalMediaMatcher
+import com.example.domain.NovaTextUtils
+import com.example.domain.PlusCrossTabResolver
 import com.example.domain.SeasonMetadataCodec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -153,7 +166,8 @@ fun PlusBottomSheet(
         watchedMinutes: Int,
         saveAndAddAnother: Boolean,
         airedCount: Int?,
-        airingStatus: String
+        airingStatus: String,
+        statusExplicitOverride: Boolean
     ) -> Unit,
     onDismiss: () -> Unit,
     sheetModifier: Modifier = Modifier,
@@ -165,7 +179,13 @@ fun PlusBottomSheet(
         proposedValue: Int,
         onConfirm: () -> Unit
     ) -> Unit = { _, _, _, _, cb -> cb() },
-    remoteDetails: UnifiedMediaDetails? = null
+    remoteDetails: UnifiedMediaDetails? = null,
+    activeItems: List<MediaItemEntity> = emptyList(),
+    candidatePool: List<UnifiedMediaSummary> = emptyList(),
+    isSearching: Boolean = false,
+    completedSearchQuery: String = "",
+    onClearSuggestions: () -> Unit = {},
+    onHydrateCrossTabCandidates: (String) -> Unit = {}
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -215,6 +235,9 @@ fun PlusBottomSheet(
     var mediaType by remember(state, existingItem) { mutableStateOf(initialMediaType) }
     var title by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
     var status by remember(state, existingItem) { mutableStateOf(existingItem?.status ?: "watchlist") }
+    var statusExplicitOverride by remember(state, existingItem) {
+        mutableStateOf(existingItem?.status?.lowercase() in setOf("completed", "onhold", "dropped"))
+    }
     var isOngoing by remember(state, existingItem) { mutableStateOf(existingItem?.isOngoing ?: prefill?.isOngoing ?: false) }
     var airingStatus by remember(state, existingItem) {
         mutableStateOf(
@@ -252,9 +275,143 @@ fun PlusBottomSheet(
     var advancedExpanded by remember(state) { mutableStateOf(existingItem != null || prefill != null) }
     var saveAndAddAnother by remember { mutableStateOf(false) }
     var savedLock by remember { mutableStateOf(false) }
+    var savedKeysInSession by remember(state) { mutableStateOf(emptySet<String>()) }
+    var anchorTitle by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
+    var anchorAltTitles by remember(state, existingItem) { mutableStateOf(prefill?.altTitles ?: emptyList()) }
+    var anchorFranchiseKey by remember(state, existingItem) { mutableStateOf(prefill?.franchiseKey ?: existingItem?.franchiseId) }
+    var tabCandidates by remember(state, existingItem) {
+        mutableStateOf(
+            if (existingItem == null && prefill != null) {
+                PlusCrossTabResolver.buildCandidatesFromSeed(prefill, candidatePool)
+            } else emptyMap()
+        )
+    }
     var totalInputText by remember(state, existingItem) {
         mutableStateOf((existingItem?.totalEpisodes ?: prefill?.totalEpisodes ?: existingItem?.totalChapters ?: prefill?.totalChapters)?.toString().orEmpty())
     }
+
+    // Keep per-tab candidates enriched as multi-provider results arrive for the anchored title
+    LaunchedEffect(candidatePool, anchorTitle, anchorAltTitles, anchorFranchiseKey, existingItem) {
+        if (existingItem == null && anchorTitle.isNotBlank() && candidatePool.isNotEmpty()) {
+            val resolved = PlusCrossTabResolver.resolveTabCandidates(
+                pool = candidatePool,
+                anchorTitle = anchorTitle,
+                anchorAltTitles = anchorAltTitles,
+                anchorFranchiseKey = anchorFranchiseKey
+            )
+            if (resolved.isNotEmpty()) {
+                val merged = resolved.toMutableMap()
+                // Never clobber an explicit user-picked candidate already pinned for a tab
+                tabCandidates.forEach { (tab, pinned) ->
+                    val candidate = merged[tab]
+                    if (candidate == null ||
+                        (pinned.source.equals(source, ignoreCase = true) &&
+                            pinned.providerId == providerId &&
+                            tab == mediaType)
+                    ) {
+                        merged[tab] = pinned
+                    }
+                }
+                tabCandidates = merged
+            }
+        }
+    }
+
+    val applySummaryToForm: (UnifiedMediaSummary, String) -> Unit = { summary, resolvedType ->
+        source = summary.source
+        providerId = summary.providerId
+        providerFormat = summary.providerFormat
+        originCountry = summary.originCountry.orEmpty()
+        genres = summary.genres
+        mediaType = resolvedType
+        title = summary.title
+        val nextOngoing = if (resolvedType == "movie") false else summary.isOngoing
+        isOngoing = nextOngoing
+        airingStatus = summary.airingStatus
+        val nextTotal = if (resolvedType == "manga") summary.totalChapters else summary.totalEpisodes
+        val nextUnreleased = TrackingEngine.isUnreleased(
+            airingStatus = summary.airingStatus,
+            isOngoing = nextOngoing,
+            airedCount = null,
+            total = nextTotal,
+            releaseDate = summary.releaseDate
+        )
+        airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
+            TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
+        } else null
+        totalEpisodes = if (resolvedType == "movie") 1 else summary.totalEpisodes
+        totalChapters = if (resolvedType == "manga") summary.totalChapters else null
+        totalInputText = if (resolvedType == "movie") "" else (summary.totalEpisodes ?: summary.totalChapters)?.toString().orEmpty()
+        providerRuntime = summary.runtimeMin
+        runtimeOverride = null
+        allowMovieRuntimeEdit = false
+        watchedMinutes = 0
+        episode = 0
+        chapter = 0
+        volume = 0
+        watchCount = 0
+        status = "watchlist"
+        statusExplicitOverride = false
+        posterUrl = summary.posterUrl
+        backdropUrl = summary.backdropUrl?.takeIf { it.isNotBlank() && it != summary.posterUrl }
+        accentHex = summary.accentHex
+        publicRating = summary.publicRating
+        synopsis = summary.synopsis
+        studio = summary.studio
+        releaseDate = summary.releaseDate
+        savedLock = false
+    }
+
+    val clearFormForUnmatchedTab: (String) -> Unit = { targetTab ->
+        mediaType = targetTab
+        source = "custom"
+        providerId = ""
+        providerFormat = null
+        originCountry = ""
+        genres = emptyList()
+        title = anchorTitle
+        isOngoing = false
+        airingStatus = "unknown"
+        airedCount = null
+        totalEpisodes = if (targetTab == "movie") 1 else null
+        totalChapters = null
+        totalInputText = ""
+        providerRuntime = null
+        runtimeOverride = null
+        allowMovieRuntimeEdit = false
+        watchedMinutes = 0
+        episode = 0
+        chapter = 0
+        volume = 0
+        watchCount = 0
+        status = "watchlist"
+        statusExplicitOverride = false
+        posterUrl = null
+        backdropUrl = null
+        accentHex = null
+        publicRating = null
+        synopsis = ""
+        studio = ""
+        releaseDate = ""
+        savedLock = false
+    }
+
+    val activeExactVaultMatch = remember(activeItems, mediaType, source, providerId, title, existingItem) {
+        if (existingItem != null || title.isBlank()) null
+        else CanonicalMediaMatcher.findExactTypeMatch(
+            activeItems = activeItems,
+            mediaType = mediaType,
+            source = source,
+            providerId = providerId,
+            title = title
+        )
+    }
+    val activeSessionKey = remember(mediaType, source, providerId, title) {
+        "${mediaType.lowercase()}|${source.lowercase()}|${providerId.trim()}|${NovaTextUtils.normalizeTitle(title)}"
+    }
+    val isActiveTabSaved = existingItem == null &&
+        title.isNotBlank() &&
+        (activeExactVaultMatch != null || activeSessionKey in savedKeysInSession)
 
     // Zero-permission Android Photo Picker (Blueprint 4.8 & Play Policy!)
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -615,6 +772,14 @@ fun PlusBottomSheet(
                             onValueChange = {
                                 title = it
                                 if (existingItem == null) {
+                                    if (it.isBlank()) {
+                                        anchorTitle = ""
+                                        anchorAltTitles = emptyList()
+                                        anchorFranchiseKey = null
+                                        tabCandidates = emptyMap()
+                                        source = "custom"
+                                        providerId = ""
+                                    }
                                     onSearchQuery(it)
                                 }
                             },
@@ -629,11 +794,90 @@ fun PlusBottomSheet(
                         )
                     }
 
-                    // Instant provider autofill suggestions while typing
-                    if (existingItem == null && searchResults.isNotEmpty() && title.isNotBlank()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Suggestions", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            searchResults.take(4).forEach { result ->
+                    // Subtle dark-luxury sliding hairline bar directly beneath search input
+                    AnimatedVisibility(
+                        visible = existingItem == null && isSearching && title.trim().length >= 2,
+                        enter = expandVertically(tween(180)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(160)) + fadeOut(tween(160))
+                    ) {
+                        PlusSearchHairlineBar(
+                            isEcoMode = tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp)
+                                .testTag("plus_search_progress_bar")
+                        )
+                    }
+
+                    // Smooth Idle -> Searching -> Results / Empty State transitions
+                    val plusSearchPhase = remember(existingItem, isSearching, searchResults, title, completedSearchQuery) {
+                        val trimmed = title.trim()
+                        when {
+                            existingItem != null || trimmed.length < 2 -> PlusSearchPhase.IDLE
+                            isSearching -> PlusSearchPhase.SEARCHING
+                            searchResults.isNotEmpty() -> PlusSearchPhase.RESULTS
+                            completedSearchQuery.isNotBlank() && trimmed.equals(completedSearchQuery, ignoreCase = true) -> PlusSearchPhase.EMPTY
+                            else -> PlusSearchPhase.IDLE
+                        }
+                    }
+
+                    AnimatedContent(
+                        targetState = plusSearchPhase,
+                        transitionSpec = {
+                            fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                        },
+                        label = "plus_search_phase"
+                    ) { phase ->
+                        when (phase) {
+                            PlusSearchPhase.IDLE -> Spacer(modifier = Modifier.fillMaxWidth().height(0.dp))
+                            PlusSearchPhase.SEARCHING -> {
+                                PlusSearchSkeletonList(
+                                    isEcoMode = tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("plus_search_skeleton")
+                                )
+                            }
+                            PlusSearchPhase.EMPTY -> {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = OnyxRaised,
+                                    border = BorderStroke(1.dp, GlassBorder),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("plus_search_empty")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SearchOff,
+                                            contentDescription = null,
+                                            tint = TextTertiary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "No titles found",
+                                                color = TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = "Try another spelling or add it manually below.",
+                                                color = TextTertiary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            PlusSearchPhase.RESULTS -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Suggestions", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    searchResults.take(4).forEach { result ->
                                 val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
                                     source = result.source,
                                     rawType = result.mediaType,
@@ -658,59 +902,16 @@ fun PlusBottomSheet(
                                 Surface(
                                     onClick = {
                                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        source = result.source
-                                        providerId = result.providerId
-                                        providerFormat = result.providerFormat
-                                        originCountry = result.originCountry.orEmpty()
-                                        genres = result.genres
-                                        mediaType = resolvedType
-                                        title = result.title
-                                        val nextOngoing = if (resolvedType == "movie") false else result.isOngoing
-                                        isOngoing = nextOngoing
-                                        airingStatus = result.airingStatus
-                                        val nextTotal = if (resolvedType == "manga") result.totalChapters else result.totalEpisodes
-                                        val nextUnreleased = TrackingEngine.isUnreleased(
-                                            airingStatus = result.airingStatus,
-                                            isOngoing = nextOngoing,
-                                            airedCount = null,
-                                            total = nextTotal,
-                                            releaseDate = result.releaseDate
+                                        anchorTitle = result.title
+                                        anchorAltTitles = result.altTitles
+                                        anchorFranchiseKey = result.franchiseKey
+                                        tabCandidates = PlusCrossTabResolver.buildCandidatesFromSeed(
+                                            seed = result,
+                                            pool = candidatePool + searchResults
                                         )
-                                        airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
-                                            TrackingEngine.effectiveAiredCount(null, result.nextAiringEp, result.isOngoing)
-                                        } else null
-                                        totalEpisodes = if (resolvedType == "movie") 1 else result.totalEpisodes
-                                        totalChapters = if (resolvedType == "manga") result.totalChapters else null
-                                        totalInputText = if (resolvedType == "movie") "" else (result.totalEpisodes ?: result.totalChapters)?.toString().orEmpty()
-                                        providerRuntime = result.runtimeMin
-                                        runtimeOverride = null
-                                        allowMovieRuntimeEdit = false
-                                        watchedMinutes = 0
-                                        if (nextUnreleased) {
-                                            status = "watchlist"
-                                            episode = 0
-                                            chapter = 0
-                                            watchCount = 0
-                                        } else if (resolvedType == "movie" && status !in listOf("watchlist", "watching", "completed")) {
-                                            status = "watchlist"
-                                        } else if (resolvedType != "movie" && nextOngoing && status == "completed") {
-                                            status = "watching"
-                                            onShowToast(MediaTerminology.toastOngoingCannotComplete(resolvedType))
-                                        } else if (resolvedType != "movie" && !nextOngoing && status == "completed") {
-                                            if (resolvedType == "manga") {
-                                                chapter = TrackingEngine.completedProgressFor(chapter, result.totalChapters)
-                                            } else {
-                                                episode = TrackingEngine.completedProgressFor(episode, result.totalEpisodes)
-                                            }
-                                        }
-                                        posterUrl = result.posterUrl
-                                        backdropUrl = result.backdropUrl
-                                        accentHex = result.accentHex
-                                        publicRating = result.publicRating
-                                        synopsis = result.synopsis
-                                        studio = result.studio
-                                        releaseDate = result.releaseDate
-                                        onSearchQuery("")
+                                        applySummaryToForm(result, resolvedType)
+                                        onClearSuggestions()
+                                        onHydrateCrossTabCandidates(result.title)
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                     color = OnyxRaised,
@@ -741,6 +942,8 @@ fun PlusBottomSheet(
                                     }
                                 }
                             }
+                                }
+                            }
                         }
                     }
 
@@ -755,15 +958,33 @@ fun PlusBottomSheet(
                                 onClick = {
                                     if (mediaType != k) {
                                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        mediaType = k
-                                        if (k == "movie") {
-                                            isOngoing = false
-                                            allowMovieRuntimeEdit = false
-                                            if (status !in listOf("watchlist", "watching", "completed")) {
-                                                status = "watchlist"
+                                        if (existingItem != null) {
+                                            mediaType = k
+                                            if (k == "movie") {
+                                                isOngoing = false
+                                                allowMovieRuntimeEdit = false
+                                                if (status !in listOf("watchlist", "watching", "completed")) {
+                                                    status = "watchlist"
+                                                }
+                                                val cap = runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
+                                                watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, cap)
                                             }
-                                            val cap = runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
-                                            watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, cap)
+                                        } else if (anchorTitle.isNotBlank()) {
+                                            val tabMatch = tabCandidates[k]
+                                            if (tabMatch != null) {
+                                                applySummaryToForm(tabMatch, k)
+                                            } else {
+                                                clearFormForUnmatchedTab(k)
+                                            }
+                                        } else {
+                                            mediaType = k
+                                            if (k == "movie") {
+                                                isOngoing = false
+                                                allowMovieRuntimeEdit = false
+                                                if (status !in listOf("watchlist", "watching", "completed")) {
+                                                    status = "watchlist"
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -853,6 +1074,7 @@ fun PlusBottomSheet(
                                 },
                                 onSelect = { nextStatus ->
                                     status = nextStatus
+                                    statusExplicitOverride = nextStatus.lowercase() in setOf("completed", "onhold", "dropped")
                                     when {
                                         mediaType == "movie" -> when (nextStatus) {
                                             "completed" -> {
@@ -1105,10 +1327,27 @@ fun PlusBottomSheet(
                                                     newProgress = next,
                                                     seasonOrEntryTotal = effectiveAiredCap ?: totalChapters,
                                                     isMovie = false,
-                                                    isUnreleased = isUnreleased
+                                                    isUnreleased = isUnreleased,
+                                                    respectExplicitCompleted = statusExplicitOverride
                                                 )
                                             },
-                                            onInc = { chapter++ },
+                                            onInc = {
+                                                val prev = chapter
+                                                val next = chapter + 1
+                                                chapter = next
+                                                val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
+                                                    currentStatus = status,
+                                                    previousProgress = prev,
+                                                    newProgress = next,
+                                                    seasonOrEntryTotal = effectiveAiredCap ?: totalChapters,
+                                                    isMovie = false,
+                                                    isUnreleased = isUnreleased,
+                                                    respectExplicitCompleted = statusExplicitOverride
+                                                )
+                                                if (nextStatus != status) {
+                                                    status = nextStatus
+                                                }
+                                            },
                                             onBlockedInc = {
                                                 if (isUnreleased) {
                                                     onShowToast(MediaTerminology.toastNotReleased("manga"))
@@ -1201,7 +1440,8 @@ fun PlusBottomSheet(
                                                             newProgress = safePicked,
                                                             seasonOrEntryTotal = effectiveAiredCap ?: effectiveSeasonEpisodes,
                                                             isMovie = false,
-                                                            isUnreleased = isUnreleased
+                                                            isUnreleased = isUnreleased,
+                                                            respectExplicitCompleted = statusExplicitOverride
                                                         )
                                                         if (nextStatus != status) {
                                                             status = nextStatus
@@ -1309,7 +1549,8 @@ fun PlusBottomSheet(
                                                         newProgress = safePicked,
                                                         seasonOrEntryTotal = effectiveAiredCap ?: totalEpisodes,
                                                         isMovie = false,
-                                                        isUnreleased = isUnreleased
+                                                        isUnreleased = isUnreleased,
+                                                        respectExplicitCompleted = statusExplicitOverride
                                                     )
                                                     if (nextStatus != status) {
                                                         status = nextStatus
@@ -1528,13 +1769,18 @@ fun PlusBottomSheet(
                     val saveInteraction = remember { MutableInteractionSource() }
                     val savePressed by saveInteraction.collectIsPressedAsState()
                     val saveBg by animateColorAsState(
-                        targetValue = if (savedLock) CompletedMint else FrostCyan,
+                        targetValue = if (savedLock || isActiveTabSaved) CompletedMint else FrostCyan,
                         animationSpec = tier.motionSpec(),
                         label = "plus_save_bg"
                     )
                     Button(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
+                            if (isActiveTabSaved) {
+                                val tabLabel = mediaType.replaceFirstChar { it.uppercase() }
+                                onShowToast("Already saved in your Vault as $tabLabel")
+                                return@Button
+                            }
                             val safeEp = when {
                                 isUnreleased -> 0
                                 mediaType in setOf("anime", "series") && effectiveAiredCap != null && episode > effectiveAiredCap -> {
@@ -1557,7 +1803,11 @@ fun PlusBottomSheet(
                             val proposedPrimary = if (mediaType == "manga") safeCh else safeEp
                             val currentPrimary = if (mediaType == "manga") (existingItem?.chapter ?: 0) else (existingItem?.episode ?: 0)
                             val executeSave: () -> Unit = {
-                                savedLock = true
+                                if (existingItem == null) {
+                                    savedKeysInSession = savedKeysInSession + activeSessionKey
+                                } else {
+                                    savedLock = true
+                                }
                                 haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                                 onSave(
                                     existingItem?.id,
@@ -1590,10 +1840,15 @@ fun PlusBottomSheet(
                                     safeSaveWatchedMin,
                                     saveAndAddAnother,
                                     if (isUnreleased) null else airedCount,
-                                    effectiveAiringStatus
+                                    effectiveAiringStatus,
+                                    statusExplicitOverride
                                 )
                                 if (saveAndAddAnother) {
                                     title = ""
+                                    anchorTitle = ""
+                                    anchorAltTitles = emptyList()
+                                    anchorFranchiseKey = null
+                                    tabCandidates = emptyMap()
                                     providerId = ""
                                     source = "custom"
                                     providerFormat = null
@@ -1608,8 +1863,11 @@ fun PlusBottomSheet(
                                     runtimeOverride = null
                                     providerRuntime = null
                                     posterUrl = null
+                                    backdropUrl = null
                                     totalInputText = ""
                                     tagsRaw = ""
+                                    status = "watchlist"
+                                    statusExplicitOverride = false
                                     savedLock = false
                                 }
                             }
@@ -1634,7 +1892,7 @@ fun PlusBottomSheet(
                             .tactilePressScale(savePressed, pressedScale = 0.96f)
                             .testTag("plus_save_button")
                     ) {
-                        if (savedLock) {
+                        if (savedLock || isActiveTabSaved) {
                             Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(R.string.action_saved), fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -1699,6 +1957,162 @@ private fun StepperPill(
                 tint = if (atMax) TextTertiary else FrostCyan,
                 modifier = Modifier.size(18.dp)
             )
+        }
+    }
+}
+
+private enum class PlusSearchPhase {
+    IDLE,
+    SEARCHING,
+    RESULTS,
+    EMPTY
+}
+
+@Composable
+private fun PlusSearchHairlineBar(
+    isEcoMode: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val trackShape = RoundedCornerShape(999.dp)
+    if (isEcoMode) {
+        Box(
+            modifier = modifier
+                .height(2.dp)
+                .clip(trackShape)
+                .background(FrostCyan.copy(alpha = 0.38f))
+        )
+        return
+    }
+    val transition = rememberInfiniteTransition(label = "plus_hairline_rail")
+    val phase by transition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "plus_hairline_phase"
+    )
+    Box(
+        modifier = modifier
+            .height(2.dp)
+            .clip(trackShape)
+            .background(Color.White.copy(alpha = 0.06f))
+    ) {
+        val beamStart = ((phase - 0.24f) * 900f)
+        val beamEnd = ((phase + 0.24f) * 900f)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    brush = Brush.linearGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            0.42f to FrostCyan.copy(alpha = 0.28f),
+                            0.5f to FrostCyan.copy(alpha = 0.85f),
+                            0.58f to FrostCyan.copy(alpha = 0.28f),
+                            1.0f to Color.Transparent
+                        ),
+                        start = Offset(beamStart, 0f),
+                        end = Offset(beamEnd, 0f)
+                    )
+                )
+        )
+    }
+}
+
+@Composable
+private fun PlusSearchSkeletonList(
+    isEcoMode: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val transition = if (!isEcoMode) rememberInfiniteTransition(label = "plus_skeleton_shimmer") else null
+    val shimmerX = if (transition != null) {
+        transition.animateFloat(
+            initialValue = -260f,
+            targetValue = 980f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1350, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "plus_skeleton_x"
+        ).value
+    } else 0f
+    val dotAlpha = if (transition != null) {
+        transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 0.92f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 720, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "plus_search_dot"
+        ).value
+    } else 0.7f
+
+    val shimmerBrush = if (isEcoMode) {
+        Brush.linearGradient(
+            listOf(Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.06f))
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.04f),
+                Color.White.copy(alpha = 0.11f),
+                Color.White.copy(alpha = 0.04f)
+            ),
+            start = Offset(shimmerX, 0f),
+            end = Offset(shimmerX + 260f, 64f)
+        )
+    }
+
+    val titleWidths = listOf(0.58f, 0.44f, 0.52f)
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(FrostCyan.copy(alpha = dotAlpha))
+            )
+            Text(
+                text = "Searching",
+                color = TextTertiary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        titleWidths.forEach { widthFrac ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = OnyxRaised,
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(widthFrac)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(shimmerBrush)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(46.dp)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(shimmerBrush)
+                    )
+                }
+            }
         }
     }
 }

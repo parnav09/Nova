@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
+import com.example.ai.RecapPromptConfig.SpoilerMode
 import com.example.data.remote.VerifiedEpisodeInfo
 import com.example.platform.ensureFirebaseAppWithDiagnostics
 import com.example.platform.isFirebaseInitialized
@@ -28,7 +29,6 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.min
-import kotlin.random.Random
 
 private const val TAG = "AiRecapEngine"
 
@@ -36,6 +36,44 @@ private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val DEVANAGARI_REGEX = Regex("[\\u0900-\\u097F]+")
 private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+private val STREAM_EP_REF_REGEX = Regex("\"epRef\"\\s*:\\s*\"((?:Ep|Ch|Part|Act)\\s*\\d+)\"", RegexOption.IGNORE_CASE)
+private val EP_NUMBER_REGEX = Regex("(?:Ep|Episode|Ch|Chapter)\\s*0*(\\d+)", RegexOption.IGNORE_CASE)
+private val PAIRED_NAME_SPLIT_REGEX = Regex("\\s+(?:and|&|or)\\s+|\\s*,\\s*", RegexOption.IGNORE_CASE)
+
+private val GENERIC_HIGHLIGHT_STOP_PHRASES = setOf(
+    "public phone booth",
+    "phone booth",
+    "monstrous creatures",
+    "monstrous creature",
+    "dangerous chain of events",
+    "chain of events",
+    "secret mission",
+    "strange voice",
+    "new threat",
+    "final battle",
+    "shocking truth",
+    "turning point",
+    "mysterious power",
+    "hidden truth",
+    "secret organization",
+    "dark past",
+    "deadly trap",
+    "intense battle",
+    "unexpected twist",
+    "strange events",
+    "mysterious stranger",
+    "powerful enemy",
+    "new ally",
+    "new enemy",
+    "key clue",
+    "sudden attack",
+    "first encounter",
+    "true identity",
+    "desperate battle",
+    "high stakes",
+    "ominous warning"
+)
+
 private val TRANSIENT_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -67,13 +105,15 @@ data class RecapPagePayload(
     val bullets: List<RecapBullet>,
     val nextCheckpointSummary: String,
     val formattedText: String,
-    val highlightsJson: String
+    val highlightsJson: String,
+    val introducedNames: Set<String> = emptySet()
 )
 
 data class ParsedRecapMetadata(
     val arcTitle: String,
     val statusLine: String = "",
     val nextCheckpointSummary: String = "",
+    val spoilerMode: SpoilerMode = SpoilerMode.FULL,
     val bullets: List<RecapBullet> = emptyList(),
     val legacyHighlights: List<RecapHighlight> = emptyList()
 )
@@ -86,24 +126,25 @@ data class ArcChunkPlan(
 
 /**
  * Gemini-powered Nova Recap Engine using Firebase AI Logic + App Check.
- * - Primary: gemini-4-hydrogen (ThinkingLevel.LOW, 25s timeout)
- * - Failover: gemini-3.5-flash-lite (ThinkingLevel.MINIMAL, 35s timeout)
- * - Enforces exact JSON output schema, exact substring highlights, non-overlapping spans,
- *   and tie-breaker priority (CRITICAL > TWIST > POWER > CHARACTER > LOCATION).
+ * - Primary: gemini-4-hydrogen (ThinkingLevel.LOW, generous 90s timeout)
+ * - Failover: gemini-3.5-flash-lite (ThinkingLevel.MINIMAL, generous 120s timeout)
+ * - Enforces per-episode bullets (no bundled ranges), first-mention full canonical names,
+ *   spoiler mode compliance, exact substring highlights, paired-name splitting,
+ *   generic-phrase filtering, and priority tie-breaking.
  */
 class AiRecapEngine(private val appContext: Context? = null) {
 
     private val highlightSchema: Schema = Schema.obj(
         mapOf(
-            "text" to Schema.string("Exact character-for-character substring of bullet.content"),
+            "text" to Schema.string("Exact single-entity character-for-character substring of bullet.content. Split paired names and factions."),
             "category" to Schema.string("One of: CHARACTER, TWIST, POWER, CRITICAL, LOCATION")
         )
     )
 
     private val bulletSchema: Schema = Schema.obj(
         mapOf(
-            "epRef" to Schema.string("Episode/chapter reference label, e.g. Ep 1–4"),
-            "content" to Schema.string("1-2 crisp sentences (15-35 words), key point only"),
+            "epRef" to Schema.string("Single episode/chapter label, e.g. Ep 1, Ep 2, Ch 3. Never bundle ranges."),
+            "content" to Schema.string("1-2 crisp sentences (15-32 words). Use full canonical names on first mention."),
             "highlights" to Schema.array(highlightSchema)
         )
     )
@@ -111,10 +152,10 @@ class AiRecapEngine(private val appContext: Context? = null) {
     private val pageSchema: Schema = Schema.obj(
         mapOf(
             "pageIndex" to Schema.integer("1-based page index"),
-            "arcTitle" to Schema.string("Short arc heading"),
+            "arcTitle" to Schema.string("Concise arc/batch heading (3-6 words)"),
             "fromEp" to Schema.integer("First episode/chapter covered by this page"),
             "toEp" to Schema.integer("Last episode/chapter covered by this page"),
-            "statusLine" to Schema.string("1 line showing where the story stands at toEp"),
+            "statusLine" to Schema.string("1 concise line showing where the story stands at toEp"),
             "bullets" to Schema.array(bulletSchema)
         )
     )
@@ -129,7 +170,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
             "coveredFromEp" to Schema.integer("Start episode/chapter covered"),
             "coveredToEp" to Schema.integer("End episode/chapter covered"),
             "isPartial" to Schema.boolean("True if coveredToEp is below overall cutoff"),
-            "nextCheckpointSummary" to Schema.string("2-3 crisp lines for the next resume call"),
+            "nextCheckpointSummary" to Schema.string("2-3 crisp lines including introduced full character names for continuity"),
             "pages" to Schema.array(pageSchema)
         )
     )
@@ -144,8 +185,8 @@ class AiRecapEngine(private val appContext: Context? = null) {
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = recapSchema
-                temperature = 0.30f
-                maxOutputTokens = 4096
+                temperature = 0.25f
+                maxOutputTokens = 8192
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -162,10 +203,11 @@ class AiRecapEngine(private val appContext: Context? = null) {
     }
 
     /**
-     * Generates a single checkpointed arc chunk with retries, exponential backoff, and
-     * automatic failover from gemini-4-hydrogen to gemini-3.5-flash-lite on transient errors.
+     * Generates checkpointed per-episode recap page(s) for [fromEp..toEp] with generous timeouts,
+     * live streaming phase callbacks ("Writing Ep X…"), exact 3-step retry backoff, and
+     * automatic failover to gemini-3.5-flash-lite on transient errors.
      */
-    suspend fun generateArcChunk(
+    suspend fun generateArcChunkPages(
         title: String,
         source: String,
         providerId: String,
@@ -178,10 +220,13 @@ class AiRecapEngine(private val appContext: Context? = null) {
         isPartial: Boolean,
         unitWord: String,
         language: RecapLanguage,
+        spoilerMode: SpoilerMode = SpoilerMode.FULL,
         seriesSynopsis: String,
         verifiedEpisodes: List<VerifiedEpisodeInfo>,
-        previousRecapSummary: String?
-    ): RecapPagePayload {
+        previousRecapSummary: String?,
+        previouslyIntroducedNames: Set<String> = emptySet(),
+        onProgressPhase: ((String) -> Unit)? = null
+    ): List<RecapPagePayload> {
         val ctx = appContext
         if (ctx != null && !isFirebaseInitialized(ctx)) {
             val initResult = ensureFirebaseAppWithDiagnostics(ctx)
@@ -204,9 +249,11 @@ class AiRecapEngine(private val appContext: Context? = null) {
             isPartial = isPartial,
             unitWord = unitWord,
             language = language,
+            spoilerMode = spoilerMode,
             seriesSynopsis = seriesSynopsis,
             verifiedEpisodesChunk = verifiedEpisodes,
-            previousRecapSummary = previousRecapSummary
+            previousRecapSummary = previousRecapSummary,
+            previouslyIntroducedNames = previouslyIntroducedNames
         )
 
         val backoffSchedule = listOf(2_000L, 5_000L, 12_000L)
@@ -214,14 +261,15 @@ class AiRecapEngine(private val appContext: Context? = null) {
         for (attempt in 0..backoffSchedule.size) {
             currentCoroutineContext().ensureActive()
             try {
-                val rawJson = runWithFallback(prompt)
-                return parseChunkResponse(
+                val rawJson = runWithFallback(prompt, onProgressPhase)
+                return parseChunkPages(
                     rawJson = rawJson,
                     fromEp = fromEp,
                     toEp = toEp,
                     overallCutoffEp = overallCutoffEp,
                     unitWord = unitWord,
-                    language = language
+                    language = language,
+                    spoilerMode = spoilerMode
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -234,16 +282,57 @@ class AiRecapEngine(private val appContext: Context? = null) {
                 }
                 val backoffMs = backoffSchedule[attempt]
                 Log.w(TAG, "Rate-limit/transient error on chunk $fromEp-$toEp; backing off ${backoffMs}ms", e)
+                onProgressPhase?.invoke("Fetching episodes…")
                 delay(backoffMs)
             }
         }
         throw lastError ?: IllegalStateException("Recap generation failed")
     }
 
-    private suspend fun runWithFallback(prompt: String): String {
+    /** Backwards-compatible single-payload wrapper. */
+    suspend fun generateArcChunk(
+        title: String,
+        source: String,
+        providerId: String,
+        mediaType: String,
+        originCountry: String,
+        seasonNumber: Int,
+        fromEp: Int,
+        toEp: Int,
+        overallCutoffEp: Int,
+        isPartial: Boolean,
+        unitWord: String,
+        language: RecapLanguage,
+        spoilerMode: SpoilerMode = SpoilerMode.FULL,
+        seriesSynopsis: String,
+        verifiedEpisodes: List<VerifiedEpisodeInfo>,
+        previousRecapSummary: String?
+    ): RecapPagePayload = generateArcChunkPages(
+        title = title,
+        source = source,
+        providerId = providerId,
+        mediaType = mediaType,
+        originCountry = originCountry,
+        seasonNumber = seasonNumber,
+        fromEp = fromEp,
+        toEp = toEp,
+        overallCutoffEp = overallCutoffEp,
+        isPartial = isPartial,
+        unitWord = unitWord,
+        language = language,
+        spoilerMode = spoilerMode,
+        seriesSynopsis = seriesSynopsis,
+        verifiedEpisodes = verifiedEpisodes,
+        previousRecapSummary = previousRecapSummary
+    ).first()
+
+    private suspend fun runWithFallback(
+        prompt: String,
+        onProgressPhase: ((String) -> Unit)?
+    ): String {
         try {
             return withTimeout(RecapPromptConfig.PRIMARY_TIMEOUT_MS) {
-                streamToText(primaryModel, prompt)
+                streamToText(primaryModel, prompt, onProgressPhase)
             }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
@@ -255,16 +344,30 @@ class AiRecapEngine(private val appContext: Context? = null) {
             Log.w(TAG, "Primary model transient failure; failing over to ${RecapPromptConfig.FALLBACK_MODEL}", e)
         }
         return withTimeout(RecapPromptConfig.FALLBACK_TIMEOUT_MS) {
-            streamToText(fallbackModel, prompt)
+            streamToText(fallbackModel, prompt, onProgressPhase)
         }
     }
 
-    private suspend fun streamToText(model: GenerativeModel, prompt: String): String {
+    private suspend fun streamToText(
+        model: GenerativeModel,
+        prompt: String,
+        onProgressPhase: ((String) -> Unit)?
+    ): String {
         val sb = StringBuilder()
+        var lastEmittedEpRef: String? = null
         model.generateContentStream(prompt).collect { chunk ->
             val delta = chunk.text
             if (!delta.isNullOrEmpty()) {
                 sb.append(delta)
+                if (onProgressPhase != null) {
+                    val tailStart = (sb.length - 220).coerceAtLeast(0)
+                    val tail = sb.substring(tailStart)
+                    val latestRef = STREAM_EP_REF_REGEX.findAll(tail).lastOrNull()?.groupValues?.getOrNull(1)
+                    if (latestRef != null && latestRef != lastEmittedEpRef) {
+                        lastEmittedEpRef = latestRef
+                        onProgressPhase("Writing $latestRef…")
+                    }
+                }
             }
         }
         val out = sb.toString().trim()
@@ -309,6 +412,16 @@ class AiRecapEngine(private val appContext: Context? = null) {
             .trim()
     }
 
+    private fun normalizeEpRefLabel(raw: String, fallback: String, unitWord: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return fallback
+        val singleMatch = Regex("^(?:episode|ep\\.?)\\s*0*(\\d+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+        if (singleMatch != null) return "$unitWord ${singleMatch.groupValues[1]}"
+        val chMatch = Regex("^(?:chapter|ch\\.?)\\s*0*(\\d+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+        if (chMatch != null) return "$unitWord ${chMatch.groupValues[1]}"
+        return trimmed
+    }
+
     private data class ParsedPageCandidate(
         val fromEp: Int,
         val toEp: Int,
@@ -318,14 +431,15 @@ class AiRecapEngine(private val appContext: Context? = null) {
         val orderIndex: Int
     )
 
-    private fun parseChunkResponse(
+    private fun parseChunkPages(
         rawJson: String,
         fromEp: Int,
         toEp: Int,
         overallCutoffEp: Int,
         unitWord: String,
-        language: RecapLanguage
-    ): RecapPagePayload {
+        language: RecapLanguage,
+        spoilerMode: SpoilerMode
+    ): List<RecapPagePayload> {
         val cleaned = rawJson
             .removePrefix("```json")
             .removePrefix("```")
@@ -339,7 +453,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
                 else throw IllegalStateException("Model returned malformed JSON for recap.")
             }
 
-        // Validate root coveredFromEp / coveredToEp against the user's strict upper-bound cutoff.
+        // Strict upper-bound progress cutoff validation.
         val hardCutoff = overallCutoffEp.coerceAtLeast(1)
         val rawCoveredFrom = if (root.has("coveredFromEp") && !root.isNull("coveredFromEp")) {
             root.optInt("coveredFromEp", fromEp)
@@ -366,7 +480,6 @@ class AiRecapEngine(private val appContext: Context? = null) {
                 val pObj = pagesArr.optJSONObject(pIdx) ?: continue
                 val pFromRaw = if (pObj.has("fromEp") && !pObj.isNull("fromEp")) pObj.optInt("fromEp", safeFromEp) else safeFromEp
                 val pToRaw = if (pObj.has("toEp") && !pObj.isNull("toEp")) pObj.optInt("toEp", safeToEp) else safeToEp
-                // Drop any page whose range exceeds the user's progress cutoff.
                 if (pFromRaw > hardCutoff || pToRaw > hardCutoff) {
                     Log.w(TAG, "Dropped out-of-bounds recap page $pFromRaw-$pToRaw (cutoff=$hardCutoff)")
                     continue
@@ -382,10 +495,8 @@ class AiRecapEngine(private val appContext: Context? = null) {
                     val rawContent = bObj.optString("content", "").trim()
                     val content = sanitizeDevanagariIfHing(rawContent, language)
                     if (content.isBlank()) continue
-                    val epRef = sanitizeDevanagariIfHing(
-                        bObj.optString("epRef", "").trim().ifBlank { fallbackTitle },
-                        language
-                    )
+                    val rawRef = sanitizeDevanagariIfHing(bObj.optString("epRef", "").trim(), language)
+                    val epRef = normalizeEpRefLabel(rawRef, "$unitWord ${(pFrom + bIdx).coerceAtMost(pTo)}", unitWord)
                     val cleanHighlights = sanitizeBulletHighlights(
                         bulletContent = content,
                         rawHighlights = bObj.optJSONArray("highlights")
@@ -413,7 +524,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
             }
         }
 
-        // Deduplicate duplicate/overlapping fromEp..toEp ranges keeping highest-signal (tie-break latest).
+        // Deduplicate overlapping fromEp..toEp ranges keeping highest-signal (tie-break latest).
         val acceptedPages = mutableListOf<ParsedPageCandidate>()
         val ranked = rawPages.sortedWith(
             compareByDescending<ParsedPageCandidate> { it.bullets.size }
@@ -430,41 +541,78 @@ class AiRecapEngine(private val appContext: Context? = null) {
             }
         }
         val orderedPages = acceptedPages.sortedWith(compareBy({ it.fromEp }, { it.toEp }))
-        val collectedBullets = orderedPages.flatMap { it.bullets }
-        val resolvedArcTitle = orderedPages.firstOrNull { it.arcTitle.isNotBlank() }?.arcTitle ?: fallbackTitle
-        val resolvedStatusLine = orderedPages.firstOrNull { it.statusLine.isNotBlank() }?.statusLine.orEmpty()
-
-        if (collectedBullets.isEmpty()) {
+        if (orderedPages.isEmpty()) {
             throw IllegalStateException("Model returned no structured recap bullets for $fallbackTitle.")
         }
 
-        val formattedText = buildString {
-            if (resolvedStatusLine.isNotBlank()) {
-                appendLine(resolvedStatusLine)
+        // Split any overly dense page (> 6 individual bullets) into clean 5-episode batch cards.
+        val normalizedPages = mutableListOf<ParsedPageCandidate>()
+        orderedPages.forEach { candidate ->
+            if (candidate.bullets.size <= RecapPromptConfig.EPISODES_PER_PAGE + 1) {
+                normalizedPages.add(candidate)
+            } else {
+                val slices = candidate.bullets.chunked(RecapPromptConfig.EPISODES_PER_PAGE)
+                slices.forEachIndexed { sliceIdx, subBullets ->
+                    val firstNum = EP_NUMBER_REGEX.find(subBullets.first().epRef)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: (candidate.fromEp + sliceIdx * RecapPromptConfig.EPISODES_PER_PAGE).coerceAtMost(candidate.toEp)
+                    val lastNum = EP_NUMBER_REGEX.find(subBullets.last().epRef)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: (firstNum + subBullets.size - 1).coerceAtMost(candidate.toEp)
+                    normalizedPages.add(
+                        candidate.copy(
+                            fromEp = firstNum.coerceIn(safeFromEp, safeToEp),
+                            toEp = lastNum.coerceIn(firstNum.coerceIn(safeFromEp, safeToEp), safeToEp),
+                            arcTitle = if (slices.size > 1 && candidate.arcTitle.isNotBlank()) {
+                                "${candidate.arcTitle} (${sliceIdx + 1})"
+                            } else candidate.arcTitle,
+                            bullets = subBullets
+                        )
+                    )
+                }
             }
-            collectedBullets.forEachIndexed { idx, b ->
-                if (idx > 0) append('\n')
-                append("• [${b.epRef}] ${b.content}")
-            }
-        }.trim()
+        }
 
-        val metaJson = encodePageMetadata(
-            arcTitle = resolvedArcTitle,
-            statusLine = resolvedStatusLine,
-            nextCheckpointSummary = nextCheckpointSummary,
-            bullets = collectedBullets
-        )
+        return normalizedPages.mapIndexed { idx, page ->
+            val pRangeTitle = if (page.fromEp == page.toEp) "$unitWord ${page.fromEp}" else "$unitWord ${page.fromEp}–${page.toEp}"
+            val resolvedArcTitle = page.arcTitle.ifBlank { pRangeTitle }
+            val resolvedStatusLine = page.statusLine
+            val checkpointNote = if (idx == normalizedPages.lastIndex) nextCheckpointSummary else ""
+            val introduced = page.bullets
+                .flatMap { it.highlights }
+                .filter { it.category == HighlightCategory.CHARACTER }
+                .map { it.text.trim() }
+                .filter { it.length >= 2 }
+                .toSet()
 
-        return RecapPagePayload(
-            fromEp = safeFromEp,
-            toEp = safeToEp,
-            arcTitle = resolvedArcTitle,
-            statusLine = resolvedStatusLine,
-            bullets = collectedBullets,
-            nextCheckpointSummary = nextCheckpointSummary,
-            formattedText = formattedText,
-            highlightsJson = metaJson
-        )
+            val formattedText = buildString {
+                if (resolvedStatusLine.isNotBlank()) {
+                    appendLine(resolvedStatusLine)
+                }
+                page.bullets.forEachIndexed { bIdx, b ->
+                    if (bIdx > 0) append('\n')
+                    append("• [${b.epRef}] ${b.content}")
+                }
+            }.trim()
+
+            val metaJson = encodePageMetadata(
+                arcTitle = resolvedArcTitle,
+                statusLine = resolvedStatusLine,
+                nextCheckpointSummary = checkpointNote,
+                bullets = page.bullets,
+                spoilerMode = spoilerMode
+            )
+
+            RecapPagePayload(
+                fromEp = page.fromEp,
+                toEp = page.toEp,
+                arcTitle = resolvedArcTitle,
+                statusLine = resolvedStatusLine,
+                bullets = page.bullets,
+                nextCheckpointSummary = checkpointNote,
+                formattedText = formattedText,
+                highlightsJson = metaJson,
+                introducedNames = introduced
+            )
+        }
     }
 
     companion object {
@@ -473,20 +621,37 @@ class AiRecapEngine(private val appContext: Context? = null) {
 
         /**
          * Stable pageIndex namespaces guarantee AI recaps NEVER collide with Manual notes
-         * (pageIndex >= 0) or with another language's cached recap.
+         * (pageIndex >= 0), another language, or the other SpoilerMode.
          */
-        fun aiPageIndexFor(language: RecapLanguage, pageOffset: Int): Int {
-            val base = if (language == RecapLanguage.HING) -2000 else -1000
+        fun aiPageIndexFor(
+            language: RecapLanguage,
+            pageOffset: Int,
+            spoilerMode: SpoilerMode = SpoilerMode.FULL
+        ): Int {
+            val base = when {
+                language == RecapLanguage.EN && spoilerMode == SpoilerMode.FULL -> -1000
+                language == RecapLanguage.HING && spoilerMode == SpoilerMode.FULL -> -2000
+                language == RecapLanguage.EN && spoilerMode == SpoilerMode.SPOILER_FREE -> -3000
+                else -> -4000
+            }
             return base - pageOffset.coerceAtLeast(0)
         }
 
-        fun aiNoteId(itemId: String, language: RecapLanguage, pageOffset: Int): String =
-            "${itemId}_ai_${language.code}_${pageOffset.coerceAtLeast(0)}"
+        fun aiNoteId(
+            itemId: String,
+            language: RecapLanguage,
+            pageOffset: Int,
+            spoilerMode: SpoilerMode = SpoilerMode.FULL
+        ): String {
+            val suffix = if (spoilerMode == SpoilerMode.SPOILER_FREE) "_sf" else ""
+            return "${itemId}_ai_${language.code}${suffix}_${pageOffset.coerceAtLeast(0)}"
+        }
 
         /**
-         * Splits [startFromEp..targetEp] into balanced arc chunks.
-         * Short series (<= 26 eps) produce a compact single page.
-         * Longer series chunk cleanly into 24–30 ep checkpoints so interrupted runs resume safely.
+         * Splits [startFromEp..targetEp] into per-episode focused chunks.
+         * - 1..30 eps: 5 eps/call -> instant checkpointed arc cards with crisp per-episode accuracy.
+         * - 31..100 eps: 10 eps/call (split into 5-ep cards after parse).
+         * - 100+ eps: 15 eps/call (split into 5-ep cards after parse).
          */
         fun planArcChunks(
             startFromEp: Int,
@@ -494,10 +659,9 @@ class AiRecapEngine(private val appContext: Context? = null) {
             startingPageOffset: Int
         ): List<ArcChunkPlan> {
             if (targetEp < startFromEp || targetEp <= 0) return emptyList()
-            val span = targetEp - startFromEp + 1
             val chunkSize = when {
-                targetEp <= RecapPromptConfig.SHORT_SERIES_MAX_EPS -> span
-                targetEp <= 120 -> RecapPromptConfig.CHUNK_SIZE_MEDIUM
+                targetEp <= 30 -> RecapPromptConfig.CHUNK_SIZE_SHORT
+                targetEp <= 100 -> RecapPromptConfig.CHUNK_SIZE_MEDIUM
                 else -> RecapPromptConfig.CHUNK_SIZE_LONG
             }
             val plans = mutableListOf<ArcChunkPlan>()
@@ -513,9 +677,11 @@ class AiRecapEngine(private val appContext: Context? = null) {
         }
 
         /**
-         * Enforces exact character-for-character substring matching, max 4 highlights per bullet,
-         * non-overlapping spans, and tie-breaker priority:
-         * CRITICAL > TWIST > POWER > CHARACTER > LOCATION.
+         * Enforces:
+         * - Exact character-for-character substring matching
+         * - Generic stop-phrase rejection (no "public phone booth", "monstrous creatures", etc.)
+         * - Automatic splitting of paired CHARACTER spans ("Oboro and Kabuto" -> "Oboro", "Kabuto")
+         * - Non-overlapping spans with priority CRITICAL > TWIST > POWER > CHARACTER > LOCATION
          */
         fun sanitizeBulletHighlights(
             bulletContent: String,
@@ -527,13 +693,27 @@ class AiRecapEngine(private val appContext: Context? = null) {
                 val h = rawHighlights.optJSONObject(i) ?: continue
                 val text = h.optString("text", h.optString("phrase", "")).trim()
                 if (text.length < 2) continue
-                // Exact character-for-character substring required by spec.
-                if (!bulletContent.contains(text, ignoreCase = false)) continue
                 val cat = HighlightCategory.fromKey(h.optString("category", "LOCATION"))
+
+                // Split paired character names automatically into separate CHARACTER spans.
+                if (cat == HighlightCategory.CHARACTER && PAIRED_NAME_SPLIT_REGEX.containsMatchIn(text)) {
+                    val parts = text.split(PAIRED_NAME_SPLIT_REGEX)
+                        .map { it.trim().trimEnd('.', ',', ';', ':') }
+                        .filter { it.length >= 2 && bulletContent.contains(it, ignoreCase = false) && !isGenericPhrase(it) }
+                    if (parts.size >= 2) {
+                        parts.forEach { part ->
+                            candidates.add(RecapHighlight(text = part, category = HighlightCategory.CHARACTER))
+                        }
+                        continue
+                    }
+                }
+
+                if (isGenericPhrase(text)) continue
+                if (!bulletContent.contains(text, ignoreCase = false)) continue
                 candidates.add(RecapHighlight(text = text, category = cat))
             }
             if (candidates.isEmpty()) return emptyList()
-            // Deduplicate identical substrings keeping highest-priority category.
+
             val deduped = candidates
                 .groupBy { it.text }
                 .map { (_, group) -> group.maxBy { it.category.priority } }
@@ -564,14 +744,27 @@ class AiRecapEngine(private val appContext: Context? = null) {
             return accepted
         }
 
+        private fun isGenericPhrase(text: String): Boolean {
+            val normalized = text.lowercase()
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(MULTI_SPACE_REGEX, " ")
+                .trim()
+            if (normalized.length < 2) return true
+            if (normalized in GENERIC_HIGHLIGHT_STOP_PHRASES) return true
+            if (GENERIC_HIGHLIGHT_STOP_PHRASES.any { it.length >= 10 && normalized.contains(it) }) return true
+            return false
+        }
+
         fun encodePageMetadata(
             arcTitle: String,
             statusLine: String,
             nextCheckpointSummary: String,
-            bullets: List<RecapBullet>
+            bullets: List<RecapBullet>,
+            spoilerMode: SpoilerMode = SpoilerMode.FULL
         ): String {
             val root = JSONObject()
-            root.put("schema", 2)
+            root.put("schema", 3)
+            root.put("spoilerMode", spoilerMode.code)
             root.put("arcTitle", arcTitle)
             root.put("statusLine", statusLine)
             root.put("nextCheckpointSummary", nextCheckpointSummary)
@@ -610,6 +803,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
                     val title = obj.optString("arcTitle", "").trim().ifBlank { fallbackTitle }
                     val statusLine = obj.optString("statusLine", "").trim()
                     val nextCheckpoint = obj.optString("nextCheckpointSummary", "").trim()
+                    val spoilerMode = SpoilerMode.fromCode(obj.optString("spoilerMode", SpoilerMode.FULL.code))
                     val bullets = mutableListOf<RecapBullet>()
                     obj.optJSONArray("bullets")?.let { bArr ->
                         for (i in 0 until bArr.length()) {
@@ -630,6 +824,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
                         arcTitle = title,
                         statusLine = statusLine,
                         nextCheckpointSummary = nextCheckpoint,
+                        spoilerMode = spoilerMode,
                         bullets = bullets,
                         legacyHighlights = legacy
                     )
@@ -641,7 +836,7 @@ class AiRecapEngine(private val appContext: Context? = null) {
             for (i in 0 until arr.length()) {
                 val h = arr.optJSONObject(i) ?: continue
                 val text = h.optString("text", h.optString("phrase", "")).trim()
-                if (text.isNotEmpty()) {
+                if (text.isNotEmpty() && !isGenericPhrase(text)) {
                     add(
                         RecapHighlight(
                             text = text,

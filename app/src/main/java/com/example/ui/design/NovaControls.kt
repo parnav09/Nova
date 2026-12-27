@@ -1294,6 +1294,8 @@ fun NovaPosterImage(
     fallbackPosterUrl: String? = null,
     franchiseEmblem: EmblemKind? = null,
     franchiseMonogram: String? = null,
+    contentAlignment: Alignment = Alignment.Center,
+    portraitHeroFallbackAlignment: Alignment? = null,
     onPrimaryLoadFailed: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -1393,15 +1395,16 @@ fun NovaPosterImage(
             )
         val shouldLoadImage = modelData != null && (allowNetworkLoad || isCached)
 
-        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached) {
+        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached, portraitHeroFallbackAlignment) {
             if (!shouldLoadImage) null
             else ImageRequest.Builder(context)
                 .data(modelData)
                 .memoryCacheKey(memCacheKey)
                 .diskCacheKey(upgradedUrl)
                 .size(decodeW, decodeH)
-                .scale(Scale.FILL)
-                .precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                // Avoid Coil pre-center-cropping portrait art so Compose BiasAlignment can frame faces/upper body
+                .scale(if (portraitHeroFallbackAlignment != null) Scale.FIT else Scale.FILL)
+                .precision(if (portraitHeroFallbackAlignment != null) Precision.INEXACT else if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
                 // Instant snap on cache hits so fast scroll up/down never flashes blank
                 .crossfade(if (isCached) 0 else tier.posterCrossfadeMs)
                 .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
@@ -1414,6 +1417,7 @@ fun NovaPosterImage(
                 model = imageRequest,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
+                alignment = contentAlignment,
                 filterQuality = FilterQuality.High,
                 colorFilter = if (tier.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT) {
                     PosterCrispnessColorFilter
@@ -1427,7 +1431,19 @@ fun NovaPosterImage(
                 when (painter.state) {
                     is AsyncImagePainter.State.Success -> {
                         NovaImageCache.markLoaded(upgradedUrl)
-                        SubcomposeAsyncImageContent()
+                        val intrinsic = painter.intrinsicSize
+                        val isPortraitOrTall = intrinsic.width > 0f &&
+                            intrinsic.height > 0f &&
+                            (intrinsic.width / intrinsic.height) < 1.15f
+                        val resolvedAlignment = if (isPortraitOrTall && portraitHeroFallbackAlignment != null) {
+                            portraitHeroFallbackAlignment
+                        } else {
+                            contentAlignment
+                        }
+                        SubcomposeAsyncImageContent(
+                            alignment = resolvedAlignment,
+                            contentScale = ContentScale.Crop
+                        )
                         if (usingParentFallback) {
                             // Tier-2 glass + vector emblem overlay distinguishing franchise parent artwork
                             Box(

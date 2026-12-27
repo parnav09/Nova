@@ -209,9 +209,13 @@ object SeasonMetadataCodec {
     }
 
     /**
-     * Reactive status transition when the user adjusts progress inside the Edit modal:
-     * lowering Episode/Chapter below total while status is "completed" immediately reverts
-     * status to "watching" (or "watchlist" when lowered all the way to 0).
+     * Reactive status transition when the user adjusts progress inside the Edit / + modal:
+     * - Plan ("watchlist") -> Watch ("watching") when progress moves from 0 to >= 1.
+     * - Watch ("watching") -> Plan ("watchlist") when progress moves back down to 0.
+     * - Intentional overrides ("onhold", "dropped", and "completed" when respectExplicitCompleted is true)
+     *   are never silently clobbered.
+     * - When respectExplicitCompleted is false (legacy default), lowering Episode/Chapter below total
+     *   while "completed" reverts to "watching" (or "watchlist" at 0).
      */
     fun statusAfterManualProgressChange(
         currentStatus: String,
@@ -219,16 +223,26 @@ object SeasonMetadataCodec {
         newProgress: Int,
         seasonOrEntryTotal: Int?,
         isMovie: Boolean,
-        isUnreleased: Boolean
+        isUnreleased: Boolean,
+        respectExplicitCompleted: Boolean = false
     ): String {
         if (isUnreleased) return "watchlist"
         if (isMovie) return currentStatus
-        if (!currentStatus.equals("completed", ignoreCase = true)) return currentStatus
-        val droppedBelowTotal = seasonOrEntryTotal != null && seasonOrEntryTotal > 0 && newProgress < seasonOrEntryTotal
-        val droppedFromPrevious = newProgress < previousProgress
-        return when {
-            newProgress <= 0 -> "watchlist"
-            droppedBelowTotal || droppedFromPrevious -> "watching"
+        val normalized = currentStatus.lowercase()
+        return when (normalized) {
+            "onhold", "dropped" -> currentStatus
+            "watchlist" -> if (previousProgress <= 0 && newProgress >= 1) "watching" else currentStatus
+            "watching" -> if (previousProgress >= 1 && newProgress <= 0) "watchlist" else currentStatus
+            "completed" -> {
+                if (respectExplicitCompleted) return currentStatus
+                val droppedBelowTotal = seasonOrEntryTotal != null && seasonOrEntryTotal > 0 && newProgress < seasonOrEntryTotal
+                val droppedFromPrevious = newProgress < previousProgress
+                when {
+                    newProgress <= 0 -> "watchlist"
+                    droppedBelowTotal || droppedFromPrevious -> "watching"
+                    else -> currentStatus
+                }
+            }
             else -> currentStatus
         }
     }

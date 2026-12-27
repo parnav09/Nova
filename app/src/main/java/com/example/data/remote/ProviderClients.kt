@@ -1065,7 +1065,7 @@ class AniListClient(
             title = displayTitle,
             altTitles = alts,
             posterUrl = posterUrl,
-            backdropUrl = bannerUrl ?: posterUrl,
+            backdropUrl = bannerUrl,
             accentHex = accentHex,
             publicRating = scoreRaw,
             totalEpisodes = if (mediaType == "movie") 1 else episodes,

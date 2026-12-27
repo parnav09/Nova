@@ -183,6 +183,9 @@ object BackupEngine {
                     put("trashExpiresAt", item.trashExpiresAt ?: JSONObject.NULL)
                     put("providerSyncedAt", item.providerSyncedAt ?: JSONObject.NULL)
                     put("providerMissing", item.providerMissing)
+                    put("lastMetadataCheckAt", item.lastMetadataCheckAt)
+                    put("isMetadataVerifiedFinal", item.isMetadataVerifiedFinal)
+                    put("metadataLock", item.metadataLock)
                     put("schemaVer", item.schemaVer)
                 })
             }
@@ -478,6 +481,9 @@ object BackupEngine {
                     trashExpiresAt = if (o.isNull("trashExpiresAt")) null else o.optLong("trashExpiresAt"),
                     providerSyncedAt = if (o.isNull("providerSyncedAt")) null else o.optLong("providerSyncedAt"),
                     providerMissing = o.optBoolean("providerMissing", false),
+                    lastMetadataCheckAt = o.optLong("lastMetadataCheckAt", 0L).coerceAtLeast(0L),
+                    isMetadataVerifiedFinal = o.optBoolean("isMetadataVerifiedFinal", false),
+                    metadataLock = o.optBoolean("metadataLock", false),
                     schemaVer = o.optInt("schemaVer", 1).coerceAtLeast(1)
                 )
             )

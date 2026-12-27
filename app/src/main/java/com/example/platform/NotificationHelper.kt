@@ -17,10 +17,14 @@ import com.example.R
 object NotificationHelper {
     const val CHANNEL_ID = "nova_release_radar"
     const val CHANNEL_NAME = "New Seasons & Releases"
+    const val CHANNEL_ID_HEALTH = "nova_system_health"
+    const val CHANNEL_NAME_HEALTH = "Vault Health & Metadata"
     const val GROUP_KEY = "com.aistudio.animetrackernova.RADAR_GROUP"
     const val EXTRA_OPEN_ITEM_ID = "extra_open_item_id"
     const val EXTRA_OPEN_TIMELINE_KEY = "extra_open_timeline_key"
+    const val EXTRA_OPEN_HEALTH_INBOX = "extra_open_health_inbox"
     private const val SUMMARY_NOTIFICATION_ID = 9001
+    private const val HEALTH_NOTIFICATION_ID = 9042
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -34,6 +38,16 @@ object NotificationHelper {
                     description = "Alerts for newly announced seasons, episodes, and sequels across your Vault."
                 }
                 manager.createNotificationChannel(channel)
+            }
+            if (manager.getNotificationChannel(CHANNEL_ID_HEALTH) == null) {
+                val healthChannel = NotificationChannel(
+                    CHANNEL_ID_HEALTH,
+                    CHANNEL_NAME_HEALTH,
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Quiet updates when Vault metadata fixes are ready for review in System Health."
+                }
+                manager.createNotificationChannel(healthChannel)
             }
         }
     }
@@ -165,5 +179,41 @@ object NotificationHelper {
             .setContentIntent(pi)
             .build()
         runCatching { nm.notify(("drop_$fingerprint").hashCode(), notification) }
+    }
+
+    /**
+     * Posts a quiet, low-priority notification when background vault verification queues
+     * metadata fixes for manual review. Tapping deep-links directly to SystemHealthScreen.
+     */
+    fun postSystemHealthPendingAlert(
+        context: Context,
+        title: String,
+        body: String,
+        pendingCount: Int
+    ) {
+        if (pendingCount <= 0 || !canPost(context)) return
+        ensureChannel(context)
+        val nm = NotificationManagerCompat.from(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_HEALTH_INBOX, true)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            HEALTH_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_HEALTH)
+            .setSmallIcon(R.drawable.ic_stat_nova)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(HEALTH_NOTIFICATION_ID, notification) }
     }
 }

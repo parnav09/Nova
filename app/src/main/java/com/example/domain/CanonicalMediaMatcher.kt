@@ -102,4 +102,44 @@ object CanonicalMediaMatcher {
                 (itemNormKey.isNotEmpty() && itemNormKey in candidateKeys)
         }
     }
+
+    /**
+     * Strict per-media-type identity check used by Add to Vault (+ Sheet) so saving one format
+     * (e.g., Anime) NEVER marks another tab (Manga, Series, or Movie) as Saved.
+     */
+    fun findExactTypeMatch(
+        activeItems: List<MediaItemEntity>,
+        mediaType: String,
+        source: String,
+        providerId: String,
+        title: String? = null
+    ): MediaItemEntity? {
+        if (activeItems.isEmpty()) return null
+        val normType = mediaType.lowercase(Locale.ROOT).trim()
+        val normSource = source.lowercase(Locale.ROOT).trim()
+        val normId = providerId.trim()
+
+        if (normSource.isNotBlank() && normSource != "custom" && normId.isNotBlank()) {
+            return activeItems.firstOrNull { item ->
+                item.mediaType.equals(normType, ignoreCase = true) &&
+                    item.source.equals(normSource, ignoreCase = true) &&
+                    item.providerId.trim() == normId
+            }
+        }
+
+        val targetKey = title?.takeIf { it.isNotBlank() }?.let(::titleKey).orEmpty()
+        if (targetKey.isEmpty()) return null
+        return activeItems.firstOrNull { item ->
+            item.mediaType.equals(normType, ignoreCase = true) &&
+                (titleKey(item.title) == targetKey || titleKey(item.titleNorm) == targetKey)
+        }
+    }
+
+    fun isSavedForTab(
+        activeItems: List<MediaItemEntity>,
+        mediaType: String,
+        source: String,
+        providerId: String,
+        title: String? = null
+    ): Boolean = findExactTypeMatch(activeItems, mediaType, source, providerId, title) != null
 }

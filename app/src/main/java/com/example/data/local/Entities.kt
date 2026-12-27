@@ -70,6 +70,9 @@ data class MediaItemEntity(
     @ColumnInfo(name = "trash_expires_at") val trashExpiresAt: Long? = null,
     @ColumnInfo(name = "provider_synced_at") val providerSyncedAt: Long? = null,
     @ColumnInfo(name = "provider_missing") val providerMissing: Boolean = false,
+    @ColumnInfo(name = "last_metadata_check_at", defaultValue = "0") val lastMetadataCheckAt: Long = 0L,
+    @ColumnInfo(name = "is_metadata_verified_final", defaultValue = "0") val isMetadataVerifiedFinal: Boolean = false,
+    @ColumnInfo(name = "metadata_lock", defaultValue = "0") val metadataLock: Boolean = false,
     @ColumnInfo(name = "schema_ver") val schemaVer: Int = 1
 ) {
     val isMovie: Boolean

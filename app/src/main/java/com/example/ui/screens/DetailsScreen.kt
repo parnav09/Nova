@@ -193,7 +193,22 @@ fun DetailsScreen(
     val activeRemote = if (remoteMatchesCurrent) remoteDetails else null
 
     val posterUrl = localItem?.posterUrl ?: activeRemote?.summary?.posterUrl ?: fallbackSummary?.posterUrl
-    val backdropUrl = localItem?.backdropUrl ?: activeRemote?.summary?.backdropUrl ?: fallbackSummary?.backdropUrl ?: posterUrl
+    val isLandscapeCandidate: (String?) -> Boolean = { url ->
+        !url.isNullOrBlank() &&
+            url != posterUrl &&
+            !url.contains("/cover/", ignoreCase = true)
+    }
+    val preferredLandscapeBackdrop = listOf(
+        activeRemote?.summary?.backdropUrl,
+        localItem?.backdropUrl,
+        fallbackSummary?.backdropUrl
+    ).firstOrNull { isLandscapeCandidate(it) }
+    val backdropUrl = preferredLandscapeBackdrop
+        ?: activeRemote?.summary?.backdropUrl
+        ?: localItem?.backdropUrl
+        ?: fallbackSummary?.backdropUrl
+        ?: posterUrl
+    val heroIsKnownLandscape = preferredLandscapeBackdrop != null
     val accentA = localItem?.accentA ?: activeRemote?.summary?.accentHex ?: fallbackSummary?.accentHex
     val publicRating = localItem?.publicRating ?: activeRemote?.summary?.publicRating ?: fallbackSummary?.publicRating
     val authoritativeRemoteType = activeRemote?.summary?.let { s ->
@@ -323,6 +338,8 @@ fun DetailsScreen(
                         shape = RoundedCornerShape(0.dp),
                         targetWidthPx = 1080,
                         targetHeightPx = 945,
+                        contentAlignment = if (heroIsKnownLandscape) Alignment.Center else androidx.compose.ui.BiasAlignment(0f, -0.42f),
+                        portraitHeroFallbackAlignment = androidx.compose.ui.BiasAlignment(0f, -0.42f),
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer { translationY = parallaxOffset }

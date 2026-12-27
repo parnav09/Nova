@@ -191,6 +191,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val openHealth = intent.getBooleanExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_HEALTH_INBOX, false)
+        if (openHealth) {
+            intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_HEALTH_INBOX)
+            viewModel.pushRoute(SubRoute.SystemHealth)
+            return
+        }
         val timelineKey = intent.getStringExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
         if (!timelineKey.isNullOrBlank()) {
             intent.removeExtra(com.example.platform.NotificationHelper.EXTRA_OPEN_TIMELINE_KEY)
@@ -840,6 +846,9 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val franchiseVaultStats by viewModel.franchiseVaultStats.collectAsStateWithLifecycle()
     val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
     val hasPreRestoreSnapshot by viewModel.hasPreRestoreSnapshot.collectAsStateWithLifecycle()
+    val reviewFixesBeforeApply by viewModel.reviewFixesBeforeApply.collectAsStateWithLifecycle()
+    val pendingFixCount by viewModel.pendingFixCount.collectAsStateWithLifecycle()
+    val verificationLastRunAt by viewModel.verificationLastRunAt.collectAsStateWithLifecycle()
 
     ProfileScreen(
         displayName = displayName,
@@ -887,7 +896,12 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         hasPreRestoreSnapshot = hasPreRestoreSnapshot,
         onUndoLastRestore = viewModel::undoLastRestore,
         spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
-        onSpoilerShatterSoundChange = viewModel::setSpoilerShatterSoundEnabled
+        onSpoilerShatterSoundChange = viewModel::setSpoilerShatterSoundEnabled,
+        reviewFixesBeforeApply = reviewFixesBeforeApply,
+        pendingFixCount = pendingFixCount,
+        verificationLastRunAt = verificationLastRunAt,
+        onReviewFixesChange = viewModel::setReviewFixesBeforeApply,
+        onVerifyVaultNow = viewModel::runVaultVerificationNow
     )
 }
 
@@ -988,10 +1002,40 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
                 val notes by viewModel.repo.observeManualNotes(route.itemId).collectAsStateWithLifecycle(initialValue = emptyList())
                 val aiNotesEn by remember(route.itemId) {
-                    viewModel.repo.observeAiNotes(route.itemId, com.example.ai.RecapPromptConfig.RecapLanguage.EN.code)
+                    viewModel.repo.observeAiNotes(
+                        route.itemId,
+                        com.example.ai.RecapPromptConfig.storageKeyFor(
+                            com.example.ai.RecapPromptConfig.RecapLanguage.EN,
+                            com.example.ai.RecapPromptConfig.SpoilerMode.FULL
+                        )
+                    )
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
                 val aiNotesHing by remember(route.itemId) {
-                    viewModel.repo.observeAiNotes(route.itemId, com.example.ai.RecapPromptConfig.RecapLanguage.HING.code)
+                    viewModel.repo.observeAiNotes(
+                        route.itemId,
+                        com.example.ai.RecapPromptConfig.storageKeyFor(
+                            com.example.ai.RecapPromptConfig.RecapLanguage.HING,
+                            com.example.ai.RecapPromptConfig.SpoilerMode.FULL
+                        )
+                    )
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val aiNotesEnSafe by remember(route.itemId) {
+                    viewModel.repo.observeAiNotes(
+                        route.itemId,
+                        com.example.ai.RecapPromptConfig.storageKeyFor(
+                            com.example.ai.RecapPromptConfig.RecapLanguage.EN,
+                            com.example.ai.RecapPromptConfig.SpoilerMode.SPOILER_FREE
+                        )
+                    )
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val aiNotesHingSafe by remember(route.itemId) {
+                    viewModel.repo.observeAiNotes(
+                        route.itemId,
+                        com.example.ai.RecapPromptConfig.storageKeyFor(
+                            com.example.ai.RecapPromptConfig.RecapLanguage.HING,
+                            com.example.ai.RecapPromptConfig.SpoilerMode.SPOILER_FREE
+                        )
+                    )
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
                 val recapState by viewModel.recapUiState.collectAsStateWithLifecycle()
                 val targetItem = remember(activeItems, route.itemId) {
@@ -1016,10 +1060,12 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     currentProgress = currentProgress,
                     aiNotesEn = aiNotesEn,
                     aiNotesHing = aiNotesHing,
+                    aiNotesEnSafe = aiNotesEnSafe,
+                    aiNotesHingSafe = aiNotesHingSafe,
                     recapState = recapState,
                     isCurrentItemGenerating = recapState.isGenerating && recapState.activeItemId == route.itemId,
-                    onTriggerRecap = { lang, forceRestart ->
-                        viewModel.startAiRecap(route.itemId, lang, forceRestart)
+                    onTriggerRecap = { lang, spoilerMode, forceRestart ->
+                        viewModel.startAiRecap(route.itemId, lang, forceRestart, spoilerMode)
                     },
                     onCancelRecap = viewModel::cancelAiRecap
                 )
@@ -1094,7 +1140,10 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     logs = systemLogs,
                     onMarkRead = viewModel::markHealthLogsRead,
                     onClearAll = viewModel::clearHealthLogs,
-                    onBack = { viewModel.handleBack() }
+                    onBack = { viewModel.handleBack() },
+                    onApplyFix = viewModel::applyVaultFix,
+                    onDismissLog = viewModel::dismissHealthLog,
+                    onVerifyNow = viewModel::runVaultVerificationNow
                 )
             }
             SubRoute.DataSources -> DataSourcesScreen(onBack = { viewModel.handleBack() })
@@ -1204,6 +1253,9 @@ private fun PlusSheetHost(
 ) {
     val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
     val providerSearchResults by viewModel.providerSearchResults.collectAsStateWithLifecycle()
+    val plusCandidatePool by viewModel.plusCandidatePool.collectAsStateWithLifecycle()
+    val plusSearchLoading by viewModel.plusSearchLoading.collectAsStateWithLifecycle()
+    val plusSearchCompletedQuery by viewModel.plusSearchCompletedQuery.collectAsStateWithLifecycle()
     val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
     val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
 
@@ -1215,17 +1267,23 @@ private fun PlusSheetHost(
         onImportGallery = viewModel::importGalleryPoster,
         onSaveDraft = viewModel::saveDraft,
         onDiscardDraft = viewModel::discardDraft,
-        onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus ->
+        onSave = { editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc, rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw, provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus, explicitOverride ->
             viewModel.savePlusItem(
                 editId, src, pid, type, title, st, ongoing, s, ep, totEp, ch, vol, totCh, wc,
                 rtOv, rtProv, pUrl, bUrl, acc, rating, syn, stu, relDate, tagsRaw,
-                provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus
+                provFmt, origCountry, genres, watchedMin, addMore, airedCnt, airStatus, explicitOverride
             ) {}
         },
         onDismiss = viewModel::closePlusSheet,
         onShowToast = { msg -> viewModel.showToast(msg, accent = WatchlistGold) },
         onRequestExtremeJumpConfirm = viewModel::requestExtremeJumpConfirm,
         remoteDetails = detailRemote,
+        activeItems = activeItems,
+        candidatePool = plusCandidatePool,
+        isSearching = plusSearchLoading,
+        completedSearchQuery = plusSearchCompletedQuery,
+        onClearSuggestions = viewModel::clearPlusSuggestions,
+        onHydrateCrossTabCandidates = viewModel::hydratePlusCrossTabCandidates,
         sheetModifier = sheetModifier
     )
 }

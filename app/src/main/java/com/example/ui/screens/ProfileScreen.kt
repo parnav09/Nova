@@ -149,6 +149,11 @@ fun ProfileScreen(
     onUndoLastRestore: () -> Unit = {},
     spoilerShatterSoundEnabled: Boolean = true,
     onSpoilerShatterSoundChange: (Boolean) -> Unit = {},
+    reviewFixesBeforeApply: Boolean = true,
+    pendingFixCount: Int = 0,
+    verificationLastRunAt: Long? = null,
+    onReviewFixesChange: (Boolean) -> Unit = {},
+    onVerifyVaultNow: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -720,6 +725,72 @@ fun ProfileScreen(
             }
         }
 
+        // 5b. Automation (Smart Background Vault Verification)
+        item {
+            SettingsCard("Automation") {
+                SettingsSwitchRow(
+                    title = "Review fixes before applying",
+                    subtitle = if (reviewFixesBeforeApply) {
+                        "Queue episode mismatches in System Health so you approve every change."
+                    } else {
+                        "Auto-update verified episode details silently and post a brief summary."
+                    },
+                    checked = reviewFixesBeforeApply,
+                    onCheckedChange = { enabled ->
+                        haptics.selection(view, hapticsEnabled, activeTier)
+                        onReviewFixesChange(enabled)
+                    }
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Background Vault Verification",
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = verificationLastRunAt?.let {
+                                "Last checked ${android.text.format.DateUtils.getRelativeTimeSpanString(it)}"
+                            } ?: "Ongoing titles daily · finished titles once",
+                            color = TextTertiary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            haptics.selection(view, hapticsEnabled, activeTier)
+                            onVerifyVaultNow()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("verify_vault_now_button")
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Verify now",
+                                color = FrostCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Vault Control Links: Trash, System Health, Data Sources
         item {
             SettingsCard("Vault & System") {
@@ -727,9 +798,14 @@ fun ProfileScreen(
                 NavSettingRow(
                     Icons.Rounded.HealthAndSafety,
                     "System Health Inbox",
-                    if (unreadHealthCount > 0) "$unreadHealthCount unread" else "Healthy",
+                    when {
+                        pendingFixCount == 1 -> "1 fix pending"
+                        pendingFixCount > 1 -> "$pendingFixCount fixes pending"
+                        unreadHealthCount > 0 -> "$unreadHealthCount unread"
+                        else -> "Healthy"
+                    },
                     onOpenHealth,
-                    badgeDot = unreadHealthCount > 0
+                    badgeDot = pendingFixCount > 0 || unreadHealthCount > 0
                 )
                 NavSettingRow(Icons.Rounded.Info, "Data Sources & Legal", "TMDB · AniList", onOpenDataSources)
                 NavSettingRow(

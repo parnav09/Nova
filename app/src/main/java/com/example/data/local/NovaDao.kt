@@ -34,6 +34,12 @@ interface NovaDao {
     @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND deleted_at IS NOT NULL LIMIT 1")
     suspend fun findTrashedByProvider(source: String, providerId: String): MediaItemEntity?
 
+    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveByProviderAndType(source: String, providerId: String, mediaType: String): MediaItemEntity?
+
+    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NOT NULL LIMIT 1")
+    suspend fun findTrashedByProviderAndType(source: String, providerId: String, mediaType: String): MediaItemEntity?
+
     @Query("SELECT * FROM items WHERE title_norm = :titleNorm AND media_type = :mediaType AND deleted_at IS NULL LIMIT 1")
     suspend fun findActiveByNormalizedTitle(titleNorm: String, mediaType: String): MediaItemEntity?
 
@@ -130,6 +136,12 @@ interface NovaDao {
     @Query("SELECT * FROM notes")
     suspend fun getAllNotes(): List<NotePageEntity>
 
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1")
+    suspend fun getAllAiNotesForItem(itemId: String): List<NotePageEntity>
+
+    @Query("UPDATE notes SET is_partial = :isPartial WHERE id = :id AND is_auto_generated = 1")
+    suspend fun updateAiNotePartialFlag(id: String, isPartial: Boolean)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertNotePage(note: NotePageEntity)
 
@@ -225,8 +237,20 @@ interface NovaDao {
     @Query("UPDATE system_logs SET read_at = :readAt WHERE read_at IS NULL")
     suspend fun markAllLogsRead(readAt: Long)
 
-    @Query("DELETE FROM system_logs WHERE read_at IS NOT NULL AND read_at <= :cutoffUtc")
+    @Query("DELETE FROM system_logs WHERE read_at IS NOT NULL AND read_at <= :cutoffUtc AND category != 'vault_fix_pending'")
     suspend fun purgeOldReadLogs(cutoffUtc: Long)
+
+    @Query("SELECT * FROM system_logs WHERE id = :id LIMIT 1")
+    suspend fun getSystemLogById(id: String): SystemLogEntity?
+
+    @Query("UPDATE system_logs SET resolved_at = :resolvedAt, read_at = COALESCE(read_at, :resolvedAt) WHERE id = :id")
+    suspend fun resolveSystemLogById(id: String, resolvedAt: Long)
+
+    @Query("UPDATE system_logs SET resolved_at = :resolvedAt, read_at = COALESCE(read_at, :resolvedAt) WHERE hash = :hash AND resolved_at IS NULL")
+    suspend fun resolveOpenLogsByHash(hash: String, resolvedAt: Long)
+
+    @Query("SELECT COUNT(*) FROM system_logs WHERE category = :category AND resolved_at IS NULL")
+    suspend fun countOpenLogsByCategory(category: String): Int
 
     @Query("DELETE FROM system_logs")
     suspend fun clearAllLogs()
