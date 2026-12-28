@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.AiRecapEngine
 import com.example.ai.RecapBullet
 import com.example.ai.RecapEntityChip
@@ -652,12 +653,19 @@ fun AiRecapPanel(
         (recapState.activeLanguage == language && recapState.activeSpoilerMode == spoilerMode)
     val inlineError = recapState.errorMessage?.takeIf { errorMatchesSelection }
 
-    val editorialStepLabel = remember(activeJob, recapState, unitWord, currentProgress) {
+    val livePhase by com.example.ai.RecapQueueCoordinator.activePhase.collectAsStateWithLifecycle()
+    val matchingLivePhase = remember(livePhase, activeJob) {
+        val p = livePhase ?: return@remember null
+        if (activeJob != null && p.workId == activeJob.workId && p.storageKey == activeJob.storageKey) p.label
+        else null
+    }
+    val editorialStepLabel = remember(matchingLivePhase, activeJob, recapState, unitWord, currentProgress) {
         when {
+            !matchingLivePhase.isNullOrBlank() && activeJob?.state == RecapJobState.RUNNING -> matchingLivePhase
             activeJob?.state == RecapJobState.RUNNING -> {
                 val from = (activeJob.completedUpToCount + 1).coerceAtLeast(1)
                 val to = activeJob.targetCount.coerceAtLeast(from)
-                if (isMovie) "Crafting movie recap" else "Analyzing $unitWord $from–$to"
+                if (isMovie) "Writing Act breakdown…" else if (from == to) "Writing $unitWord $from…" else "Writing $unitWord $from–$to…"
             }
             activeJob?.state == RecapJobState.QUEUED -> "Queued in background"
             recapState.stepText.isNotBlank() -> recapState.stepText

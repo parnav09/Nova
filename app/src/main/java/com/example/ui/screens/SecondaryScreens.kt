@@ -60,10 +60,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.ai.RecapIdentityKey
@@ -229,7 +231,9 @@ fun SecretNotesScreen(
     val activeStreamCursor = remember(recapCursorsForWork, activeStorageKey) {
         recapCursorsForWork.firstOrNull { it.storageKey == activeStorageKey }
     }
-    val effectiveGenerating = isCurrentItemGenerating ||
+    val effectiveGenerating = (isCurrentItemGenerating &&
+        recapState.activeLanguage == selectedLang &&
+        recapState.activeSpoilerMode == selectedSpoilerMode) ||
         activeStreamJob?.state == RecapJobState.RUNNING ||
         activeStreamJob?.state == RecapJobState.QUEUED
 
@@ -833,6 +837,7 @@ fun SystemHealthScreen(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val recentPerfLines by com.example.ai.RecapQueueCoordinator.recentPerfLines.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { onMarkRead() }
 
     val pausedRecapJobs = remember(recapJobs) {
@@ -887,20 +892,23 @@ fun SystemHealthScreen(
         }
 
         if (!showGroupedArtworkCard && pausedRecapJobs.isEmpty() && pendingFixes.isEmpty() && autoUpdates.isEmpty() && generalLogs.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Everything is calm. Your Vault is healthy.",
-                        color = CompletedMint,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        "Background checks monitor ongoing titles daily and verify completed metadata once.",
-                        color = TextTertiary,
-                        fontSize = 12.sp
-                    )
+            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Everything is calm. Your Vault is healthy.",
+                            color = CompletedMint,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            "Background checks monitor ongoing titles daily and verify completed metadata once.",
+                            color = TextTertiary,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
+                RecapPerfDebugRow(lines = recentPerfLines)
             }
         } else {
             LazyColumn(
@@ -1447,6 +1455,141 @@ fun SystemHealthScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text("Clear Inbox", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                item(key = "recap_perf_debug_row") {
+                    RecapPerfDebugRow(lines = recentPerfLines)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecapPerfDebugRow(
+    lines: List<String>,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    var expanded by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            kotlinx.coroutines.delay(1500L)
+            copied = false
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = OnyxRaised.copy(alpha = 0.45f),
+        border = BorderStroke(0.75.dp, GlassBorder.copy(alpha = 0.5f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .testTag("recap_perf_debug_row")
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Latest RecapPerf",
+                    color = TextTertiary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (lines.isEmpty()) "0/5" else "${lines.size}/5",
+                        color = TextTertiary,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = if (expanded) "Hide" else "Show",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            if (expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (lines.isEmpty()) {
+                        Text(
+                            text = "No RecapPerf runs recorded in this session yet.",
+                            color = TextTertiary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    } else {
+                        lines.forEach { line ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = VoidBlack.copy(alpha = 0.5f),
+                                border = BorderStroke(0.5.dp, GlassBorder.copy(alpha = 0.4f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = line,
+                                    color = TextSecondary,
+                                    fontSize = 9.5.sp,
+                                    lineHeight = 13.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Surface(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(lines.joinToString("\n")))
+                                    copied = true
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = GlassFillBright,
+                                border = BorderStroke(0.75.dp, GlassBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("copy_recap_perf_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy RecapPerf lines",
+                                        tint = FrostCyan,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (copied) "Copied" else "Copy",
+                                        color = if (copied) CompletedMint else TextPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }

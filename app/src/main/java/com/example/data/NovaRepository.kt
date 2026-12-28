@@ -2366,7 +2366,8 @@ class NovaRepository(
     suspend fun commitRecapChunkAtomic(
         payload: com.example.ai.RecapChunkCommitPayload,
         allowMoviePrewatchZero: Boolean = false,
-        nowMs: Long = NovaTextUtils.utcNowMs()
+        nowMs: Long = NovaTextUtils.utcNowMs(),
+        episodePages: List<EpisodeRecapPageEntity> = emptyList()
     ): Boolean = db.withTransaction {
         val id = payload.identity
         val dbJob = dao.getRecapJob(id.workId, id.storageKey) ?: return@withTransaction false
@@ -2438,6 +2439,10 @@ class NovaRepository(
             )
         )
 
+        if (episodePages.isNotEmpty()) {
+            dao.upsertEpisodeRecapPages(episodePages)
+        }
+
         val prevCursor = dao.getRecapCursor(id.workId, id.storageKey)
         val wrappedIds = runCatching {
             org.json.JSONArray(prevCursor?.wrappedUnitIdsJson ?: "[]").let { arr ->
@@ -2455,7 +2460,7 @@ class NovaRepository(
                 targetCountSnapshot = targetTotal,
                 isComplete = isCompleteNow,
                 lastUpdatedAt = nowMs,
-                recapFormatVersion = com.example.ai.RecapPromptConfig.RECAP_FORMAT_VERSION_V2,
+                recapFormatVersion = payload.recapFormatVersion,
                 lastArcTitle = payload.arcTitle,
                 lastCliffhanger = payload.cliffhangerHook,
                 activeEntitiesJson = payload.entitiesJson,
@@ -2473,7 +2478,7 @@ class NovaRepository(
                 lastErrorCode = null,
                 lastErrorHuman = null,
                 dismissedForTargetCount = if (isCompleteNow) null else dbJob.dismissedForTargetCount,
-                nextRunAtMs = if (isCompleteNow) nowMs else nowMs + com.example.ai.RecapPromptConfig.POLITE_CHUNK_DELAY_MS,
+                nextRunAtMs = nowMs, // Single inter-chunk jitter owned by RecapQueueCoordinator
                 updatedAtMs = nowMs
             )
         )

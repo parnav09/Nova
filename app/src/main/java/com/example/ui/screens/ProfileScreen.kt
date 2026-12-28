@@ -159,7 +159,7 @@ fun ProfileScreen(
     onReviewFixesChange: (Boolean) -> Unit = {},
     onVerifyVaultNow: () -> Unit = {},
     autoRecapOnPlusOne: Boolean = true,
-    autoRecapAllFourStreams: Boolean = true,
+    autoRecapAllFourStreams: Boolean = false,
     hasGeminiKey: Boolean = false,
     hasCustomByokKey: Boolean = false,
     maskedCustomByokKey: String = "",

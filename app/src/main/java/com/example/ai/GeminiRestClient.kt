@@ -28,9 +28,18 @@ class GeminiApiException(
     cause: Throwable? = null
 ) : Exception(message, cause)
 
+data class GeminiUsageStats(
+    val promptTokens: Int = -1,
+    val thoughtsTokens: Int = -1,
+    val outputTokens: Int = -1
+)
+
 data class GeminiGenerationResult(
     val rawJson: String,
-    val modelUsed: String
+    val modelUsed: String,
+    val usage: GeminiUsageStats = GeminiUsageStats(),
+    val thinkingConfigState: String = "na",
+    val httpDurationMs: Long = 0L
 )
 
 /**
@@ -40,15 +49,6 @@ data class GeminiGenerationResult(
 class GeminiRestClient(
     private val configProvider: () -> ApiConfigProvider = { ApiConfigRegistry.current }
 ) {
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
-
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun generateStructuredJson(
@@ -57,7 +57,8 @@ class GeminiRestClient(
         userPrompt: String,
         responseSchemaJson: JSONObject,
         temperature: Float = 0.25f,
-        maxOutputTokens: Int = 8192
+        maxOutputTokens: Int = 4096,
+        readTimeoutMs: Long = RecapPromptConfig.PRIMARY_TIMEOUT_MS
     ): GeminiGenerationResult = withContext(Dispatchers.IO) {
         val cfg = configProvider()
         val apiKey = cfg.geminiApiKey.trim()
@@ -73,86 +74,127 @@ class GeminiRestClient(
         val cleanBase = cfg.geminiBaseUrl.trimEnd('/')
         val cleanModel = model.trim().removePrefix("models/")
         val endpoint = "$cleanBase/models/$cleanModel:generateContent"
+        val isGemini3 = cleanModel.startsWith("gemini-3.", ignoreCase = true) ||
+            cleanModel.startsWith("gemini-3-", ignoreCase = true)
+        val modelKey = "$cleanBase|${cleanModel.lowercase()}"
+        val nowWall = System.currentTimeMillis()
+        val thinkingRejectedAt = thinkingRejectedModels[modelKey]
+        val isThinkingCachedRejected = thinkingRejectedAt != null && (nowWall - thinkingRejectedAt) < MODEL_CACHE_TTL_MS
+        var tryThinkingConfig = isGemini3 && !isThinkingCachedRejected
+        var wasThinkingStripped = isGemini3 && isThinkingCachedRejected
 
-        val bodyJson = JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", systemInstruction))
-                )
-            )
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                )
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    // Gemini 3.5+ / 3.6+ reject or ignore custom temperature parameters.
-                    if (!cleanModel.startsWith("gemini-3.", ignoreCase = true) &&
-                        !cleanModel.startsWith("gemini-3-", ignoreCase = true)
-                    ) {
-                        put("temperature", temperature.toDouble())
-                    }
-                    put("maxOutputTokens", maxOutputTokens)
-                    put("responseMimeType", "application/json")
-                    put("responseSchema", responseSchemaJson)
-                }
-            )
-        }
-
-        val request = Request.Builder()
-            .url(endpoint)
-            .addHeader("x-goog-api-key", apiKey)
-            .addHeader("Content-Type", "application/json")
-            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+        val callClient = sharedHttpClient.newBuilder()
+            .readTimeout(readTimeoutMs.coerceIn(15_000L, 120_000L), TimeUnit.MILLISECONDS)
             .build()
 
-        val response = try {
-            httpClient.newCall(request).execute()
-        } catch (e: UnknownHostException) {
-            throw GeminiApiException(
-                kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
-                errorCode = "OFFLINE",
-                message = "No internet connection. Recap will auto-resume when back online.",
-                cause = e
-            )
-        } catch (e: SocketTimeoutException) {
-            throw GeminiApiException(
-                kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
-                errorCode = "TIMEOUT",
-                message = "Gemini request timed out. Saved chunks are safe.",
-                cause = e
-            )
-        } catch (e: IOException) {
-            throw GeminiApiException(
-                kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
-                errorCode = "NETWORK_IO",
-                message = "Network error while contacting Gemini. Saved chunks are safe.",
-                cause = e
-            )
-        }
-
-        response.use { res ->
-            val rawBody = res.body?.string().orEmpty()
-            val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
-            if (!res.isSuccessful) {
-                throw classifyHttpError(res.code, rawBody, retryAfterMs)
-            }
-            val text = extractCandidateText(rawBody)
-                ?: throw GeminiApiException(
-                    kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
-                    httpCode = res.code,
-                    errorCode = "EMPTY_RESPONSE",
-                    message = "Gemini returned an empty or blocked response for this chunk."
+        val httpStartMs = android.os.SystemClock.elapsedRealtime()
+        while (true) {
+            val bodyJson = JSONObject().apply {
+                put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", systemInstruction))
+                    )
                 )
-            GeminiGenerationResult(rawJson = text, modelUsed = cleanModel)
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        // Gemini 3.5+ / 3.6+ reject or ignore custom temperature parameters.
+                        if (!isGemini3) {
+                            put("temperature", temperature.toDouble())
+                        }
+                        if (tryThinkingConfig) {
+                            put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                        }
+                        put("maxOutputTokens", maxOutputTokens)
+                        put("responseMimeType", "application/json")
+                        put("responseSchema", responseSchemaJson)
+                    }
+                )
+            }
+
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-goog-api-key", apiKey)
+                .addHeader("Content-Type", "application/json")
+                .post(bodyJson.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            val response = try {
+                callClient.newCall(request).execute()
+            } catch (e: UnknownHostException) {
+                throw GeminiApiException(
+                    kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
+                    errorCode = "OFFLINE",
+                    message = "No internet connection. Recap will auto-resume when back online.",
+                    cause = e
+                )
+            } catch (e: SocketTimeoutException) {
+                throw GeminiApiException(
+                    kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
+                    errorCode = "TIMEOUT",
+                    message = "Gemini request timed out. Saved chunks are safe.",
+                    cause = e
+                )
+            } catch (e: IOException) {
+                throw GeminiApiException(
+                    kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
+                    errorCode = "NETWORK_IO",
+                    message = "Network error while contacting Gemini. Saved chunks are safe.",
+                    cause = e
+                )
+            }
+
+            val retryWithoutThinking = response.use { res ->
+                val rawBody = res.body?.string().orEmpty()
+                val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
+                if (!res.isSuccessful) {
+                    if (tryThinkingConfig && res.code == 400 && isThinkingConfigRejection(rawBody)) {
+                        thinkingRejectedModels[modelKey] = System.currentTimeMillis()
+                        tryThinkingConfig = false
+                        wasThinkingStripped = true
+                        return@use true
+                    }
+                    throw classifyHttpError(res.code, rawBody, retryAfterMs)
+                }
+                val text = extractCandidateText(rawBody)
+                    ?: throw GeminiApiException(
+                        kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+                        httpCode = res.code,
+                        errorCode = "EMPTY_RESPONSE",
+                        message = "Gemini returned an empty or blocked response for this chunk."
+                    )
+                val usage = extractUsageStats(rawBody)
+                val thinkingState = when {
+                    tryThinkingConfig -> "applied"
+                    wasThinkingStripped -> "stripped"
+                    else -> "na"
+                }
+                val elapsedMs = (android.os.SystemClock.elapsedRealtime() - httpStartMs).coerceAtLeast(0L)
+                return@withContext GeminiGenerationResult(
+                    rawJson = text,
+                    modelUsed = cleanModel,
+                    usage = usage,
+                    thinkingConfigState = thinkingState,
+                    httpDurationMs = elapsedMs
+                )
+            }
+            if (!retryWithoutThinking) break
         }
+        throw GeminiApiException(
+            kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+            errorCode = "EMPTY_RESPONSE",
+            message = "Gemini returned an empty response."
+        )
     }
 
     /**
@@ -188,7 +230,7 @@ class GeminiRestClient(
             .get()
             .build()
         return runCatching {
-            httpClient.newCall(req).execute().use { res ->
+            sharedHttpClient.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return@use emptyList()
                 val raw = res.body?.string().orEmpty()
                 val arr = JSONObject(raw).optJSONArray("models") ?: return@use emptyList()
@@ -233,6 +275,19 @@ class GeminiRestClient(
         }
     }
 
+    private fun extractUsageStats(responseBody: String): GeminiUsageStats {
+        return try {
+            val usage = JSONObject(responseBody).optJSONObject("usageMetadata") ?: return GeminiUsageStats()
+            GeminiUsageStats(
+                promptTokens = if (usage.has("promptTokenCount")) usage.optInt("promptTokenCount", -1) else -1,
+                thoughtsTokens = if (usage.has("thoughtsTokenCount")) usage.optInt("thoughtsTokenCount", -1) else -1,
+                outputTokens = if (usage.has("candidatesTokenCount")) usage.optInt("candidatesTokenCount", -1) else -1
+            )
+        } catch (_: Exception) {
+            GeminiUsageStats()
+        }
+    }
+
     private data class CachedModelList(
         val models: List<String>,
         val fetchedAtMs: Long
@@ -243,6 +298,28 @@ class GeminiRestClient(
         private val KEY_REDACT_REGEX = Regex("AIza[0-9A-Za-z_\\-]{10,}")
         private val GEMINI_VERSION_REGEX = Regex("^gemini-(\\d+)(?:\\.(\\d+))?")
         private val cachedModelsByKey = java.util.concurrent.ConcurrentHashMap<String, CachedModelList>()
+        private val thinkingRejectedModels = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+        /** Shared singleton client preserving HTTP/2 + TLS connection pool across worker runs. */
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(RecapPromptConfig.PRIMARY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .writeTimeout(25, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        internal fun isThinkingConfigRejection(rawBody: String): Boolean {
+            val lower = rawBody.lowercase()
+            return lower.contains("thinkingconfig") ||
+                lower.contains("thinking_config") ||
+                lower.contains("thinkinglevel") ||
+                lower.contains("thinking_level") ||
+                lower.contains("thinkingbudget") ||
+                lower.contains("thinking_budget") ||
+                (lower.contains("unknown name") && lower.contains("thinking"))
+        }
 
         /**
          * Ranks available `generateContent` Gemini models:

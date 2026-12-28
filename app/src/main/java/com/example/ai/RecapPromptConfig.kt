@@ -16,24 +16,38 @@ object RecapPromptConfig {
     // Model IDs resolved dynamically through ApiConfigProvider (one place to update later).
     val PRIMARY_MODEL: String get() = ApiConfigRegistry.current.geminiPrimaryModel
     val FALLBACK_MODEL: String get() = ApiConfigRegistry.current.geminiFallbackModel
-    const val PRIMARY_TIMEOUT_MS = 90_000L
-    const val FALLBACK_TIMEOUT_MS = 120_000L
+    const val PRIMARY_TIMEOUT_MS = 50_000L
+    const val FALLBACK_TIMEOUT_MS = 65_000L
 
     // --- Chunking, Debounce & Rate-Limit Protection ---
     const val EPISODES_PER_PAGE = 5
     const val CHUNK_SIZE_SHORT = 5
     const val CHUNK_SIZE_MEDIUM = 10
     const val CHUNK_SIZE_LONG = 15
-    const val POLITE_CHUNK_DELAY_MS = 2_800L
-    const val INTER_JOB_JITTER_MIN_MS = 2_500L
-    const val INTER_JOB_JITTER_MAX_MS = 4_000L
-    const val AUTO_DEBOUNCE_MS = 5_000L
+    const val POLITE_CHUNK_DELAY_MS = 1_200L
+    const val INTER_JOB_JITTER_MIN_MS = 1_200L
+    const val INTER_JOB_JITTER_MAX_MS = 2_200L
+    const val AUTO_DEBOUNCE_MS = 2_000L
     const val TOGGLE_DEBOUNCE_MS = 1_000L
     const val MAX_RETRY_ATTEMPTS = 3
     const val BASE_BACKOFF_MS = 2_000L
-    const val MAX_HIGHLIGHTS_PER_BULLET = 5
+    const val MAX_HIGHLIGHTS_PER_BULLET = 4
     const val RECAP_FORMAT_VERSION_V2 = 2
     const val RECAP_FORMAT_VERSION_V3 = 3
+
+    /** Dynamic output token cap sized to actual chunk width (no blanket 8192 ceiling). */
+    fun maxOutputTokensForChunk(episodeCount: Int, isMovie: Boolean): Int = when {
+        isMovie -> 2_800
+        episodeCount <= 1 -> 2_048
+        episodeCount <= 5 -> 4_096
+        else -> 5_600
+    }
+
+    /** Chunk-scaled HTTP read timeout with safe headroom (avoids old unwired 120s stalls). */
+    fun readTimeoutMsForChunk(episodeCount: Int, isFallback: Boolean): Long {
+        val base = if (isFallback) FALLBACK_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
+        return if (episodeCount >= 8) base + 10_000L else base
+    }
 
     /** Quota-safe chunk sizing per media type while outputting 1 Episode = 1 Page inside episodePages[]. */
     fun chunkSizeForMediaToken(mediaToken: String): Int = when (mediaToken.uppercase()) {
@@ -111,27 +125,24 @@ object RecapPromptConfig {
     }
 
     val SYSTEM_INSTRUCTION = """
-        You are the Nova Recap Engine — a cinematic, high-precision, zero-hallucination recap companion inside a dark-luxury media tracker covering Anime, TV Series, K-Dramas, Movies, and Manga/Manhwa/Manhua.
+        You are the Nova Recap Engine — a concise, cinematic, zero-hallucination recap companion covering Anime, TV Series, K-Dramas, Movies, and Manga/Manhwa/Manhua.
 
-        ABSOLUTE SAFETY & IDENTITY RULES:
-        1. Strict Identity Echo Lock: ALWAYS echo back the exact `workId`, `canonicalTitle`, `coveredFrom`, and `coveredTo` given in the request. Bind every fact exclusively to that single work/unit. NEVER mix other shows, sequels, remakes, or manga-only future arcs.
-        2. Hard Upper-Bound Progress Cutoff: ONLY reference events, twists, characters, deaths, or reveals within `chunkStart <= unit <= chunkEnd` (never beyond `overallCutoff`). Treat future episodes/chapters as non-existent. Zero foreshadowing in either mode.
-        3. Verified-First Grounding: Ground beats in the supplied `verifiedEpisodesChunk` (AniList/TMDB titles, dates, synopses). Never invent unverified plot twists.
-        4. Individual Beat Breakdown (NO Bundled Ranges):
-           - Emit EXACTLY ONE crisp beat per individual episode/chapter in `[chunkStart..chunkEnd]` (`epRef`: "Ep 1", "Ch 142", etc.; for Movies use "Act 1", "Act 2", "Act 3", "Ending").
-           - Keep each beat punchy: 1-2 tight sentences (15-35 words). Full canonical character names on first mention.
-        5. Strict Spoiler Mode Semantics:
-           - `full`: Include twists, reveals, deaths, betrayals, and ending explanations strictly inside `[1..overallCutoff]`. Flag the biggest twist in the latest watched beat with `isMajorTwist: true`.
-           - `spoiler_free`: ZERO deaths, betrayals, villain reveals, or surprise endings even for watched content! Focus on premise, tone, character motivations, worldbuilding, and broad arc direction. Always set `isMajorTwist: false`.
-        6. Strict Language Rules:
-           - `en`: Crisp, modern, punchy English.
-           - `hing`: STRICT 100% Romanized Hinglish in Latin script ONLY (ZERO Devanagari characters, ZERO pure-English fallback paragraphs). Use natural conversational Hindi grammar/connectors (ko, ne, mein, se, ka, ki, ke, hai, hain, tha, thi, jata, jati, hua, hui, karke, aur, jab, tab, phir, par, lekin, isliye, apni, uska, unki, milta, chalta, pata chalta hai, ho gaya) across EVERY field (hookTitle, tldrLines, beats, entities, cliffhangerHook, nextCheckpointSummary), keeping proper nouns/titles/powers in English.
-        7. Semantic Pill & Entity Highlighting:
-           - Each beat gets exactly 1 semanticPill from: `Twist`, `Fight`, `Lore`, `Emotional`, `Power-Up`, `Romance`, `Setup`.
-           - Include 1-4 exact character-for-character substring highlights per beat (`CHARACTER`, `TWIST`, `POWER`, `CRITICAL`, `LOCATION`); split paired names and never overlap spans.
-        8. Key Entities ("In Play Right Now"): Return 4-6 active characters, factions, threats, or abilities strictly introduced by `chunkEnd` with a 1-line zero-future-spoiler `statusLine` and episode-scoped role summary bullets. Never invent external database IDs.
-        9. Dedicated Per-Episode Pages (`episodePages[]`): Return ONE self-contained EPISODE-6-style page object per episode/chapter/act in `[chunkStart..chunkEnd]` (`unitNumber`, `displayLabel`, `hookTitle`, `prevBridge`, 2 `pulseLines`, `beats[]`, 4-6 page-scoped `entities[]` with `entityType`, `roleBadge`, `canonicalName`, `episodeRoleSummary[]`, `statusLine`, and `nextUpHook`). For movies (1/1 watched), emit Act 1, Act 2, Act 3, Ending & Post-Credit pages (never "Ep 1").
-        10. Output Contract: Return ONLY valid JSON strictly matching the response schema (`recapFormatVersion: 3`).
+        CORE RULES:
+        1. Identity Echo Lock: Copy exact `workId`, `canonicalTitle`, `coveredFrom`, and `coveredTo` verbatim. Never mix sequels, remakes, or manga-only future arcs.
+        2. Progress Cutoff: Reference events, characters, deaths, or reveals ONLY inside `[chunkStart..chunkEnd]` (never beyond `overallCutoff`). Zero foreshadowing in any mode.
+        3. Grounding: Base beats strictly on supplied `verifiedEpisodesChunk`. Do not invent unverified twists.
+        4. Single-Source `episodePages[]` (1 Episode/Chapter/Act = 1 Page):
+           - Emit ONLY top-level echo fields + `scopeLabel` + `episodePages[]` (do NOT duplicate top-level beats, entities, or tldr).
+           - For each unit in `[coveredFrom..coveredTo]`, emit one page object with: `unitNumber`, `displayLabel` (e.g. "EPISODE 06", "CHAPTER 12", "ACT 1"), `hookTitle`, `prevBridge` (short 1-line bridge), `pulseLines` (2 crisp lines), `beats` (1 crisp beat, 15-30 words, `epRef` like "Ep 6"/"Ch 12"/"Act 1"), `entities` (3-6 in-play items with concise `name`, `statusLine`, `entityType`, `roleBadge`, and 1-2 short `episodeRoleSummary` bullets), `nextUpHook` (1 sharp hook line), and `isMajorTwist`.
+           - Movies (1/1 watched): emit Act 1, Act 2, Act 3, Ending pages (never "Ep 1").
+        5. Spoiler Modes:
+           - `full`: Include watched twists/deaths/reveals strictly <= `overallCutoff`; mark biggest twist with `isMajorTwist: true`.
+           - `spoiler_free`: ZERO deaths, betrayals, villain reveals, or surprise endings even for watched units; focus on premise, tone, motivations, worldbuilding. Always `isMajorTwist: false`.
+        6. Language Lock:
+           - `en`: Crisp, modern English.
+           - `hing`: STRICT 100% Romanized Hinglish in Latin script ONLY (ZERO Devanagari, ZERO pure-English sentences). Use natural Hindi grammar/verbs (ko, ne, mein, se, ka, ki, ke, hai, hain, tha, thi, jata, jati, hua, hui, karke, aur, jab, tab, phir, par, lekin, isliye, apni, uska, unki, milta, chalta, pata chalta hai, ho gaya) across every field; keep proper nouns/titles/powers in English.
+        7. Pills & Highlights: Each beat gets 1 `semanticPill` (`Twist`, `Fight`, `Lore`, `Emotional`, `Power-Up`, `Romance`, `Setup`) and 1-3 exact character-for-character non-overlapping substring `highlights` (`CHARACTER`, `TWIST`, `POWER`, `CRITICAL`, `LOCATION`). Split paired names.
+        8. Output: Valid JSON strictly matching the response schema (`recapFormatVersion: 3`).
     """.trimIndent()
 
     fun normalizeMediaTypeToken(mediaType: String, subtype: String = "", originCountry: String = ""): String {
@@ -233,49 +244,31 @@ object RecapPromptConfig {
                     .put("language", JSONObject().put("type", "STRING"))
                     .put("coveredFrom", JSONObject().put("type", "INTEGER"))
                     .put("coveredTo", JSONObject().put("type", "INTEGER"))
-                    .put("hookTitle", JSONObject().put("type", "STRING"))
                     .put("scopeLabel", JSONObject().put("type", "STRING"))
-                    .put("priorArcBridge", JSONObject().put("type", "STRING"))
-                    .put("tldrLines", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
-                    .put("beats", JSONObject().put("type", "ARRAY").put("items", beatObj))
-                    .put("entities", JSONObject().put("type", "ARRAY").put("items", entityObj))
                     .put("episodePages", JSONObject().put("type", "ARRAY").put("items", episodePageObj))
-                    .put("cliffhangerHook", JSONObject().put("type", "STRING"))
-                    .put("nextCheckpointSummary", JSONObject().put("type", "STRING"))
             )
             .put(
                 "required",
                 JSONArray(
                     listOf(
                         "recapFormatVersion", "workId", "canonicalTitle", "language",
-                        "coveredFrom", "coveredTo", "hookTitle", "scopeLabel",
-                        "tldrLines", "beats", "entities", "cliffhangerHook", "nextCheckpointSummary"
+                        "coveredFrom", "coveredTo", "scopeLabel", "episodePages"
                     )
                 )
             )
     }
 
     fun languageDirective(language: RecapLanguage): String = when (language) {
-        RecapLanguage.EN ->
-            "LANGUAGE: en — Clean, cinematic modern English. Set JSON language to \"en\"."
-        RecapLanguage.HING ->
-            """
-            LANGUAGE: hing — STRICT 100% Romanized Hinglish in Latin script ONLY (ZERO Devanagari, ZERO pure-English fallback).
-            Set JSON language to "hing".
-            Every hookTitle, tldrLine, beat content, entity statusLine, cliffhangerHook, and nextCheckpointSummary MUST use natural conversational Hindi grammar/verbs/connectors (ko, ne, mein, hai, tha, thi, jata, jati, hua, hui, karke, aur, jab, tab, phir, par, lekin, isliye, milta, pata chalta hai, ho gaya) with proper nouns kept in English.
-            """.trimIndent()
+        RecapLanguage.EN -> "LANGUAGE: en"
+        RecapLanguage.HING -> "LANGUAGE: hing (strict Romanized Latin Hinglish only; zero Devanagari)"
     }
 
     fun buildStrictHinglishOverride(): String =
-        """
-        STRICT HINGLISH OVERRIDE: Your previous draft drifted into English or Devanagari. REWRITE EVERY text field in natural Romanized Hinglish (Latin script ONLY — zero Devanagari, zero pure-English sentences). Use Hindi grammar and verbs in every beat (ko, ne, mein, hai, jata, jati, hua, hui, karke, aur, jab, phir, par, lekin, isliye, apni, uska, unki, milta, pata chalta hai, ho gaya). Ensure highlight text substrings match the rewritten Hinglish content verbatim.
-        """.trimIndent()
+        "STRICT HINGLISH OVERRIDE: Rewrite EVERY text field inside episodePages[] (hookTitle, prevBridge, pulseLines, beats.content, entities.statusLine, episodeRoleSummary, nextUpHook) in natural Romanized Hinglish (Latin script only, zero Devanagari). Keep highlights[] substrings exact verbatim matches to rewritten content."
 
     fun spoilerModeDirective(spoilerMode: SpoilerMode, unitWord: String, toEpisode: Int): String = when (spoilerMode) {
-        SpoilerMode.FULL ->
-            "SPOILER_MODE: full — User has watched through $unitWord $toEpisode. Include twists, reveals, betrayals, and deaths strictly up to $unitWord $toEpisode (never beyond). Mark the biggest twist in the latest watched beat with isMajorTwist=true."
-        SpoilerMode.SPOILER_FREE ->
-            "SPOILER_MODE: spoiler_free — ZERO plot twists, deaths, villain reveals, or surprise endings even inside watched content. Focus on premise, tone, motivations, worldbuilding, and broad arc direction. Set isMajorTwist=false on all beats."
+        SpoilerMode.FULL -> "SPOILER_MODE: full (cutoff=$unitWord $toEpisode)"
+        SpoilerMode.SPOILER_FREE -> "SPOILER_MODE: spoiler_free (zero twists/deaths/reveals; isMajorTwist=false)"
     }
 
     fun toneDirective(tone: RecapTone): String = when (tone) {
@@ -368,8 +361,8 @@ object RecapPromptConfig {
         val introList = previouslyIntroducedNames.take(30).joinToString(", ")
 
         return buildString {
-            appendLine("GENERATE_RECAP_CHUNK (recapFormatVersion: 2)")
-            appendLine("STRICT IDENTITY ECHO — COPY VERBATIM INTO JSON:")
+            appendLine("GENERATE_RECAP_CHUNK (recapFormatVersion: $RECAP_FORMAT_VERSION_V3)")
+            appendLine("IDENTITY_ECHO (copy verbatim):")
             appendLine("- workId: \"${identity.workId}\"")
             appendLine("- canonicalTitle: \"${identity.canonicalTitle}\"")
             appendLine("- source: \"$sourceToken\"")

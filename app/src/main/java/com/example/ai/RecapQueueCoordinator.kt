@@ -12,6 +12,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONArray
 import org.json.JSONObject
+import android.os.SystemClock
+import android.util.Log
+import com.example.data.remote.VerifiedRecapContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
 import java.util.TimeZone
 import kotlin.random.Random
@@ -26,8 +32,31 @@ import kotlin.random.Random
  * - Global circuit breakers (`PAUSED_QUOTA`, `PAUSED_AUTH`) stop queue hammering immediately.
  * - `PAUSED_FORMAT_ERROR` isolates ONLY the failing show so healthy shows behind it continue.
  */
+data class ActiveRecapPhase(
+    val workId: String,
+    val storageKey: String,
+    val label: String,
+    val updatedAtMs: Long
+)
+
 object RecapQueueCoordinator {
     val recapMutex: Mutex = Mutex()
+    private const val PERF_LOG_TAG = "RecapPerf"
+    private const val PERF_RING_CAPACITY = 5
+    private val perfRingLock = Any()
+    private val perfRingBuffer = ArrayDeque<String>(PERF_RING_CAPACITY)
+    private val _recentPerfLines = MutableStateFlow<List<String>>(emptyList())
+    val recentPerfLines: StateFlow<List<String>> = _recentPerfLines.asStateFlow()
+
+    private fun recordPerfLine(line: String, isWarning: Boolean = false) {
+        if (isWarning) Log.w(PERF_LOG_TAG, line) else Log.i(PERF_LOG_TAG, line)
+        val snapshot = synchronized(perfRingLock) {
+            if (perfRingBuffer.size >= PERF_RING_CAPACITY) perfRingBuffer.removeFirst()
+            perfRingBuffer.addLast(line)
+            perfRingBuffer.toList().asReversed()
+        }
+        _recentPerfLines.value = snapshot
+    }
 
     @Volatile
     private var globalQuotaPauseUntilMs: Long = 0L
@@ -38,8 +67,33 @@ object RecapQueueCoordinator {
     @Volatile
     private var activeFocusWorkId: String? = null
 
+    @Volatile
+    private var activeRunningWorkId: String? = null
+
+    @Volatile
+    private var activeRunningStorageKey: String? = null
+
+    @Volatile
+    var isActivePrimaryRequestInFlight: Boolean = false
+        private set
+
+    private val _activePhase = MutableStateFlow<ActiveRecapPhase?>(null)
+    val activePhase: StateFlow<ActiveRecapPhase?> = _activePhase.asStateFlow()
+
     fun setActiveFocusWork(workId: String?) {
         activeFocusWorkId = workId
+    }
+
+    fun isCurrentlyExecuting(workId: String, storageKey: String): Boolean =
+        activeRunningWorkId == workId && activeRunningStorageKey == storageKey
+
+    private fun publishPhase(workId: String, storageKey: String, label: String) {
+        _activePhase.value = ActiveRecapPhase(
+            workId = workId,
+            storageKey = storageKey,
+            label = label,
+            updatedAtMs = System.currentTimeMillis()
+        )
     }
 
     /**
@@ -59,7 +113,7 @@ object RecapQueueCoordinator {
         if (!autoEnabled) return
         if (newWatchedCount <= 0 && !isMoviePrewatchAllowed) return
 
-        val allFour = repo.getSetting(NovaRepository.KEY_AUTO_RECAP_ALL_FOUR_STREAMS, "true").toBooleanStrictOrNull() ?: true
+        val allFour = repo.getSetting(NovaRepository.KEY_AUTO_RECAP_ALL_FOUR_STREAMS, "false").toBooleanStrictOrNull() ?: false
         val activeLang = RecapPromptConfig.RecapLanguage.fromCode(repo.getSetting(NovaRepository.KEY_RECAP_ACTIVE_LANG, "en"))
         val activeSpoiler = RecapPromptConfig.SpoilerMode.fromCode(repo.getSetting(NovaRepository.KEY_RECAP_ACTIVE_SPOILER, "full"))
         val tone = RecapTone.fromCode(repo.getSetting(NovaRepository.KEY_RECAP_TONE, RecapTone.CINEMATIC.code))
@@ -244,6 +298,14 @@ object RecapQueueCoordinator {
         globalQuotaPauseUntilMs = 0L
         globalAuthBlocked = false
 
+        val executingSameTarget = isCurrentlyExecuting(work.workId, storageKey) &&
+            !forceRebuild &&
+            existing?.state == RecapJobState.RUNNING &&
+            existing.targetCount == target
+        if (executingSameTarget) {
+            return
+        }
+
         repo.upsertRecapJob(
             RecapJobEntity(
                 jobId = existing?.jobId ?: "rjob_${work.workId}_$storageKey",
@@ -276,7 +338,9 @@ object RecapQueueCoordinator {
         )
         repo.promoteRecapWorkPriority(work.workId)
         repo.resolveRecapHealthCard(work.workId, storageKey, now)
-        RecapQueueWorker.scheduleDrain(context, replaceExisting = true, initialDelayMs = 0L)
+        // Avoid cancelling an already-running worker for the exact same (workId, storageKey)
+        val shouldReplace = !isCurrentlyExecuting(work.workId, storageKey)
+        RecapQueueWorker.scheduleDrain(context, replaceExisting = shouldReplace, initialDelayMs = 0L)
     }
 
     /**
@@ -321,7 +385,8 @@ object RecapQueueCoordinator {
             )
         )
         repo.resolveRecapHealthCard(job.workId, job.storageKey, now)
-        RecapQueueWorker.scheduleDrain(context, replaceExisting = true, initialDelayMs = 0L)
+        val shouldReplace = !isCurrentlyExecuting(job.workId, job.storageKey)
+        RecapQueueWorker.scheduleDrain(context, replaceExisting = shouldReplace, initialDelayMs = 0L)
     }
 
     suspend fun continueAllPaused(context: Context, repo: NovaRepository) {
@@ -406,6 +471,8 @@ object RecapQueueCoordinator {
                 { isNetworkAvailable(ctx) }
             }
         )
+        val verifiedCtxCache = mutableMapOf<String, VerifiedRecapContext?>()
+        var pendingArtworkEnqueue = false
         try {
             val nowInit = NovaTextUtils.utcNowMs()
             repo.recoverStuckRunningRecapJobs(nowInit)
@@ -429,6 +496,12 @@ object RecapQueueCoordinator {
                     repo.resolveRecapHealthCard(job.workId, job.storageKey, now)
                     continue
                 }
+
+                val chunkTotalStart = SystemClock.elapsedRealtime()
+                val enqueueToStartMs = (now - job.updatedAtMs).coerceAtLeast(0L)
+                activeRunningWorkId = job.workId
+                activeRunningStorageKey = job.storageKey
+                isActivePrimaryRequestInFlight = (job.priority == 0)
 
                 val runningJob = job.copy(state = RecapJobState.RUNNING, updatedAtMs = now)
                 repo.upsertRecapJob(runningJob)
@@ -457,9 +530,28 @@ object RecapQueueCoordinator {
                     generationId = runningJob.generationId
                 )
 
-                val verifiedCtx = runCatching {
-                    repo.fetchVerifiedRecapContext(work, slice.chunkEnd)
-                }.getOrNull()
+                publishPhase(work.workId, runningJob.storageKey, "Fetching episode info…")
+                val fetchStart = SystemClock.elapsedRealtime()
+                val cacheKey = "${work.workId}|${identity.unitId}|${identity.seasonNumber}|${slice.chunkEnd}"
+                val widerMatch = verifiedCtxCache.entries.firstOrNull { (k, _) ->
+                    val prefix = "${work.workId}|${identity.unitId}|${identity.seasonNumber}|"
+                    if (!k.startsWith(prefix)) false
+                    else (k.removePrefix(prefix).toIntOrNull() ?: 0) >= slice.chunkEnd
+                }
+                val verifiedCtx = if (verifiedCtxCache.containsKey(cacheKey)) {
+                    verifiedCtxCache[cacheKey]
+                } else if (widerMatch != null) {
+                    widerMatch.value?.let { ctx ->
+                        ctx.copy(episodes = ctx.episodes.filter { it.number <= slice.chunkEnd })
+                    }
+                } else {
+                    val fetched = runCatching {
+                        repo.fetchVerifiedRecapContext(work, slice.chunkEnd)
+                    }.getOrNull()
+                    verifiedCtxCache[cacheKey] = fetched
+                    fetched
+                }
+                val providerFetchMs = (SystemClock.elapsedRealtime() - fetchStart).coerceAtLeast(0L)
                 val verifiedEpisodes = verifiedCtx?.episodes.orEmpty()
                 val resolvedSynopsis = verifiedCtx?.seriesSynopsis?.takeIf { it.isNotBlank() } ?: work.synopsis
 
@@ -498,18 +590,16 @@ object RecapQueueCoordinator {
                         verifiedEpisodes = verifiedEpisodes,
                         previousDigestJson = runningJob.compactDigestJson.takeIf { it.isNotBlank() },
                         previouslyIntroducedNames = priorNames,
-                        isRetrySmaller = slice.isRetrySmaller
+                        isRetrySmaller = slice.isRetrySmaller,
+                        onPhase = { phaseLabel ->
+                            publishPhase(work.workId, runningJob.storageKey, phaseLabel)
+                        }
                     )
                     val commitNowMs = NovaTextUtils.utcNowMs()
-                    repo.commitRecapChunkAtomic(
-                        payload = payload,
-                        allowMoviePrewatchZero = work.isMovie,
-                        nowMs = commitNowMs
-                    )
-                    // Commit dedicated 1 Episode = 1 Personal Page rows (text NEVER waits on image lookups!)
-                    if (payload.episodePages.isNotEmpty()) {
-                        val epByNum = verifiedEpisodes.associateBy { it.number }
-                        val soloEntities = payload.episodePages.map { page ->
+                    val epByNum = verifiedEpisodes.associateBy { it.number }
+                    // Build dedicated 1 Episode = 1 Personal Page rows (text NEVER waits on image downloads!)
+                    val soloEntities = if (payload.episodePages.isNotEmpty()) {
+                        payload.episodePages.map { page ->
                             val rawStillPath = epByNum[page.unitNumber]?.stillPath
                             val refId = if (appContext != null &&
                                 work.source in setOf("tmdb", "anilist") &&
@@ -530,11 +620,11 @@ object RecapQueueCoordinator {
                                 }.getOrNull()
                             } else null
 
-                            val pulseJson = org.json.JSONArray().apply { page.pulseLines.forEach { put(it) } }.toString()
-                            val beatsJson = org.json.JSONArray().apply {
+                            val pulseJson = JSONArray().apply { page.pulseLines.forEach { put(it) } }.toString()
+                            val beatsJson = JSONArray().apply {
                                 page.beats.forEach { b ->
                                     put(
-                                        org.json.JSONObject().apply {
+                                        JSONObject().apply {
                                             put("epRef", b.epRef)
                                             put("title", b.title)
                                             put("semanticPill", b.semanticPill)
@@ -542,9 +632,9 @@ object RecapQueueCoordinator {
                                             put("isMajorTwist", b.isMajorTwist)
                                             put(
                                                 "highlights",
-                                                org.json.JSONArray().apply {
+                                                JSONArray().apply {
                                                     b.highlights.forEach { h ->
-                                                        put(org.json.JSONObject().put("text", h.text).put("category", h.category.jsonKey))
+                                                        put(JSONObject().put("text", h.text).put("category", h.category.jsonKey))
                                                     }
                                                 }
                                             )
@@ -552,15 +642,15 @@ object RecapQueueCoordinator {
                                     )
                                 }
                             }.toString()
-                            val entJson = org.json.JSONArray().apply {
+                            val entJson = JSONArray().apply {
                                 page.entities.forEach { e ->
                                     put(
-                                        org.json.JSONObject().apply {
+                                        JSONObject().apply {
                                             put("name", e.name)
                                             put("statusLine", e.statusLine)
                                             put("entityType", e.entityType)
                                             put("roleBadge", e.roleBadge)
-                                            put("episodeRoleSummary", org.json.JSONArray().apply {
+                                            put("episodeRoleSummary", JSONArray().apply {
                                                 e.episodeRoleSummary.forEach { put(it) }
                                             })
                                         }
@@ -583,27 +673,58 @@ object RecapQueueCoordinator {
                                 mediaRefId = refId,
                                 isMajorTwist = page.isMajorTwist,
                                 generationId = identity.generationId,
-                                recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V3,
+                                recapFormatVersion = payload.recapFormatVersion,
                                 updatedAt = commitNowMs
                             )
                         }
-                        repo.upsertEpisodeRecapPages(soloEntities)
-                        if (appContext != null) {
-                            runCatching {
-                                com.example.platform.MediaRehydrationWorker.enqueue(appContext, replace = false)
-                            }
-                        }
-                    }
-                    // Polite inter-chunk / inter-job jitter to prevent burst 429s
-                    val jitter = Random.nextLong(
-                        RecapPromptConfig.INTER_JOB_JITTER_MIN_MS,
-                        RecapPromptConfig.INTER_JOB_JITTER_MAX_MS
+                    } else emptyList()
+
+                    val dbStart = SystemClock.elapsedRealtime()
+                    repo.commitRecapChunkAtomic(
+                        payload = payload,
+                        allowMoviePrewatchZero = work.isMovie,
+                        nowMs = commitNowMs,
+                        episodePages = soloEntities
                     )
-                    delay(jitter)
+                    val dbCommitMs = (SystemClock.elapsedRealtime() - dbStart).coerceAtLeast(0L)
+                    val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
+                    val t = payload.telemetry
+                    recordPerfLine(
+                        "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
+                            "model=${payload.modelUsed} fallback=${t.didFallback} hingRewrite=${t.didHingRewrite} " +
+                            "thinkingCfg=${t.thinkingConfigState} enqueueToStartMs=$enqueueToStartMs " +
+                            "providerFetchMs=$providerFetchMs geminiHttpMs=${t.geminiHttpMs} dbCommitMs=$dbCommitMs " +
+                            "totalChunkMs=$totalChunkMs promptTok=${t.promptTokens} thoughtsTok=${t.thoughtsTokens} outputTok=${t.outputTokens}"
+                    )
+
+                    if (soloEntities.isNotEmpty()) {
+                        pendingArtworkEnqueue = true
+                    }
+                    isActivePrimaryRequestInFlight = false
+
+                    // Skip trailing jitter on the final / single chunk of this drain
+                    val hasMoreRunnable = repo.getNextRunnableRecapJob(NovaTextUtils.utcNowMs()) != null
+                    if (hasMoreRunnable) {
+                        publishPhase(work.workId, runningJob.storageKey, "Cooling down…")
+                        val jitter = Random.nextLong(
+                            RecapPromptConfig.INTER_JOB_JITTER_MIN_MS,
+                            RecapPromptConfig.INTER_JOB_JITTER_MAX_MS
+                        )
+                        delay(jitter)
+                    } else {
+                        _activePhase.value = null
+                    }
                 } catch (e: CancellationException) {
                     repo.upsertRecapJob(runningJob.copy(state = RecapJobState.QUEUED, updatedAtMs = NovaTextUtils.utcNowMs()))
                     throw e
                 } catch (e: GeminiApiException) {
+                    val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
+                    recordPerfLine(
+                        "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
+                            "model=none error=${e.errorCode} enqueueToStartMs=$enqueueToStartMs " +
+                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs",
+                        isWarning = true
+                    )
                     val nextDelay = handleChunkFailure(repo, runningJob, e, unitWord)
                     if (e.kind == RecapFailureKind.AUTH_INVALID ||
                         e.kind == RecapFailureKind.QUOTA_EXHAUSTED ||
@@ -613,16 +734,36 @@ object RecapQueueCoordinator {
                     }
                     // On isolated CONTENT_OR_PARSE_ERROR, keep draining healthy shows behind this one!
                 } catch (e: Exception) {
+                    val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
+                    recordPerfLine(
+                        "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
+                            "model=none error=UNEXPECTED_ERROR enqueueToStartMs=$enqueueToStartMs " +
+                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs",
+                        isWarning = true
+                    )
                     val wrapped = GeminiApiException(
                         kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
                         errorCode = "UNEXPECTED_ERROR",
                         message = e.message?.take(120) ?: "Unexpected error while building recap."
                     )
                     handleChunkFailure(repo, runningJob, wrapped, unitWord)
+                } finally {
+                    isActivePrimaryRequestInFlight = false
+                    activeRunningWorkId = null
+                    activeRunningStorageKey = null
                 }
             }
             return null
         } finally {
+            isActivePrimaryRequestInFlight = false
+            activeRunningWorkId = null
+            activeRunningStorageKey = null
+            _activePhase.value = null
+            if (pendingArtworkEnqueue && appContext != null) {
+                runCatching {
+                    com.example.platform.MediaRehydrationWorker.enqueue(appContext, replace = false)
+                }
+            }
             recapMutex.unlock()
         }
     }

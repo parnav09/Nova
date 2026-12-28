@@ -24,7 +24,8 @@ class MediaRehydrationWorker(
             MediaRehydrationCoordinator.processQueueBatch(applicationContext, maxBatch = 25)
             val s = MediaRehydrationCoordinator.summary.value
             if (s.queued > 0 && !s.isPaused) {
-                enqueue(applicationContext, replace = true)
+                val deferMs = if (com.example.ai.RecapQueueCoordinator.isActivePrimaryRequestInFlight) 10_000L else 0L
+                enqueue(applicationContext, replace = true, initialDelayMs = deferMs)
             }
             Result.success()
         } catch (_: Throwable) {
@@ -35,12 +36,13 @@ class MediaRehydrationWorker(
     companion object {
         private const val UNIQUE_WORK_NAME = "nova_media_rehydration_worker"
 
-        fun enqueue(context: Context, replace: Boolean = false) {
+        fun enqueue(context: Context, replace: Boolean = false, initialDelayMs: Long = 0L) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
             val req = OneTimeWorkRequestBuilder<MediaRehydrationWorker>()
                 .setConstraints(constraints)
+                .setInitialDelay(initialDelayMs.coerceAtLeast(0L), java.util.concurrent.TimeUnit.MILLISECONDS)
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,

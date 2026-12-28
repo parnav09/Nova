@@ -173,6 +173,9 @@ object MediaRehydrationCoordinator {
             val dao = NovaDatabase.getInstance(context).novaDao()
             refreshSummary(context)
             while (processed < maxBatch) {
+                if (com.example.ai.RecapQueueCoordinator.isActivePrimaryRequestInFlight) {
+                    break
+                }
                 val now = System.currentTimeMillis()
                 val batch = dao.getNextRunnableMediaRehydrationJobs(now, limit = 1)
                 val job = batch.firstOrNull() ?: break

@@ -246,7 +246,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoRecapOnPlusOne = MutableStateFlow(true)
     val autoRecapOnPlusOne: StateFlow<Boolean> = _autoRecapOnPlusOne.asStateFlow()
 
-    private val _autoRecapAllFourStreams = MutableStateFlow(true)
+    private val _autoRecapAllFourStreams = MutableStateFlow(false)
     val autoRecapAllFourStreams: StateFlow<Boolean> = _autoRecapAllFourStreams.asStateFlow()
 
     private val _recapActiveLang = MutableStateFlow(com.example.ai.RecapPromptConfig.RecapLanguage.EN)
@@ -883,7 +883,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val savedRecents = repo.getRecentSearches()
         _universeState.value = _universeState.value.copy(recentSearches = savedRecents)
         _autoRecapOnPlusOne.value = repo.getSetting(NovaRepository.KEY_AUTO_RECAP_ON_PLUS_ONE, "true").toBooleanStrictOrNull() ?: true
-        _autoRecapAllFourStreams.value = repo.getSetting(NovaRepository.KEY_AUTO_RECAP_ALL_FOUR_STREAMS, "true").toBooleanStrictOrNull() ?: true
+        _autoRecapAllFourStreams.value = repo.getSetting(NovaRepository.KEY_AUTO_RECAP_ALL_FOUR_STREAMS, "false").toBooleanStrictOrNull() ?: false
         _recapActiveLang.value = com.example.ai.RecapPromptConfig.RecapLanguage.fromCode(
             repo.getSetting(NovaRepository.KEY_RECAP_ACTIVE_LANG, "en")
         )
