@@ -230,6 +230,8 @@ fun NovaApp(viewModel: NovaViewModel) {
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
     val hasCustomByokKey by viewModel.hasCustomByokKey.collectAsStateWithLifecycle()
     val maskedCustomByokKey by viewModel.maskedCustomByokKey.collectAsStateWithLifecycle()
+    val primaryModelOverride by viewModel.primaryModelOverride.collectAsStateWithLifecycle()
+    val fallbackModelOverride by viewModel.fallbackModelOverride.collectAsStateWithLifecycle()
     val timelineBuilderProgress by viewModel.timelineBuilderProgress.collectAsStateWithLifecycle()
     val pendingExternalRestore by viewModel.pendingExternalRestore.collectAsStateWithLifecycle()
     val externalRestoreError by viewModel.externalRestoreError.collectAsStateWithLifecycle()
@@ -420,7 +422,10 @@ fun NovaApp(viewModel: NovaViewModel) {
                     hasBuiltInKey = hasGeminiKey && !hasCustomByokKey,
                     onSave = viewModel::saveGeminiByokKey,
                     onClear = viewModel::clearGeminiByokKey,
-                    onDismiss = viewModel::dismissByokDialog
+                    onDismiss = viewModel::dismissByokDialog,
+                    primaryModelOverride = primaryModelOverride,
+                    fallbackModelOverride = fallbackModelOverride,
+                    onSaveModels = viewModel::saveGeminiModelOverrides
                 )
             }
 

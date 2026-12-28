@@ -267,6 +267,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _maskedCustomByokKey = MutableStateFlow("")
     val maskedCustomByokKey: StateFlow<String> = _maskedCustomByokKey.asStateFlow()
 
+    private val _primaryModelOverride = MutableStateFlow("")
+    val primaryModelOverride: StateFlow<String> = _primaryModelOverride.asStateFlow()
+
+    private val _fallbackModelOverride = MutableStateFlow("")
+    val fallbackModelOverride: StateFlow<String> = _fallbackModelOverride.asStateFlow()
+
     private val _showByokDialog = MutableStateFlow(false)
     val showByokDialog: StateFlow<Boolean> = _showByokDialog.asStateFlow()
 
@@ -882,6 +888,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _hasGeminiKey.value = ApiConfigRegistry.current.hasGeminiApiKey
         _hasCustomByokKey.value = GeminiByokKeyStore.hasCustomKey(ctx)
         _maskedCustomByokKey.value = GeminiByokKeyStore.maskForUi(GeminiByokKeyStore.getCustomKey(ctx))
+        _primaryModelOverride.value = GeminiByokKeyStore.getPrimaryModelOverride(ctx)
+        _fallbackModelOverride.value = GeminiByokKeyStore.getFallbackModelOverride(ctx)
     }
 
     init {
@@ -4873,6 +4881,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             com.example.ai.RecapQueueCoordinator.onApiKeyUpdated(getApplication(), repo)
         }
         showToast("Gemini API key saved privately", accent = CompletedMint)
+    }
+
+    fun saveGeminiModelOverrides(primaryModel: String, fallbackModel: String) {
+        GeminiByokKeyStore.saveModelOverrides(getApplication(), primaryModel, fallbackModel)
+        refreshGeminiKeyState()
+        showToast("Gemini model settings updated", accent = CompletedMint)
     }
 
     fun clearGeminiByokKey() {

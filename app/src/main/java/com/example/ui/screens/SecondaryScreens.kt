@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -875,14 +876,18 @@ fun SystemHealthScreen(
                         val toggleBadge = remember(job.storageKey) {
                             RecapPromptConfig.toggleBadgeLabel(job.storageKey)
                         }
-                        val statusLabel = when (job.state) {
-                            RecapJobState.PAUSED_AUTH -> "Needs Key"
-                            RecapJobState.PAUSED_RATE_LIMIT, RecapJobState.PAUSED_OFFLINE -> "Auto-resuming"
+                        val isModelError = job.lastErrorCode == "MODEL_UNAVAILABLE_404"
+                        val statusLabel = when {
+                            job.state == RecapJobState.PAUSED_AUTH -> "Needs Key"
+                            isModelError -> "Model 404"
+                            job.state == RecapJobState.PAUSED_RATE_LIMIT ||
+                                job.state == RecapJobState.PAUSED_OFFLINE -> "Auto-resuming"
                             else -> "Paused"
                         }
-                        val statusColor = when (job.state) {
-                            RecapJobState.PAUSED_AUTH -> DroppedSoftRed
-                            RecapJobState.PAUSED_RATE_LIMIT, RecapJobState.PAUSED_OFFLINE -> FrostCyan
+                        val statusColor = when {
+                            job.state == RecapJobState.PAUSED_AUTH || isModelError -> DroppedSoftRed
+                            job.state == RecapJobState.PAUSED_RATE_LIMIT ||
+                                job.state == RecapJobState.PAUSED_OFFLINE -> FrostCyan
                             else -> ChampagneGold
                         }
                         val rangeText = if (job.completedUpToCount > 0) {
@@ -890,13 +895,22 @@ fun SystemHealthScreen(
                         } else {
                             "Pending 1–${job.targetCount}"
                         }
+                        val errorText = job.lastErrorHuman?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: "Paused safely — tap Continue whenever you're ready."
+                        val isLongError = errorText.length > 140 || errorText.contains(" | ")
+                        var errorExpanded by remember(job.jobId, errorText) { mutableStateOf(false) }
 
                         SpatialGlassSurface(
                             modifier = Modifier.fillMaxWidth().testTag("paused_recap_card_${job.jobId}"),
                             shape = RoundedCornerShape(20.dp),
                             auroraAccent = statusColor
                         ) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(
+                                modifier = Modifier
+                                    .padding(16.dp)
+                                    .animateContentSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -939,15 +953,58 @@ fun SystemHealthScreen(
                                 }
                                 Text(job.canonicalTitle, color = PureWhite, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
                                 Text(
-                                    text = "$rangeText\n${job.lastErrorHuman ?: "Paused safely — tap Continue whenever you're ready."}",
+                                    text = rangeText,
                                     color = TextSecondary,
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 18.sp
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
-                                Row(
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = VoidBlack.copy(alpha = 0.42f),
+                                    border = BorderStroke(1.dp, GlassBorder.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (isLongError) {
+                                                Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        errorExpanded = !errorExpanded
+                                                    }
+                                                    .testTag("toggle_error_details_${job.jobId}")
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = errorText,
+                                            color = if (isModelError) TextPrimary else TextSecondary,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            maxLines = if (errorExpanded || !isLongError) Int.MAX_VALUE else 4,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isLongError) {
+                                            Text(
+                                                text = if (errorExpanded) "Show less" else "Tap to show full details",
+                                                color = FrostCyan,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     TextButton(
                                         onClick = { onDismissRecapJob(job.jobId) },
@@ -956,6 +1013,21 @@ fun SystemHealthScreen(
                                             .testTag("dismiss_recap_${job.jobId}")
                                     ) {
                                         Text("Dismiss", color = TextTertiary, fontSize = 12.sp)
+                                    }
+                                    if (isModelError && job.state != RecapJobState.PAUSED_AUTH) {
+                                        Surface(
+                                            onClick = onOpenByokDialog,
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = GlassFillBright,
+                                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("update_models_recap_${job.jobId}")
+                                        ) {
+                                            Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                                                Text("Update Models", color = ChampagneGold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
                                     }
                                     if (job.state == RecapJobState.PAUSED_AUTH) {
                                         Surface(

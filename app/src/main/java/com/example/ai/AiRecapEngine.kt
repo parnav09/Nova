@@ -187,34 +187,76 @@ class AiRecapEngine(
         responseSchema: JSONObject
     ): GeminiGenerationResult {
         val cfg = ApiConfigRegistry.current
-        val primary = cfg.geminiPrimaryModel
-        val fallback = cfg.geminiFallbackModel
-        return try {
-            restClient.generateStructuredJson(
-                model = primary,
-                systemInstruction = RecapPromptConfig.SYSTEM_INSTRUCTION,
-                userPrompt = userPrompt,
-                responseSchemaJson = responseSchema
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: GeminiApiException) {
-            // Do NOT retry fallback on invalid API key or daily quota exhaustion — fail fast!
-            if (e.kind == RecapFailureKind.AUTH_INVALID || e.kind == RecapFailureKind.QUOTA_EXHAUSTED) {
-                throw e
-            }
-            if (fallback.isNotBlank() && fallback != primary) {
-                delay(900L)
+        val primary = cfg.geminiPrimaryModel.trim().removePrefix("models/")
+        val fallback = cfg.geminiFallbackModel.trim().removePrefix("models/")
+        val attempted = mutableSetOf<String>()
+        val failureNotes = mutableListOf<String>()
+        var lastException: GeminiApiException? = null
+        var sawModelUnavailable = false
+
+        suspend fun attempt(label: String, model: String): GeminiGenerationResult? {
+            val clean = model.trim().removePrefix("models/")
+            if (clean.isEmpty() || !attempted.add(clean.lowercase())) return null
+            return try {
                 restClient.generateStructuredJson(
-                    model = fallback,
+                    model = clean,
                     systemInstruction = RecapPromptConfig.SYSTEM_INSTRUCTION,
                     userPrompt = userPrompt,
                     responseSchemaJson = responseSchema
                 )
-            } else {
+            } catch (e: CancellationException) {
                 throw e
+            } catch (e: GeminiApiException) {
+                // Fail fast on invalid API key or daily quota exhaustion
+                if (e.kind == RecapFailureKind.AUTH_INVALID || e.kind == RecapFailureKind.QUOTA_EXHAUSTED) {
+                    throw e
+                }
+                if (e.kind == RecapFailureKind.MODEL_UNAVAILABLE) {
+                    sawModelUnavailable = true
+                }
+                val codeLabel = if (e.httpCode > 0) "${e.httpCode} " else ""
+                failureNotes.add("$label ($clean): $codeLabel${e.message.orEmpty().trim()}")
+                lastException = e
+                null
             }
         }
+
+        // 1. Primary model
+        attempt("Primary", primary)?.let { return it }
+
+        // 2. Configured fallback model (short delay before switching)
+        if (fallback.isNotBlank() && !fallback.equals(primary, ignoreCase = true)) {
+            delay(700L)
+            attempt("Fallback", fallback)?.let { return it }
+        }
+
+        // 3. Self-healing cached GET /models discovery if either configured model returned 404 / unavailable
+        if (sawModelUnavailable) {
+            val discovered = restClient.discoverFallbackModel(attempted)
+            if (!discovered.isNullOrBlank()) {
+                attempt("Auto-discovered", discovered)?.let { return it }
+            }
+        }
+
+        val combinedMessage = if (failureNotes.isNotEmpty()) {
+            failureNotes.joinToString(" | ")
+        } else {
+            lastException?.message ?: "Gemini recap request failed."
+        }
+        val finalKind = if (sawModelUnavailable && lastException?.kind == RecapFailureKind.MODEL_UNAVAILABLE) {
+            RecapFailureKind.MODEL_UNAVAILABLE
+        } else {
+            lastException?.kind ?: RecapFailureKind.CONTENT_OR_PARSE_ERROR
+        }
+        throw GeminiApiException(
+            kind = finalKind,
+            httpCode = lastException?.httpCode ?: 0,
+            retryAfterMs = lastException?.retryAfterMs,
+            errorCode = if (finalKind == RecapFailureKind.MODEL_UNAVAILABLE) "MODEL_UNAVAILABLE_404"
+            else (lastException?.errorCode ?: finalKind.name),
+            message = combinedMessage,
+            cause = lastException
+        )
     }
 
     private fun parseAndVerifyV2(

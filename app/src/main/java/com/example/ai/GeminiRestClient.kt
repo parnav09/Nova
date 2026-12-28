@@ -93,7 +93,12 @@ class GeminiRestClient(
             put(
                 "generationConfig",
                 JSONObject().apply {
-                    put("temperature", temperature.toDouble())
+                    // Gemini 3.5+ / 3.6+ reject or ignore custom temperature parameters.
+                    if (!cleanModel.startsWith("gemini-3.", ignoreCase = true) &&
+                        !cleanModel.startsWith("gemini-3-", ignoreCase = true)
+                    ) {
+                        put("temperature", temperature.toDouble())
+                    }
                     put("maxOutputTokens", maxOutputTokens)
                     put("responseMimeType", "application/json")
                     put("responseSchema", responseSchemaJson)
@@ -150,6 +155,65 @@ class GeminiRestClient(
         }
     }
 
+    /**
+     * Queries `GET {geminiBaseUrl}/models` (authenticated with `x-goog-api-key`) once per cache
+     * window and picks the strongest available `generateContent` Gemini Flash/Flash-Lite model
+     * not in [excludeModels].
+     */
+    suspend fun discoverFallbackModel(excludeModels: Set<String>): String? = withContext(Dispatchers.IO) {
+        val cfg = configProvider()
+        val apiKey = cfg.geminiApiKey.trim()
+        if (apiKey.isEmpty()) return@withContext null
+        val cleanBase = cfg.geminiBaseUrl.trimEnd('/')
+        val cacheKey = "$cleanBase|${apiKey.hashCode()}"
+        val now = System.currentTimeMillis()
+        val cached = cachedModelsByKey[cacheKey]
+        val available = if (cached != null && now - cached.fetchedAtMs < MODEL_CACHE_TTL_MS) {
+            cached.models
+        } else {
+            val fetched = fetchAvailableGenerateContentModels(cleanBase, apiKey)
+            if (fetched.isNotEmpty()) {
+                cachedModelsByKey[cacheKey] = CachedModelList(fetched, now)
+            }
+            fetched
+        }
+        val excludedNormalized = excludeModels.map { it.trim().removePrefix("models/").lowercase() }.toSet()
+        pickBestDiscoveredModel(available, excludedNormalized)
+    }
+
+    private fun fetchAvailableGenerateContentModels(baseUrl: String, apiKey: String): List<String> {
+        val req = Request.Builder()
+            .url("$baseUrl/models?pageSize=200")
+            .addHeader("x-goog-api-key", apiKey)
+            .get()
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use emptyList()
+                val raw = res.body?.string().orEmpty()
+                val arr = JSONObject(raw).optJSONArray("models") ?: return@use emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                        var supportsGenerate = false
+                        for (m in 0 until methods.length()) {
+                            if (methods.optString(m).equals("generateContent", ignoreCase = true)) {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                        if (!supportsGenerate) continue
+                        val name = obj.optString("name", "").trim().removePrefix("models/")
+                        if (name.startsWith("gemini-", ignoreCase = true)) {
+                            add(name)
+                        }
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     private fun extractCandidateText(responseBody: String): String? {
         return try {
             val root = JSONObject(responseBody)
@@ -169,10 +233,67 @@ class GeminiRestClient(
         }
     }
 
+    private data class CachedModelList(
+        val models: List<String>,
+        val fetchedAtMs: Long
+    )
+
     companion object {
+        private const val MODEL_CACHE_TTL_MS = 6L * 3_600_000L
+        private val KEY_REDACT_REGEX = Regex("AIza[0-9A-Za-z_\\-]{10,}")
+        private val GEMINI_VERSION_REGEX = Regex("^gemini-(\\d+)(?:\\.(\\d+))?")
+        private val cachedModelsByKey = java.util.concurrent.ConcurrentHashMap<String, CachedModelList>()
+
         /**
-         * Distinguishes true invalid-key auth errors (401 or key-specific 403) from non-key 403s
-         * (region restriction, model permission, residual billing/quota) and burst 429 vs daily quota.
+         * Ranks available `generateContent` Gemini models:
+         * - Skips image/tts/audio/embedding/vision/live/tuning models and deprecated 1.x/2.0/2.5 IDs.
+         * - Prefers non-lite Flash (e.g. `gemini-3.6-flash`) over Flash-Lite (e.g. `gemini-3.5-flash-lite`).
+         * - Within the same tier, prefers higher version numbers and non-preview/non-exp releases.
+         */
+        internal fun pickBestDiscoveredModel(
+            availableModels: List<String>,
+            excludedLower: Set<String>
+        ): String? {
+            val disallowedTokens = listOf(
+                "image", "tts", "audio", "embedding", "embed", "live", "aqa",
+                "imagen", "veo", "computer-use", "robotics", "thinking-exp", "native-audio"
+            )
+            return availableModels
+                .map { it.trim().removePrefix("models/") }
+                .filter { model ->
+                    val low = model.lowercase()
+                    low !in excludedLower &&
+                        low.contains("flash") &&
+                        disallowedTokens.none { low.contains(it) } &&
+                        !low.startsWith("gemini-1.") &&
+                        !low.startsWith("gemini-1-") &&
+                        !low.startsWith("gemini-2.0") &&
+                        !low.startsWith("gemini-2.5")
+                }
+                .maxByOrNull { model ->
+                    val low = model.lowercase()
+                    val match = GEMINI_VERSION_REGEX.find(low)
+                    val major = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    val minor = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                    val tierBonus = when {
+                        !low.contains("lite") && !low.contains("8b") -> 100
+                        else -> 50
+                    }
+                    val stabilityBonus = when {
+                        low.contains("exp") -> 0
+                        low.contains("preview") -> 10
+                        else -> 25
+                    }
+                    major * 10_000 + minor * 1_000 + tierBonus + stabilityBonus
+                }
+        }
+
+        internal fun redactKey(text: String): String =
+            text.replace(KEY_REDACT_REGEX, "[redacted]")
+
+        /**
+         * Distinguishes true invalid-key auth errors (401 or key-specific 403), unavailable/deprecated
+         * models (404 / NOT_FOUND), non-key 403s, and burst 429 vs daily quota.
          */
         internal fun classifyHttpError(
             code: Int,
@@ -193,8 +314,16 @@ class GeminiRestClient(
                 }
             }
 
-            // Never leak raw API keys or excessive response payloads into UI messages
-            val safeHint = apiMsg.take(140).replace(Regex("AIza[0-9A-Za-z_\\-]{10,}"), "[redacted]")
+            // Preserve full useful 404/model diagnostic text while strictly redacting API keys.
+            val sanitizedFull = redactKey(apiMsg).replace(Regex("\\s+"), " ").trim()
+            val safeHint = sanitizedFull.take(400)
+            val isModelUnavailable = code == 404 ||
+                status == "NOT_FOUND" ||
+                lower.contains("no longer available") ||
+                lower.contains("not found for api version") ||
+                lower.contains("not supported for generatecontent") ||
+                lower.contains("model is not available") ||
+                lower.contains("deprecated")
 
             return when {
                 code == 401 ||
@@ -210,11 +339,19 @@ class GeminiRestClient(
                     message = "Invalid or expired Gemini API key. Update your key to continue."
                 )
 
+                isModelUnavailable -> GeminiApiException(
+                    kind = RecapFailureKind.MODEL_UNAVAILABLE,
+                    httpCode = if (code > 0) code else 404,
+                    errorCode = "MODEL_UNAVAILABLE_404",
+                    message = if (safeHint.isNotBlank()) "Model unavailable ($code): $safeHint"
+                    else "Configured Gemini model is unavailable ($code). Update models in Profile → AI Recaps."
+                )
+
                 code == 429 -> {
                     val isDailyQuota = lower.contains("per day") ||
                         lower.contains("daily") ||
                         lower.contains("billing") ||
-                        lower.contains("quota exceeded") && lower.contains("day") ||
+                        (lower.contains("quota exceeded") && lower.contains("day")) ||
                         "QUOTA_EXHAUSTED" in reasonTokens
                     if (isDailyQuota) {
                         GeminiApiException(

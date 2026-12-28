@@ -552,6 +552,19 @@ object RecapQueueCoordinator {
                 repo.upsertRecapHealthCard(paused, "Waiting for internet. Auto-resumes on reconnect.", "Auto-resuming", unitWord, now)
                 null // WorkManager NetworkType.CONNECTED handles wake-up cleanly
             }
+            RecapFailureKind.MODEL_UNAVAILABLE -> {
+                val msg = error.message ?: "Configured Gemini model is unavailable (404). Update models in Profile → AI Recaps."
+                val paused = job.copy(
+                    state = RecapJobState.PAUSED_FORMAT_ERROR,
+                    attemptCount = attempts,
+                    lastErrorCode = error.errorCode,
+                    lastErrorHuman = msg,
+                    updatedAtMs = now
+                )
+                repo.upsertRecapJob(paused)
+                repo.upsertRecapHealthCard(paused, msg, "Model 404", unitWord, now)
+                null // Never tight-loop on a dead model ID
+            }
             RecapFailureKind.CONTENT_OR_PARSE_ERROR -> {
                 if (attempts < 2 && error.errorCode != "IDENTITY_MISMATCH") {
                     // Retry once immediately with smaller chunk size

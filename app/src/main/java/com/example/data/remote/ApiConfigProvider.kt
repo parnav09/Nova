@@ -34,13 +34,23 @@ interface ApiConfigProvider {
 object GeminiByokKeyStore {
     private const val PREFS_NAME = "nova_private_api_keys"
     private const val KEY_GEMINI_BYOK = "gemini_api_key_byok"
+    private const val KEY_GEMINI_PRIMARY_MODEL = "gemini_primary_model_override"
+    private const val KEY_GEMINI_FALLBACK_MODEL = "gemini_fallback_model_override"
 
     @Volatile
     private var cachedCustomKey: String = ""
 
+    @Volatile
+    private var cachedPrimaryModelOverride: String = ""
+
+    @Volatile
+    private var cachedFallbackModelOverride: String = ""
+
     fun init(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         cachedCustomKey = prefs.getString(KEY_GEMINI_BYOK, null)?.trim().orEmpty()
+        cachedPrimaryModelOverride = prefs.getString(KEY_GEMINI_PRIMARY_MODEL, null)?.trim().orEmpty()
+        cachedFallbackModelOverride = prefs.getString(KEY_GEMINI_FALLBACK_MODEL, null)?.trim().orEmpty()
     }
 
     fun getCustomKey(context: Context? = null): String {
@@ -64,6 +74,36 @@ object GeminiByokKeyStore {
         cachedCustomKey = ""
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().remove(KEY_GEMINI_BYOK).apply()
+    }
+
+    fun getPrimaryModelOverride(context: Context? = null): String {
+        if (context != null && cachedPrimaryModelOverride.isEmpty()) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            cachedPrimaryModelOverride = prefs.getString(KEY_GEMINI_PRIMARY_MODEL, null)?.trim().orEmpty()
+        }
+        return cachedPrimaryModelOverride
+    }
+
+    fun getFallbackModelOverride(context: Context? = null): String {
+        if (context != null && cachedFallbackModelOverride.isEmpty()) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            cachedFallbackModelOverride = prefs.getString(KEY_GEMINI_FALLBACK_MODEL, null)?.trim().orEmpty()
+        }
+        return cachedFallbackModelOverride
+    }
+
+    fun saveModelOverrides(context: Context, primaryModel: String, fallbackModel: String) {
+        val cleanPrimary = primaryModel.trim().removePrefix("models/")
+        val cleanFallback = fallbackModel.trim().removePrefix("models/")
+        cachedPrimaryModelOverride = cleanPrimary
+        cachedFallbackModelOverride = cleanFallback
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            if (cleanPrimary.isEmpty()) remove(KEY_GEMINI_PRIMARY_MODEL)
+            else putString(KEY_GEMINI_PRIMARY_MODEL, cleanPrimary)
+            if (cleanFallback.isEmpty()) remove(KEY_GEMINI_FALLBACK_MODEL)
+            else putString(KEY_GEMINI_FALLBACK_MODEL, cleanFallback)
+        }.apply()
     }
 
     fun hasCustomKey(context: Context? = null): Boolean = getCustomKey(context).isNotBlank()
@@ -113,16 +153,16 @@ class BuildConfigApiConfigProvider : ApiConfigProvider {
         get() = DEFAULT_GEMINI_BASE_URL
 
     override val geminiPrimaryModel: String
-        get() = DEFAULT_GEMINI_PRIMARY_MODEL
+        get() = GeminiByokKeyStore.getPrimaryModelOverride().ifBlank { DEFAULT_GEMINI_PRIMARY_MODEL }
 
     override val geminiFallbackModel: String
-        get() = DEFAULT_GEMINI_FALLBACK_MODEL
+        get() = GeminiByokKeyStore.getFallbackModelOverride().ifBlank { DEFAULT_GEMINI_FALLBACK_MODEL }
 
     companion object {
         const val DEFAULT_ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-        const val DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
-        const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash-lite"
+        const val DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-3.6-flash"
+        const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
     }
 }
 
