@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import java.util.Locale
 
@@ -27,8 +27,8 @@ object CanonicalMediaMatcher {
     fun titleKey(title: String): String = FuzzySearchEngine.compactKey(title)
 
     /** Builds a canonical-key lookup map for fast O(1) Vault checks on Discovery rails. */
-    fun buildVaultMap(activeItems: List<MediaItemEntity>): Map<String, MediaItemEntity> {
-        val map = LinkedHashMap<String, MediaItemEntity>(activeItems.size)
+    fun buildVaultMap(activeItems: List<VaultWorkView>): Map<String, VaultWorkView> {
+        val map = LinkedHashMap<String, VaultWorkView>(activeItems.size)
         for (item in activeItems) {
             if (item.providerId.isNotBlank()) {
                 val key = canonicalKey(item.source, item.providerId)
@@ -40,9 +40,9 @@ object CanonicalMediaMatcher {
 
     /** Finds a tracked Vault entry matching a summary by canonical ID first, then title + family fallback. */
     fun findMatch(
-        activeItems: List<MediaItemEntity>,
+        activeItems: List<VaultWorkView>,
         summary: UnifiedMediaSummary?
-    ): MediaItemEntity? {
+    ): VaultWorkView? {
         if (summary == null) return null
         return findMatch(
             activeItems = activeItems,
@@ -59,13 +59,13 @@ object CanonicalMediaMatcher {
      * Prevents stale "Add to Vault" UI when an item was added from another entry point or alias.
      */
     fun findMatch(
-        activeItems: List<MediaItemEntity>,
+        activeItems: List<VaultWorkView>,
         source: String,
         providerId: String,
         title: String? = null,
         mediaType: String? = null,
         altTitles: List<String> = emptyList()
-    ): MediaItemEntity? {
+    ): VaultWorkView? {
         if (activeItems.isEmpty()) return null
 
         val normSource = source.lowercase(Locale.ROOT).trim()
@@ -108,12 +108,12 @@ object CanonicalMediaMatcher {
      * (e.g., Anime) NEVER marks another tab (Manga, Series, or Movie) as Saved.
      */
     fun findExactTypeMatch(
-        activeItems: List<MediaItemEntity>,
+        activeItems: List<VaultWorkView>,
         mediaType: String,
         source: String,
         providerId: String,
         title: String? = null
-    ): MediaItemEntity? {
+    ): VaultWorkView? {
         if (activeItems.isEmpty()) return null
         val normType = mediaType.lowercase(Locale.ROOT).trim()
         val normSource = source.lowercase(Locale.ROOT).trim()
@@ -136,7 +136,7 @@ object CanonicalMediaMatcher {
     }
 
     fun isSavedForTab(
-        activeItems: List<MediaItemEntity>,
+        activeItems: List<VaultWorkView>,
         mediaType: String,
         source: String,
         providerId: String,

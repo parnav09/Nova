@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import org.json.JSONArray
 import java.util.Locale
 import kotlin.math.abs
@@ -76,7 +76,7 @@ data class TimelineGroup(
     val emblem: EmblemKind,
     val accentHex: String,
     val monogram: String,
-    val items: List<MediaItemEntity>,
+    val items: List<VaultWorkView>,
     val nextAiringAt: Long?,
     val hasDropToday: Boolean,
     val watchingCount: Int,
@@ -258,7 +258,7 @@ object SmartIdentityEngine {
     )
 
     fun resolveForItem(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         blueprintCatalog: StoryBlueprintCatalog? = null
     ): SmartIdentity {
         val alts = parseJsonList(item.altTitlesJson)
@@ -446,7 +446,7 @@ object SmartIdentityEngine {
  */
 object TimelineGroupEngine {
     fun group(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         matrixOrder: String,
         nowUtcMs: Long = NovaTextUtils.utcNowMs()
     ): List<TimelineGroup> {
@@ -461,14 +461,14 @@ object TimelineGroupEngine {
             val identity = SmartIdentityEngine.resolveForItem(list.first())
             val sortedItems = if (matrixOrder == "release") {
                 list.sortedWith(
-                    compareBy<MediaItemEntity> { it.nextAiringAt == null }
+                    compareBy<VaultWorkView> { it.nextAiringAt == null }
                         .thenBy { it.nextAiringAt ?: Long.MAX_VALUE }
                         .thenBy { it.releaseDate.ifBlank { "9999" } }
                         .thenBy { it.season }
                         .thenBy { it.title.lowercase(Locale.ROOT) }
                 )
             } else {
-                list.sortedWith(compareBy<MediaItemEntity> { it.sortOrder }.thenByDescending { it.updatedAt })
+                list.sortedWith(compareBy<VaultWorkView> { it.sortOrder }.thenByDescending { it.updatedAt })
             }
             val nextDrop = sortedItems.mapNotNull { it.nextAiringAt }.filter { it >= nowUtcMs - 3_600_000L }.minOrNull()
                 ?: sortedItems.mapNotNull { it.nextAiringAt }.minOrNull()

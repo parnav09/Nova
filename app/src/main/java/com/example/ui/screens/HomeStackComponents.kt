@@ -65,7 +65,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.HomeStackEngine
 import com.example.domain.HomeStackEntry
 import com.example.domain.NovaTextUtils
@@ -463,14 +463,14 @@ fun FranchiseStackDrawer(
     accentHex: String,
     monogram: String,
     status: String,
-    items: List<MediaItemEntity>,
+    items: List<VaultWorkView>,
     onDismiss: () -> Unit,
     onOpenDetails: (String) -> Unit,
-    onLongPressItem: (MediaItemEntity) -> Unit,
-    onIncrement: (MediaItemEntity) -> Unit,
-    onDecrement: (MediaItemEntity) -> Unit,
-    onOpenMiniPad: (MediaItemEntity) -> Unit,
-    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
+    onLongPressItem: (VaultWorkView) -> Unit,
+    onIncrement: (VaultWorkView) -> Unit,
+    onDecrement: (VaultWorkView) -> Unit,
+    onOpenMiniPad: (VaultWorkView) -> Unit,
+    onResolveMissingArtwork: (VaultWorkView) -> Unit = {},
     metrics: com.example.domain.StackMetrics = HomeStackEngine.computeMetrics(status, items)
 ) {
     val tier = LocalNovaTier.current
@@ -709,7 +709,7 @@ private fun StackBentoMetricTile(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StackDrawerItemRow(
-    item: MediaItemEntity,
+    item: VaultWorkView,
     fallbackPosterUrl: String?,
     franchiseEmblem: com.example.domain.EmblemKind,
     franchiseMonogram: String,

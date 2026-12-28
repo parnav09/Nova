@@ -52,7 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.NovaTextUtils
 import com.example.domain.ReleaseBucket
 import com.example.domain.UpcomingReleaseEntry
@@ -79,7 +79,7 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun UpcomingReleasesScreen(
-    allItems: List<MediaItemEntity>,
+    allItems: List<VaultWorkView>,
     globalNotifOn: Boolean,
     mutedItemIds: Set<String>,
     lastSyncedAtMs: Long?,

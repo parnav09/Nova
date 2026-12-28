@@ -4,7 +4,7 @@ import com.example.data.remote.UnifiedSeasonInfo
 import org.json.JSONObject
 
 /**
- * Compact per-season snapshot serialized inside `MediaItemEntity.seasonCountsJson`.
+ * Compact per-season snapshot serialized inside `VaultWorkView.seasonCountsJson`.
  * Backward-compatible with simple `{"1":6,"2":6}` integer maps.
  */
 data class SeasonEntrySnapshot(

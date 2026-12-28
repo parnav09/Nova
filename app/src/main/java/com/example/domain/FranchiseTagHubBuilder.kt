@@ -1,7 +1,7 @@
 package com.example.domain
 
 import com.example.data.local.ItemTagEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.TagEntity
 import java.util.Locale
 
@@ -12,7 +12,7 @@ data class FranchiseTagHub(
     val emblem: EmblemKind,
     val accentHex: String,
     val monogram: String,
-    val items: List<MediaItemEntity>,
+    val items: List<VaultWorkView>,
     val itemIds: Set<String>,
     val totalCount: Int,
     val completedCount: Int,
@@ -25,7 +25,7 @@ data class FranchiseTagHub(
 data class TagsScreenModel(
     val franchiseHubs: List<FranchiseTagHub>,
     val franchiseItemIds: Set<String>,
-    val personalItems: List<MediaItemEntity>,
+    val personalItems: List<VaultWorkView>,
     val studioGenreCustomTags: List<Pair<TagEntity, TagVisualMeta>>
 )
 
@@ -41,7 +41,7 @@ data class TagsScreenModel(
 object FranchiseTagHubBuilder {
 
     fun build(
-        allItems: List<MediaItemEntity>,
+        allItems: List<VaultWorkView>,
         allTags: List<TagEntity>,
         itemTags: List<ItemTagEntity>,
         blueprintCatalog: StoryBlueprintCatalog,
@@ -77,7 +77,7 @@ object FranchiseTagHubBuilder {
         )
 
         val resolvedByItemId = HashMap<String, ResolvedGroup>(eligibleItems.size)
-        val grouped = LinkedHashMap<String, MutableList<MediaItemEntity>>()
+        val grouped = LinkedHashMap<String, MutableList<VaultWorkView>>()
         for (item in eligibleItems) {
             val baseIdentity = SmartIdentityEngine.resolveForItem(item, blueprintCatalog)
             val bp = blueprintCatalog.findForProvider(
@@ -145,7 +145,7 @@ object FranchiseTagHubBuilder {
                     emblem = emblem,
                     accentHex = accentHex,
                     monogram = monogram,
-                    items = items.sortedWith(compareBy<MediaItemEntity> { it.releaseDate.ifBlank { "9999" } }.thenBy { it.title.lowercase(Locale.ROOT) }),
+                    items = items.sortedWith(compareBy<VaultWorkView> { it.releaseDate.ifBlank { "9999" } }.thenBy { it.title.lowercase(Locale.ROOT) }),
                     itemIds = itemIdSet,
                     totalCount = items.size,
                     completedCount = items.count { it.status == "completed" },
@@ -195,7 +195,7 @@ object FranchiseTagHubBuilder {
     }
 
     /** Counts titles per canonical format inside an arbitrary item scope. */
-    fun formatCountsForScope(items: List<MediaItemEntity>): Map<String, Int> {
+    fun formatCountsForScope(items: List<VaultWorkView>): Map<String, Int> {
         val raw = items.groupingBy { it.mediaType.lowercase(Locale.ROOT) }.eachCount()
         val ordered = LinkedHashMap<String, Int>()
         CanonicalGenreNormalizer.formatOrder.forEach { fmt ->

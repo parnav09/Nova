@@ -177,79 +177,119 @@ fun NovaPageIndicator(
     onTapJump: () -> Unit,
     modifier: Modifier = Modifier,
     showPageLabel: Boolean = true,
+    useTabularFormat: Boolean = false,
+    onAddPage: (() -> Unit)? = null,
     testTag: String = "notes_page_indicator"
 ) {
     val safeCount = pageCount.coerceAtLeast(1)
     val safeCurrent = currentPage.coerceIn(0, safeCount - 1)
+    val counterText = remember(safeCurrent, safeCount, useTabularFormat) {
+        if (useTabularFormat) {
+            "${(safeCurrent + 1).toString().padStart(2, '0')} / ${safeCount.toString().padStart(2, '0')}"
+        } else if (safeCount > 8) {
+            "${safeCurrent + 1} / $safeCount"
+        } else {
+            "Page ${safeCurrent + 1} of $safeCount"
+        }
+    }
 
-    Surface(
-        onClick = onTapJump,
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xD6101118),
-        border = BorderStroke(1.dp, GlassBorder),
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .heightIn(min = 34.dp)
-            .testTag(testTag)
-            .semantics { contentDescription = "Page ${safeCurrent + 1} of $safeCount. Tap to jump to a page." }
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Surface(
+            onClick = onTapJump,
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xD6101118),
+            border = BorderStroke(1.dp, GlassBorder),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .heightIn(min = 34.dp)
+                .testTag(testTag)
+                .semantics { contentDescription = "Page ${safeCurrent + 1} of $safeCount. Tap to jump to a page." }
         ) {
-            if (safeCount in 2..8) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    repeat(safeCount) { idx ->
-                        val active = idx == safeCurrent
-                        val dotWidth by animateDpAsState(
-                            targetValue = if (active) 18.dp else 5.dp,
-                            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                            label = "pager_dot_w"
-                        )
-                        val dotColor by animateColorAsState(
-                            targetValue = if (active) accentColor else Color(0x3DFFFFFF),
-                            animationSpec = tween(180),
-                            label = "pager_dot_c"
-                        )
-                        Box(
-                            modifier = Modifier
-                                .height(5.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(dotColor)
-                        )
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (safeCount in 2..8) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        repeat(safeCount) { idx ->
+                            val active = idx == safeCurrent
+                            val dotWidth by animateDpAsState(
+                                targetValue = if (active) 18.dp else 5.dp,
+                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                label = "pager_dot_w"
+                            )
+                            val dotColor by animateColorAsState(
+                                targetValue = if (active) accentColor else Color(0x3DFFFFFF),
+                                animationSpec = tween(180),
+                                label = "pager_dot_c"
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .height(5.dp)
+                                    .width(dotWidth)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                        }
                     }
                 }
-            }
-            if (showPageLabel || safeCount > 8 || safeCount == 1) {
-                if (safeCount in 2..8) {
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(10.dp)
-                            .background(Color(0x24FFFFFF))
+                if (showPageLabel || safeCount > 8 || safeCount == 1) {
+                    if (safeCount in 2..8) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(10.dp)
+                                .background(Color(0x24FFFFFF))
+                        )
+                    }
+                    Text(
+                        text = counterText,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.4.sp,
+                        maxLines = 1,
+                        style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
                     )
                 }
-                Text(
-                    text = if (safeCount > 8) "${safeCurrent + 1} / $safeCount" else "Page ${safeCurrent + 1} of $safeCount",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.2.sp,
-                    maxLines = 1
-                )
+                if (safeCount > 1) {
+                    Icon(
+                        imageVector = Icons.Rounded.UnfoldMore,
+                        contentDescription = null,
+                        tint = TextTertiary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
             }
-            if (safeCount > 1) {
-                Icon(
-                    imageVector = Icons.Rounded.UnfoldMore,
-                    contentDescription = null,
-                    tint = TextTertiary,
-                    modifier = Modifier.size(13.dp)
-                )
+        }
+        if (onAddPage != null) {
+            Surface(
+                onClick = onAddPage,
+                shape = CircleShape,
+                color = Color(0xD6101118),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(34.dp)
+                    .testTag("${testTag}_add_page")
+                    .semantics { contentDescription = "Add or jump to new note page" }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "+",
+                        color = accentColor,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
     }

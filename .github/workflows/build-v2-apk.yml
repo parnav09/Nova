@@ -84,6 +84,8 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug APK (v2.0.0)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: ./gradlew :app:assembleDebug --no-daemon
 
       - name: Copy APK with distinct v2 name

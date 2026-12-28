@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import java.util.Locale
 
@@ -52,7 +52,7 @@ object SearchTierGrouper {
         query: String,
         rankedItems: List<UnifiedMediaSummary>,
         catalog: StoryBlueprintCatalog,
-        vaultItems: List<MediaItemEntity>,
+        vaultItems: List<VaultWorkView>,
         selectedCategory: String
     ): GroupedSearchResults {
         val trimmed = query.trim()
@@ -124,8 +124,8 @@ object SearchTierGrouper {
     private fun buildPlaylistPreview(
         bp: StoryOrderBlueprint,
         liveByKey: Map<String, UnifiedMediaSummary>,
-        vaultByKey: Map<String, MediaItemEntity>,
-        vaultItems: List<MediaItemEntity>
+        vaultByKey: Map<String, VaultWorkView>,
+        vaultItems: List<VaultWorkView>
     ): FranchisePlaylistPreview {
         val identity = SmartIdentityEngine.resolve(title = bp.name)
         // Confirmed rule: Add to Timeline includes mainline canon & key canon movies only (no pure filler)

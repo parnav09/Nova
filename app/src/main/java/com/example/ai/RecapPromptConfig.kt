@@ -1,30 +1,38 @@
 package com.example.ai
 
+import com.example.data.remote.ApiConfigRegistry
 import com.example.data.remote.VerifiedEpisodeInfo
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * Single source of truth for the Nova Recap Engine system instruction,
- * 5-category dark-luxury highlight color tokens, anti-collision rules,
- * language directives, and Firebase AI Logic model/rate-limit policy.
+ * Single source of truth for the Nova Recap Engine:
+ * - v2 structured JSON schema with mandatory RecapIdentityKey echo fields
+ * - 5-category dark-luxury highlight palette (backward compatible with v1)
+ * - 3-Layer media-aware directives (Anime, TV Series w/ S0 Specials isolation, K-Drama, Movies, Manga/Manhwa/Manhua)
+ * - Strict EN | HING lock + Full | Spoiler-Free semantics + Tone presets
  */
 object RecapPromptConfig {
-    // --- Supported Firebase AI Logic Models & Generous Timeout Policy ---
-    // Note: Uses gemini-4-hydrogen (LOW) with gemini-3.5-flash-lite (MINIMAL) failover.
-    // Generous timeouts ensure accurate, verified per-episode recaps never get cut short.
-    const val PRIMARY_MODEL = "gemini-4-hydrogen"
-    const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+    // Model IDs resolved dynamically through ApiConfigProvider (one place to update later).
+    val PRIMARY_MODEL: String get() = ApiConfigRegistry.current.geminiPrimaryModel
+    val FALLBACK_MODEL: String get() = ApiConfigRegistry.current.geminiFallbackModel
     const val PRIMARY_TIMEOUT_MS = 90_000L
     const val FALLBACK_TIMEOUT_MS = 120_000L
 
-    // --- Chunking, Highlight & Rate-Limit Protection ---
+    // --- Chunking, Debounce & Rate-Limit Protection ---
     const val EPISODES_PER_PAGE = 5
-    const val CHUNK_SIZE_SHORT = 5      // 1..30 eps: 1 crisp 5-ep page per call for instant checkpointing
-    const val CHUNK_SIZE_MEDIUM = 10    // 31..100 eps: 2 pages per call
-    const val CHUNK_SIZE_LONG = 15      // 100+ eps: 3 pages per call
-    const val POLITE_CHUNK_DELAY_MS = 1_200L
+    const val CHUNK_SIZE_SHORT = 5
+    const val CHUNK_SIZE_MEDIUM = 10
+    const val CHUNK_SIZE_LONG = 15
+    const val POLITE_CHUNK_DELAY_MS = 2_800L
+    const val INTER_JOB_JITTER_MIN_MS = 2_500L
+    const val INTER_JOB_JITTER_MAX_MS = 4_000L
+    const val AUTO_DEBOUNCE_MS = 5_000L
+    const val TOGGLE_DEBOUNCE_MS = 1_000L
     const val MAX_RETRY_ATTEMPTS = 3
     const val BASE_BACKOFF_MS = 2_000L
     const val MAX_HIGHLIGHTS_PER_BULLET = 5
+    const val RECAP_FORMAT_VERSION_V2 = 2
 
     enum class RecapLanguage(val code: String, val badge: String, val displayName: String) {
         EN("en", "EN", "English"),
@@ -38,11 +46,11 @@ object RecapPromptConfig {
 
     enum class SpoilerMode(val code: String, val label: String, val storageSuffix: String) {
         FULL("full", "Full", ""),
-        SPOILER_FREE("spoiler_free", "Spoiler-Free", "_sf");
+        SPOILER_FREE("spoiler_free", "Safe", "_sf");
 
         companion object {
             fun fromCode(code: String?): SpoilerMode =
-                if (code.equals("spoiler_free", ignoreCase = true)) SPOILER_FREE else FULL
+                if (code.equals("spoiler_free", ignoreCase = true) || code.equals("safe", ignoreCase = true)) SPOILER_FREE else FULL
 
             fun fromStorageKey(languageKey: String?): SpoilerMode =
                 if (languageKey?.endsWith("_sf", ignoreCase = true) == true) SPOILER_FREE else FULL
@@ -50,11 +58,17 @@ object RecapPromptConfig {
     }
 
     /**
-     * Storage key inside NotePageEntity.language.
+     * Storage key inside `notes.language` and `recap_job_queue.storage_key`.
      * FULL mode keeps legacy "en" / "hing" keys for 100% backward & backup compatibility.
      */
     fun storageKeyFor(language: RecapLanguage, spoilerMode: SpoilerMode): String =
         language.code + spoilerMode.storageSuffix
+
+    fun toggleBadgeLabel(storageKey: String): String {
+        val lang = RecapLanguage.fromCode(storageKey).badge
+        val sp = if (SpoilerMode.fromStorageKey(storageKey) == SpoilerMode.SPOILER_FREE) "Safe" else "Full"
+        return "$lang · $sp"
+    }
 
     /**
      * Exact 5-category dark-luxury highlight palette for obsidian/carbon black surfaces.
@@ -68,46 +82,11 @@ object RecapPromptConfig {
         val bgArgb: Long,
         val priority: Int
     ) {
-        CRITICAL(
-            jsonKey = "CRITICAL",
-            label = "Critical",
-            hexColor = "#C97882",
-            fgArgb = 0xFFC97882L, // Muted Crimson-Rose
-            bgArgb = 0x26C97882L,
-            priority = 5
-        ),
-        TWIST(
-            jsonKey = "TWIST",
-            label = "Twists",
-            hexColor = "#D9BE82",
-            fgArgb = 0xFFD9BE82L, // Champagne Gold
-            bgArgb = 0x24D9BE82L,
-            priority = 4
-        ),
-        POWER(
-            jsonKey = "POWER",
-            label = "Powers",
-            hexColor = "#56B6C2",
-            fgArgb = 0xFF56B6C2L, // Restrained Cyan
-            bgArgb = 0x2456B6C2L,
-            priority = 3
-        ),
-        CHARACTER(
-            jsonKey = "CHARACTER",
-            label = "Characters",
-            hexColor = "#9CC7E4",
-            fgArgb = 0xFF9CC7E4L, // Icy Silver-Blue
-            bgArgb = 0x249CC7E4L,
-            priority = 2
-        ),
-        LOCATION(
-            jsonKey = "LOCATION",
-            label = "Locations",
-            hexColor = "#9AA4B2",
-            fgArgb = 0xFF9AA4B2L, // Slate Grey
-            bgArgb = 0x249AA4B2L,
-            priority = 1
-        );
+        CRITICAL("CRITICAL", "Critical", "#C97882", 0xFFC97882L, 0x26C97882L, 5),
+        TWIST("TWIST", "Twists", "#D9BE82", 0xFFD9BE82L, 0x24D9BE82L, 4),
+        POWER("POWER", "Powers", "#56B6C2", 0xFF56B6C2L, 0x2456B6C2L, 3),
+        CHARACTER("CHARACTER", "Characters", "#9CC7E4", 0xFF9CC7E4L, 0x249CC7E4L, 2),
+        LOCATION("LOCATION", "Locations", "#9AA4B2", 0xFF9AA4B2L, 0x249AA4B2L, 1);
 
         companion object {
             fun fromKey(raw: String?): HighlightCategory = when (raw?.trim()?.uppercase()) {
@@ -118,142 +97,275 @@ object RecapPromptConfig {
                 else -> LOCATION
             }
 
-            /** Legend display order matching the 5-category specification. */
-            val legendOrder: List<HighlightCategory> = listOf(
-                CHARACTER,
-                TWIST,
-                POWER,
-                CRITICAL,
-                LOCATION
-            )
+            val legendOrder: List<HighlightCategory> = listOf(CHARACTER, TWIST, POWER, CRITICAL, LOCATION)
         }
     }
 
-    /**
-     * Persistent systemInstruction constant enforced on every Gemini recap call.
-     */
     val SYSTEM_INSTRUCTION = """
-        You are the Nova Recap Engine, writing concise, scannable, episode-by-episode recap notes strictly covering the episode or chapter range the user has already watched or read (fromEpisode to toEpisode). You cover Anime, Series, K-Dramas, Movies, and Manga/Manhwa.
+        You are the Nova Recap Engine — a cinematic, high-precision, zero-hallucination recap companion inside a dark-luxury media tracker covering Anime, TV Series, K-Dramas, Movies, and Manga/Manhwa/Manhua.
 
-        CORE ACCURACY, IDENTITY & ANTI-SPOILER RULES:
-        1. Strict Upper-Bound Progress Cutoff: ONLY reference events, characters, reveals, deaths, powers, or outcomes occurring within fromEpisode <= ep <= toEpisode (never beyond overallCutoffEp). Treat future episodes as non-existent. NEVER foreshadow or hint at future episodes in either mode.
-        2. Exact Identity Lock: Bind every fact strictly to (title, mediaType, source, providerId, seasonNumber). NEVER mix prequels, sequels, remakes, or manga-only future arcs (for example, Naruto Part 1 != Naruto Shippuden).
-        3. Verified-First Grounding: Base bullets primarily on the supplied verifiedEpisodesChunk (AniList/TMDB titles, dates, synopses). NEVER invent unverified plot twists. If a detail is uncertain for this episode, omit it.
-        4. Episode-by-Episode Breakdown (NO Bundled Ranges):
-           - Generate EXACTLY ONE crisp bullet per individual episode/chapter in the range (epRef MUST be "Ep 1", "Ep 2", "Ep 3" or "Ch 1", "Ch 2", etc.).
-           - NEVER bundle episodes into ranges like "Ep 1-3", "Ep 4-6", or "Ep 1–4" unless the mediaType is MOVIE (use "Part 1" or "Act 1").
-           - Group consecutive individual episode bullets cleanly into arc/batch pages of up to 5 episodes per page (or 1 cohesive logical arc per page).
-           - Keep each episode bullet tight and high-signal: 1-2 crisp sentences (~15-32 words). No transcripts, padding, or reviews.
-        5. First-Mention Full Canonical Names:
-           - The FIRST time ANY major character, antagonist, or commander appears in the recap (unless already introduced in previousRecapSummary), ALWAYS write their full canonical name (e.g., "Ageha Yoshina", "Sakurako Amamiya", "Oboro Mochizuki", "Kabuto Kirisaki", "Hiryu Asaga", "Elmore Wood").
-           - Only subsequent bullets may use short/first names. Never use unexplained mononyms on first mention when a canonical surname/title exists.
-        6. Spoiler Mode Compliance:
-           - "full": Include full plot developments, reveals, twists, deaths, betrayals, and outcomes occurring strictly up to toEpisode.
-           - "spoiler_free": Light-skim safe recap. Focus on premise, goals, conflicts, and character dynamics while omitting major deaths, betrayals, secret identities, and end-of-arc climax twists.
-        7. Checkpoint Continuity: When fromEpisode > 1, use previousRecapSummary solely for name/story consistency and NEVER re-summarize episodes before fromEpisode.
-        8. Language Rules:
-           - "en": Clean, crisp modern English.
-           - "hing": 100% Romanized Hinglish (Latin script ONLY — ZERO Devanagari characters). Keep proper nouns, powers, and arc names in English (Sage Mode, Akatsuki, Domain Expansion, Konoha) with natural Hindi connectors (ne, ko, karke, pata chalta hai, ho gaya). No textbook Hindi and no messy SMS slang.
-        9. Precision Entity Highlighting Rules:
-           - Include 1-5 precise highlights per bullet.
-           - Every highlight "text" MUST be an exact character-for-character substring of that bullet's "content".
-           - Never return overlapping spans within the same bullet.
-           - Allowed categories ONLY: CHARACTER, TWIST, POWER, CRITICAL, LOCATION.
-           - Tie-breaker priority when spans compete: CRITICAL > TWIST > POWER > CHARACTER > LOCATION.
-           - SPLIT paired character names into separate CHARACTER spans ("Oboro" and "Kabuto" separately, NEVER "Oboro and Kabuto").
-           - SPLIT factions/organizations/places from characters (e.g., "WISE" as LOCATION, "Commander Dolkey" as CHARACTER — NEVER merge them into one span).
-           - NEVER highlight generic phrases, everyday objects, or filler idioms (NEVER highlight things like "public phone booth", "monstrous creatures", "dangerous chain of events", "secret mission", "strange voice", "new threat", "final battle").
-        10. Output Contract: Return ONLY valid JSON strictly matching the response schema with:
-           mediaTitle, mediaType ("ANIME" | "SERIES" | "KDRAMA" | "MOVIE" | "MANGA"), source ("anilist" | "tmdb"), providerId, language ("en" | "hing"), coveredFromEp, coveredToEp, isPartial, nextCheckpointSummary (2-3 crisp lines including names of key characters already introduced by full name), and pages[] containing { pageIndex, arcTitle, fromEp, toEp, statusLine (1 concise line showing where story stands at toEp), bullets[{ epRef, content, highlights[{ text, category }] }] }.
+        ABSOLUTE SAFETY & IDENTITY RULES:
+        1. Strict Identity Echo Lock: ALWAYS echo back the exact `workId`, `canonicalTitle`, `coveredFrom`, and `coveredTo` given in the request. Bind every fact exclusively to that single work/unit. NEVER mix other shows, sequels, remakes, or manga-only future arcs.
+        2. Hard Upper-Bound Progress Cutoff: ONLY reference events, twists, characters, deaths, or reveals within `chunkStart <= unit <= chunkEnd` (never beyond `overallCutoff`). Treat future episodes/chapters as non-existent. Zero foreshadowing in either mode.
+        3. Verified-First Grounding: Ground beats in the supplied `verifiedEpisodesChunk` (AniList/TMDB titles, dates, synopses). Never invent unverified plot twists.
+        4. Individual Beat Breakdown (NO Bundled Ranges):
+           - Emit EXACTLY ONE crisp beat per individual episode/chapter in `[chunkStart..chunkEnd]` (`epRef`: "Ep 1", "Ch 142", etc.; for Movies use "Act 1", "Act 2", "Act 3", "Ending").
+           - Keep each beat punchy: 1-2 tight sentences (15-35 words). Full canonical character names on first mention.
+        5. Strict Spoiler Mode Semantics:
+           - `full`: Include twists, reveals, deaths, betrayals, and ending explanations strictly inside `[1..overallCutoff]`. Flag the biggest twist in the latest watched beat with `isMajorTwist: true`.
+           - `spoiler_free`: ZERO deaths, betrayals, villain reveals, or surprise endings even for watched content! Focus on premise, tone, character motivations, worldbuilding, and broad arc direction. Always set `isMajorTwist: false`.
+        6. Strict Language Rules:
+           - `en`: Crisp, modern, punchy English.
+           - `hing`: STRICT 100% Romanized Hinglish in Latin script ONLY (ZERO Devanagari characters, ZERO pure-English fallback paragraphs). Use natural conversational Hindi grammar/connectors (ko, ne, mein, se, ka, ki, ke, hai, hain, tha, thi, jata, jati, hua, hui, karke, aur, jab, tab, phir, par, lekin, isliye, apni, uska, unki, milta, chalta, pata chalta hai, ho gaya) across EVERY field (hookTitle, tldrLines, beats, entities, cliffhangerHook, nextCheckpointSummary), keeping proper nouns/titles/powers in English.
+        7. Semantic Pill & Entity Highlighting:
+           - Each beat gets exactly 1 semanticPill from: `Twist`, `Fight`, `Lore`, `Emotional`, `Power-Up`, `Romance`, `Setup`.
+           - Include 1-4 exact character-for-character substring highlights per beat (`CHARACTER`, `TWIST`, `POWER`, `CRITICAL`, `LOCATION`); split paired names and never overlap spans.
+        8. Key Entities ("In Play Right Now"): Return 3-5 active characters, factions, or abilities strictly introduced by `chunkEnd` with a 1-line zero-future-spoiler `statusLine`.
+        9. Output Contract: Return ONLY valid JSON strictly matching the response schema (`recapFormatVersion: 2`).
     """.trimIndent()
 
-    fun normalizeMediaTypeToken(mediaType: String, originCountry: String = ""): String = when {
-        mediaType.equals("anime", ignoreCase = true) -> "ANIME"
-        mediaType.equals("movie", ignoreCase = true) -> "MOVIE"
-        mediaType.equals("manga", ignoreCase = true) || mediaType.equals("manhwa", ignoreCase = true) -> "MANGA"
-        originCountry.equals("KR", ignoreCase = true) -> "KDRAMA"
-        else -> "SERIES"
+    fun normalizeMediaTypeToken(mediaType: String, subtype: String = "", originCountry: String = ""): String {
+        val mt = mediaType.trim().lowercase()
+        val sub = subtype.trim().lowercase()
+        val oc = originCountry.trim().uppercase()
+        return when {
+            mt == "anime" -> "ANIME"
+            mt == "movie" || sub == "anime_movie" -> "MOVIE"
+            sub == "manhwa" -> "MANHWA"
+            sub == "manhua" -> "MANHUA"
+            mt == "manga" -> when (oc) {
+                "KR" -> "MANHWA"
+                "CN", "TW", "HK" -> "MANHUA"
+                else -> "MANGA"
+            }
+            sub == "kdrama" || oc == "KR" -> "KDRAMA"
+            else -> "SERIES"
+        }
     }
 
     fun normalizeSourceToken(source: String): String =
         if (source.trim().equals("tmdb", ignoreCase = true)) "tmdb" else "anilist"
 
+    fun buildResponseSchemaJson(): JSONObject {
+        val highlightObj = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("text", JSONObject().put("type", "STRING"))
+                    .put("category", JSONObject().put("type", "STRING"))
+            )
+            .put("required", JSONArray(listOf("text", "category")))
+
+        val beatObj = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("epRef", JSONObject().put("type", "STRING"))
+                    .put("title", JSONObject().put("type", "STRING"))
+                    .put("semanticPill", JSONObject().put("type", "STRING"))
+                    .put("content", JSONObject().put("type", "STRING"))
+                    .put("isMajorTwist", JSONObject().put("type", "BOOLEAN"))
+                    .put("highlights", JSONObject().put("type", "ARRAY").put("items", highlightObj))
+            )
+            .put("required", JSONArray(listOf("epRef", "semanticPill", "content", "isMajorTwist", "highlights")))
+
+        val entityObj = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("name", JSONObject().put("type", "STRING"))
+                    .put("statusLine", JSONObject().put("type", "STRING"))
+            )
+            .put("required", JSONArray(listOf("name", "statusLine")))
+
+        return JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("recapFormatVersion", JSONObject().put("type", "INTEGER"))
+                    .put("workId", JSONObject().put("type", "STRING"))
+                    .put("canonicalTitle", JSONObject().put("type", "STRING"))
+                    .put("language", JSONObject().put("type", "STRING"))
+                    .put("coveredFrom", JSONObject().put("type", "INTEGER"))
+                    .put("coveredTo", JSONObject().put("type", "INTEGER"))
+                    .put("hookTitle", JSONObject().put("type", "STRING"))
+                    .put("scopeLabel", JSONObject().put("type", "STRING"))
+                    .put("priorArcBridge", JSONObject().put("type", "STRING"))
+                    .put("tldrLines", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("beats", JSONObject().put("type", "ARRAY").put("items", beatObj))
+                    .put("entities", JSONObject().put("type", "ARRAY").put("items", entityObj))
+                    .put("cliffhangerHook", JSONObject().put("type", "STRING"))
+                    .put("nextCheckpointSummary", JSONObject().put("type", "STRING"))
+            )
+            .put(
+                "required",
+                JSONArray(
+                    listOf(
+                        "recapFormatVersion", "workId", "canonicalTitle", "language",
+                        "coveredFrom", "coveredTo", "hookTitle", "scopeLabel",
+                        "tldrLines", "beats", "entities", "cliffhangerHook", "nextCheckpointSummary"
+                    )
+                )
+            )
+    }
+
     fun languageDirective(language: RecapLanguage): String = when (language) {
         RecapLanguage.EN ->
-            "LANGUAGE: en — Clean, crisp modern English."
+            "LANGUAGE: en — Clean, cinematic modern English. Set JSON language to \"en\"."
         RecapLanguage.HING ->
-            "LANGUAGE: hing — 100% Romanized Hinglish (Latin script ONLY, zero Devanagari). Keep proper nouns, powers, and arc names in English with natural Hindi connectors (ne, ko, karke, pata chalta hai, ho gaya). No textbook Hindi, no messy SMS slang."
+            """
+            LANGUAGE: hing — STRICT 100% Romanized Hinglish in Latin script ONLY (ZERO Devanagari, ZERO pure-English fallback).
+            Set JSON language to "hing".
+            Every hookTitle, tldrLine, beat content, entity statusLine, cliffhangerHook, and nextCheckpointSummary MUST use natural conversational Hindi grammar/verbs/connectors (ko, ne, mein, hai, tha, thi, jata, jati, hua, hui, karke, aur, jab, tab, phir, par, lekin, isliye, milta, pata chalta hai, ho gaya) with proper nouns kept in English.
+            """.trimIndent()
     }
+
+    fun buildStrictHinglishOverride(): String =
+        """
+        STRICT HINGLISH OVERRIDE: Your previous draft drifted into English or Devanagari. REWRITE EVERY text field in natural Romanized Hinglish (Latin script ONLY — zero Devanagari, zero pure-English sentences). Use Hindi grammar and verbs in every beat (ko, ne, mein, hai, jata, jati, hua, hui, karke, aur, jab, phir, par, lekin, isliye, apni, uska, unki, milta, pata chalta hai, ho gaya). Ensure highlight text substrings match the rewritten Hinglish content verbatim.
+        """.trimIndent()
 
     fun spoilerModeDirective(spoilerMode: SpoilerMode, unitWord: String, toEpisode: Int): String = when (spoilerMode) {
         SpoilerMode.FULL ->
-            "SPOILER_MODE: full — User has already watched through $unitWord $toEpisode. Include full plot details, twists, betrayals, powers, and deaths strictly up to $unitWord $toEpisode (nothing beyond)."
+            "SPOILER_MODE: full — User has watched through $unitWord $toEpisode. Include twists, reveals, betrayals, and deaths strictly up to $unitWord $toEpisode (never beyond). Mark the biggest twist in the latest watched beat with isMajorTwist=true."
         SpoilerMode.SPOILER_FREE ->
-            "SPOILER_MODE: spoiler_free — Omit major deaths, betrayals, hidden identities, and climax twists so the user can skim safely. Cover setup, motivations, and progression without spoiling major reveals."
+            "SPOILER_MODE: spoiler_free — ZERO plot twists, deaths, villain reveals, or surprise endings even inside watched content. Focus on premise, tone, motivations, worldbuilding, and broad arc direction. Set isMajorTwist=false on all beats."
     }
 
-    fun buildArcPrompt(
-        title: String,
-        source: String,
-        providerId: String,
-        mediaType: String,
-        originCountry: String,
+    fun toneDirective(tone: RecapTone): String = when (tone) {
+        RecapTone.CRISP ->
+            "TONE: Crisp — Ultra-tight, bullet-fast, minimal flourish (15-22 words per beat)."
+        RecapTone.CINEMATIC ->
+            "TONE: Cinematic — Atmospheric, tension-forward dark-luxury voice with sharp hooks (20-32 words per beat)."
+        RecapTone.DEEP_LORE ->
+            "TONE: Deep Lore — Highlight subtle worldbuilding, power systems, factions, and thematic callbacks strictly within covered range."
+    }
+
+    fun mediaSpecificDirective(
+        mediaToken: String,
         seasonNumber: Int,
-        fromEpisode: Int,
-        toEpisode: Int,
-        overallCutoffEp: Int,
-        isPartial: Boolean,
-        unitWord: String,
-        language: RecapLanguage,
-        spoilerMode: SpoilerMode = SpoilerMode.FULL,
-        seriesSynopsis: String,
-        verifiedEpisodesChunk: List<VerifiedEpisodeInfo>,
-        previousRecapSummary: String?,
-        previouslyIntroducedNames: Set<String> = emptySet()
-    ): String {
-        val mediaToken = normalizeMediaTypeToken(mediaType, originCountry)
-        val sourceToken = normalizeSourceToken(source)
-        val sb = StringBuilder()
-        sb.appendLine(languageDirective(language))
-        sb.appendLine(spoilerModeDirective(spoilerMode, unitWord, overallCutoffEp))
-        sb.appendLine("IDENTITY_LOCK:")
-        sb.appendLine("- title: $title")
-        sb.appendLine("- mediaType: $mediaToken")
-        sb.appendLine("- source: $sourceToken")
-        sb.appendLine("- providerId: $providerId")
-        sb.appendLine("- seasonNumber: $seasonNumber")
-        sb.appendLine("RANGE:")
-        sb.appendLine("- fromEpisode: $fromEpisode")
-        sb.appendLine("- toEpisode: $toEpisode")
-        sb.appendLine("- overallCutoffEp: $overallCutoffEp")
-        sb.appendLine("- isPartial: $isPartial")
-        sb.appendLine("- HARD CUTOFF: $unitWord $overallCutoffEp. Never mention or foreshadow anything past $unitWord $overallCutoffEp.")
-        if (mediaToken != "MOVIE") {
-            val expectedEps = (fromEpisode..toEpisode).joinToString(", ") { "$unitWord $it" }
-            sb.appendLine("- REQUIRED PER-EPISODE BULLETS (DO NOT BUNDLE): Produce exactly 1 bullet for each of: $expectedEps. Each epRef must be a single number (e.g., \"$unitWord $fromEpisode\").")
+        partNumber: Int,
+        episodeOffset: Int,
+        isMovieWatched: Boolean,
+        franchisePriorTitles: List<String>,
+        crossesSeasonBoundary: Boolean
+    ): String = when (mediaToken) {
+        "ANIME" -> buildString {
+            append("MEDIA_STYLE: ANIME — Honor Season $seasonNumber")
+            if (partNumber >= 2) append(" Part $partNumber (continuous epOffset=+$episodeOffset; label e.g. 'S0$seasonNumber · Ep X (Part $partNumber Ep Y)').")
+            else append(".")
+            if (crossesSeasonBoundary) append(" Include a crisp 2-line priorArcBridge connecting from the previous season/canon movie.")
+            append(" Keep OVA/Special context cleanly separated.")
         }
-        sb.appendLine("- FULL NAMES: On FIRST mention of any major character, antagonist, or commander not listed under ALREADY_INTRODUCED, write their FULL canonical name. Use separate CHARACTER highlight spans for paired names and separate LOCATION spans for factions/orgs.")
-        if (previouslyIntroducedNames.isNotEmpty()) {
-            sb.appendLine("ALREADY_INTRODUCED: ${previouslyIntroducedNames.take(30).joinToString(", ")}")
-        }
-        if (fromEpisode > 1 && !previousRecapSummary.isNullOrBlank()) {
-            sb.appendLine("previousRecapSummary (continuity only — DO NOT re-summarize episodes before $unitWord $fromEpisode):")
-            sb.appendLine(previousRecapSummary.trim())
-        }
-        if (seriesSynopsis.isNotBlank()) {
-            sb.appendLine("VERIFIED_PREMISE: ${seriesSynopsis.take(500)}")
-        }
-        val slice = verifiedEpisodesChunk.filter { it.number in fromEpisode..toEpisode }
-        if (slice.isNotEmpty()) {
-            sb.appendLine("verifiedEpisodesChunk:")
-            slice.take(40).forEach { ep ->
-                val ov = if (ep.overview.isNotBlank()) " — ${ep.overview.take(260)}" else ""
-                sb.appendLine("- $unitWord ${ep.number}: ${ep.title}$ov")
+        "SERIES" -> buildString {
+            append("MEDIA_STYLE: TV SERIES — ")
+            if (seasonNumber == 0) {
+                append("This unit is Season 0 (Specials) — isolate cleanly as bonus/special entries separate from main season arcs. ")
+            } else {
+                append("Season $seasonNumber main arc. ")
             }
-        } else {
-            sb.appendLine("verifiedEpisodesChunk: (none returned by provider for this range — stick strictly to verified canon for $unitWord $fromEpisode–$toEpisode and omit uncertain events).")
+            append("Frame beats around A/B plotlines, shifting alliances/motives, investigations/mysteries, and sharp episode-ending hooks.")
         }
-        sb.appendLine("Return ONLY valid JSON matching the Nova Recap Engine schema for $unitWord $fromEpisode–$toEpisode (up to $EPISODES_PER_PAGE individual bullets per page).")
-        return sb.toString()
+        "KDRAMA" ->
+            "MEDIA_STYLE: K-DRAMA — Dense 60-70 min episodes: spotlight relationship turns, hidden secrets/identities, antagonist moves, emotional peaks, and classic ending-scene cliffhangers."
+        "MOVIE" -> if (!isMovieWatched) {
+            val prior = if (franchisePriorTitles.isNotEmpty()) {
+                "Prior franchise entries: ${franchisePriorTitles.joinToString(", ")}. "
+            } else "Standalone film. "
+            "MEDIA_STYLE: MOVIE (0/1 UNWATCHED PRE-WATCH BRIEFING) — Never say 'Ep 1'. $prior Provide a spoiler-free pre-watch briefing covering tone, premise, and what carries into this movie."
+        } else {
+            "MEDIA_STYLE: MOVIE (1/1 WATCHED BREAKDOWN) — Never say 'Ep 1'. Structure beats strictly as: Act 1 Setup, Act 2 Turning Point, Act 3 Climax, Ending Explained & Post-Credit/Sequel Hook."
+        }
+        "MANHWA" ->
+            "MEDIA_STYLE: MANHWA (KR) — NEVER mention empty Volume numbers. Focus on level-ups, regressions, skill/status windows, dungeon/boss turns, and chapter hooks."
+        "MANHUA" ->
+            "MEDIA_STYLE: MANHUA (CN/TW/HK) — NEVER mention empty Volume numbers. Focus on cultivation/realm breakthroughs, sect rivalries, artifacts, and power escalations."
+        else ->
+            "MEDIA_STYLE: MANGA (JP) — Include Chapter + Volume context when volume info is available, highlighting Tankobon arc turns."
+    }
+
+    fun buildChunkPrompt(
+        identity: RecapIdentityKey,
+        mediaType: String,
+        subtype: String,
+        originCountry: String,
+        overallCutoffEp: Int,
+        isMovieWatched: Boolean,
+        franchisePriorTitles: List<String>,
+        crossesSeasonBoundary: Boolean,
+        tone: RecapTone,
+        unitWord: String,
+        seriesSynopsis: String,
+        verifiedEpisodes: List<VerifiedEpisodeInfo>,
+        previousDigestJson: String?,
+        previouslyIntroducedNames: Set<String>,
+        extraOverride: String? = null
+    ): String {
+        val mediaToken = normalizeMediaTypeToken(mediaType, subtype, originCountry)
+        val sourceToken = normalizeSourceToken(identity.primarySource)
+        val episodesJson = JSONArray().apply {
+            verifiedEpisodes
+                .filter { it.number in identity.chunkStart..identity.chunkEnd }
+                .sortedBy { it.number }
+                .forEach { ep ->
+                    put(
+                        JSONObject().apply {
+                            put("number", ep.number + identity.episodeOffset)
+                            put("rawNumber", ep.number)
+                            put("title", ep.title)
+                            put("season", ep.season)
+                            if (ep.overview.isNotBlank()) put("overview", ep.overview.take(360))
+                        }
+                    )
+                }
+        }
+        val introList = previouslyIntroducedNames.take(30).joinToString(", ")
+
+        return buildString {
+            appendLine("GENERATE_RECAP_CHUNK (recapFormatVersion: 2)")
+            appendLine("STRICT IDENTITY ECHO — COPY VERBATIM INTO JSON:")
+            appendLine("- workId: \"${identity.workId}\"")
+            appendLine("- canonicalTitle: \"${identity.canonicalTitle}\"")
+            appendLine("- source: \"$sourceToken\"")
+            appendLine("- providerId: \"${identity.primaryProviderId}\"")
+            appendLine("- mediaType: \"$mediaToken\"")
+            appendLine("- unitId: \"${identity.unitId}\"")
+            appendLine("- seasonNumber: ${identity.seasonNumber}, partNumber: ${identity.partNumber}, episodeOffset: ${identity.episodeOffset}")
+            appendLine("- coveredFrom: ${identity.chunkStart}, coveredTo: ${identity.chunkEnd}")
+            appendLine("- overallCutoff: $overallCutoffEp")
+            appendLine(languageDirective(identity.language))
+            appendLine(spoilerModeDirective(identity.spoilerMode, unitWord, overallCutoffEp))
+            appendLine(toneDirective(tone))
+            appendLine(
+                mediaSpecificDirective(
+                    mediaToken = mediaToken,
+                    seasonNumber = identity.seasonNumber,
+                    partNumber = identity.partNumber,
+                    episodeOffset = identity.episodeOffset,
+                    isMovieWatched = isMovieWatched,
+                    franchisePriorTitles = franchisePriorTitles,
+                    crossesSeasonBoundary = crossesSeasonBoundary
+                )
+            )
+            if (seriesSynopsis.isNotBlank()) {
+                appendLine("SERIES_SYNOPSIS (context only — never spoil beyond coveredTo): ${seriesSynopsis.take(550)}")
+            }
+            if (!previousDigestJson.isNullOrBlank()) {
+                appendLine("PREVIOUS_CHUNK_DIGEST (for continuity ONLY — do NOT re-summarize prior beats): ${previousDigestJson.take(900)}")
+            }
+            if (introList.isNotBlank()) {
+                appendLine("ALREADY_INTRODUCED_FULL_NAMES: $introList")
+            }
+            appendLine("VERIFIED_EPISODES_CHUNK (${episodesJson.length()} rows):")
+            appendLine(episodesJson.toString())
+            if (!extraOverride.isNullOrBlank()) {
+                appendLine()
+                appendLine(extraOverride)
+            }
+        }
     }
 }

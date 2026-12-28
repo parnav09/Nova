@@ -13,9 +13,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.data.NovaRepository
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.NovaDatabase
 import com.example.data.local.SettingEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.NovaTextUtils
 import com.example.domain.UpcomingReleaseEntry
 import com.example.domain.UpcomingReleasesEngine
@@ -50,7 +50,7 @@ object ReleaseDropAlertScheduler {
 
     fun syncUpcomingAlerts(
         context: Context,
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         masterEnabled: Boolean,
         mutedItemIds: Set<String>,
         nowUtcMs: Long = NovaTextUtils.utcNowMs()
@@ -217,7 +217,8 @@ object ReleaseDropAlertScheduler {
         val muted = UpcomingReleasesEngine.parseMutedItemIds(
             dao.getSetting(UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS)
         )
-        val item = dao.getItemById(itemId) ?: return
+        val workWithUnits = dao.getWorkWithUnitsById(itemId) ?: return
+        val item = VaultWorkView(workWithUnits.work, workWithUnits.units)
         if (item.deletedAt != null) return
         if (!UpcomingReleasesEngine.shouldScheduleReleaseAlert(masterNotifOn, muted, itemId, item.status)) {
             return

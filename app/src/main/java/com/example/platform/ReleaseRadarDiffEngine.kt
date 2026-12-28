@@ -1,7 +1,7 @@
 package com.example.platform
 
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.RadarStateEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.domain.SeasonMetadataCodec
 
@@ -41,12 +41,12 @@ object ReleaseRadarDiffEngine {
     )
 
     fun prioritizeItemsForSync(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         radarByItemId: Map<String, RadarStateEntity>,
         nowMs: Long,
         forceCheckAll: Boolean = false,
         maxBatch: Int = DEFAULT_BATCH_LIMIT
-    ): List<MediaItemEntity> {
+    ): List<VaultWorkView> {
         return items
             .filter { item ->
                 val src = item.source.lowercase().trim()
@@ -59,7 +59,7 @@ object ReleaseRadarDiffEngine {
                 }
             }
             .sortedWith(
-                compareBy<MediaItemEntity>(
+                compareBy<VaultWorkView>(
                     { if (it.posterUrl.isNullOrBlank()) 0 else 1 },
                     { STATUS_PRIORITY[it.status.lowercase()] ?: 5 },
                     { radarByItemId[it.id]?.lastCheckedAt ?: it.providerSyncedAt ?: 0L }
@@ -80,7 +80,7 @@ object ReleaseRadarDiffEngine {
     }
 
     fun computeDiff(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         previousRadar: RadarStateEntity?,
         details: UnifiedMediaDetails,
         lastNotifiedFingerprint: String? = null

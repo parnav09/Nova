@@ -82,7 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.ItemTagEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.TagEntity
 import com.example.domain.CanonMode
 import com.example.domain.EmblemKind
@@ -126,7 +126,7 @@ private val DividerHairline = Color(0x18FFFFFF)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TimelinesTagsScreen(
-    allItems: List<MediaItemEntity>,
+    allItems: List<VaultWorkView>,
     tags: List<TagEntity>,
     itemTags: List<ItemTagEntity>,
     blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),

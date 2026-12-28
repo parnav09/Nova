@@ -65,7 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.NovaTextUtils
 import com.example.platform.HardwareSnapshot
 import com.example.platform.PhantomProfiler
@@ -74,6 +74,7 @@ import com.example.ui.design.SlidingSegmentedControl
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.DroppedSoftRed
 import com.example.ui.theme.FrostCyan
@@ -98,7 +99,7 @@ import java.io.File
 @Composable
 fun ProfileScreen(
     displayName: String,
-    items: List<MediaItemEntity>,
+    items: List<VaultWorkView>,
     trashCount: Int,
     unreadHealthCount: Int,
     stats: VaultStats,
@@ -154,6 +155,14 @@ fun ProfileScreen(
     verificationLastRunAt: Long? = null,
     onReviewFixesChange: (Boolean) -> Unit = {},
     onVerifyVaultNow: () -> Unit = {},
+    autoRecapOnPlusOne: Boolean = true,
+    autoRecapAllFourStreams: Boolean = true,
+    hasGeminiKey: Boolean = false,
+    hasCustomByokKey: Boolean = false,
+    maskedCustomByokKey: String = "",
+    onAutoRecapOnPlusOneChange: (Boolean) -> Unit = {},
+    onAutoRecapAllFourStreamsChange: (Boolean) -> Unit = {},
+    onOpenByokKeyDialog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -782,6 +791,87 @@ fun ProfileScreen(
                             Text(
                                 text = "Verify now",
                                 color = FrostCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5c. AI Recaps (Direct Gemini REST, Ordered 4-Stream Queue, Private BYOK Key)
+        item {
+            SettingsCard("AI Recaps") {
+                SettingsSwitchRow(
+                    title = "Auto-Recap on +1",
+                    subtitle = if (autoRecapOnPlusOne) {
+                        "Silently queues episode-locked recaps after a 5s pause."
+                    } else {
+                        "Manual only — tap Recap inside any title's Notes screen."
+                    },
+                    checked = autoRecapOnPlusOne,
+                    onCheckedChange = { enabled ->
+                        haptics.selection(view, hapticsEnabled, activeTier)
+                        onAutoRecapOnPlusOneChange(enabled)
+                    }
+                )
+                SettingsSwitchRow(
+                    title = "Auto-generate all 4 streams",
+                    subtitle = if (autoRecapAllFourStreams) {
+                        "Queues active stream first, then the remaining EN/HING Full & Safe streams."
+                    } else {
+                        "Active stream only — saves quota for slower days."
+                    },
+                    checked = autoRecapAllFourStreams,
+                    onCheckedChange = { allFour ->
+                        haptics.selection(view, hapticsEnabled, activeTier)
+                        onAutoRecapAllFourStreamsChange(allFour)
+                    }
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Gemini API Key (BYOK)",
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = when {
+                                hasCustomByokKey -> "Custom key · $maskedCustomByokKey"
+                                hasGeminiKey -> "Built-in build key active"
+                                else -> "Not configured — add a key to enable AI Recaps"
+                            },
+                            color = if (hasGeminiKey) TextTertiary else ChampagneGold,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            haptics.selection(view, hapticsEnabled, activeTier)
+                            onOpenByokKeyDialog()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        border = BorderStroke(1.dp, if (hasGeminiKey) GlassBorder else ChampagneGold.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("manage_gemini_key_button")
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (hasCustomByokKey) "Update" else if (hasGeminiKey) "Override" else "Add Key",
+                                color = if (hasGeminiKey) FrostCyan else ChampagneGold,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )

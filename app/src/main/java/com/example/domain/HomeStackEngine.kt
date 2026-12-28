@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import java.util.Locale
 
 /**
@@ -41,8 +41,8 @@ data class StackMetrics(
 sealed class HomeStackEntry {
     abstract val entryKey: String
     abstract val status: String
-    abstract val items: List<MediaItemEntity>
-    abstract val coverItem: MediaItemEntity
+    abstract val items: List<VaultWorkView>
+    abstract val coverItem: VaultWorkView
     abstract val isPinned: Boolean
     abstract val totalEpisodesWatched: Int
     abstract val totalMinutesWatched: Int
@@ -50,14 +50,14 @@ sealed class HomeStackEntry {
     abstract val latestCreatedAt: Long
 
     data class Single(
-        val item: MediaItemEntity,
+        val item: VaultWorkView,
         override val totalEpisodesWatched: Int,
         override val totalMinutesWatched: Int
     ) : HomeStackEntry() {
         override val entryKey: String get() = "single_${item.status}_${item.id}"
         override val status: String get() = item.status
-        override val items: List<MediaItemEntity> get() = listOf(item)
-        override val coverItem: MediaItemEntity get() = item
+        override val items: List<VaultWorkView> get() = listOf(item)
+        override val coverItem: VaultWorkView get() = item
         override val isPinned: Boolean get() = item.pinned
         override val latestUpdatedAt: Long get() = item.updatedAt
         override val latestCreatedAt: Long get() = item.createdAt
@@ -70,8 +70,8 @@ sealed class HomeStackEntry {
         val accentHex: String,
         val monogram: String,
         override val status: String,
-        override val items: List<MediaItemEntity>,
-        override val coverItem: MediaItemEntity,
+        override val items: List<VaultWorkView>,
+        override val coverItem: VaultWorkView,
         override val isPinned: Boolean,
         override val totalEpisodesWatched: Int,
         override val totalMinutesWatched: Int,
@@ -102,7 +102,7 @@ object HomeStackEngine {
     }
 
     private fun resolveUnifiedKeys(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         blueprintCatalog: StoryBlueprintCatalog?
     ): Pair<Map<String, String>, Map<String, SmartIdentity>> {
         val allKeys = mutableSetOf<String>()
@@ -147,7 +147,7 @@ object HomeStackEngine {
         return finalKeyByItemId to identityByItemId
     }
 
-    fun episodesWatched(item: MediaItemEntity): Int {
+    fun episodesWatched(item: VaultWorkView): Int {
         return when {
             item.isMovie -> {
                 if (item.status.equals("completed", ignoreCase = true) || item.watchCount >= 1) {
@@ -159,7 +159,7 @@ object HomeStackEngine {
         }
     }
 
-    fun minutesWatched(item: MediaItemEntity): Int {
+    fun minutesWatched(item: VaultWorkView): Int {
         val safeRuntime = TodayWatchTimeEngine.safeRuntimeMinutes(item.mediaType, item.runtimeMin)
         return if (item.isMovie) {
             when {
@@ -172,7 +172,7 @@ object HomeStackEngine {
         }
     }
 
-    private fun remainingForItem(item: MediaItemEntity): Triple<Int, Int, Int> {
+    private fun remainingForItem(item: VaultWorkView): Triple<Int, Int, Int> {
         val isUnreleased = TrackingEngine.isUnreleased(
             airingStatus = item.airingStatus,
             isOngoing = item.isOngoing,
@@ -216,7 +216,7 @@ object HomeStackEngine {
      * Computes status-aware, mixed-media metrics for any stack (Watchlist / Completed / On Hold / Dropped).
      * Episodes (`ep`) and Manga chapters (`ch`) are tracked and shown separately when present.
      */
-    fun computeMetrics(status: String, items: List<MediaItemEntity>): StackMetrics {
+    fun computeMetrics(status: String, items: List<VaultWorkView>): StackMetrics {
         val normStatus = status.lowercase(Locale.ROOT)
         var movieCount = 0
         var seriesCount = 0
@@ -441,7 +441,7 @@ object HomeStackEngine {
     }
 
     fun build(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         sortMode: String = "smart",
         stackingEnabled: Boolean = true,
         blueprintCatalog: StoryBlueprintCatalog? = null
@@ -458,7 +458,7 @@ object HomeStackEngine {
             }
         } else {
             val (unifiedKeyByItemId, identityByItemId) = resolveUnifiedKeys(items, blueprintCatalog)
-            val grouped = LinkedHashMap<Pair<String, String>, MutableList<MediaItemEntity>>()
+            val grouped = LinkedHashMap<Pair<String, String>, MutableList<VaultWorkView>>()
             val identityByKey = HashMap<Pair<String, String>, SmartIdentity>()
 
             items.forEach { item ->
@@ -525,11 +525,11 @@ object HomeStackEngine {
      * using the EXACT same unified key resolver as `build()`.
      */
     fun resolveStackItems(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         key: ActiveStackKey,
         blueprintCatalog: StoryBlueprintCatalog? = null,
         mediaTypeFilter: String = "all"
-    ): List<MediaItemEntity> {
+    ): List<VaultWorkView> {
         val statusLower = key.status.lowercase(Locale.ROOT)
         val normKey = normalizeFranchiseId(key.franchiseKey)
         val scoped = if (mediaTypeFilter.equals("all", ignoreCase = true)) {
@@ -550,7 +550,7 @@ object HomeStackEngine {
      * card and inner modal share an identical single source of truth.
      */
     fun resolveStackEntry(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         key: ActiveStackKey,
         blueprintCatalog: StoryBlueprintCatalog? = null,
         mediaTypeFilter: String = "all"
@@ -588,13 +588,13 @@ object HomeStackEngine {
     }
 
     fun orderItemsInsideStack(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         status: String
-    ): List<MediaItemEntity> {
+    ): List<VaultWorkView> {
         if (items.size <= 1) return items
         return when (status.lowercase(Locale.ROOT)) {
             "watching" -> items.sortedWith(
-                compareBy<MediaItemEntity> { !it.pinned }
+                compareBy<VaultWorkView> { !it.pinned }
                     .thenBy { item ->
                         val left = if (item.isMovie) {
                             (TodayWatchTimeEngine.safeRuntimeMinutes("movie", item.runtimeMin) - item.watchedMinutes).coerceAtLeast(0)
@@ -614,21 +614,21 @@ object HomeStackEngine {
                     .thenBy { it.title.lowercase(Locale.ROOT) }
             )
             "completed" -> items.sortedWith(
-                compareBy<MediaItemEntity> { !it.pinned }
+                compareBy<VaultWorkView> { !it.pinned }
                     .thenByDescending { it.updatedAt }
                     .thenByDescending { it.lastProgressAt }
                     .thenBy { it.releaseDate.ifBlank { "9999" } }
                     .thenBy { it.season }
             )
             "watchlist" -> items.sortedWith(
-                compareBy<MediaItemEntity> { !it.pinned }
+                compareBy<VaultWorkView> { !it.pinned }
                     .thenBy { it.sortOrder }
                     .thenBy { it.releaseDate.ifBlank { "9999" } }
                     .thenBy { it.season }
                     .thenBy { it.title.lowercase(Locale.ROOT) }
             )
             else -> items.sortedWith(
-                compareBy<MediaItemEntity> { !it.pinned }
+                compareBy<VaultWorkView> { !it.pinned }
                     .thenByDescending { it.updatedAt }
                     .thenByDescending { it.lastProgressAt }
                     .thenBy { it.title.lowercase(Locale.ROOT) }
@@ -691,7 +691,7 @@ object HomeStackEngine {
     /** Status-aware one-line summary for the Home section header. */
     fun formatSectionSummary(
         status: String,
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         entries: List<HomeStackEntry>
     ): String {
         val stackCount = entries.count { it is HomeStackEntry.Stacked }

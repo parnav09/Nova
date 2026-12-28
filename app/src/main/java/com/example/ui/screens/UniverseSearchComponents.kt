@@ -74,7 +74,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.UniversalSearchEngine
@@ -743,7 +743,7 @@ fun SearchRichPosterRow(
     item: UnifiedMediaSummary,
     query: String,
     matchedAltTitle: String?,
-    inVault: MediaItemEntity?,
+    inVault: VaultWorkView?,
     onOpen: () -> Unit,
     onQuickAdd: () -> Unit,
     modifier: Modifier = Modifier

@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import java.util.Locale
@@ -26,7 +26,7 @@ data class EnrichedTimelineHub(
     val accentHex: String,
     val monogram: String,
     val timeline: ResolvedStoryTimeline,
-    val vaultItems: List<MediaItemEntity>,
+    val vaultItems: List<VaultWorkView>,
     val nextAiringAt: Long? = null,
     val hasDropToday: Boolean = false,
     val watchingCount: Int = 0,
@@ -71,7 +71,7 @@ object StoryTimelineEngine {
     private fun verifiedRuntimeOrNull(
         isUpcoming: Boolean,
         liveRuntime: Int?,
-        localItem: MediaItemEntity?,
+        localItem: VaultWorkView?,
         blueprintRuntime: Int? = null
     ): Int? {
         if (isUpcoming) return null
@@ -151,7 +151,7 @@ object StoryTimelineEngine {
      */
     fun resolveForDetails(
         details: UnifiedMediaDetails,
-        vaultItems: List<MediaItemEntity>,
+        vaultItems: List<VaultWorkView>,
         catalog: StoryBlueprintCatalog,
         orderMode: TimelineOrderMode,
         canonMode: CanonMode,
@@ -240,7 +240,7 @@ object StoryTimelineEngine {
      * for the Timelines & Tags tab, anchoring completed prequels & movies inside the story rail.
      */
     fun groupVaultItemsForTimelines(
-        allItems: List<MediaItemEntity>,
+        allItems: List<VaultWorkView>,
         catalog: StoryBlueprintCatalog,
         orderMode: TimelineOrderMode,
         globalSkipFiller: Boolean,
@@ -252,7 +252,7 @@ object StoryTimelineEngine {
         val eligible = allItems.filter { it.status != "dropped" }
         if (eligible.isEmpty()) return emptyList()
 
-        fun rawGroupKeyFor(item: MediaItemEntity): String {
+        fun rawGroupKeyFor(item: VaultWorkView): String {
             val identity = SmartIdentityEngine.resolveForItem(item, catalog)
             val bp = catalog.findForProvider(
                 source = item.source,
@@ -281,7 +281,7 @@ object StoryTimelineEngine {
             }
         }
         val unifiedMap = FranchiseCrossCheckGate.unifyKeys(allKeys, edges)
-        fun groupKeyFor(item: MediaItemEntity): String {
+        fun groupKeyFor(item: VaultWorkView): String {
             val rk = rawKeyByItemId[item.id] ?: rawGroupKeyFor(item)
             val root = unifiedMap[rk] ?: rk
             // Prefer curated blueprint key if any member maps to a blueprint
@@ -297,7 +297,7 @@ object StoryTimelineEngine {
 
         val hubs = grouped.map { (groupKey, items) ->
             val lead = items.minWithOrNull(
-                compareBy<MediaItemEntity>(
+                compareBy<VaultWorkView>(
                     { sortableReleaseDate(it.releaseDate) },
                     { it.createdAt },
                     { it.title.lowercase(Locale.ROOT) }
@@ -469,7 +469,7 @@ object StoryTimelineEngine {
     internal fun resolveFromBlueprint(
         blueprint: StoryOrderBlueprint,
         liveByKey: Map<String, UnifiedMediaSummary>,
-        vaultItems: List<MediaItemEntity>,
+        vaultItems: List<VaultWorkView>,
         orderMode: TimelineOrderMode,
         canonMode: CanonMode,
         currentDetailKey: String?,
@@ -649,7 +649,7 @@ object StoryTimelineEngine {
         nodeId: String,
         bn: BlueprintNode,
         live: UnifiedMediaSummary?,
-        local: MediaItemEntity?,
+        local: VaultWorkView?,
         fillerRanges: List<EpisodeRange>,
         canonMode: CanonMode,
         useFullSeriesBounds: Boolean,
@@ -680,11 +680,12 @@ object StoryTimelineEngine {
         }
 
         val currentProgress = local?.primaryProgress ?: 0
+        val localTotalEp = local?.totalEpisodes
         val segCompleted = when {
             upcoming || local == null -> false
             isMovieLike -> local.status.equals("completed", ignoreCase = true)
             epEnd != null -> local.status.equals("completed", ignoreCase = true) ||
-                (local.episode >= epEnd && (local.totalEpisodes == null || epEnd < local.totalEpisodes))
+                (local.episode >= epEnd && (localTotalEp == null || epEnd < localTotalEp))
             else -> local.status.equals("completed", ignoreCase = true)
         }
 
@@ -763,7 +764,7 @@ object StoryTimelineEngine {
         universeKey: String,
         universeName: String,
         entries: List<Pair<UnifiedMediaSummary, String>>,
-        vaultItems: List<MediaItemEntity>,
+        vaultItems: List<VaultWorkView>,
         orderMode: TimelineOrderMode,
         currentDetailKey: String?,
         sourceLabel: String,
@@ -975,7 +976,7 @@ object StoryTimelineEngine {
      */
     private fun computeHubMetrics(
         timeline: ResolvedStoryTimeline,
-        vaultItems: List<MediaItemEntity>
+        vaultItems: List<VaultWorkView>
     ): HubMetrics {
         val vaultById = vaultItems.associateBy { it.id }
         var watchedMin = 0
@@ -1042,7 +1043,7 @@ object StoryTimelineEngine {
         )
     }
 
-    private fun findFallbackVaultItem(items: List<MediaItemEntity>, bn: BlueprintNode): MediaItemEntity? {
+    private fun findFallbackVaultItem(items: List<VaultWorkView>, bn: BlueprintNode): VaultWorkView? {
         return CanonicalMediaMatcher.findMatch(
             activeItems = items,
             source = bn.source,

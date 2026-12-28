@@ -91,7 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.MediaTerminology
@@ -129,7 +129,7 @@ import org.json.JSONObject
 @Composable
 fun PlusBottomSheet(
     state: PlusSheetState,
-    existingItem: MediaItemEntity?,
+    existingItem: VaultWorkView?,
     searchResults: List<UnifiedMediaSummary>,
     onSearchQuery: (String) -> Unit,
     onImportGallery: suspend (Uri) -> String?,
@@ -180,7 +180,7 @@ fun PlusBottomSheet(
         onConfirm: () -> Unit
     ) -> Unit = { _, _, _, _, cb -> cb() },
     remoteDetails: UnifiedMediaDetails? = null,
-    activeItems: List<MediaItemEntity> = emptyList(),
+    activeItems: List<VaultWorkView> = emptyList(),
     candidatePool: List<UnifiedMediaSummary> = emptyList(),
     isSearching: Boolean = false,
     completedSearchQuery: String = "",

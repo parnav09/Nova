@@ -1,7 +1,6 @@
 package com.example.data.remote
 
 import android.util.Log
-import com.example.BuildConfig
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseGraphEdge
@@ -191,9 +190,11 @@ class SingleFlightCoalescer<T> {
  * Powers anime & manga discovery, search, details, relations, multi-season chains, and airing schedules.
  */
 class AniListClient(
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val apiConfig: ApiConfigProvider = ApiConfigRegistry.current
 ) {
-    private val endpoint = "https://graphql.anilist.co"
+    private val endpoint: String
+        get() = apiConfig.aniListGraphQlUrl
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     // Comfortably under AniList's strict public ceiling (30 req/min) to prevent 30s 429 walls during multi-step builds
     private val rateLimiter = ProviderRateLimiter(minIntervalMs = 1_350L, maxRequestsPerWindow = 26, windowMs = 60_000L)
@@ -885,7 +886,7 @@ class AniListClient(
             )
         }
 
-        val proxyUrl = TmdbEndpoints.aniListProxyUrl?.takeIf { now >= proxyBypassUntilMs }
+        val proxyUrl = apiConfig.aniListProxyUrl?.takeIf { now >= proxyBypassUntilMs }
         val activeUrl = proxyUrl ?: endpoint
         val useProxy = proxyUrl != null
 
@@ -1134,7 +1135,8 @@ class AniListClient(
  * (Authorization: Bearer ...) with graceful retry/backoff and offline cache friendliness.
  */
 class TmdbClient(
-    private val httpClient: OkHttpClient = AniListClient.defaultHttpClient()
+    private val httpClient: OkHttpClient = AniListClient.defaultHttpClient(),
+    private val apiConfig: ApiConfigProvider = ApiConfigRegistry.current
 ) {
     @Volatile private var cooldownUntilMs: Long = 0L
     private val listEtagCache = ConcurrentHashMap<String, Pair<String, List<UnifiedMediaSummary>>>()
@@ -1152,7 +1154,7 @@ class TmdbClient(
 
     private val rawCredential: String
         get() = runCatching {
-            BuildConfig.TMDB_API_KEY
+            apiConfig.tmdbApiKey
                 .trim()
                 .trim('"', '\'')
                 .replace(Regex("\\s+"), "")
@@ -1180,14 +1182,14 @@ class TmdbClient(
         get() = !isPlaceholder
 
     private val baseUrl: String
-        get() = TmdbEndpoints.apiBaseUrl
+        get() = apiConfig.tmdbBaseUrl
     private val imageBaseUrl: String
-        get() = TmdbEndpoints.imageBaseUrl
+        get() = apiConfig.tmdbImageBaseUrl
     private val rateLimiter = ProviderRateLimiter(minIntervalMs = 220L, maxRequestsPerWindow = 32, windowMs = 10_000L)
     private val logTag = "NOVA_TMDB"
 
     private fun logMisconfigured(endpoint: String) {
-        Log.e(logTag, "TMDB NOT CONFIGURED for $endpoint (keyLen=${rawCredential.length}, isBearer=$isBearerToken). Set TMDB_API_KEY in Secrets / .env.")
+        Log.e(logTag, "TMDB NOT CONFIGURED for $endpoint (keyLen=${rawCredential.length}, isBearer=$isBearerToken). Configure key via ApiConfigProvider / Secrets.")
     }
 
     private fun buildRequest(pathWithQuery: String): Request {
@@ -1234,7 +1236,7 @@ class TmdbClient(
         if (!startupLogged) {
             startupLogged = true
             val mode = if (isBearerToken) "v4_bearer" else "v3_api_key"
-            Log.i(logTag, "TMDB config status: configured=$isConfigured, mode=$mode, keyLen=${rawCredential.length}, proxy=${TmdbEndpoints.isUsingProxy}, apiBase=$baseUrl, imgBase=$imageBaseUrl")
+            Log.i(logTag, "TMDB config status: configured=$isConfigured, mode=$mode, keyLen=${rawCredential.length}, proxy=${apiConfig.isUsingProxy}, apiBase=$baseUrl, imgBase=$imageBaseUrl")
         }
     }
 

@@ -14,26 +14,39 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.data.NovaRepository
+import com.example.data.TimelineBlueprintLoader
 import com.example.data.local.NovaDatabase
 import com.example.data.local.RadarStateEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.ProviderResult
 import com.example.domain.NovaTextUtils
 import com.example.domain.UpcomingReleasesEngine
 import com.example.domain.VaultVerificationEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * Smart Background Vault Verification Worker.
- *
- * - Runs periodically every 12 hours on a connected network with battery-not-low constraint.
- * - Uses small throttled batches with polite per-provider delays + jitter and immediate HTTP 429 halt.
- * - Respects "Review fixes before applying" (default ON):
- *     * ON:  Queues reviewable pending fix cards in System Health + quiet notification deep-link.
- *     * OFF: Auto-applies verified metadata fixes, re-syncs alerts & AI recap bounds, and posts brief info cards.
- * - Persists per-item check timestamps immediately so interrupted/offline runs resume seamlessly.
+ * Shared process-wide mutex preventing foreground refresh/sync calls and the unified
+ * [VaultVerificationWorker] from firing concurrent provider requests or overlapping DB writes.
+ */
+object VaultSyncLock {
+    val mutex: Mutex = Mutex()
+}
+
+/**
+ * Single Unified Background Worker for Anime Tracker Nova.
+ * Consolidates all periodic background work into one schedule:
+ * - Uses one unique WorkManager schedule (`ExistingPeriodicWorkPolicy.UPDATE`, `NetworkType.CONNECTED`).
+ * - Shares [VaultSyncLock.mutex] with foreground refresh flows.
+ * - Executes one compact edge radar digest + blueprint check, then one throttled provider batch
+ *   powering BOTH Vault metadata verification AND airing/drop alert scheduling.
+ * - Gradually links ungrouped legacy migrated works into `FranchiseGroupEntity` (max 2 per run,
+ *   zero startup API burst).
+ * - Halts remaining calls per provider immediately on HTTP `429`.
  */
 class VaultVerificationWorker(
     appContext: Context,
@@ -41,6 +54,18 @@ class VaultVerificationWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        if (!VaultSyncLock.mutex.tryLock()) {
+            Log.d(TAG, "Skipping background cycle — foreground sync currently holds VaultSyncLock")
+            return Result.success()
+        }
+        return try {
+            runUnifiedSync()
+        } finally {
+            VaultSyncLock.mutex.unlock()
+        }
+    }
+
+    private suspend fun runUnifiedSync(): Result {
         val forceCheckAll = inputData.getBoolean(KEY_FORCE_VERIFY, false)
         val db = NovaDatabase.getInstance(applicationContext)
         val dao = db.novaDao()
@@ -52,10 +77,44 @@ class VaultVerificationWorker(
                 ?.toBooleanStrictOrNull() ?: true
             val masterNotifOn = dao.getSetting(NovaRepository.KEY_NOTIF_ON)
                 ?.toBooleanStrictOrNull() ?: true
+            val timelineSagaNotifOn = repo.getTimelineSagaNotifEnabled()
             val mutedItemIds = UpcomingReleasesEngine.parseMutedItemIds(
                 dao.getSetting(UpcomingReleasesEngine.KEY_MUTED_RELEASE_IDS)
             )
-            val allActive = dao.getAllActiveItems()
+
+            // 1. Optional compact edge radar digest & blueprint reconciliation
+            runCatching {
+                val loader = TimelineBlueprintLoader(applicationContext)
+                val digestEtag = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_DIGEST_ETAG)
+                val digestVer = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_DIGEST_VER)?.toIntOrNull() ?: 0
+                val digestResult = loader.fetchRadarDigestIfProxyConfigured(digestVer, digestEtag)
+                if (digestResult != null) {
+                    val (body, newEtag) = digestResult
+                    val json = org.json.JSONObject(body)
+                    val nextVer = json.optInt("version", digestVer)
+                    val patches = TimelineBlueprintLoader.parseRadarDigestPatches(body)
+                    if (patches.isNotEmpty()) {
+                        repo.applyRadarDigestPatches(patches)
+                    }
+                    if (nextVer > digestVer) {
+                        repo.setSetting(TimelineBlueprintLoader.CACHE_KEY_DIGEST_VER, nextVer.toString())
+                    }
+                    if (!newEtag.isNullOrBlank()) {
+                        repo.setSetting(TimelineBlueprintLoader.CACHE_KEY_DIGEST_ETAG, newEtag)
+                    }
+                }
+                val catalog = repo.loadBlueprintCatalog(loader, allowRemoteSync = true)
+                repo.reconcileAndHealTimelinesFromCatalog(catalog)
+                val appliedPlans = repo.syncSavedTimelinesFromCatalog(catalog)
+                if (masterNotifOn && timelineSagaNotifOn && appliedPlans.isNotEmpty()) {
+                    appliedPlans.forEach { plan ->
+                        NotificationHelper.postTimelineUpdateAlert(applicationContext, plan)
+                    }
+                }
+            }
+
+            // 2. Single throttled batch powering BOTH metadata verification AND airing/radar alerts
+            val allActive = repo.getActiveWorksSnapshot()
             val batchLimit = if (forceCheckAll) MAX_MANUAL_BATCH else MAX_BATCH_PER_RUN
             val queue = VaultVerificationEngine.pickVerificationBatch(
                 items = allActive,
@@ -63,11 +122,6 @@ class VaultVerificationWorker(
                 maxBatch = batchLimit,
                 force = forceCheckAll
             )
-
-            if (queue.isEmpty()) {
-                repo.setSetting(NovaRepository.KEY_VERIFICATION_LAST_RUN_AT, now.toString())
-                return Result.success()
-            }
 
             val rateLimitedSources = mutableSetOf<String>()
             var transientFailures = 0
@@ -84,16 +138,16 @@ class VaultVerificationWorker(
                 try {
                     when (val res = repo.fetchScheduleLightCoalesced(src, item.providerId, item.mediaType)) {
                         is ProviderResult.Success -> {
+                            val sched = res.data
                             val eval = VaultVerificationEngine.evaluateFix(
                                 item = item,
-                                sched = res.data,
+                                sched = sched,
                                 nowMs = now,
                                 autoApplied = !reviewBeforeApply
                             )
                             val proposal = eval.proposal
                             if (proposal != null) {
                                 if (reviewBeforeApply) {
-                                    // Record check timestamp immediately without mutating user metadata
                                     repo.recordMetadataCheckOutcome(
                                         itemId = item.id,
                                         checkedAtMs = now,
@@ -119,32 +173,56 @@ class VaultVerificationWorker(
                                     checkedAtMs = now,
                                     markVerifiedFinal = eval.shouldMarkFinal
                                 )
-                                val prevRadar = dao.getRadarState(item.id)
-                                val epCount = res.data.airedCount
-                                    ?: res.data.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-                                    ?: res.data.totalEpisodes
-                                    ?: item.totalEpisodes
-                                    ?: 0
-                                dao.upsertRadarState(
-                                    RadarStateEntity(
-                                        itemId = item.id,
-                                        lastCheckedAt = now,
-                                        lastKnownEpisodeCount = epCount,
-                                        lastKnownSeasonCount = prevRadar?.lastKnownSeasonCount ?: (item.totalSeasons ?: 1),
-                                        lastNotifiedAt = prevRadar?.lastNotifiedAt
-                                    )
-                                )
+                                // Update ongoing airing schedule directly on active unit without touching user progress
+                                if (item.isOngoing || sched.isOngoing || sched.nextAiringAtUtcMs != null) {
+                                    val oldNextAt = item.nextAiringAt
+                                    val nextAt = sched.nextAiringAtUtcMs ?: oldNextAt
+                                    val changed = nextAt != item.nextAiringAt ||
+                                        sched.nextAiringEp != item.nextAiringEp ||
+                                        sched.airedCount != item.airedCount ||
+                                        (sched.airingStatus != "unknown" && sched.airingStatus != item.airingStatus)
+                                    if (changed) {
+                                        repo.syncUnitScheduleOnly(
+                                            workId = item.id,
+                                            nextAiringAt = nextAt,
+                                            nextAiringEp = sched.nextAiringEp,
+                                            airedCount = sched.airedCount,
+                                            airingStatus = sched.airingStatus,
+                                            isOngoing = sched.isOngoing,
+                                            totalEpisodes = sched.totalEpisodes,
+                                            releaseDate = sched.releaseDate,
+                                            nowMs = now
+                                        )
+                                        if (oldNextAt != null && nextAt != null && kotlin.math.abs(nextAt - oldNextAt) > 10L * 60_000L) {
+                                            ReleaseDropAlertScheduler.cancelForItem(applicationContext, item.id)
+                                        }
+                                    }
+                                }
                             }
+                            val prevRadar = dao.getRadarState(item.id)
+                            val epCount = sched.airedCount
+                                ?: sched.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+                                ?: sched.totalEpisodes
+                                ?: item.totalEpisodes
+                                ?: 0
+                            dao.upsertRadarState(
+                                RadarStateEntity(
+                                    itemId = item.id,
+                                    lastCheckedAt = now,
+                                    lastKnownEpisodeCount = epCount,
+                                    lastKnownSeasonCount = prevRadar?.lastKnownSeasonCount ?: (item.totalSeasons ?: 1),
+                                    lastNotifiedAt = prevRadar?.lastNotifiedAt
+                                )
+                            )
                         }
                         is ProviderResult.Error -> {
                             if (res.code == 429) {
-                                Log.w(TAG, "Provider '$src' returned 429; halting remaining '$src' verification calls")
+                                Log.w(TAG, "Provider '$src' returned 429; halting remaining '$src' calls")
                                 rateLimitedSources.add(src)
                                 transientFailures++
                             } else if (res.code >= 500 || res.category == "network") {
                                 transientFailures++
                             } else {
-                                // Non-transient lookup error (e.g. 404/removed): still stamp check time to avoid hot loops
                                 repo.recordMetadataCheckOutcome(
                                     itemId = item.id,
                                     checkedAtMs = now,
@@ -156,25 +234,31 @@ class VaultVerificationWorker(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Vault verification skipped item ${item.id}: ${t.message}")
+                    Log.w(TAG, "Verification skipped item ${item.id}: ${t.message}")
                     transientFailures++
                 }
 
-                // Polite spacing + jitter between provider requests
                 val baseDelay = if (src == "anilist") 700L else 350L
                 delay(baseDelay + Random.nextLong(80L, 260L))
             }
 
-            if (autoAppliedFixes > 0) {
-                val refreshedItems = dao.getAllActiveItems()
-                ReleaseDropAlertScheduler.syncUpcomingAlerts(
-                    applicationContext,
-                    refreshedItems,
-                    masterNotifOn,
-                    mutedItemIds,
-                    now
-                )
+            // 3. Gradual background FranchiseGroup linking (max 2 ungrouped works per run, rate-limit safe)
+            if (rateLimitedSources.isEmpty()) {
+                runCatching {
+                    val linked = repo.linkGradualFranchiseBatch(maxItems = 2, rateLimitedSources = rateLimitedSources)
+                    if (linked > 0) Log.d(TAG, "Gradually linked $linked migrated works to FranchiseGroups")
+                }
             }
+
+            // 4. Re-sync drop alerts against fresh 3-Layer rows
+            val refreshedItems: List<VaultWorkView> = repo.getActiveWorksSnapshot()
+            ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                context = applicationContext,
+                items = refreshedItems,
+                masterEnabled = masterNotifOn,
+                mutedItemIds = mutedItemIds,
+                nowUtcMs = NovaTextUtils.utcNowMs()
+            )
 
             if (reviewBeforeApply && newlyQueuedFixes > 0) {
                 val totalPending = dao.countOpenLogsByCategory(VaultVerificationEngine.CATEGORY_FIX_PENDING)
@@ -198,7 +282,7 @@ class VaultVerificationWorker(
 
             repo.setSetting(NovaRepository.KEY_VERIFICATION_LAST_RUN_AT, now.toString())
 
-            if (rateLimitedSources.isNotEmpty() || (transientFailures > 0 && newlyQueuedFixes == 0 && autoAppliedFixes == 0)) {
+            if (rateLimitedSources.isNotEmpty() || (transientFailures > 0 && queue.isNotEmpty() && newlyQueuedFixes == 0 && autoAppliedFixes == 0 && transientFailures >= queue.size)) {
                 Result.retry()
             } else {
                 Result.success()
@@ -213,19 +297,56 @@ class VaultVerificationWorker(
 
     companion object {
         private const val TAG = "VaultVerifyWorker"
-        private const val UNIQUE_PERIODIC = "nova_vault_verification_periodic"
-        private const val UNIQUE_NOW = "nova_vault_verification_now"
+        const val UNIQUE_PERIODIC = "nova_vault_verification_periodic"
+        const val UNIQUE_NOW = "nova_vault_verification_now"
         private const val KEY_FORCE_VERIFY = "force_verify_all"
-        private const val MAX_BATCH_PER_RUN = 10
+        private const val MAX_BATCH_PER_RUN = 12
         private const val MAX_MANUAL_BATCH = 25
 
+        private val LEGACY_UNIQUE_WORK_NAMES = listOf(
+            "nova_release_radar_periodic",
+            "nova_release_radar_manual",
+            "nova_ongoing_tracker_periodic",
+            "nova_ongoing_tracker_manual"
+        )
+
+        /** Cancels all retired legacy background worker schedules cleanly on startup. */
+        fun cancelLegacyWorkers(context: Context) {
+            runCatching {
+                val wm = WorkManager.getInstance(context)
+                LEGACY_UNIQUE_WORK_NAMES.forEach { name ->
+                    wm.cancelUniqueWork(name)
+                }
+            }
+        }
+
+        fun getDeviceJitterSeed(context: Context): String {
+            val prefs = context.getSharedPreferences("nova_sync_meta", Context.MODE_PRIVATE)
+            return prefs.getString("device_jitter_seed", null) ?: run {
+                val created = UUID.randomUUID().toString()
+                prefs.edit().putString("device_jitter_seed", created).apply()
+                created
+            }
+        }
+
+        fun computeDeviceJitterMinutes(context: Context): Long {
+            val seed = getDeviceJitterSeed(context)
+            return (seed.hashCode().toLong() and 0x7FFFFFFFL) % 90L
+        }
+
         fun schedulePeriodic(context: Context) {
+            cancelLegacyWorkers(context)
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresBatteryNotLow(true)
                 .build()
-            val jitterMinutes = ReleaseRadarWorker.computeDeviceJitterMinutes(context)
-            val request = PeriodicWorkRequestBuilder<VaultVerificationWorker>(12, TimeUnit.HOURS)
+            val jitterMinutes = computeDeviceJitterMinutes(context)
+            val request = PeriodicWorkRequestBuilder<VaultVerificationWorker>(
+                repeatInterval = 12L,
+                repeatIntervalTimeUnit = TimeUnit.HOURS,
+                flexTimeInterval = 2L,
+                flexTimeIntervalUnit = TimeUnit.HOURS
+            )
                 .setConstraints(constraints)
                 .setInitialDelay(jitterMinutes, TimeUnit.MINUTES)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
@@ -233,7 +354,7 @@ class VaultVerificationWorker(
             runCatching {
                 WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                     UNIQUE_PERIODIC,
-                    ExistingPeriodicWorkPolicy.KEEP,
+                    ExistingPeriodicWorkPolicy.UPDATE,
                     request
                 )
             }

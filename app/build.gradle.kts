@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -20,6 +21,27 @@ android {
     versionName = "2.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val geminiApiKeyRaw: String = run {
+      val fromEnv = System.getenv("GEMINI_API_KEY")?.trim().orEmpty()
+      if (fromEnv.isNotEmpty()) return@run fromEnv
+      val fromProp = (project.findProperty("GEMINI_API_KEY") as? String)?.trim().orEmpty()
+      if (fromProp.isNotEmpty()) return@run fromProp
+      val localPropsFile = rootProject.file("local.properties")
+      if (localPropsFile.isFile) {
+        val props = Properties()
+        localPropsFile.inputStream().use { props.load(it) }
+        val fromLocal = props.getProperty("GEMINI_API_KEY")?.trim().orEmpty()
+        if (fromLocal.isNotEmpty()) return@run fromLocal
+      }
+      ""
+    }
+    val escapedGeminiKey = geminiApiKeyRaw
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+      .replace("\n", "")
+      .replace("\r", "")
+    buildConfigField("String", "GEMINI_API_KEY", "\"$escapedGeminiKey\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -76,6 +98,7 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("GEMINI_API_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.LightweightAiringSchedule
 import org.json.JSONArray
 import org.json.JSONObject
@@ -151,7 +151,7 @@ object VaultVerificationEngine {
         }
     }
 
-    fun isSupportedProviderItem(item: MediaItemEntity): Boolean {
+    fun isSupportedProviderItem(item: VaultWorkView): Boolean {
         val src = item.source.trim().lowercase()
         val type = item.mediaType.trim().lowercase()
         if (src !in setOf("anilist", "tmdb")) return false
@@ -160,14 +160,15 @@ object VaultVerificationEngine {
         return type in setOf("anime", "series")
     }
 
-    fun isActivelyAiringLike(item: MediaItemEntity, nowMs: Long): Boolean {
+    fun isActivelyAiringLike(item: VaultWorkView, nowMs: Long): Boolean {
         val st = item.airingStatus.trim().lowercase()
+        val nextAt = item.nextAiringAt
         return item.isOngoing ||
             st in setOf("airing", "releasing", "ongoing") ||
-            (item.nextAiringAt != null && item.nextAiringAt > nowMs)
+            (nextAt != null && nextAt > nowMs)
     }
 
-    fun classifyTier(item: MediaItemEntity, nowMs: Long): VerificationTier {
+    fun classifyTier(item: VaultWorkView, nowMs: Long): VerificationTier {
         if (item.deletedAt != null) return VerificationTier.FINAL_SKIP
         if (item.metadataLock) return VerificationTier.LOCKED_SKIP
         if (!isSupportedProviderItem(item)) return VerificationTier.FINAL_SKIP
@@ -183,7 +184,7 @@ object VaultVerificationEngine {
     }
 
     fun isDueForCheck(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         nowMs: Long,
         force: Boolean = false
     ): Boolean {
@@ -205,15 +206,15 @@ object VaultVerificationEngine {
     }
 
     fun pickVerificationBatch(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         nowMs: Long,
         maxBatch: Int,
         force: Boolean = false
-    ): List<MediaItemEntity> {
+    ): List<VaultWorkView> {
         return items
             .filter { isDueForCheck(it, nowMs, force) }
             .sortedWith(
-                compareBy<MediaItemEntity> { item ->
+                compareBy<VaultWorkView> { item ->
                     when (classifyTier(item, nowMs)) {
                         VerificationTier.ONGOING_DAILY -> 0
                         VerificationTier.ONE_TIME_PASS -> if (item.status in setOf("watching", "watchlist")) 1 else 2
@@ -225,7 +226,7 @@ object VaultVerificationEngine {
     }
 
     /**
-     * Evaluates a live provider schedule against the stored [MediaItemEntity].
+     * Evaluates a live provider schedule against the stored [VaultWorkView].
      * Returns null when metadata already matches cleanly.
      *
      * Also returns [shouldMarkFinal] = true when the provider reports a finished/cancelled/ended
@@ -237,7 +238,7 @@ object VaultVerificationEngine {
     )
 
     fun evaluateFix(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         sched: LightweightAiringSchedule,
         nowMs: Long,
         autoApplied: Boolean

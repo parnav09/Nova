@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.NovaTextUtils
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,19 +9,19 @@ import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * Backup & Restore v2 engine:
- * - Tamper-evident NOVA-VAULT-BACKUP-V2 envelope with unique UUID and SHA-256 checksum
- *   computed over a deterministic canonical representation of the `payload` object.
- * - Strictly rejects unrelated, fabricated, or checksum-mismatched JSON before any DB write.
- * - Accepts authentic legacy v1 backups (`appIdentity == "nova-anime-tracker"`, `schemaVersion == 1`).
- * - Excludes volatile cache/rollback keys (e.g., `pre_restore_snapshot`) to eliminate 2^N bloat.
- * - Preserves valid JSON-encoded settings verbatim instead of mangling them as plain text.
- * - Covers 100% of user data: items (incl. userRating/providerSyncedAt/providerMissing/schemaVer),
- *   tags, itemTags, links, notes, progressLogs, ghostMemory, franchises, radarStates, drafts, settings.
+ * Backup & Restore v3 engine (Unified 3-Layer Backend):
+ * - Exports tamper-evident `NOVA-VAULT-BACKUP-V3` envelope containing `franchiseGroups`,
+ *   `vaultWorks`, and `seasonUnits` (plus tags, links, notes, AI recaps, logs, ghostMemory,
+ *   radarStates, drafts, and clean settings) with deterministic RFC 8259 SHA-256 checksum.
+ * - Backward-compatible import automatically upgrades authentic `NOVA-VAULT-BACKUP-V2`
+ *   (strict SHA-256 verified) and authentic legacy `v1` backups (`nova-anime-tracker`)
+ *   into deduplicated 3-Layer records without losing notes, AI recaps, or progress history.
  */
 data class BackupPayload(
     val schemaVersion: Int,
-    val items: List<MediaItemEntity>,
+    val franchiseGroups: List<FranchiseGroupEntity>,
+    val vaultWorks: List<VaultWorkEntity>,
+    val seasonUnits: List<SeasonUnitEntity>,
     val tags: List<TagEntity>,
     val itemTags: List<ItemTagEntity>,
     val links: List<ItemLinkEntity>,
@@ -28,11 +29,11 @@ data class BackupPayload(
     val progressLogs: List<ProgressLogEntity>,
     val ghostMemory: List<GhostMemoryEntity>,
     val settings: List<SettingEntity>,
-    val franchises: List<FranchiseEntity> = emptyList(),
     val radarStates: List<RadarStateEntity> = emptyList(),
     val drafts: List<DraftEntity> = emptyList(),
     val backupId: String = "",
     val isLegacyV1: Boolean = false,
+    val isConvertedFromV2: Boolean = false,
     val exportTimeUtc: Long = 0L,
     val includesNotes: Boolean = true
 )
@@ -43,10 +44,12 @@ sealed class BackupParseResult {
 }
 
 object BackupEngine {
-    const val FORMAT_SIGNATURE = "NOVA-VAULT-BACKUP-V2"
+    const val FORMAT_SIGNATURE_V3 = "NOVA-VAULT-BACKUP-V3"
+    const val FORMAT_SIGNATURE_V2 = "NOVA-VAULT-BACKUP-V2"
+    const val FORMAT_SIGNATURE = FORMAT_SIGNATURE_V3
     const val APP_IDENTITY = "nova-anime-tracker"
     const val APP_PACKAGE_ID = "com.aistudio.animetrackernova"
-    const val CURRENT_SCHEMA_VERSION = 2
+    const val CURRENT_SCHEMA_VERSION = 3
     const val INTEGRITY_ALGO = "SHA-256"
 
     private val EXCLUDED_SETTING_KEYS = setOf(
@@ -57,23 +60,21 @@ object BackupEngine {
         "timeline_blueprints_etag",
         "discovery_bundle_etag",
         "discovery_bundle_ver",
-        "ongoing_tracker_last_run_at",
         "pending_offline_sync_flag",
         "last_auto_sweep_at",
         "smart_tag_backfill_ver",
-        "radar_last_run_at",
         "tag_schema_ver",
         "first_launch_done",
         "reminder_dismissals",
         "last_backup_at",
         "timeline_skip_filler",
-        "timeline_filler_overrides_json"
+        "timeline_filler_overrides_json",
+        "backend_schema_version"
     )
 
     private val EXCLUDED_SETTING_PREFIXES = listOf(
         "quarantine_",
         "radar_fp:",
-        "ongoing_alert:",
         "timeline_recheck:",
         "timeline_blueprints_",
         "radar_digest_",
@@ -90,7 +91,7 @@ object BackupEngine {
     fun canonicalProviderKey(source: String, providerId: String): String? {
         val cleanSource = source.trim().lowercase()
         val cleanId = providerId.trim()
-        if (cleanId.isEmpty() || cleanSource == "custom") return null
+        if (cleanId.isEmpty() || cleanSource == "custom" || cleanId.startsWith("custom:") || cleanId.startsWith("local:")) return null
         return "$cleanSource:$cleanId"
     }
 
@@ -107,7 +108,9 @@ object BackupEngine {
     }
 
     fun serialize(
-        items: List<MediaItemEntity>,
+        vaultWorks: List<VaultWorkEntity>,
+        seasonUnits: List<SeasonUnitEntity>,
+        franchiseGroups: List<FranchiseGroupEntity>,
         tags: List<TagEntity>,
         itemTags: List<ItemTagEntity>,
         links: List<ItemLinkEntity>,
@@ -117,7 +120,6 @@ object BackupEngine {
         settings: List<SettingEntity>,
         appVersion: String = "1.0.0",
         nowUtcMs: Long = NovaTextUtils.utcNowMs(),
-        franchises: List<FranchiseEntity> = emptyList(),
         radarStates: List<RadarStateEntity> = emptyList(),
         drafts: List<DraftEntity> = emptyList(),
         backupId: String = UUID.randomUUID().toString(),
@@ -127,66 +129,110 @@ object BackupEngine {
         val exportedNotes = if (includeNotes) notes else emptyList()
 
         val payload = JSONObject()
-        payload.put("items", JSONArray().apply {
-            items.forEach { item ->
+        payload.put("franchiseGroups", JSONArray().apply {
+            franchiseGroups.forEach { g ->
                 put(JSONObject().apply {
-                    put("id", item.id)
-                    put("source", item.source)
-                    put("providerId", item.providerId)
-                    put("mediaType", item.mediaType)
-                    put("title", item.title)
-                    put("titleNorm", item.titleNorm)
-                    put("altTitlesJson", item.altTitlesJson)
-                    put("status", item.status)
-                    put("holdReason", item.holdReason)
-                    put("isOngoing", item.isOngoing)
-                    put("trackingMode", item.trackingMode)
-                    put("season", item.season)
-                    put("episode", item.episode)
-                    put("totalEpisodes", item.totalEpisodes ?: JSONObject.NULL)
-                    put("airedCount", item.airedCount ?: JSONObject.NULL)
-                    put("totalSeasons", item.totalSeasons ?: JSONObject.NULL)
-                    put("seasonCountsJson", item.seasonCountsJson)
-                    put("chapter", item.chapter)
-                    put("volume", item.volume)
-                    put("totalChapters", item.totalChapters ?: JSONObject.NULL)
-                    put("watchCount", item.watchCount)
-                    put("runtimeMin", item.runtimeMin)
-                    put("runtimeSource", item.runtimeSource)
-                    put("runtimeUserOverride", item.runtimeUserOverride ?: JSONObject.NULL)
-                    put("subtype", item.subtype)
-                    put("originCountry", item.originCountry)
-                    put("network", item.network)
-                    put("genresJson", item.genresJson)
-                    put("studio", item.studio)
-                    put("releaseDate", item.releaseDate)
-                    put("airingStatus", item.airingStatus)
-                    put("hook", item.hook)
-                    put("synopsis", item.synopsis)
-                    put("publicRating", cleanFloatDouble(item.publicRating))
-                    put("posterUrl", item.posterUrl ?: JSONObject.NULL)
-                    put("backdropUrl", item.backdropUrl ?: JSONObject.NULL)
-                    put("posterKind", item.posterKind)
-                    put("accentA", item.accentA ?: JSONObject.NULL)
-                    put("accentB", item.accentB ?: JSONObject.NULL)
-                    put("nextAiringAt", item.nextAiringAt ?: JSONObject.NULL)
-                    put("nextAiringEp", item.nextAiringEp ?: JSONObject.NULL)
-                    put("franchiseId", item.franchiseId ?: JSONObject.NULL)
-                    put("pinned", item.pinned)
-                    put("sortOrder", item.sortOrder)
-                    put("userRating", cleanFloatDouble(item.userRating))
-                    put("notesPageLimit", item.notesPageLimit)
-                    put("createdAt", item.createdAt)
-                    put("updatedAt", item.updatedAt)
-                    put("lastProgressAt", item.lastProgressAt)
-                    put("deletedAt", item.deletedAt ?: JSONObject.NULL)
-                    put("trashExpiresAt", item.trashExpiresAt ?: JSONObject.NULL)
-                    put("providerSyncedAt", item.providerSyncedAt ?: JSONObject.NULL)
-                    put("providerMissing", item.providerMissing)
-                    put("lastMetadataCheckAt", item.lastMetadataCheckAt)
-                    put("isMetadataVerifiedFinal", item.isMetadataVerifiedFinal)
-                    put("metadataLock", item.metadataLock)
-                    put("schemaVer", item.schemaVer)
+                    put("groupId", g.groupId)
+                    put("groupKey", g.groupKey)
+                    put("name", g.name)
+                    put("bannerUrl", g.bannerUrl ?: JSONObject.NULL)
+                    put("tmdbCollectionId", g.tmdbCollectionId ?: JSONObject.NULL)
+                    put("createdAt", g.createdAt)
+                    put("updatedAt", g.updatedAt)
+                })
+            }
+        })
+
+        payload.put("vaultWorks", JSONArray().apply {
+            vaultWorks.forEach { w ->
+                put(JSONObject().apply {
+                    put("workId", w.workId)
+                    put("primarySource", w.primarySource)
+                    put("primaryProviderId", w.primaryProviderId)
+                    put("mediaType", w.mediaType)
+                    put("title", w.title)
+                    put("titleNorm", w.titleNorm)
+                    put("altTitlesJson", w.altTitlesJson)
+                    put("status", w.status)
+                    put("holdReason", w.holdReason)
+                    put("isOngoing", w.isOngoing)
+                    put("trackingMode", w.trackingMode)
+                    put("activeSeasonNumber", w.activeSeasonNumber)
+                    put("activePartNumber", w.activePartNumber)
+                    put("rolledProgress", w.rolledProgress)
+                    put("rolledTotal", w.rolledTotal ?: JSONObject.NULL)
+                    put("rolledAiredCount", w.rolledAiredCount ?: JSONObject.NULL)
+                    put("totalSeasons", w.totalSeasons ?: JSONObject.NULL)
+                    put("seasonCountsJson", w.seasonCountsJson)
+                    put("watchCount", w.watchCount)
+                    put("runtimeMin", w.runtimeMin)
+                    put("runtimeSource", w.runtimeSource)
+                    put("runtimeUserOverride", w.runtimeUserOverride ?: JSONObject.NULL)
+                    put("subtype", w.subtype)
+                    put("originCountry", w.originCountry)
+                    put("network", w.network)
+                    put("genresJson", w.genresJson)
+                    put("studio", w.studio)
+                    put("releaseDate", w.releaseDate)
+                    put("airingStatus", w.airingStatus)
+                    put("hook", w.hook)
+                    put("synopsis", w.synopsis)
+                    put("publicRating", cleanFloatDouble(w.publicRating))
+                    put("posterUrl", w.posterUrl ?: JSONObject.NULL)
+                    put("backdropUrl", w.backdropUrl ?: JSONObject.NULL)
+                    put("posterKind", w.posterKind)
+                    put("accentA", w.accentA ?: JSONObject.NULL)
+                    put("accentB", w.accentB ?: JSONObject.NULL)
+                    put("nextAiringAt", w.nextAiringAt ?: JSONObject.NULL)
+                    put("nextAiringEp", w.nextAiringEp ?: JSONObject.NULL)
+                    put("franchiseGroupId", w.franchiseGroupId ?: JSONObject.NULL)
+                    put("tmdbCollectionId", w.tmdbCollectionId ?: JSONObject.NULL)
+                    put("pinned", w.pinned)
+                    put("sortOrder", w.sortOrder)
+                    put("userRating", cleanFloatDouble(w.userRating))
+                    put("notesPageLimit", w.notesPageLimit)
+                    put("createdAt", w.createdAt)
+                    put("updatedAt", w.updatedAt)
+                    put("lastProgressAt", w.lastProgressAt)
+                    put("deletedAt", w.deletedAt ?: JSONObject.NULL)
+                    put("trashExpiresAt", w.trashExpiresAt ?: JSONObject.NULL)
+                    put("providerSyncedAt", w.providerSyncedAt ?: JSONObject.NULL)
+                    put("providerMissing", w.providerMissing)
+                    put("lastMetadataCheckAt", w.lastMetadataCheckAt)
+                    put("isMetadataVerifiedFinal", w.isMetadataVerifiedFinal)
+                    put("metadataLock", w.metadataLock)
+                    put("schemaVer", CURRENT_SCHEMA_VERSION)
+                })
+            }
+        })
+
+        payload.put("seasonUnits", JSONArray().apply {
+            seasonUnits.forEach { u ->
+                put(JSONObject().apply {
+                    put("unitId", u.unitId)
+                    put("parentWorkId", u.parentWorkId)
+                    put("providerId", u.providerId)
+                    put("unitType", u.unitType)
+                    put("seasonNumber", u.seasonNumber)
+                    put("partNumber", u.partNumber)
+                    put("title", u.title)
+                    put("episodeOffset", u.episodeOffset)
+                    put("watchedCount", u.watchedCount)
+                    put("totalEpisodes", u.totalEpisodes ?: JSONObject.NULL)
+                    put("airedCount", u.airedCount ?: JSONObject.NULL)
+                    put("volumesRead", u.volumesRead ?: JSONObject.NULL)
+                    put("totalVolumes", u.totalVolumes ?: JSONObject.NULL)
+                    put("runtimeMin", u.runtimeMin)
+                    put("airingStatus", u.airingStatus)
+                    put("isOngoing", u.isOngoing)
+                    put("nextAiringAt", u.nextAiringAt ?: JSONObject.NULL)
+                    put("nextAiringEp", u.nextAiringEp ?: JSONObject.NULL)
+                    put("releaseDate", u.releaseDate)
+                    put("unitStatus", u.unitStatus)
+                    put("watchCount", u.watchCount)
+                    put("isActive", u.isActive)
+                    put("sortOrder", u.sortOrder)
+                    put("updatedAt", u.updatedAt)
                 })
             }
         })
@@ -269,17 +315,6 @@ object BackupEngine {
             }
         })
 
-        payload.put("franchises", JSONArray().apply {
-            franchises.forEach { f ->
-                put(JSONObject().apply {
-                    put("id", f.id)
-                    put("name", f.name)
-                    put("bannerUrl", f.bannerUrl ?: JSONObject.NULL)
-                    put("createdAt", f.createdAt)
-                })
-            }
-        })
-
         payload.put("radarStates", JSONArray().apply {
             radarStates.forEach { r ->
                 put(JSONObject().apply {
@@ -315,7 +350,7 @@ object BackupEngine {
         val checksum = computeSha256Hex(canonicalJson(payload))
 
         val root = JSONObject()
-        root.put("formatSignature", FORMAT_SIGNATURE)
+        root.put("formatSignature", FORMAT_SIGNATURE_V3)
         root.put("appIdentity", APP_IDENTITY)
         root.put("appPackageId", APP_PACKAGE_ID)
         root.put("backupId", backupId)
@@ -328,11 +363,13 @@ object BackupEngine {
         root.put(
             "counts",
             JSONObject().apply {
-                put("items", items.size)
+                put("vaultWorks", vaultWorks.size)
+                put("seasonUnits", seasonUnits.size)
+                put("franchiseGroups", franchiseGroups.size)
+                put("items", vaultWorks.size)
                 put("tags", tags.size)
                 put("notes", exportedNotes.size)
                 put("progressLogs", progressLogs.size)
-                put("franchises", franchises.size)
                 put("radarStates", radarStates.size)
                 put("drafts", drafts.size)
                 put("settings", exportableSettings.size)
@@ -351,114 +388,372 @@ object BackupEngine {
 
         val signature = root.optString("formatSignature", "")
         val identity = root.optString("appIdentity", "")
+        val now = NovaTextUtils.utcNowMs()
 
         val dataObj: JSONObject
         val schemaVersion: Int
         val backupId: String
         val isLegacyV1: Boolean
+        val isConvertedFromV2: Boolean
 
-        if (signature.isNotEmpty()) {
-            // Strict NOVA v2 envelope verification
-            if (signature != FORMAT_SIGNATURE) {
+        when {
+            signature == FORMAT_SIGNATURE_V3 || signature == FORMAT_SIGNATURE_V2 -> {
+                if (identity != APP_IDENTITY || root.optString("appPackageId", "") != APP_PACKAGE_ID) {
+                    return BackupParseResult.Invalid("Backup identity mismatch", code = "foreign")
+                }
+                val parsedVer = root.optInt("schemaVersion", -1)
+                val expectedVer = if (signature == FORMAT_SIGNATURE_V3) 3 else 2
+                if (parsedVer != expectedVer) {
+                    return BackupParseResult.Invalid(
+                        "Unsupported backup schema version ($parsedVer)",
+                        code = "unsupported_version"
+                    )
+                }
+                val algo = root.optString("integrityAlgo", "")
+                val expectedChecksum = root.optString("checksum", "").trim().lowercase()
+                if (algo != INTEGRITY_ALGO || expectedChecksum.length != 64) {
+                    return BackupParseResult.Invalid(
+                        "Missing or invalid SHA-256 integrity header",
+                        code = "tampered"
+                    )
+                }
+                val payloadObj = root.optJSONObject("payload")
+                    ?: return BackupParseResult.Invalid("Missing backup payload object", code = "malformed")
+
+                val actualChecksum = computeSha256Hex(canonicalJson(payloadObj))
+                if (!constantTimeEquals(actualChecksum, expectedChecksum)) {
+                    return BackupParseResult.Invalid(
+                        "Checksum mismatch — file was altered or corrupted",
+                        code = "tampered"
+                    )
+                }
+                dataObj = payloadObj
+                schemaVersion = parsedVer
+                backupId = NovaTextUtils.sanitizePlainText(root.optString("backupId", ""))
+                isLegacyV1 = false
+                isConvertedFromV2 = (signature == FORMAT_SIGNATURE_V2)
+            }
+            signature.isNotEmpty() -> {
+                return BackupParseResult.Invalid("Unrecognized backup signature ($signature)", code = "foreign")
+            }
+            identity == APP_IDENTITY && root.optInt("schemaVersion", 1) == 1 && root.has("items") -> {
+                dataObj = root
+                schemaVersion = 1
+                backupId = ""
+                isLegacyV1 = true
+                isConvertedFromV2 = false
+            }
+            else -> {
                 return BackupParseResult.Invalid(
-                    "Unrecognized backup signature ($signature)",
+                    "File is not a genuine Anime Tracker Nova backup",
                     code = "foreign"
                 )
             }
-            if (identity != APP_IDENTITY || root.optString("appPackageId", "") != APP_PACKAGE_ID) {
-                return BackupParseResult.Invalid(
-                    "Backup identity mismatch",
-                    code = "foreign"
-                )
-            }
-            val parsedVer = root.optInt("schemaVersion", -1)
-            if (parsedVer != CURRENT_SCHEMA_VERSION) {
-                return BackupParseResult.Invalid(
-                    "Unsupported backup schema version ($parsedVer)",
-                    code = "unsupported_version"
-                )
-            }
-            val algo = root.optString("integrityAlgo", "")
-            val expectedChecksum = root.optString("checksum", "").trim().lowercase()
-            if (algo != INTEGRITY_ALGO || expectedChecksum.length != 64) {
-                return BackupParseResult.Invalid(
-                    "Missing or invalid SHA-256 integrity header",
-                    code = "tampered"
-                )
-            }
-            val payloadObj = root.optJSONObject("payload")
-                ?: return BackupParseResult.Invalid("Missing backup payload object", code = "malformed")
-
-            val actualChecksum = computeSha256Hex(canonicalJson(payloadObj))
-            if (!constantTimeEquals(actualChecksum, expectedChecksum)) {
-                return BackupParseResult.Invalid(
-                    "Checksum mismatch — file was altered or corrupted",
-                    code = "tampered"
-                )
-            }
-
-            dataObj = payloadObj
-            schemaVersion = parsedVer
-            backupId = NovaTextUtils.sanitizePlainText(root.optString("backupId", ""))
-            isLegacyV1 = false
-        } else if (identity == APP_IDENTITY && root.optInt("schemaVersion", 1) == 1 && root.has("items")) {
-            // Authentic legacy v1 backup support (no loose fallback for foreign JSON!)
-            dataObj = root
-            schemaVersion = 1
-            backupId = ""
-            isLegacyV1 = true
-        } else {
-            return BackupParseResult.Invalid(
-                "File is not a genuine Anime Tracker Nova backup",
-                code = "foreign"
-            )
         }
 
-        val itemsArr = dataObj.optJSONArray("items")
-            ?: return BackupParseResult.Invalid("Missing items array", code = "malformed")
+        val franchiseGroups = mutableListOf<FranchiseGroupEntity>()
+        val vaultWorks = mutableListOf<VaultWorkEntity>()
+        val seasonUnits = mutableListOf<SeasonUnitEntity>()
+        val remapWorkIds = mutableMapOf<String, String>()
 
-        val now = NovaTextUtils.utcNowMs()
-        val items = mutableListOf<MediaItemEntity>()
-        for (i in 0 until itemsArr.length()) {
-            val o = itemsArr.optJSONObject(i) ?: continue
-            val title = NovaTextUtils.sanitizePlainText(o.optString("title", ""))
-            if (title.isEmpty()) continue
-            val mediaType = o.optString("mediaType", "anime").lowercase()
-            val status = o.optString("status", "watchlist").lowercase()
-            val id = o.optString("id", "").ifBlank { UUID.randomUUID().toString() }
-            items.add(
-                MediaItemEntity(
+        if (schemaVersion == 3) {
+            // Native 3-Layer V3 parse
+            dataObj.optJSONArray("franchiseGroups")?.let { arr ->
+                val seenKeys = mutableSetOf<String>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val groupId = o.optString("groupId", "").ifBlank { UUID.randomUUID().toString() }
+                    val name = NovaTextUtils.sanitizePlainText(o.optString("name", "")).ifBlank { continue }
+                    var groupKey = NovaTextUtils.sanitizePlainText(o.optString("groupKey", "")).ifBlank {
+                        NovaTextUtils.normalizeTitle(name).ifBlank { groupId }
+                    }
+                    if (!seenKeys.add(groupKey)) groupKey = "${groupKey}_${groupId.take(8)}"
+                    seenKeys.add(groupKey)
+                    franchiseGroups.add(
+                        FranchiseGroupEntity(
+                            groupId = groupId,
+                            groupKey = groupKey,
+                            name = name,
+                            bannerUrl = if (o.isNull("bannerUrl")) null else o.optString("bannerUrl").takeIf { it.isNotBlank() },
+                            tmdbCollectionId = if (o.isNull("tmdbCollectionId")) null else o.optString("tmdbCollectionId").takeIf { it.isNotBlank() },
+                            createdAt = o.optLong("createdAt", now),
+                            updatedAt = o.optLong("updatedAt", now)
+                        )
+                    )
+                }
+            }
+
+            val worksArr = dataObj.optJSONArray("vaultWorks")
+                ?: return BackupParseResult.Invalid("Missing vaultWorks array", code = "malformed")
+            val seenComposite = mutableMapOf<String, String>()
+            for (i in 0 until worksArr.length()) {
+                val o = worksArr.optJSONObject(i) ?: continue
+                val title = NovaTextUtils.sanitizePlainText(o.optString("title", ""))
+                if (title.isEmpty()) continue
+                val workId = o.optString("workId", "").ifBlank { UUID.randomUUID().toString() }
+                val source = o.optString("primarySource", "custom").trim().lowercase()
+                val mediaType = o.optString("mediaType", "anime").trim().lowercase()
+                val storedPid = VaultWorkView.canonicalStoredProviderId(workId, source, o.optString("primaryProviderId", ""))
+                val comp = "$mediaType|$source|$storedPid"
+                val existingId = seenComposite[comp]
+                if (existingId != null) {
+                    remapWorkIds[workId] = existingId
+                    continue
+                }
+                seenComposite[comp] = workId
+                val isOngoing = o.optBoolean("isOngoing", false)
+                val airingStatus = o.optString("airingStatus", "unknown")
+                val rolledTotal = if (o.isNull("rolledTotal")) null else o.optInt("rolledTotal")
+                val rawAired = if (o.isNull("rolledAiredCount")) null else o.optInt("rolledAiredCount")
+                vaultWorks.add(
+                    VaultWorkEntity(
+                        workId = workId,
+                        primarySource = source,
+                        primaryProviderId = storedPid,
+                        mediaType = mediaType,
+                        title = title,
+                        titleNorm = NovaTextUtils.normalizeTitle(title),
+                        altTitlesJson = sanitizeJsonArrayOrDefault(o.optString("altTitlesJson", "[]"), "[]"),
+                        status = o.optString("status", "watchlist").lowercase(),
+                        holdReason = o.optString("holdReason", ""),
+                        isOngoing = isOngoing,
+                        trackingMode = o.optString("trackingMode", "absolute"),
+                        activeSeasonNumber = o.optInt("activeSeasonNumber", 1).coerceAtLeast(1),
+                        activePartNumber = o.optInt("activePartNumber", 0).coerceAtLeast(0),
+                        rolledProgress = o.optInt("rolledProgress", 0).coerceAtLeast(0),
+                        rolledTotal = rolledTotal,
+                        rolledAiredCount = VaultRollupEngine.guardAiredCount(rawAired, rolledTotal, isOngoing, airingStatus),
+                        totalSeasons = if (o.isNull("totalSeasons")) null else o.optInt("totalSeasons"),
+                        seasonCountsJson = sanitizeJsonObjectOrDefault(o.optString("seasonCountsJson", "{}"), "{}"),
+                        watchCount = o.optInt("watchCount", 0).coerceAtLeast(0),
+                        runtimeMin = o.optInt("runtimeMin", 24).coerceIn(1, 600),
+                        runtimeSource = o.optString("runtimeSource", "estimated"),
+                        runtimeUserOverride = if (o.isNull("runtimeUserOverride")) null else o.optInt("runtimeUserOverride"),
+                        subtype = o.optString("subtype", "anime_tv"),
+                        originCountry = NovaTextUtils.sanitizePlainText(o.optString("originCountry", "")),
+                        network = NovaTextUtils.sanitizePlainText(o.optString("network", "")),
+                        genresJson = sanitizeJsonArrayOrDefault(o.optString("genresJson", "[]"), "[]"),
+                        studio = NovaTextUtils.sanitizePlainText(o.optString("studio", "")),
+                        releaseDate = NovaTextUtils.sanitizePlainText(o.optString("releaseDate", "")),
+                        airingStatus = airingStatus,
+                        hook = NovaTextUtils.sanitizePlainText(o.optString("hook", "")),
+                        synopsis = NovaTextUtils.sanitizePlainText(o.optString("synopsis", "")),
+                        publicRating = if (o.isNull("publicRating")) null else o.optDouble("publicRating").toFloat(),
+                        posterUrl = if (o.isNull("posterUrl")) null else o.optString("posterUrl").takeIf { it.isNotBlank() },
+                        backdropUrl = if (o.isNull("backdropUrl")) null else o.optString("backdropUrl").takeIf { it.isNotBlank() },
+                        posterKind = o.optString("posterKind", "generated"),
+                        accentA = if (o.isNull("accentA")) null else o.optString("accentA").takeIf { it.isNotBlank() },
+                        accentB = if (o.isNull("accentB")) null else o.optString("accentB").takeIf { it.isNotBlank() },
+                        nextAiringAt = if (o.isNull("nextAiringAt")) null else o.optLong("nextAiringAt"),
+                        nextAiringEp = if (o.isNull("nextAiringEp")) null else o.optInt("nextAiringEp"),
+                        franchiseGroupId = if (o.isNull("franchiseGroupId")) null else o.optString("franchiseGroupId").takeIf { it.isNotBlank() },
+                        tmdbCollectionId = if (o.isNull("tmdbCollectionId")) null else o.optString("tmdbCollectionId").takeIf { it.isNotBlank() },
+                        pinned = o.optBoolean("pinned", false),
+                        sortOrder = o.optInt("sortOrder", 0),
+                        userRating = if (o.isNull("userRating")) null else o.optDouble("userRating").toFloat(),
+                        notesPageLimit = o.optInt("notesPageLimit", 5).coerceIn(2, 50),
+                        createdAt = o.optLong("createdAt", now),
+                        updatedAt = o.optLong("updatedAt", now),
+                        lastProgressAt = o.optLong("lastProgressAt", now),
+                        deletedAt = if (o.isNull("deletedAt")) null else o.optLong("deletedAt"),
+                        trashExpiresAt = if (o.isNull("trashExpiresAt")) null else o.optLong("trashExpiresAt"),
+                        providerSyncedAt = if (o.isNull("providerSyncedAt")) null else o.optLong("providerSyncedAt"),
+                        providerMissing = o.optBoolean("providerMissing", false),
+                        lastMetadataCheckAt = o.optLong("lastMetadataCheckAt", 0L).coerceAtLeast(0L),
+                        isMetadataVerifiedFinal = o.optBoolean("isMetadataVerifiedFinal", false),
+                        metadataLock = o.optBoolean("metadataLock", false),
+                        schemaVer = CURRENT_SCHEMA_VERSION
+                    )
+                )
+            }
+
+            val validWorkIds = vaultWorks.map { it.workId }.toSet()
+            dataObj.optJSONArray("seasonUnits")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val rawParent = o.optString("parentWorkId", "")
+                    val parentWorkId = remapWorkIds[rawParent] ?: rawParent
+                    if (parentWorkId !in validWorkIds) continue
+                    val seasonNum = o.optInt("seasonNumber", 1).coerceAtLeast(1)
+                    val partNum = o.optInt("partNumber", 0).coerceAtLeast(0)
+                    val pid = o.optString("providerId", "").ifBlank { "local:$parentWorkId" }
+                    val isOngoing = o.optBoolean("isOngoing", false)
+                    val airingStatus = o.optString("airingStatus", "unknown")
+                    val totalEp = if (o.isNull("totalEpisodes")) null else o.optInt("totalEpisodes")
+                    val rawAired = if (o.isNull("airedCount")) null else o.optInt("airedCount")
+                    seasonUnits.add(
+                        SeasonUnitEntity(
+                            unitId = o.optString("unitId", "").ifBlank {
+                                VaultRollupEngine.unitIdFor(parentWorkId, pid, seasonNum, partNum)
+                            },
+                            parentWorkId = parentWorkId,
+                            providerId = pid,
+                            unitType = o.optString("unitType", SeasonUnitType.SEASON),
+                            seasonNumber = seasonNum,
+                            partNumber = partNum,
+                            title = NovaTextUtils.sanitizePlainText(o.optString("title", "Season $seasonNum")),
+                            episodeOffset = o.optInt("episodeOffset", 0).coerceAtLeast(0),
+                            watchedCount = o.optInt("watchedCount", 0).coerceAtLeast(0),
+                            totalEpisodes = totalEp,
+                            airedCount = VaultRollupEngine.guardAiredCount(rawAired, totalEp, isOngoing, airingStatus),
+                            volumesRead = if (o.isNull("volumesRead")) null else o.optInt("volumesRead"),
+                            totalVolumes = if (o.isNull("totalVolumes")) null else o.optInt("totalVolumes"),
+                            runtimeMin = o.optInt("runtimeMin", 24).coerceIn(1, 600),
+                            airingStatus = airingStatus,
+                            isOngoing = isOngoing,
+                            nextAiringAt = if (o.isNull("nextAiringAt")) null else o.optLong("nextAiringAt"),
+                            nextAiringEp = if (o.isNull("nextAiringEp")) null else o.optInt("nextAiringEp"),
+                            releaseDate = NovaTextUtils.sanitizePlainText(o.optString("releaseDate", "")),
+                            unitStatus = o.optString("unitStatus", "watchlist").lowercase(),
+                            watchCount = o.optInt("watchCount", 0).coerceAtLeast(0),
+                            isActive = o.optBoolean("isActive", false),
+                            sortOrder = o.optInt("sortOrder", 0),
+                            updatedAt = o.optLong("updatedAt", now)
+                        )
+                    )
+                }
+            }
+            // Guarantee at least 1 unit per work
+            val unitsByWork = seasonUnits.groupBy { it.parentWorkId }
+            vaultWorks.forEach { w ->
+                if (unitsByWork[w.workId].isNullOrEmpty()) {
+                    seasonUnits.add(
+                        SeasonUnitEntity(
+                            unitId = VaultRollupEngine.unitIdFor(w.workId, w.primaryProviderId, w.activeSeasonNumber, w.activePartNumber),
+                            parentWorkId = w.workId,
+                            providerId = w.primaryProviderId,
+                            unitType = SeasonUnitType.fromLegacy(w.mediaType, w.subtype, w.activePartNumber),
+                            seasonNumber = w.activeSeasonNumber,
+                            partNumber = w.activePartNumber,
+                            title = if (w.mediaType == "movie" || w.mediaType == "manga") w.title else "Season ${w.activeSeasonNumber}",
+                            watchedCount = w.rolledProgress,
+                            totalEpisodes = if (w.mediaType == "movie") 1 else w.rolledTotal,
+                            airedCount = w.rolledAiredCount,
+                            runtimeMin = w.runtimeMin,
+                            airingStatus = w.airingStatus,
+                            isOngoing = w.isOngoing,
+                            nextAiringAt = w.nextAiringAt,
+                            nextAiringEp = w.nextAiringEp,
+                            releaseDate = w.releaseDate,
+                            unitStatus = w.status,
+                            watchCount = w.watchCount,
+                            isActive = true,
+                            updatedAt = w.updatedAt
+                        )
+                    )
+                }
+            }
+        } else {
+            // Legacy v1 or v2 -> automatic 3-Layer upgrade
+            dataObj.optJSONArray("franchises")?.let { arr ->
+                val seenKeys = mutableSetOf<String>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").ifBlank { continue }
+                    val name = NovaTextUtils.sanitizePlainText(o.optString("name", "")).ifBlank { continue }
+                    var key = NovaTextUtils.normalizeTitle(name).ifBlank { id }
+                    if (!seenKeys.add(key)) key = "${key}_${id.take(8)}"
+                    seenKeys.add(key)
+                    val created = o.optLong("createdAt", now)
+                    franchiseGroups.add(
+                        FranchiseGroupEntity(
+                            groupId = id,
+                            groupKey = key,
+                            name = name,
+                            bannerUrl = if (o.isNull("bannerUrl")) null else o.optString("bannerUrl").takeIf { it.isNotBlank() },
+                            tmdbCollectionId = null,
+                            createdAt = created,
+                            updatedAt = created
+                        )
+                    )
+                }
+            }
+
+            val itemsArr = dataObj.optJSONArray("items")
+                ?: return BackupParseResult.Invalid("Missing items array", code = "malformed")
+            val seenComposite = mutableMapOf<String, String>()
+            for (i in 0 until itemsArr.length()) {
+                val o = itemsArr.optJSONObject(i) ?: continue
+                val title = NovaTextUtils.sanitizePlainText(o.optString("title", ""))
+                if (title.isEmpty()) continue
+                val id = o.optString("id", "").ifBlank { UUID.randomUUID().toString() }
+                val source = o.optString("source", "custom").trim().lowercase()
+                val mediaType = o.optString("mediaType", "anime").trim().lowercase()
+                val storedPid = VaultWorkView.canonicalStoredProviderId(id, source, o.optString("providerId", ""))
+                val comp = "$mediaType|$source|$storedPid"
+                val existingId = seenComposite[comp]
+                if (existingId != null) {
+                    remapWorkIds[id] = existingId
+                    continue
+                }
+                seenComposite[comp] = id
+
+                val genresJson = sanitizeJsonArrayOrDefault(o.optString("genresJson", "[]"), "[]")
+                val genres = runCatching {
+                    val arr = JSONArray(genresJson)
+                    List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+                val originCountry = NovaTextUtils.sanitizePlainText(o.optString("originCountry", ""))
+                val totalEpisodes = if (o.isNull("totalEpisodes")) null else o.optInt("totalEpisodes")
+                val rawSubtype = o.optString("subtype", "anime_tv")
+                val refinedSubtype = ContentClassifierAndRuntimeResolver.classifySubtype(
+                    mediaType = mediaType,
+                    providerFormat = if (rawSubtype == "anime_movie") "MOVIE" else null,
+                    originCountry = originCountry,
+                    genres = genres,
+                    totalEpisodes = totalEpisodes,
+                    source = source
+                )
+                val season = o.optInt("season", 1).coerceIn(1, 99)
+                val episode = o.optInt("episode", 0).coerceAtLeast(0)
+                val chapter = o.optInt("chapter", 0).coerceAtLeast(0)
+                val volume = o.optInt("volume", 0).coerceAtLeast(0)
+                val totalChapters = if (o.isNull("totalChapters")) null else o.optInt("totalChapters")
+                val isOngoing = o.optBoolean("isOngoing", false)
+                val airingStatus = o.optString("airingStatus", "unknown")
+                val rawAired = if (o.isNull("airedCount")) null else o.optInt("airedCount")
+                val runtimeMin = o.optInt("runtimeMin", 24).coerceIn(1, 600)
+                val status = o.optString("status", "watchlist").lowercase()
+                val watchCount = o.optInt("watchCount", 0).coerceAtLeast(0)
+                val updatedAt = o.optLong("updatedAt", now)
+                val view = VaultWorkView.create(
                     id = id,
-                    source = o.optString("source", "custom"),
-                    providerId = o.optString("providerId", ""),
+                    source = source,
+                    providerId = storedPid,
                     mediaType = mediaType,
                     title = title,
                     titleNorm = NovaTextUtils.normalizeTitle(title),
                     altTitlesJson = sanitizeJsonArrayOrDefault(o.optString("altTitlesJson", "[]"), "[]"),
                     status = status,
                     holdReason = o.optString("holdReason", ""),
-                    isOngoing = o.optBoolean("isOngoing", false),
+                    isOngoing = isOngoing,
                     trackingMode = o.optString("trackingMode", "absolute"),
-                    season = o.optInt("season", 1).coerceIn(1, 99),
-                    episode = o.optInt("episode", 0).coerceAtLeast(0),
-                    totalEpisodes = if (o.isNull("totalEpisodes")) null else o.optInt("totalEpisodes"),
-                    airedCount = if (o.isNull("airedCount")) null else o.optInt("airedCount"),
+                    season = season,
+                    partNumber = 0,
+                    episode = episode,
+                    totalEpisodes = totalEpisodes,
+                    airedCount = VaultRollupEngine.guardAiredCount(
+                        rawAired,
+                        if (mediaType == "manga") totalChapters else totalEpisodes,
+                        isOngoing,
+                        airingStatus
+                    ),
                     totalSeasons = if (o.isNull("totalSeasons")) null else o.optInt("totalSeasons"),
                     seasonCountsJson = sanitizeJsonObjectOrDefault(o.optString("seasonCountsJson", "{}"), "{}"),
-                    chapter = o.optInt("chapter", 0).coerceAtLeast(0),
-                    volume = o.optInt("volume", 0).coerceAtLeast(0),
-                    totalChapters = if (o.isNull("totalChapters")) null else o.optInt("totalChapters"),
-                    watchCount = o.optInt("watchCount", 0).coerceAtLeast(0),
-                    runtimeMin = o.optInt("runtimeMin", 24).coerceIn(1, 600),
+                    chapter = chapter,
+                    volume = volume,
+                    totalChapters = totalChapters,
+                    watchCount = watchCount,
+                    runtimeMin = runtimeMin,
                     runtimeSource = o.optString("runtimeSource", "estimated"),
                     runtimeUserOverride = if (o.isNull("runtimeUserOverride")) null else o.optInt("runtimeUserOverride"),
-                    subtype = o.optString("subtype", "anime_tv"),
-                    originCountry = NovaTextUtils.sanitizePlainText(o.optString("originCountry", "")),
+                    subtype = refinedSubtype,
+                    originCountry = originCountry,
                     network = NovaTextUtils.sanitizePlainText(o.optString("network", "")),
-                    genresJson = sanitizeJsonArrayOrDefault(o.optString("genresJson", "[]"), "[]"),
+                    genresJson = genresJson,
                     studio = NovaTextUtils.sanitizePlainText(o.optString("studio", "")),
                     releaseDate = NovaTextUtils.sanitizePlainText(o.optString("releaseDate", "")),
-                    airingStatus = o.optString("airingStatus", "unknown"),
+                    airingStatus = airingStatus,
                     hook = NovaTextUtils.sanitizePlainText(o.optString("hook", "")),
                     synopsis = NovaTextUtils.sanitizePlainText(o.optString("synopsis", "")),
                     publicRating = if (o.isNull("publicRating")) null else o.optDouble("publicRating").toFloat(),
@@ -475,7 +770,7 @@ object BackupEngine {
                     userRating = if (o.isNull("userRating")) null else o.optDouble("userRating").toFloat(),
                     notesPageLimit = o.optInt("notesPageLimit", 5).coerceIn(2, 50),
                     createdAt = o.optLong("createdAt", now),
-                    updatedAt = o.optLong("updatedAt", now),
+                    updatedAt = updatedAt,
                     lastProgressAt = o.optLong("lastProgressAt", now),
                     deletedAt = if (o.isNull("deletedAt")) null else o.optLong("deletedAt"),
                     trashExpiresAt = if (o.isNull("trashExpiresAt")) null else o.optLong("trashExpiresAt"),
@@ -483,10 +778,11 @@ object BackupEngine {
                     providerMissing = o.optBoolean("providerMissing", false),
                     lastMetadataCheckAt = o.optLong("lastMetadataCheckAt", 0L).coerceAtLeast(0L),
                     isMetadataVerifiedFinal = o.optBoolean("isMetadataVerifiedFinal", false),
-                    metadataLock = o.optBoolean("metadataLock", false),
-                    schemaVer = o.optInt("schemaVer", 1).coerceAtLeast(1)
+                    metadataLock = o.optBoolean("metadataLock", false)
                 )
-            )
+                vaultWorks.add(view.work)
+                seasonUnits.addAll(view.units)
+            }
         }
 
         val tags = mutableListOf<TagEntity>()
@@ -510,7 +806,8 @@ object BackupEngine {
         dataObj.optJSONArray("itemTags")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val itemId = o.optString("itemId", "")
+                val rawItemId = o.optString("itemId", "")
+                val itemId = remapWorkIds[rawItemId] ?: rawItemId
                 val tagId = o.optString("tagId", "")
                 if (itemId.isNotEmpty() && tagId.isNotEmpty()) itemTags.add(ItemTagEntity(itemId, tagId))
             }
@@ -520,8 +817,8 @@ object BackupEngine {
         dataObj.optJSONArray("links")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val fromId = o.optString("fromItemId", "")
-                val toId = o.optString("toItemId", "")
+                val fromId = remapWorkIds[o.optString("fromItemId", "")] ?: o.optString("fromItemId", "")
+                val toId = remapWorkIds[o.optString("toItemId", "")] ?: o.optString("toItemId", "")
                 if (fromId.isEmpty() || toId.isEmpty()) continue
                 links.add(
                     ItemLinkEntity(
@@ -537,15 +834,14 @@ object BackupEngine {
 
         val includesNotes = if (root.has("includesNotes") && !root.isNull("includesNotes")) {
             root.optBoolean("includesNotes", true)
-        } else {
-            true
-        }
+        } else true
         val notes = mutableListOf<NotePageEntity>()
         if (includesNotes) {
             dataObj.optJSONArray("notes")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val itemId = o.optString("itemId", "")
+                    val rawItemId = o.optString("itemId", "")
+                    val itemId = remapWorkIds[rawItemId] ?: rawItemId
                     if (itemId.isEmpty()) continue
                     val isAuto = o.optBoolean("isAutoGenerated", false)
                     val rawIdx = o.optInt("pageIndex", 0)
@@ -575,7 +871,8 @@ object BackupEngine {
         dataObj.optJSONArray("progressLogs")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val itemId = o.optString("itemId", "")
+                val rawItemId = o.optString("itemId", "")
+                val itemId = remapWorkIds[rawItemId] ?: rawItemId
                 if (itemId.isEmpty()) continue
                 logs.add(
                     ProgressLogEntity(
@@ -612,30 +909,12 @@ object BackupEngine {
             }
         }
 
-        val franchises = mutableListOf<FranchiseEntity>()
-        dataObj.optJSONArray("franchises")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", "")
-                val name = NovaTextUtils.sanitizePlainText(o.optString("name", ""))
-                if (id.isNotEmpty() && name.isNotEmpty()) {
-                    franchises.add(
-                        FranchiseEntity(
-                            id = id,
-                            name = name,
-                            bannerUrl = if (o.isNull("bannerUrl")) null else o.optString("bannerUrl").takeIf { it.isNotBlank() },
-                            createdAt = o.optLong("createdAt", now)
-                        )
-                    )
-                }
-            }
-        }
-
         val radarStates = mutableListOf<RadarStateEntity>()
         dataObj.optJSONArray("radarStates")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val itemId = o.optString("itemId", "")
+                val rawItemId = o.optString("itemId", "")
+                val itemId = remapWorkIds[rawItemId] ?: rawItemId
                 if (itemId.isNotEmpty()) {
                     radarStates.add(
                         RadarStateEntity(
@@ -681,8 +960,10 @@ object BackupEngine {
 
         return BackupParseResult.Valid(
             BackupPayload(
-                schemaVersion = schemaVersion,
-                items = items,
+                schemaVersion = CURRENT_SCHEMA_VERSION,
+                franchiseGroups = franchiseGroups,
+                vaultWorks = vaultWorks,
+                seasonUnits = seasonUnits,
                 tags = tags,
                 itemTags = itemTags,
                 links = links,
@@ -690,11 +971,11 @@ object BackupEngine {
                 progressLogs = logs,
                 ghostMemory = ghosts,
                 settings = settings,
-                franchises = franchises,
                 radarStates = radarStates,
                 drafts = drafts,
                 backupId = backupId,
                 isLegacyV1 = isLegacyV1,
+                isConvertedFromV2 = isConvertedFromV2,
                 exportTimeUtc = root.optLong("exportTimeUtc", 0L).takeIf { it > 0L }
                     ?: root.optLong("exportedAt", 0L).coerceAtLeast(0L),
                 includesNotes = includesNotes
@@ -702,8 +983,8 @@ object BackupEngine {
         )
     }
 
-    /** Per-item merge rule: keep newest progress timestamp (tie -> higher progress; newer deletion wins). */
-    fun mergeItem(existing: MediaItemEntity, incoming: MediaItemEntity): MediaItemEntity {
+    /** Per-work merge rule: newest progress timestamp wins (tie -> higher rolled progress; newer deletion wins). */
+    fun mergeWork(existing: VaultWorkEntity, incoming: VaultWorkEntity): VaultWorkEntity {
         val existingDel = existing.deletedAt
         val incomingDel = incoming.deletedAt
         if (existingDel != null && incomingDel == null && existingDel > incoming.updatedAt) {
@@ -713,14 +994,13 @@ object BackupEngine {
             return incoming
         }
         return when {
-            incoming.lastProgressAt > existing.lastProgressAt -> incoming.copy(id = existing.id)
+            incoming.lastProgressAt > existing.lastProgressAt -> incoming.copy(workId = existing.workId)
             incoming.lastProgressAt < existing.lastProgressAt -> existing
-            incoming.primaryProgress > existing.primaryProgress -> incoming.copy(id = existing.id)
+            incoming.rolledProgress > existing.rolledProgress -> incoming.copy(workId = existing.workId)
             else -> existing
         }
     }
 
-    /** Computes lowercase hex SHA-256 digest of UTF-8 content. */
     fun computeSha256Hex(content: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8))
         val out = StringBuilder(digest.size * 2)
@@ -732,11 +1012,6 @@ object BackupEngine {
         return out.toString()
     }
 
-    /**
-     * Deterministic RFC 8259 canonical serializer (lexicographically sorted object keys,
-     * no extra whitespace, no slash escaping) so SHA-256 verification survives pretty-printing
-     * and key reordering across JSON libraries.
-     */
     internal fun canonicalJson(value: Any?): String {
         return when (value) {
             null, JSONObject.NULL -> "null"

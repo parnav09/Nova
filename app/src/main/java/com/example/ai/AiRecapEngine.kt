@@ -1,89 +1,42 @@
 package com.example.ai
 
-import android.content.Context
-import android.util.Log
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.ai.RecapPromptConfig.SpoilerMode
+import com.example.data.remote.ApiConfigRegistry
 import com.example.data.remote.VerifiedEpisodeInfo
-import com.example.platform.ensureFirebaseAppWithDiagnostics
-import com.example.platform.isFirebaseInitialized
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.min
 
-private const val TAG = "AiRecapEngine"
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val DEVANAGARI_REGEX = Regex("[\\u0900-\\u097F]+")
-private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
-private val STREAM_EP_REF_REGEX = Regex("\"epRef\"\\s*:\\s*\"((?:Ep|Ch|Part|Act)\\s*\\d+)\"", RegexOption.IGNORE_CASE)
-private val EP_NUMBER_REGEX = Regex("(?:Ep|Episode|Ch|Chapter)\\s*0*(\\d+)", RegexOption.IGNORE_CASE)
+private val HING_WORD_SPLIT_REGEX = Regex("[^a-z]+")
+private val COMMON_HINGLISH_MARKERS = setOf(
+    "ko", "ne", "mein", "me", "se", "ka", "ki", "ke", "hai", "hain",
+    "tha", "thi", "the", "hota", "hoti", "hote", "hua", "hui", "hue",
+    "jata", "jati", "jate", "gaya", "gayi", "gaye", "kar", "karta",
+    "karti", "karte", "karke", "kiya", "aur", "par", "lekin", "magar",
+    "phir", "jab", "tab", "isliye", "kyunki", "apna", "apni", "apne",
+    "uska", "uski", "uske", "unka", "unki", "unke", "woh", "yeh",
+    "milta", "milti", "mila", "mili", "chalta", "chalti", "pata",
+    "gayab", "badal", "shuru", "khatam", "baad", "pehle", "saath",
+    "beech", "andar", "bahar", "ek", "kuch", "sab", "nahi", "bhi",
+    "jaata", "jaati", "rahta", "rahti", "raha", "rahi", "deta", "deti",
+    "diya", "leta", "leti", "liya", "liye", "sirf", "wala", "wali",
+    "wale", "khud", "sabse", "zyada", "bahut", "samajh", "dost", "dushman",
+    "ladai", "takat", "raaz", "waqt", "jagah", "cheez"
+)
 private val PAIRED_NAME_SPLIT_REGEX = Regex("\\s+(?:and|&|or)\\s+|\\s*,\\s*", RegexOption.IGNORE_CASE)
+private val JSON_FENCE_REGEX = Regex("```(?:json)?\\s*([\\s\\S]*?)\\s*```", RegexOption.IGNORE_CASE)
 
 private val GENERIC_HIGHLIGHT_STOP_PHRASES = setOf(
-    "public phone booth",
-    "phone booth",
-    "monstrous creatures",
-    "monstrous creature",
-    "dangerous chain of events",
-    "chain of events",
-    "secret mission",
-    "strange voice",
-    "new threat",
-    "final battle",
-    "shocking truth",
-    "turning point",
-    "mysterious power",
-    "hidden truth",
-    "secret organization",
-    "dark past",
-    "deadly trap",
-    "intense battle",
-    "unexpected twist",
-    "strange events",
-    "mysterious stranger",
-    "powerful enemy",
-    "new ally",
-    "new enemy",
-    "key clue",
-    "sudden attack",
-    "first encounter",
-    "true identity",
-    "desperate battle",
-    "high stakes",
-    "ominous warning"
-)
-
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded"
+    "public phone booth", "phone booth", "monstrous creatures", "dangerous chain of events",
+    "chain of events", "secret mission", "strange voice", "new threat", "final battle",
+    "shocking truth", "turning point", "mysterious power", "hidden truth", "secret organization",
+    "dark past", "deadly trap", "intense battle", "unexpected twist", "strange events",
+    "mysterious stranger", "powerful enemy", "new ally", "new enemy", "key clue",
+    "sudden attack", "first encounter", "true identity", "desperate battle", "high stakes"
 )
 
 data class RecapHighlight(
@@ -94,19 +47,15 @@ data class RecapHighlight(
 data class RecapBullet(
     val epRef: String,
     val content: String,
-    val highlights: List<RecapHighlight>
+    val highlights: List<RecapHighlight>,
+    val title: String = "",
+    val semanticPill: String = "Setup",
+    val isMajorTwist: Boolean = false
 )
 
-data class RecapPagePayload(
-    val fromEp: Int,
-    val toEp: Int,
-    val arcTitle: String,
-    val statusLine: String,
-    val bullets: List<RecapBullet>,
-    val nextCheckpointSummary: String,
-    val formattedText: String,
-    val highlightsJson: String,
-    val introducedNames: Set<String> = emptySet()
+data class RecapEntityChip(
+    val name: String,
+    val statusLine: String
 )
 
 data class ParsedRecapMetadata(
@@ -115,513 +64,414 @@ data class ParsedRecapMetadata(
     val nextCheckpointSummary: String = "",
     val spoilerMode: SpoilerMode = SpoilerMode.FULL,
     val bullets: List<RecapBullet> = emptyList(),
-    val legacyHighlights: List<RecapHighlight> = emptyList()
+    val legacyHighlights: List<RecapHighlight> = emptyList(),
+    val recapFormatVersion: Int = 1,
+    val hookTitle: String = "",
+    val scopeLabel: String = "",
+    val priorArcBridge: String = "",
+    val tldrLines: List<String> = emptyList(),
+    val entities: List<RecapEntityChip> = emptyList(),
+    val cliffhangerHook: String = "",
+    val tone: String = RecapTone.CINEMATIC.code
 )
 
-data class ArcChunkPlan(
-    val pageOffset: Int,
-    val fromEp: Int,
-    val toEp: Int
+data class RecapChunkCommitPayload(
+    val identity: RecapIdentityKey,
+    val arcTitle: String,
+    val scopeLabel: String,
+    val hookTitle: String,
+    val cliffhangerHook: String,
+    val entitiesJson: String,
+    val formattedText: String,
+    val highlightsJson: String,
+    val compactDigestJson: String,
+    val introducedNames: Set<String>,
+    val modelUsed: String
 )
 
 /**
- * Gemini-powered Nova Recap Engine using Firebase AI Logic + App Check.
- * - Primary: gemini-4-hydrogen (ThinkingLevel.LOW, generous 90s timeout)
- * - Failover: gemini-3.5-flash-lite (ThinkingLevel.MINIMAL, generous 120s timeout)
- * - Enforces per-episode bullets (no bundled ranges), first-mention full canonical names,
- *   spoiler mode compliance, exact substring highlights, paired-name splitting,
- *   generic-phrase filtering, and priority tie-breaking.
+ * Direct-REST Gemini Nova Recap Engine.
+ * - Uses [GeminiRestClient] with [ApiConfigRegistry.current.geminiApiKey] (zero App Check dependency).
+ * - Primary model: [RecapPromptConfig.PRIMARY_MODEL] (`gemini-2.5-flash` via ApiConfigProvider).
+ * - Fallback model: [RecapPromptConfig.FALLBACK_MODEL] (`gemini-2.5-flash-lite` via ApiConfigProvider).
+ * - Enforces [RecapIdentityKey] echo verification, strict Romanized Hinglish lock,
+ *   v2 structured JSON output, and graceful legacy v1/plain-text decoding.
  */
-class AiRecapEngine(private val appContext: Context? = null) {
-
-    private val highlightSchema: Schema = Schema.obj(
-        mapOf(
-            "text" to Schema.string("Exact single-entity character-for-character substring of bullet.content. Split paired names and factions."),
-            "category" to Schema.string("One of: CHARACTER, TWIST, POWER, CRITICAL, LOCATION")
-        )
-    )
-
-    private val bulletSchema: Schema = Schema.obj(
-        mapOf(
-            "epRef" to Schema.string("Single episode/chapter label, e.g. Ep 1, Ep 2, Ch 3. Never bundle ranges."),
-            "content" to Schema.string("1-2 crisp sentences (15-32 words). Use full canonical names on first mention."),
-            "highlights" to Schema.array(highlightSchema)
-        )
-    )
-
-    private val pageSchema: Schema = Schema.obj(
-        mapOf(
-            "pageIndex" to Schema.integer("1-based page index"),
-            "arcTitle" to Schema.string("Concise arc/batch heading (3-6 words)"),
-            "fromEp" to Schema.integer("First episode/chapter covered by this page"),
-            "toEp" to Schema.integer("Last episode/chapter covered by this page"),
-            "statusLine" to Schema.string("1 concise line showing where the story stands at toEp"),
-            "bullets" to Schema.array(bulletSchema)
-        )
-    )
-
-    private val recapSchema: Schema = Schema.obj(
-        mapOf(
-            "mediaTitle" to Schema.string("Exact media title"),
-            "mediaType" to Schema.string("One of: ANIME, SERIES, KDRAMA, MOVIE, MANGA"),
-            "source" to Schema.string("One of: anilist, tmdb"),
-            "providerId" to Schema.string("Exact provider ID string"),
-            "language" to Schema.string("One of: en, hing"),
-            "coveredFromEp" to Schema.integer("Start episode/chapter covered"),
-            "coveredToEp" to Schema.integer("End episode/chapter covered"),
-            "isPartial" to Schema.boolean("True if coveredToEp is below overall cutoff"),
-            "nextCheckpointSummary" to Schema.string("2-3 crisp lines including introduced full character names for continuity"),
-            "pages" to Schema.array(pageSchema)
-        )
-    )
-
-    private val sharedSystemInstruction: Content by lazy {
-        content { text(RecapPromptConfig.SYSTEM_INSTRUCTION) }
-    }
-
-    private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = recapSchema
-                temperature = 0.25f
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            },
-            systemInstruction = sharedSystemInstruction
-        )
-
-    private val primaryModel: GenerativeModel by lazy {
-        createModel(RecapPromptConfig.PRIMARY_MODEL, ThinkingLevel.LOW)
-    }
-
-    private val fallbackModel: GenerativeModel by lazy {
-        createModel(RecapPromptConfig.FALLBACK_MODEL, ThinkingLevel.MINIMAL)
-    }
-
+class AiRecapEngine(
+    private val restClient: GeminiRestClient = GeminiRestClient()
+) {
     /**
-     * Generates checkpointed per-episode recap page(s) for [fromEp..toEp] with generous timeouts,
-     * live streaming phase callbacks ("Writing Ep X…"), exact 3-step retry backoff, and
-     * automatic failover to gemini-3.5-flash-lite on transient errors.
+     * Generates ONE identity-locked chunk slice `[identity.chunkStart..identity.chunkEnd]`.
+     * Throws [GeminiApiException] with exact failure classification on HTTP/auth/quota/offline/format errors.
      */
-    suspend fun generateArcChunkPages(
-        title: String,
-        source: String,
-        providerId: String,
+    suspend fun generateIdentityLockedChunk(
+        identity: RecapIdentityKey,
         mediaType: String,
+        subtype: String,
         originCountry: String,
-        seasonNumber: Int,
-        fromEp: Int,
-        toEp: Int,
         overallCutoffEp: Int,
-        isPartial: Boolean,
+        isMovieWatched: Boolean,
+        franchisePriorTitles: List<String>,
+        crossesSeasonBoundary: Boolean,
+        tone: RecapTone,
         unitWord: String,
-        language: RecapLanguage,
-        spoilerMode: SpoilerMode = SpoilerMode.FULL,
         seriesSynopsis: String,
         verifiedEpisodes: List<VerifiedEpisodeInfo>,
-        previousRecapSummary: String?,
-        previouslyIntroducedNames: Set<String> = emptySet(),
-        onProgressPhase: ((String) -> Unit)? = null
-    ): List<RecapPagePayload> {
-        val ctx = appContext
-        if (ctx != null && !isFirebaseInitialized(ctx)) {
-            val initResult = ensureFirebaseAppWithDiagnostics(ctx)
-            if (initResult.app == null) {
-                val detail = initResult.reason?.takeIf { it.isNotBlank() }
-                val msg = if (detail != null) "$FIREBASE_NOT_READY_MESSAGE ($detail)" else FIREBASE_NOT_READY_MESSAGE
-                throw IllegalStateException(msg)
-            }
-        }
-        val prompt = RecapPromptConfig.buildArcPrompt(
-            title = title,
-            source = source,
-            providerId = providerId,
+        previousDigestJson: String?,
+        previouslyIntroducedNames: Set<String>,
+        isRetrySmaller: Boolean = false
+    ): RecapChunkCommitPayload {
+        val baseExtra = if (isRetrySmaller) {
+            "STRICT JSON RETRY: Keep output compact, escape all quotes safely, and return valid JSON matching the exact schema."
+        } else null
+
+        val userPrompt = RecapPromptConfig.buildChunkPrompt(
+            identity = identity,
             mediaType = mediaType,
+            subtype = subtype,
             originCountry = originCountry,
-            seasonNumber = seasonNumber,
-            fromEpisode = fromEp,
-            toEpisode = toEp,
             overallCutoffEp = overallCutoffEp,
-            isPartial = isPartial,
+            isMovieWatched = isMovieWatched,
+            franchisePriorTitles = franchisePriorTitles,
+            crossesSeasonBoundary = crossesSeasonBoundary,
+            tone = tone,
             unitWord = unitWord,
-            language = language,
-            spoilerMode = spoilerMode,
             seriesSynopsis = seriesSynopsis,
-            verifiedEpisodesChunk = verifiedEpisodes,
-            previousRecapSummary = previousRecapSummary,
-            previouslyIntroducedNames = previouslyIntroducedNames
+            verifiedEpisodes = verifiedEpisodes,
+            previousDigestJson = previousDigestJson,
+            previouslyIntroducedNames = previouslyIntroducedNames,
+            extraOverride = baseExtra
         )
 
-        val backoffSchedule = listOf(2_000L, 5_000L, 12_000L)
-        var lastError: Throwable? = null
-        for (attempt in 0..backoffSchedule.size) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val rawJson = runWithFallback(prompt, onProgressPhase)
-                return parseChunkPages(
-                    rawJson = rawJson,
-                    fromEp = fromEp,
-                    toEp = toEp,
-                    overallCutoffEp = overallCutoffEp,
-                    unitWord = unitWord,
-                    language = language,
-                    spoilerMode = spoilerMode
+        val responseSchema = RecapPromptConfig.buildResponseSchemaJson()
+        val rawResult = callWithPrimaryAndFallback(userPrompt, responseSchema)
+        var parsed = parseAndVerifyV2(rawResult.rawJson, identity, unitWord)
+
+        // Strict HING lock: zero Devanagari & adequate Romanized Hinglish token density
+        if (identity.language == RecapLanguage.HING && !passesHinglishSanity(parsed)) {
+            val rewritePrompt = RecapPromptConfig.buildChunkPrompt(
+                identity = identity,
+                mediaType = mediaType,
+                subtype = subtype,
+                originCountry = originCountry,
+                overallCutoffEp = overallCutoffEp,
+                isMovieWatched = isMovieWatched,
+                franchisePriorTitles = franchisePriorTitles,
+                crossesSeasonBoundary = crossesSeasonBoundary,
+                tone = tone,
+                unitWord = unitWord,
+                seriesSynopsis = seriesSynopsis,
+                verifiedEpisodes = verifiedEpisodes,
+                previousDigestJson = previousDigestJson,
+                previouslyIntroducedNames = previouslyIntroducedNames,
+                extraOverride = RecapPromptConfig.buildStrictHinglishOverride()
+            )
+            val rewriteResult = callWithPrimaryAndFallback(rewritePrompt, responseSchema)
+            val rewritten = parseAndVerifyV2(rewriteResult.rawJson, identity, unitWord)
+            if (!passesHinglishSanity(rewritten)) {
+                throw GeminiApiException(
+                    kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+                    errorCode = "HINGLISH_LOCK_FAILED",
+                    message = "Hinglish verification failed for ${identity.canonicalTitle}. Saved chunks are safe."
                 )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                lastError = e
-                val retryable = isTransientAiFailure(e) || e is TimeoutCancellationException
-                if (!retryable || attempt >= backoffSchedule.size) {
-                    Log.e(TAG, "Recap chunk $fromEp-$toEp failed (attempt=${attempt + 1}, retryable=$retryable)", e)
-                    throw e
-                }
-                val backoffMs = backoffSchedule[attempt]
-                Log.w(TAG, "Rate-limit/transient error on chunk $fromEp-$toEp; backing off ${backoffMs}ms", e)
-                onProgressPhase?.invoke("Fetching episodes…")
-                delay(backoffMs)
             }
+            parsed = rewritten
         }
-        throw lastError ?: IllegalStateException("Recap generation failed")
+
+        val payload = encodeChunkPayload(identity, parsed, tone, rawResult.modelUsed, previouslyIntroducedNames)
+        return payload
     }
 
-    /** Backwards-compatible single-payload wrapper. */
-    suspend fun generateArcChunk(
-        title: String,
-        source: String,
-        providerId: String,
-        mediaType: String,
-        originCountry: String,
-        seasonNumber: Int,
-        fromEp: Int,
-        toEp: Int,
-        overallCutoffEp: Int,
-        isPartial: Boolean,
-        unitWord: String,
-        language: RecapLanguage,
-        spoilerMode: SpoilerMode = SpoilerMode.FULL,
-        seriesSynopsis: String,
-        verifiedEpisodes: List<VerifiedEpisodeInfo>,
-        previousRecapSummary: String?
-    ): RecapPagePayload = generateArcChunkPages(
-        title = title,
-        source = source,
-        providerId = providerId,
-        mediaType = mediaType,
-        originCountry = originCountry,
-        seasonNumber = seasonNumber,
-        fromEp = fromEp,
-        toEp = toEp,
-        overallCutoffEp = overallCutoffEp,
-        isPartial = isPartial,
-        unitWord = unitWord,
-        language = language,
-        spoilerMode = spoilerMode,
-        seriesSynopsis = seriesSynopsis,
-        verifiedEpisodes = verifiedEpisodes,
-        previousRecapSummary = previousRecapSummary
-    ).first()
-
-    private suspend fun runWithFallback(
-        prompt: String,
-        onProgressPhase: ((String) -> Unit)?
-    ): String {
-        try {
-            return withTimeout(RecapPromptConfig.PRIMARY_TIMEOUT_MS) {
-                streamToText(primaryModel, prompt, onProgressPhase)
-            }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; failing over to ${RecapPromptConfig.FALLBACK_MODEL}", e)
+    private suspend fun callWithPrimaryAndFallback(
+        userPrompt: String,
+        responseSchema: JSONObject
+    ): GeminiGenerationResult {
+        val cfg = ApiConfigRegistry.current
+        val primary = cfg.geminiPrimaryModel
+        val fallback = cfg.geminiFallbackModel
+        return try {
+            restClient.generateStructuredJson(
+                model = primary,
+                systemInstruction = RecapPromptConfig.SYSTEM_INSTRUCTION,
+                userPrompt = userPrompt,
+                responseSchemaJson = responseSchema
+            )
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure; failing over to ${RecapPromptConfig.FALLBACK_MODEL}", e)
-        }
-        return withTimeout(RecapPromptConfig.FALLBACK_TIMEOUT_MS) {
-            streamToText(fallbackModel, prompt, onProgressPhase)
-        }
-    }
-
-    private suspend fun streamToText(
-        model: GenerativeModel,
-        prompt: String,
-        onProgressPhase: ((String) -> Unit)?
-    ): String {
-        val sb = StringBuilder()
-        var lastEmittedEpRef: String? = null
-        model.generateContentStream(prompt).collect { chunk ->
-            val delta = chunk.text
-            if (!delta.isNullOrEmpty()) {
-                sb.append(delta)
-                if (onProgressPhase != null) {
-                    val tailStart = (sb.length - 220).coerceAtLeast(0)
-                    val tail = sb.substring(tailStart)
-                    val latestRef = STREAM_EP_REF_REGEX.findAll(tail).lastOrNull()?.groupValues?.getOrNull(1)
-                    if (latestRef != null && latestRef != lastEmittedEpRef) {
-                        lastEmittedEpRef = latestRef
-                        onProgressPhase("Writing $latestRef…")
-                    }
-                }
+        } catch (e: GeminiApiException) {
+            // Do NOT retry fallback on invalid API key or daily quota exhaustion — fail fast!
+            if (e.kind == RecapFailureKind.AUTH_INVALID || e.kind == RecapFailureKind.QUOTA_EXHAUSTED) {
+                throw e
+            }
+            if (fallback.isNotBlank() && fallback != primary) {
+                delay(900L)
+                restClient.generateStructuredJson(
+                    model = fallback,
+                    systemInstruction = RecapPromptConfig.SYSTEM_INSTRUCTION,
+                    userPrompt = userPrompt,
+                    responseSchemaJson = responseSchema
+                )
+            } else {
+                throw e
             }
         }
-        val out = sb.toString().trim()
-        if (out.isBlank()) {
-            throw IllegalStateException("Gemini returned an empty recap response.")
-        }
-        return out
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) {
-                return false
-            }
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_PHRASES.any { it in msg }
-        }
-        val genericMsg = e.message.orEmpty().lowercase()
-        if (
-            "app check" in genericMsg ||
-            "default firebaseapp is not initialized" in genericMsg ||
-            "firebase isn't initialized" in genericMsg ||
-            "isn't initialized" in genericMsg ||
-            "isn't configured" in genericMsg ||
-            "missing firebase resources" in genericMsg ||
-            NON_TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg)
-        ) {
-            return false
-        }
-        return TRANSIENT_HTTP_REGEX.containsMatchIn(genericMsg) ||
-            TRANSIENT_PHRASES.any { it in genericMsg }
-    }
-
-    private fun sanitizeDevanagariIfHing(text: String, language: RecapLanguage): String {
-        if (language != RecapLanguage.HING || text.isEmpty()) return text
-        if (!DEVANAGARI_REGEX.containsMatchIn(text)) return text
-        Log.w(TAG, "Stripped stray Devanagari characters from HING recap output")
-        return DEVANAGARI_REGEX.replace(text, " ")
-            .replace(MULTI_SPACE_REGEX, " ")
-            .trim()
-    }
-
-    private fun normalizeEpRefLabel(raw: String, fallback: String, unitWord: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isBlank()) return fallback
-        val singleMatch = Regex("^(?:episode|ep\\.?)\\s*0*(\\d+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
-        if (singleMatch != null) return "$unitWord ${singleMatch.groupValues[1]}"
-        val chMatch = Regex("^(?:chapter|ch\\.?)\\s*0*(\\d+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
-        if (chMatch != null) return "$unitWord ${chMatch.groupValues[1]}"
-        return trimmed
-    }
-
-    private data class ParsedPageCandidate(
-        val fromEp: Int,
-        val toEp: Int,
-        val arcTitle: String,
-        val statusLine: String,
-        val bullets: List<RecapBullet>,
-        val orderIndex: Int
-    )
-
-    private fun parseChunkPages(
+    private fun parseAndVerifyV2(
         rawJson: String,
-        fromEp: Int,
-        toEp: Int,
-        overallCutoffEp: Int,
-        unitWord: String,
-        language: RecapLanguage,
-        spoilerMode: SpoilerMode
-    ): List<RecapPagePayload> {
-        val cleaned = rawJson
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-        val root = runCatching { JSONObject(cleaned) }.getOrNull()
-            ?: run {
-                val start = cleaned.indexOf('{')
-                val end = cleaned.lastIndexOf('}')
-                if (start >= 0 && end > start) JSONObject(cleaned.substring(start, end + 1))
-                else throw IllegalStateException("Model returned malformed JSON for recap.")
-            }
-
-        // Strict upper-bound progress cutoff validation.
-        val hardCutoff = overallCutoffEp.coerceAtLeast(1)
-        val rawCoveredFrom = if (root.has("coveredFromEp") && !root.isNull("coveredFromEp")) {
-            root.optInt("coveredFromEp", fromEp)
-        } else fromEp
-        val rawCoveredTo = if (root.has("coveredToEp") && !root.isNull("coveredToEp")) {
-            root.optInt("coveredToEp", toEp)
-        } else toEp
-        if (rawCoveredTo > hardCutoff) {
-            throw IllegalStateException("Recap exceeded progress cutoff ($unitWord $rawCoveredTo > $unitWord $hardCutoff).")
+        identity: RecapIdentityKey,
+        unitWord: String
+    ): ParsedRecapMetadata {
+        val cleaned = extractJsonObjectString(rawJson)
+        val root = try {
+            JSONObject(cleaned)
+        } catch (e: Exception) {
+            throw GeminiApiException(
+                kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+                errorCode = "JSON_PARSE_ERROR",
+                message = "Could not parse recap response for $unitWord ${identity.chunkStart}–${identity.chunkEnd}.",
+                cause = e
+            )
         }
-        val safeFromEp = if (rawCoveredFrom in fromEp..toEp) rawCoveredFrom else fromEp
-        val safeToEp = if (rawCoveredTo in safeFromEp..toEp) rawCoveredTo else toEp
 
-        val fallbackTitle = if (safeFromEp == safeToEp) "$unitWord $safeFromEp" else "$unitWord $safeFromEp–$safeToEp"
-        val nextCheckpointSummary = sanitizeDevanagariIfHing(
-            root.optString("nextCheckpointSummary", "").trim(),
-            language
-        )
+        // Strict RecapIdentityKey echo verification — prevents any cross-show or cross-range leakage!
+        val echoWorkId = root.optString("workId", "").trim()
+        val echoTitle = root.optString("canonicalTitle", "").trim()
+        val echoFrom = root.optInt("coveredFrom", 0).takeIf { it > 0 }
+        val echoTo = root.optInt("coveredTo", 0).takeIf { it > 0 }
+        if (!identity.matchesEcho(echoWorkId, echoTitle, echoFrom, echoTo)) {
+            throw GeminiApiException(
+                kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+                errorCode = "IDENTITY_MISMATCH",
+                message = "Identity check discarded a mismatched response for ${identity.canonicalTitle}. Existing notes are untouched."
+            )
+        }
 
-        val pagesArr = root.optJSONArray("pages")
-        val rawPages = mutableListOf<ParsedPageCandidate>()
-        if (pagesArr != null && pagesArr.length() > 0) {
-            for (pIdx in 0 until pagesArr.length()) {
-                val pObj = pagesArr.optJSONObject(pIdx) ?: continue
-                val pFromRaw = if (pObj.has("fromEp") && !pObj.isNull("fromEp")) pObj.optInt("fromEp", safeFromEp) else safeFromEp
-                val pToRaw = if (pObj.has("toEp") && !pObj.isNull("toEp")) pObj.optInt("toEp", safeToEp) else safeToEp
-                if (pFromRaw > hardCutoff || pToRaw > hardCutoff) {
-                    Log.w(TAG, "Dropped out-of-bounds recap page $pFromRaw-$pToRaw (cutoff=$hardCutoff)")
-                    continue
+        val hookTitle = root.optString("hookTitle", "").trim()
+        val scopeLabel = root.optString("scopeLabel", "").trim().ifBlank {
+            if (identity.chunkStart == identity.chunkEnd) "$unitWord ${identity.chunkStart}"
+            else "$unitWord ${identity.chunkStart}–${identity.chunkEnd}"
+        }
+        val priorArcBridge = root.optString("priorArcBridge", "").trim()
+        val cliffhangerHook = root.optString("cliffhangerHook", "").trim()
+        val nextSummary = root.optString("nextCheckpointSummary", "").trim()
+
+        val tldrArr = root.optJSONArray("tldrLines")
+        val tldrLines = buildList {
+            if (tldrArr != null) {
+                for (i in 0 until tldrArr.length()) {
+                    val line = tldrArr.optString(i, "").trim()
+                    if (line.isNotEmpty()) add(line)
                 }
-                val pFrom = pFromRaw.coerceIn(safeFromEp, safeToEp)
-                val pTo = pToRaw.coerceIn(pFrom, safeToEp)
-                val pArcTitle = sanitizeDevanagariIfHing(pObj.optString("arcTitle", "").trim(), language)
-                val pStatusLine = sanitizeDevanagariIfHing(pObj.optString("statusLine", "").trim(), language)
-                val bArr = pObj.optJSONArray("bullets") ?: continue
-                val pageBullets = mutableListOf<RecapBullet>()
-                for (bIdx in 0 until bArr.length()) {
-                    val bObj = bArr.optJSONObject(bIdx) ?: continue
-                    val rawContent = bObj.optString("content", "").trim()
-                    val content = sanitizeDevanagariIfHing(rawContent, language)
-                    if (content.isBlank()) continue
-                    val rawRef = sanitizeDevanagariIfHing(bObj.optString("epRef", "").trim(), language)
-                    val epRef = normalizeEpRefLabel(rawRef, "$unitWord ${(pFrom + bIdx).coerceAtMost(pTo)}", unitWord)
-                    val cleanHighlights = sanitizeBulletHighlights(
-                        bulletContent = content,
-                        rawHighlights = bObj.optJSONArray("highlights")
-                    )
-                    pageBullets.add(
+            }
+        }.take(3)
+
+        val beatsArr = root.optJSONArray("beats")
+        val bullets = buildList {
+            if (beatsArr != null) {
+                for (i in 0 until beatsArr.length()) {
+                    val b = beatsArr.optJSONObject(i) ?: continue
+                    val epRef = b.optString("epRef", "").trim()
+                    val content = b.optString("content", "").trim()
+                    if (content.isEmpty()) continue
+                    val title = b.optString("title", "").trim()
+                    val pill = b.optString("semanticPill", "Setup").trim().ifBlank { "Setup" }
+                    val isMajorTwist = if (identity.spoilerMode == SpoilerMode.SPOILER_FREE) {
+                        false
+                    } else {
+                        b.optBoolean("isMajorTwist", false)
+                    }
+                    val hlArr = b.optJSONArray("highlights")
+                    val rawHighlights = buildList {
+                        if (hlArr != null) {
+                            for (j in 0 until hlArr.length()) {
+                                val h = hlArr.optJSONObject(j) ?: continue
+                                val txt = h.optString("text", "").trim()
+                                val cat = HighlightCategory.fromKey(h.optString("category", "CHARACTER"))
+                                if (txt.isNotEmpty()) {
+                                    // Split paired names defensively
+                                    val parts = if (cat == HighlightCategory.CHARACTER && PAIRED_NAME_SPLIT_REGEX.containsMatchIn(txt)) {
+                                        txt.split(PAIRED_NAME_SPLIT_REGEX).map { it.trim() }.filter { it.length >= 2 }
+                                    } else listOf(txt)
+                                    parts.forEach { piece ->
+                                        if (piece.lowercase() !in GENERIC_HIGHLIGHT_STOP_PHRASES && content.contains(piece)) {
+                                            add(RecapHighlight(piece, cat))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }.distinctBy { it.text.lowercase() }.take(RecapPromptConfig.MAX_HIGHLIGHTS_PER_BULLET)
+
+                    add(
                         RecapBullet(
-                            epRef = epRef,
+                            epRef = epRef.ifBlank { "$unitWord ${identity.chunkStart + i}" },
                             content = content,
-                            highlights = cleanHighlights
-                        )
-                    )
-                }
-                if (pageBullets.isNotEmpty()) {
-                    rawPages.add(
-                        ParsedPageCandidate(
-                            fromEp = pFrom,
-                            toEp = pTo,
-                            arcTitle = pArcTitle,
-                            statusLine = pStatusLine,
-                            bullets = pageBullets,
-                            orderIndex = pIdx
+                            highlights = rawHighlights,
+                            title = title,
+                            semanticPill = pill,
+                            isMajorTwist = isMajorTwist
                         )
                     )
                 }
             }
         }
 
-        // Deduplicate overlapping fromEp..toEp ranges keeping highest-signal (tie-break latest).
-        val acceptedPages = mutableListOf<ParsedPageCandidate>()
-        val ranked = rawPages.sortedWith(
-            compareByDescending<ParsedPageCandidate> { it.bullets.size }
-                .thenByDescending { it.orderIndex }
+        if (bullets.isEmpty()) {
+            throw GeminiApiException(
+                kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
+                errorCode = "EMPTY_BEATS",
+                message = "No episode beats returned for $unitWord ${identity.chunkStart}–${identity.chunkEnd}."
+            )
+        }
+
+        val entArr = root.optJSONArray("entities")
+        val entities = buildList {
+            if (entArr != null) {
+                for (i in 0 until entArr.length()) {
+                    val e = entArr.optJSONObject(i) ?: continue
+                    val n = e.optString("name", "").trim()
+                    val s = e.optString("statusLine", "").trim()
+                    if (n.isNotEmpty()) add(RecapEntityChip(n, s))
+                }
+            }
+        }.take(6)
+
+        return ParsedRecapMetadata(
+            arcTitle = hookTitle.ifBlank { scopeLabel },
+            statusLine = tldrLines.firstOrNull().orEmpty(),
+            nextCheckpointSummary = nextSummary,
+            spoilerMode = identity.spoilerMode,
+            bullets = bullets,
+            recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V2,
+            hookTitle = hookTitle.ifBlank { scopeLabel },
+            scopeLabel = scopeLabel,
+            priorArcBridge = priorArcBridge,
+            tldrLines = tldrLines,
+            entities = entities,
+            cliffhangerHook = cliffhangerHook
         )
-        for (candidate in ranked) {
-            val overlapsExisting = acceptedPages.any { existing ->
-                candidate.fromEp <= existing.toEp && existing.fromEp <= candidate.toEp
-            }
-            if (!overlapsExisting) {
-                acceptedPages.add(candidate)
-            } else {
-                Log.w(TAG, "Deduplicated overlapping recap page ${candidate.fromEp}-${candidate.toEp}")
-            }
+    }
+
+    private fun passesHinglishSanity(parsed: ParsedRecapMetadata): Boolean {
+        val sampleText = buildString {
+            append(parsed.hookTitle).append(' ')
+            parsed.tldrLines.forEach { append(it).append(' ') }
+            parsed.bullets.forEach { append(it.content).append(' ') }
+            append(parsed.cliffhangerHook)
         }
-        val orderedPages = acceptedPages.sortedWith(compareBy({ it.fromEp }, { it.toEp }))
-        if (orderedPages.isEmpty()) {
-            throw IllegalStateException("Model returned no structured recap bullets for $fallbackTitle.")
+        // Zero Devanagari allowed in HING mode
+        if (DEVANAGARI_REGEX.containsMatchIn(sampleText)) return false
+        val tokens = sampleText.lowercase().split(HING_WORD_SPLIT_REGEX).filter { it.isNotEmpty() }
+        if (tokens.size < 8) return true
+        val markerHits = tokens.count { it in COMMON_HINGLISH_MARKERS }
+        return markerHits >= 3 && (markerHits.toFloat() / tokens.size.toFloat()) >= 0.05f
+    }
+
+    private fun encodeChunkPayload(
+        identity: RecapIdentityKey,
+        meta: ParsedRecapMetadata,
+        tone: RecapTone,
+        modelUsed: String,
+        priorNames: Set<String>
+    ): RecapChunkCommitPayload {
+        val introduced = priorNames.toMutableSet()
+        meta.entities.forEach { if (it.name.isNotBlank()) introduced.add(it.name) }
+        meta.bullets.forEach { b ->
+            b.highlights.filter { it.category == HighlightCategory.CHARACTER }.forEach { introduced.add(it.text) }
         }
 
-        // Split any overly dense page (> 6 individual bullets) into clean 5-episode batch cards.
-        val normalizedPages = mutableListOf<ParsedPageCandidate>()
-        orderedPages.forEach { candidate ->
-            if (candidate.bullets.size <= RecapPromptConfig.EPISODES_PER_PAGE + 1) {
-                normalizedPages.add(candidate)
-            } else {
-                val slices = candidate.bullets.chunked(RecapPromptConfig.EPISODES_PER_PAGE)
-                slices.forEachIndexed { sliceIdx, subBullets ->
-                    val firstNum = EP_NUMBER_REGEX.find(subBullets.first().epRef)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                        ?: (candidate.fromEp + sliceIdx * RecapPromptConfig.EPISODES_PER_PAGE).coerceAtMost(candidate.toEp)
-                    val lastNum = EP_NUMBER_REGEX.find(subBullets.last().epRef)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                        ?: (firstNum + subBullets.size - 1).coerceAtMost(candidate.toEp)
-                    normalizedPages.add(
-                        candidate.copy(
-                            fromEp = firstNum.coerceIn(safeFromEp, safeToEp),
-                            toEp = lastNum.coerceIn(firstNum.coerceIn(safeFromEp, safeToEp), safeToEp),
-                            arcTitle = if (slices.size > 1 && candidate.arcTitle.isNotBlank()) {
-                                "${candidate.arcTitle} (${sliceIdx + 1})"
-                            } else candidate.arcTitle,
-                            bullets = subBullets
+        val entitiesJsonArr = JSONArray().apply {
+            meta.entities.forEach {
+                put(JSONObject().put("name", it.name).put("statusLine", it.statusLine))
+            }
+        }
+        val tldrJsonArr = JSONArray().apply {
+            meta.tldrLines.forEach { put(it) }
+        }
+        val bulletsJsonArr = JSONArray().apply {
+            meta.bullets.forEach { b ->
+                put(
+                    JSONObject().apply {
+                        put("epRef", b.epRef)
+                        put("title", b.title)
+                        put("semanticPill", b.semanticPill)
+                        put("content", b.content)
+                        put("isMajorTwist", b.isMajorTwist)
+                        put(
+                            "highlights",
+                            JSONArray().apply {
+                                b.highlights.forEach { h ->
+                                    put(JSONObject().put("text", h.text).put("category", h.category.jsonKey))
+                                }
+                            }
                         )
-                    )
-                }
+                    }
+                )
             }
         }
 
-        return normalizedPages.mapIndexed { idx, page ->
-            val pRangeTitle = if (page.fromEp == page.toEp) "$unitWord ${page.fromEp}" else "$unitWord ${page.fromEp}–${page.toEp}"
-            val resolvedArcTitle = page.arcTitle.ifBlank { pRangeTitle }
-            val resolvedStatusLine = page.statusLine
-            val checkpointNote = if (idx == normalizedPages.lastIndex) nextCheckpointSummary else ""
-            val introduced = page.bullets
-                .flatMap { it.highlights }
-                .filter { it.category == HighlightCategory.CHARACTER }
-                .map { it.text.trim() }
-                .filter { it.length >= 2 }
-                .toSet()
+        val metadataJson = JSONObject().apply {
+            put("recapFormatVersion", RecapPromptConfig.RECAP_FORMAT_VERSION_V2)
+            put("workId", identity.workId)
+            put("canonicalTitle", identity.canonicalTitle)
+            put("arcTitle", meta.arcTitle)
+            put("hookTitle", meta.hookTitle)
+            put("scopeLabel", meta.scopeLabel)
+            put("priorArcBridge", meta.priorArcBridge)
+            put("statusLine", meta.statusLine)
+            put("tldrLines", tldrJsonArr)
+            put("spoilerMode", identity.spoilerMode.code)
+            put("tone", tone.code)
+            put("cliffhangerHook", meta.cliffhangerHook)
+            put("nextCheckpointSummary", meta.nextCheckpointSummary)
+            put("entities", entitiesJsonArr)
+            put("bullets", bulletsJsonArr)
+            put("modelUsed", modelUsed)
+        }.toString()
 
-            val formattedText = buildString {
-                if (resolvedStatusLine.isNotBlank()) {
-                    appendLine(resolvedStatusLine)
-                }
-                page.bullets.forEachIndexed { bIdx, b ->
-                    if (bIdx > 0) append('\n')
-                    append("• [${b.epRef}] ${b.content}")
-                }
-            }.trim()
+        val formattedText = buildString {
+            if (meta.hookTitle.isNotBlank()) appendLine(meta.hookTitle)
+            meta.tldrLines.forEach { appendLine(it) }
+            meta.bullets.forEach { appendLine("${it.epRef}: ${it.content}") }
+            if (meta.cliffhangerHook.isNotBlank()) appendLine(meta.cliffhangerHook)
+        }.trim()
 
-            val metaJson = encodePageMetadata(
-                arcTitle = resolvedArcTitle,
-                statusLine = resolvedStatusLine,
-                nextCheckpointSummary = checkpointNote,
-                bullets = page.bullets,
-                spoilerMode = spoilerMode
-            )
+        val compactDigest = JSONObject().apply {
+            put("coveredUpTo", identity.chunkEnd)
+            put("tldr", meta.tldrLines.joinToString(" "))
+            put("cliffhanger", meta.cliffhangerHook)
+            put("summary", meta.nextCheckpointSummary.take(400))
+            put("entities", entitiesJsonArr)
+        }.toString()
 
-            RecapPagePayload(
-                fromEp = page.fromEp,
-                toEp = page.toEp,
-                arcTitle = resolvedArcTitle,
-                statusLine = resolvedStatusLine,
-                bullets = page.bullets,
-                nextCheckpointSummary = checkpointNote,
-                formattedText = formattedText,
-                highlightsJson = metaJson,
-                introducedNames = introduced
-            )
-        }
+        return RecapChunkCommitPayload(
+            identity = identity,
+            arcTitle = meta.arcTitle,
+            scopeLabel = meta.scopeLabel,
+            hookTitle = meta.hookTitle,
+            cliffhangerHook = meta.cliffhangerHook,
+            entitiesJson = entitiesJsonArr.toString(),
+            formattedText = formattedText,
+            highlightsJson = metadataJson,
+            compactDigestJson = compactDigest,
+            introducedNames = introduced,
+            modelUsed = modelUsed
+        )
+    }
+
+    private fun extractJsonObjectString(raw: String): String {
+        val trimmed = raw.trim()
+        val fenced = JSON_FENCE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+        if (!fenced.isNullOrEmpty()) return fenced
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        return if (start >= 0 && end > start) trimmed.substring(start, end + 1) else trimmed
     }
 
     companion object {
-        const val FIREBASE_NOT_READY_MESSAGE =
-            "AI Recap is unavailable because Firebase isn't initialized for this build. Your manual notes are safe."
-
         /**
-         * Stable pageIndex namespaces guarantee AI recaps NEVER collide with Manual notes
-         * (pageIndex >= 0), another language, or the other SpoilerMode.
+         * Preserved negative `pageIndex` namespaces — manual notes always use `>= 0`.
          */
         fun aiPageIndexFor(
             language: RecapLanguage,
@@ -643,207 +493,128 @@ class AiRecapEngine(private val appContext: Context? = null) {
             pageOffset: Int,
             spoilerMode: SpoilerMode = SpoilerMode.FULL
         ): String {
-            val suffix = if (spoilerMode == SpoilerMode.SPOILER_FREE) "_sf" else ""
-            return "${itemId}_ai_${language.code}${suffix}_${pageOffset.coerceAtLeast(0)}"
+            val key = RecapPromptConfig.storageKeyFor(language, spoilerMode)
+            return "${itemId}_ai_${key}_$pageOffset"
         }
 
         /**
-         * Splits [startFromEp..targetEp] into per-episode focused chunks.
-         * - 1..30 eps: 5 eps/call -> instant checkpointed arc cards with crisp per-episode accuracy.
-         * - 31..100 eps: 10 eps/call (split into 5-ep cards after parse).
-         * - 100+ eps: 15 eps/call (split into 5-ep cards after parse).
+         * Backward-compatible decoder supporting:
+         * 1. Structured v2 JSON (`recapFormatVersion == 2`)
+         * 2. Legacy v1 highlight-bullet JSON
+         * 3. Plain-text fallback without crashing
          */
-        fun planArcChunks(
-            startFromEp: Int,
-            targetEp: Int,
-            startingPageOffset: Int
-        ): List<ArcChunkPlan> {
-            if (targetEp < startFromEp || targetEp <= 0) return emptyList()
-            val chunkSize = when {
-                targetEp <= 30 -> RecapPromptConfig.CHUNK_SIZE_SHORT
-                targetEp <= 100 -> RecapPromptConfig.CHUNK_SIZE_MEDIUM
-                else -> RecapPromptConfig.CHUNK_SIZE_LONG
+        fun decodeHighlightsMetadata(
+            highlightsJson: String?,
+            fallbackArcTitle: String
+        ): ParsedRecapMetadata {
+            if (highlightsJson.isNullOrBlank()) {
+                return ParsedRecapMetadata(arcTitle = fallbackArcTitle, recapFormatVersion = 1)
             }
-            val plans = mutableListOf<ArcChunkPlan>()
-            var cur = startFromEp
-            var offset = startingPageOffset
-            while (cur <= targetEp) {
-                val end = min(cur + chunkSize - 1, targetEp)
-                plans.add(ArcChunkPlan(pageOffset = offset, fromEp = cur, toEp = end))
-                cur = end + 1
-                offset++
-            }
-            return plans
-        }
+            return try {
+                val root = JSONObject(highlightsJson)
+                val version = root.optInt("recapFormatVersion", 1)
+                val arcTitle = root.optString("arcTitle", fallbackArcTitle).ifBlank { fallbackArcTitle }
+                val hookTitle = root.optString("hookTitle", arcTitle).ifBlank { arcTitle }
+                val scopeLabel = root.optString("scopeLabel", "")
+                val priorArcBridge = root.optString("priorArcBridge", "")
+                val statusLine = root.optString("statusLine", "")
+                val cliffhanger = root.optString("cliffhangerHook", "")
+                val nextSummary = root.optString("nextCheckpointSummary", "")
+                val spoilerMode = SpoilerMode.fromCode(root.optString("spoilerMode", "full"))
+                val tone = root.optString("tone", RecapTone.CINEMATIC.code)
 
-        /**
-         * Enforces:
-         * - Exact character-for-character substring matching
-         * - Generic stop-phrase rejection (no "public phone booth", "monstrous creatures", etc.)
-         * - Automatic splitting of paired CHARACTER spans ("Oboro and Kabuto" -> "Oboro", "Kabuto")
-         * - Non-overlapping spans with priority CRITICAL > TWIST > POWER > CHARACTER > LOCATION
-         */
-        fun sanitizeBulletHighlights(
-            bulletContent: String,
-            rawHighlights: JSONArray?
-        ): List<RecapHighlight> {
-            if (rawHighlights == null || bulletContent.isBlank()) return emptyList()
-            val candidates = mutableListOf<RecapHighlight>()
-            for (i in 0 until rawHighlights.length()) {
-                val h = rawHighlights.optJSONObject(i) ?: continue
-                val text = h.optString("text", h.optString("phrase", "")).trim()
-                if (text.length < 2) continue
-                val cat = HighlightCategory.fromKey(h.optString("category", "LOCATION"))
-
-                // Split paired character names automatically into separate CHARACTER spans.
-                if (cat == HighlightCategory.CHARACTER && PAIRED_NAME_SPLIT_REGEX.containsMatchIn(text)) {
-                    val parts = text.split(PAIRED_NAME_SPLIT_REGEX)
-                        .map { it.trim().trimEnd('.', ',', ';', ':') }
-                        .filter { it.length >= 2 && bulletContent.contains(it, ignoreCase = false) && !isGenericPhrase(it) }
-                    if (parts.size >= 2) {
-                        parts.forEach { part ->
-                            candidates.add(RecapHighlight(text = part, category = HighlightCategory.CHARACTER))
+                val tldrLines = buildList {
+                    val arr = root.optJSONArray("tldrLines")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val s = arr.optString(i, "").trim()
+                            if (s.isNotEmpty()) add(s)
                         }
-                        continue
                     }
                 }
 
-                if (isGenericPhrase(text)) continue
-                if (!bulletContent.contains(text, ignoreCase = false)) continue
-                candidates.add(RecapHighlight(text = text, category = cat))
-            }
-            if (candidates.isEmpty()) return emptyList()
-
-            val deduped = candidates
-                .groupBy { it.text }
-                .map { (_, group) -> group.maxBy { it.category.priority } }
-                .sortedWith(
-                    compareByDescending<RecapHighlight> { it.category.priority }
-                        .thenByDescending { it.text.length }
-                )
-
-            val occupied = BooleanArray(bulletContent.length)
-            val accepted = mutableListOf<RecapHighlight>()
-            for (h in deduped) {
-                if (accepted.size >= RecapPromptConfig.MAX_HIGHLIGHTS_PER_BULLET) break
-                val startIdx = bulletContent.indexOf(h.text, ignoreCase = false)
-                if (startIdx < 0) continue
-                val endIdx = (startIdx + h.text.length).coerceAtMost(bulletContent.length)
-                var overlaps = false
-                for (pos in startIdx until endIdx) {
-                    if (occupied[pos]) {
-                        overlaps = true
-                        break
+                val entities = buildList {
+                    val arr = root.optJSONArray("entities")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val name = obj.optString("name", "").trim()
+                            if (name.isNotEmpty()) {
+                                add(RecapEntityChip(name, obj.optString("statusLine", "").trim()))
+                            }
+                        }
                     }
                 }
-                if (!overlaps) {
-                    for (pos in startIdx until endIdx) occupied[pos] = true
-                    accepted.add(h)
-                }
-            }
-            return accepted
-        }
 
-        private fun isGenericPhrase(text: String): Boolean {
-            val normalized = text.lowercase()
-                .replace(Regex("[^a-z0-9\\s]"), " ")
-                .replace(MULTI_SPACE_REGEX, " ")
-                .trim()
-            if (normalized.length < 2) return true
-            if (normalized in GENERIC_HIGHLIGHT_STOP_PHRASES) return true
-            if (GENERIC_HIGHLIGHT_STOP_PHRASES.any { it.length >= 10 && normalized.contains(it) }) return true
-            return false
-        }
-
-        fun encodePageMetadata(
-            arcTitle: String,
-            statusLine: String,
-            nextCheckpointSummary: String,
-            bullets: List<RecapBullet>,
-            spoilerMode: SpoilerMode = SpoilerMode.FULL
-        ): String {
-            val root = JSONObject()
-            root.put("schema", 3)
-            root.put("spoilerMode", spoilerMode.code)
-            root.put("arcTitle", arcTitle)
-            root.put("statusLine", statusLine)
-            root.put("nextCheckpointSummary", nextCheckpointSummary)
-            val bArr = JSONArray()
-            bullets.forEach { b ->
-                val hArr = JSONArray()
-                b.highlights.forEach { h ->
-                    hArr.put(JSONObject().apply {
-                        put("text", h.text)
-                        put("category", h.category.jsonKey)
-                    })
-                }
-                bArr.put(JSONObject().apply {
-                    put("epRef", b.epRef)
-                    put("content", b.content)
-                    put("highlights", hArr)
-                })
-            }
-            root.put("bullets", bArr)
-            return root.toString()
-        }
-
-        fun decodeHighlightsMetadata(rawJson: String?, fallbackTitle: String): ParsedRecapMetadata {
-            if (rawJson.isNullOrBlank()) {
-                return ParsedRecapMetadata(arcTitle = fallbackTitle)
-            }
-            return runCatching {
-                val trimmed = rawJson.trim()
-                if (trimmed.startsWith("[")) {
-                    ParsedRecapMetadata(
-                        arcTitle = fallbackTitle,
-                        legacyHighlights = parseHighlightsArray(JSONArray(trimmed))
-                    )
-                } else {
-                    val obj = JSONObject(trimmed)
-                    val title = obj.optString("arcTitle", "").trim().ifBlank { fallbackTitle }
-                    val statusLine = obj.optString("statusLine", "").trim()
-                    val nextCheckpoint = obj.optString("nextCheckpointSummary", "").trim()
-                    val spoilerMode = SpoilerMode.fromCode(obj.optString("spoilerMode", SpoilerMode.FULL.code))
-                    val bullets = mutableListOf<RecapBullet>()
-                    obj.optJSONArray("bullets")?.let { bArr ->
-                        for (i in 0 until bArr.length()) {
-                            val b = bArr.optJSONObject(i) ?: continue
-                            val content = b.optString("content", "").trim()
-                            if (content.isBlank()) continue
-                            bullets.add(
+                val bullets = buildList {
+                    val arr = root.optJSONArray("bullets")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val content = obj.optString("content", "").trim()
+                            if (content.isEmpty()) continue
+                            val hlList = buildList {
+                                val hlArr = obj.optJSONArray("highlights")
+                                if (hlArr != null) {
+                                    for (j in 0 until hlArr.length()) {
+                                        val h = hlArr.optJSONObject(j) ?: continue
+                                        val txt = h.optString("text", "").trim()
+                                        if (txt.isNotEmpty()) {
+                                            add(
+                                                RecapHighlight(
+                                                    text = txt,
+                                                    category = HighlightCategory.fromKey(h.optString("category"))
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            add(
                                 RecapBullet(
-                                    epRef = b.optString("epRef", "").trim(),
+                                    epRef = obj.optString("epRef", "").trim(),
                                     content = content,
-                                    highlights = sanitizeBulletHighlights(content, b.optJSONArray("highlights"))
+                                    highlights = hlList,
+                                    title = obj.optString("title", "").trim(),
+                                    semanticPill = obj.optString("semanticPill", "Setup").trim().ifBlank { "Setup" },
+                                    isMajorTwist = obj.optBoolean("isMajorTwist", false)
                                 )
                             )
                         }
                     }
-                    val legacy = obj.optJSONArray("highlights")?.let { parseHighlightsArray(it) }.orEmpty()
-                    ParsedRecapMetadata(
-                        arcTitle = title,
-                        statusLine = statusLine,
-                        nextCheckpointSummary = nextCheckpoint,
-                        spoilerMode = spoilerMode,
-                        bullets = bullets,
-                        legacyHighlights = legacy
-                    )
                 }
-            }.getOrDefault(ParsedRecapMetadata(arcTitle = fallbackTitle))
-        }
 
-        private fun parseHighlightsArray(arr: JSONArray): List<RecapHighlight> = buildList {
-            for (i in 0 until arr.length()) {
-                val h = arr.optJSONObject(i) ?: continue
-                val text = h.optString("text", h.optString("phrase", "")).trim()
-                if (text.isNotEmpty() && !isGenericPhrase(text)) {
-                    add(
-                        RecapHighlight(
-                            text = text,
-                            category = HighlightCategory.fromKey(h.optString("category", "LOCATION"))
-                        )
-                    )
+                val legacyHighlights = buildList {
+                    val arr = root.optJSONArray("highlights")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val h = arr.optJSONObject(i) ?: continue
+                            val txt = h.optString("text", "").trim()
+                            if (txt.isNotEmpty()) {
+                                add(RecapHighlight(txt, HighlightCategory.fromKey(h.optString("category"))))
+                            }
+                        }
+                    }
                 }
+
+                ParsedRecapMetadata(
+                    arcTitle = arcTitle,
+                    statusLine = statusLine,
+                    nextCheckpointSummary = nextSummary,
+                    spoilerMode = spoilerMode,
+                    bullets = bullets,
+                    legacyHighlights = legacyHighlights,
+                    recapFormatVersion = version,
+                    hookTitle = hookTitle,
+                    scopeLabel = scopeLabel,
+                    priorArcBridge = priorArcBridge,
+                    tldrLines = tldrLines,
+                    entities = entities,
+                    cliffhangerHook = cliffhanger,
+                    tone = tone
+                )
+            } catch (_: Exception) {
+                ParsedRecapMetadata(arcTitle = fallbackArcTitle, recapFormatVersion = 1)
             }
         }
     }

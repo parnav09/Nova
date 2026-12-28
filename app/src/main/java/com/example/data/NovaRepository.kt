@@ -5,19 +5,27 @@ import androidx.room.withTransaction
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
 import com.example.data.local.DraftEntity
+import com.example.data.local.FranchiseGroupEntity
 import com.example.data.local.GhostMemoryEntity
 import com.example.data.local.ItemLinkEntity
 import com.example.data.local.ItemTagEntity
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.MetaCacheEntity
 import com.example.data.local.NotePageEntity
 import com.example.data.local.NovaDao
 import com.example.data.local.NovaDatabase
 import com.example.data.local.ProgressLogEntity
 import com.example.data.local.RadarStateEntity
+import com.example.data.local.RecapJobEntity
+import com.example.data.local.RecapStreamCursorEntity
+import com.example.data.local.SeasonUnitEntity
+import com.example.data.local.SeasonUnitType
 import com.example.data.local.SettingEntity
 import com.example.data.local.SystemLogEntity
 import com.example.data.local.TagEntity
+import com.example.data.local.VaultRollupEngine
+import com.example.data.local.VaultWorkEntity
+import com.example.data.local.VaultWorkView
+import com.example.data.local.WorkWithUnits
 import com.example.data.remote.AniListClient
 import com.example.data.remote.MangaDexClient
 import com.example.data.remote.MangaDexReleaseInfo
@@ -46,15 +54,17 @@ import com.example.domain.CastSyncEngine
 import com.example.domain.FranchiseCrossCheckGate
 import com.example.ui.design.ChameleonColor
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.abs
 
 sealed class AddItemOutcome {
-    data class Added(val item: MediaItemEntity) : AddItemOutcome()
-    data class Duplicate(val existing: MediaItemEntity) : AddItemOutcome()
-    data class InTrash(val trashed: MediaItemEntity) : AddItemOutcome()
+    data class Added(val item: VaultWorkView) : AddItemOutcome()
+    data class Duplicate(val existing: VaultWorkView) : AddItemOutcome()
+    data class InTrash(val trashed: VaultWorkView) : AddItemOutcome()
 }
 
 sealed class StatusUpdateOutcome {
@@ -75,13 +85,14 @@ sealed class RestoreOutcome {
 }
 
 data class SyncSummaryOutcome(
-    val item: MediaItemEntity?,
+    val item: VaultWorkView?,
     val quarantined: Boolean = false
 )
 
 /**
- * Unified local-first repository connecting Room, AniList, and optional TMDB.
- * Every UI action writes locally first so the Vault always works offline.
+ * Unified 3-Layer local-first repository connecting Room (`franchise_groups`,
+ * `vault_works`, `season_units`), AniList, TMDB, and MangaDex.
+ * Every mutation writes atomically to Room as the single source of truth.
  */
 class NovaRepository(
     private val db: NovaDatabase,
@@ -90,8 +101,21 @@ class NovaRepository(
     val tmdb: TmdbClient = TmdbClient(),
     val mangaDex: MangaDexClient = MangaDexClient()
 ) {
-    val activeItems: Flow<List<MediaItemEntity>> = dao.observeActiveItems()
-    val trashItems: Flow<List<MediaItemEntity>> = dao.observeTrashItems()
+    val franchiseGroups: Flow<List<FranchiseGroupEntity>> = dao.observeFranchiseGroups()
+    val activeItems: Flow<List<VaultWorkView>> = combine(
+        dao.observeActiveWorksWithUnits(),
+        franchiseGroups
+    ) { rows, groups ->
+        val groupMap = groups.associateBy { it.groupId }
+        rows.map { VaultWorkView(it.work, it.units, it.work.franchiseGroupId?.let { gid -> groupMap[gid] }) }
+    }
+    val trashItems: Flow<List<VaultWorkView>> = combine(
+        dao.observeTrashWorksWithUnits(),
+        franchiseGroups
+    ) { rows, groups ->
+        val groupMap = groups.associateBy { it.groupId }
+        rows.map { VaultWorkView(it.work, it.units, it.work.franchiseGroupId?.let { gid -> groupMap[gid] }) }
+    }
     val tags: Flow<List<TagEntity>> = dao.observeTags()
     val itemTags: Flow<List<ItemTagEntity>> = dao.observeItemTags()
     val links: Flow<List<ItemLinkEntity>> = dao.observeAllLinks()
@@ -100,7 +124,204 @@ class NovaRepository(
     val settings: Flow<List<SettingEntity>> = dao.observeSettings()
     private val singleFlight = SingleFlightCoordinator()
 
-    fun observeItem(id: String): Flow<MediaItemEntity?> = dao.observeItemById(id)
+    private fun WorkWithUnits.toView(groupMap: Map<String, FranchiseGroupEntity> = emptyMap()): VaultWorkView =
+        VaultWorkView(work, units, work.franchiseGroupId?.let { groupMap[it] })
+
+    private suspend fun getViewById(workId: String): VaultWorkView? {
+        val row = dao.getWorkWithUnitsById(workId) ?: return null
+        val group = row.work.franchiseGroupId?.let { dao.getFranchiseGroupById(it) }
+        return VaultWorkView(row.work, row.units, group)
+    }
+
+    suspend fun getActiveWorksSnapshot(): List<VaultWorkView> {
+        val groupMap = dao.getAllFranchiseGroups().associateBy { it.groupId }
+        return dao.getAllActiveWorksWithUnits().map { it.toView(groupMap) }
+    }
+
+    private suspend fun getAllWorksSnapshotIncludingDeleted(): List<VaultWorkView> {
+        val groupMap = dao.getAllFranchiseGroups().associateBy { it.groupId }
+        return dao.getAllWorksWithUnitsIncludingDeleted().map { it.toView(groupMap) }
+    }
+
+    private suspend fun persistView(view: VaultWorkView) {
+        val rolled = VaultRollupEngine.recomputeWorkRollup(
+            work = view.work,
+            units = view.units,
+            nowMs = view.updatedAt,
+            preferredActiveUnitId = view.activeUnit?.unitId
+        ).copy(
+            status = view.work.status,
+            holdReason = view.work.holdReason,
+            isOngoing = view.work.isOngoing,
+            rolledProgress = view.work.rolledProgress,
+            rolledTotal = view.work.rolledTotal,
+            rolledAiredCount = view.work.rolledAiredCount,
+            watchCount = view.work.watchCount,
+            airingStatus = view.work.airingStatus,
+            nextAiringAt = view.work.nextAiringAt,
+            nextAiringEp = view.work.nextAiringEp
+        )
+        dao.upsertWork(rolled)
+        if (view.units.isNotEmpty()) {
+            dao.upsertSeasonUnits(view.units)
+        }
+    }
+
+    /**
+     * Single `@Transaction` gate for switching the active Season / Split-Cour unit
+     * from the Details screen and rolling up parent headline fields atomically.
+     */
+    suspend fun switchActiveUnit(workId: String, unitId: String): VaultWorkView? = db.withTransaction {
+        val row = dao.getWorkWithUnitsById(workId) ?: return@withTransaction null
+        val target = row.units.firstOrNull { it.unitId == unitId } ?: return@withTransaction null
+        val now = NovaTextUtils.utcNowMs()
+        dao.setActiveUnitForWork(workId, target.unitId)
+        val nextUnits = row.units.map { it.copy(isActive = (it.unitId == target.unitId)) }
+        val rolled = VaultRollupEngine.recomputeWorkRollup(
+            work = row.work,
+            units = nextUnits,
+            nowMs = now,
+            preferredActiveUnitId = target.unitId
+        )
+        dao.upsertWork(rolled)
+        val view = VaultWorkView(rolled, nextUnits, rolled.franchiseGroupId?.let { dao.getFranchiseGroupById(it) })
+        syncAiRecapPartialFlags(view)
+        view
+    }
+
+    /** Single `@Transaction` gate for unit schedule updates without touching user progress. */
+    suspend fun syncUnitScheduleOnly(
+        workId: String,
+        nextAiringAt: Long?,
+        nextAiringEp: Int?,
+        airedCount: Int?,
+        airingStatus: String,
+        isOngoing: Boolean,
+        totalEpisodes: Int?,
+        releaseDate: String,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ): VaultWorkView? = db.withTransaction {
+        val row = dao.getWorkWithUnitsById(workId) ?: return@withTransaction null
+        val active = row.units.firstOrNull { it.isActive } ?: row.units.firstOrNull() ?: return@withTransaction null
+        val nextStatus = airingStatus.takeIf { it != "unknown" } ?: active.airingStatus
+        val nextTotal = totalEpisodes ?: active.totalEpisodes
+        val safeAired = VaultRollupEngine.guardAiredCount(
+            rawAired = airedCount ?: active.airedCount,
+            totalEpisodes = nextTotal,
+            isOngoing = isOngoing,
+            airingStatus = nextStatus
+        )
+        val updatedUnit = active.copy(
+            nextAiringAt = nextAiringAt ?: active.nextAiringAt,
+            nextAiringEp = nextAiringEp ?: active.nextAiringEp,
+            airedCount = safeAired,
+            airingStatus = nextStatus,
+            isOngoing = isOngoing,
+            totalEpisodes = nextTotal,
+            releaseDate = releaseDate.ifBlank { active.releaseDate },
+            updatedAt = nowMs
+        )
+        dao.updateSeasonUnit(updatedUnit)
+        val nextUnits = row.units.map { if (it.unitId == updatedUnit.unitId) updatedUnit else it }
+        val rolled = VaultRollupEngine.recomputeWorkRollup(row.work, nextUnits, nowMs, updatedUnit.unitId)
+            .copy(providerSyncedAt = nowMs)
+        dao.upsertWork(rolled)
+        val view = VaultWorkView(rolled, nextUnits, rolled.franchiseGroupId?.let { dao.getFranchiseGroupById(it) })
+        syncAiRecapPartialFlags(view)
+        view
+    }
+
+    /** Links or creates a [FranchiseGroupEntity] (e.g., TMDB `belongs_to_collection` or normalized key). */
+    private suspend fun linkOrCreateFranchiseGroup(
+        groupKeyRaw: String,
+        displayName: String,
+        tmdbCollectionId: String? = null,
+        bannerUrl: String? = null,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ): FranchiseGroupEntity {
+        val cleanColId = tmdbCollectionId?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanColId != null) {
+            dao.findFranchiseGroupByCollectionId(cleanColId)?.let { return it }
+        }
+        val key = NovaTextUtils.normalizeTitle(groupKeyRaw).ifBlank {
+            cleanColId?.let { "tmdb_col_$it" } ?: "franchise_${groupKeyRaw.hashCode().toUInt().toString(16)}"
+        }
+        dao.findFranchiseGroupByKey(key)?.let { existing ->
+            val enriched = if (existing.tmdbCollectionId.isNullOrBlank() && cleanColId != null) {
+                existing.copy(tmdbCollectionId = cleanColId, updatedAt = nowMs).also { dao.upsertFranchiseGroup(it) }
+            } else existing
+            return enriched
+        }
+        val group = FranchiseGroupEntity(
+            groupId = UUID.randomUUID().toString(),
+            groupKey = key,
+            name = displayName.trim().ifBlank { groupKeyRaw },
+            bannerUrl = bannerUrl?.takeIf { it.isNotBlank() },
+            tmdbCollectionId = cleanColId,
+            createdAt = nowMs,
+            updatedAt = nowMs
+        )
+        dao.upsertFranchiseGroup(group)
+        return group
+    }
+
+    /**
+     * Gradual, rate-limit-safe background FranchiseGroup linker called by [VaultVerificationWorker].
+     * Processes at most [maxItems] ungrouped migrated works per run (zero startup API burst).
+     */
+    suspend fun linkGradualFranchiseBatch(
+        maxItems: Int = 2,
+        rateLimitedSources: MutableSet<String> = mutableSetOf()
+    ): Int {
+        if (maxItems <= 0) return 0
+        val now = NovaTextUtils.utcNowMs()
+        val ungrouped = getActiveWorksSnapshot().filter {
+            it.franchiseId.isNullOrBlank() &&
+                it.source.equals("tmdb", ignoreCase = true) &&
+                it.isMovie &&
+                it.providerId.isNotBlank()
+        }.take(maxItems)
+        if (ungrouped.isEmpty() || "tmdb" in rateLimitedSources || !tmdb.isConfigured) return 0
+        var linked = 0
+        for (item in ungrouped) {
+            if ("tmdb" in rateLimitedSources) break
+            when (val res = loadDetailsWithCache("tmdb", item.providerId, "movie", width = 780)) {
+                is ProviderResult.Success -> {
+                    val colId = res.data.belongsToCollectionId?.takeIf { it.isNotBlank() }
+                    if (colId != null) {
+                        val colName = runCatching { tmdb.fetchCollectionName(colId) }.getOrNull()
+                            ?.takeIf { it.isNotBlank() } ?: "${item.title} Collection"
+                        val group = linkOrCreateFranchiseGroup(
+                            groupKeyRaw = "tmdb_col_$colId",
+                            displayName = colName,
+                            tmdbCollectionId = colId,
+                            bannerUrl = item.backdropUrl,
+                            nowMs = now
+                        )
+                        dao.updateWork(
+                            item.work.copy(
+                                franchiseGroupId = group.groupId,
+                                tmdbCollectionId = colId,
+                                updatedAt = now
+                            )
+                        )
+                        linked++
+                    }
+                }
+                is ProviderResult.Error -> {
+                    if (res.code == 429) rateLimitedSources.add("tmdb")
+                }
+            }
+        }
+        return linked
+    }
+
+    fun observeItem(id: String): Flow<VaultWorkView?> = combine(
+        dao.observeWorkWithUnitsById(id),
+        franchiseGroups
+    ) { row, groups ->
+        row?.let { VaultWorkView(it.work, it.units, it.work.franchiseGroupId?.let { gid -> groups.firstOrNull { g -> g.groupId == gid } }) }
+    }
     fun observeNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeNotesForItem(itemId)
     fun observeManualNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeManualNotesForItem(itemId)
     fun observeAiNotes(itemId: String, language: String): Flow<List<NotePageEntity>> =
@@ -114,7 +335,7 @@ class NovaRepository(
      * Falls back cleanly to local synopsis when offline or provider is unavailable.
      */
     suspend fun fetchVerifiedRecapContext(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         maxEp: Int
     ): com.example.data.remote.VerifiedRecapContext {
         val fallback = com.example.data.remote.VerifiedRecapContext(
@@ -198,7 +419,7 @@ class NovaRepository(
     }
 
     private suspend fun backfillSmartTagsSilently(catalog: StoryBlueprintCatalog? = null) {
-        val items = dao.getAllActiveItems()
+        val items = getActiveWorksSnapshot()
         if (items.isEmpty()) return
         val existingTagsByLower = dao.getAllTags().associateBy { it.name.lowercase() }.toMutableMap()
         val existingLinksByItem = dao.getAllItemTags()
@@ -326,7 +547,7 @@ class NovaRepository(
     }
 
     suspend fun attachSmartTagsSilently(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         blueprintCatalog: StoryBlueprintCatalog? = null
     ) {
         val identity = SmartIdentityEngine.resolveForItem(item, blueprintCatalog)
@@ -361,7 +582,7 @@ class NovaRepository(
      * (e.g., an anime movie mistakenly saved as manga or with unclamped runtime) self-heal cleanly.
      */
     private suspend fun sanitizeExistingVaultItems(now: Long) {
-        val items = dao.getAllActiveItems()
+        val items = getActiveWorksSnapshot()
         for (item in items) {
             val normalizedType = when {
                 item.subtype.equals("anime_movie", ignoreCase = true) ||
@@ -381,8 +602,6 @@ class NovaRepository(
                 total = if (normalizedType == "manga") item.totalChapters else item.totalEpisodes,
                 releaseDate = item.releaseDate
             )
-            // Vault protection: startup sanitization must NEVER silently clamp down user-logged
-            // non-movie episode/chapter counts when provider counts lag or are stale.
             val safeEpisode = when {
                 itemUnreleased -> 0
                 normalizedType == "movie" && item.runtimeMin > 0 ->
@@ -403,10 +622,16 @@ class NovaRepository(
             val derivedVideoAired = if (normalizedType == "anime" || normalizedType == "series") {
                 TrackingEngine.effectiveAiredCount(item.airedCount, item.nextAiringEp, item.isOngoing)
             } else null
-            val airedChanged = derivedVideoAired != null && derivedVideoAired != item.airedCount
+            val guardedAired = VaultRollupEngine.guardAiredCount(
+                if (normalizedType == "manga") item.airedCount else (derivedVideoAired ?: item.airedCount),
+                if (normalizedType == "manga") item.totalChapters else item.totalEpisodes,
+                item.isOngoing,
+                item.airingStatus
+            )
+            val airedChanged = guardedAired != item.airedCount
             if (normalizedType != item.mediaType || safeEpisode != item.episode || safeChapter != item.chapter || fixedStatus != item.status || fixedWatchCount != item.watchCount || airedChanged) {
                 val fixed = if (normalizedType == "movie") {
-                    item.copy(
+                    item.withFields(
                         mediaType = "movie",
                         chapter = 0,
                         volume = 0,
@@ -418,17 +643,17 @@ class NovaRepository(
                         updatedAt = now
                     )
                 } else {
-                    item.copy(
+                    item.withFields(
                         mediaType = normalizedType,
                         status = fixedStatus,
                         episode = safeEpisode,
                         chapter = safeChapter,
                         watchCount = fixedWatchCount,
-                        airedCount = if (normalizedType == "manga") item.airedCount else (derivedVideoAired ?: item.airedCount),
+                        airedCount = guardedAired,
                         updatedAt = now
                     )
                 }
-                dao.updateItem(fixed)
+                persistView(fixed)
             }
         }
     }
@@ -442,7 +667,7 @@ class NovaRepository(
         summary: UnifiedMediaSummary,
         explicitAiredCount: Int? = null,
         remoteDetails: UnifiedMediaDetails? = null
-    ): MediaItemEntity? = syncItemFromProviderSummaryWithOutcome(
+    ): VaultWorkView? = syncItemFromProviderSummaryWithOutcome(
         itemId = itemId,
         summary = summary,
         explicitAiredCount = explicitAiredCount,
@@ -459,7 +684,7 @@ class NovaRepository(
         explicitAiredCount: Int? = null,
         remoteDetails: UnifiedMediaDetails? = null
     ): SyncSummaryOutcome {
-        val existing = dao.getItemById(itemId) ?: return SyncSummaryOutcome(null)
+        val existing = getViewById(itemId) ?: return SyncSummaryOutcome(null)
         val existingAltsForCheck = parseJsonStringList(existing.altTitlesJson)
         val identityCheck = com.example.domain.IdentityIntegrityGate.verifyProviderMatch(
             expectedTitle = existing.title,
@@ -652,7 +877,7 @@ class NovaRepository(
                 clampedMinutes > 0 && existing.status == "watchlist" -> "watching"
                 else -> existing.status
             }
-            existing.copy(
+            existing.withFields(
                 mediaType = "movie",
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
@@ -671,11 +896,12 @@ class NovaRepository(
                 posterUrl = nextPosterUrl,
                 backdropUrl = nextBackdropUrl,
                 posterKind = if (!nextPosterUrl.isNullOrBlank() && existing.posterKind == "generated") "provider" else existing.posterKind,
+                tmdbCollectionId = remoteDetails?.belongsToCollectionId?.takeIf { it.isNotBlank() } ?: existing.tmdbCollectionId,
                 providerSyncedAt = now,
                 updatedAt = now
             )
         } else {
-            existing.copy(
+            existing.withFields(
                 title = nextTitle,
                 titleNorm = if (titleChanged) NovaTextUtils.normalizeTitle(nextTitle) else existing.titleNorm,
                 altTitlesJson = nextAltTitlesJson,
@@ -705,9 +931,111 @@ class NovaRepository(
                 updatedAt = now
             )
         }
-        dao.updateItem(updated)
-        attachSmartTagsSilently(updated)
-        return SyncSummaryOutcome(updated)
+        val finalView = if (authoritativeType != "movie" && authoritativeType != "manga" && remoteDetails != null && remoteDetails.seasons.isNotEmpty()) {
+            // Merge any newly discovered remote seasons/split-cours under the same Master Work
+            val mergedUnits = mergeRemoteSeasonUnits(
+                parentWorkId = updated.workId,
+                existingUnits = updated.units,
+                primaryProviderId = updated.work.primaryProviderId,
+                remoteSeasons = remoteDetails.seasons,
+                mediaType = authoritativeType,
+                subtype = resolved.subtype,
+                defaultRuntimeMin = resolved.runtimeMin,
+                nowMs = now
+            )
+            updated.copy(units = mergedUnits)
+        } else updated
+        db.withTransaction {
+            val colId = remoteDetails?.belongsToCollectionId?.takeIf { it.isNotBlank() }
+            val viewWithGroup = if (colId != null && finalView.franchiseId.isNullOrBlank()) {
+                val group = linkOrCreateFranchiseGroup(
+                    groupKeyRaw = "tmdb_col_$colId",
+                    displayName = "${finalView.title} Collection",
+                    tmdbCollectionId = colId,
+                    bannerUrl = finalView.backdropUrl,
+                    nowMs = now
+                )
+                finalView.withFields(franchiseId = group.groupId, tmdbCollectionId = colId, updatedAt = now)
+            } else finalView
+            persistView(viewWithGroup)
+            attachSmartTagsSilently(viewWithGroup)
+        }
+        return SyncSummaryOutcome(finalView)
+    }
+
+    /** Builds or merges [SeasonUnitEntity] rows from provider season lists with split-cour `episodeOffset`. */
+    private fun mergeRemoteSeasonUnits(
+        parentWorkId: String,
+        existingUnits: List<SeasonUnitEntity>,
+        primaryProviderId: String,
+        remoteSeasons: List<com.example.data.remote.UnifiedSeasonInfo>,
+        mediaType: String,
+        subtype: String,
+        defaultRuntimeMin: Int,
+        nowMs: Long
+    ): List<SeasonUnitEntity> {
+        val valid = remoteSeasons.filter { it.seasonNumber > 0 }
+            .sortedBy { it.seasonNumber }
+        if (valid.isEmpty()) return existingUnits
+        val existingByKey = existingUnits.associateBy { "${it.seasonNumber}:${it.partNumber}" }.toMutableMap()
+        val hasActive = existingUnits.any { it.isActive }
+        var runningOffset = 0
+        val out = mutableListOf<SeasonUnitEntity>()
+        valid.forEachIndexed { idx, s ->
+            val partMatch = Regex("(?i)(?:part|cour)\\s*(\\d+)").find(s.title)
+            val partNum = s.partNumber ?: partMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val isCour = partNum >= 2
+            val unitType = if (isCour) SeasonUnitType.COUR_PART else SeasonUnitType.fromLegacy(mediaType, subtype, partNum)
+            val epOffset = if (isCour) runningOffset else 0
+            val key = "${s.seasonNumber}:$partNum"
+            val prev = existingByKey.remove(key)
+            val epCount = s.episodeCount?.takeIf { it > 0 }
+            val nextAiringStatus = when {
+                s.isUpcoming -> "upcoming"
+                prev != null && prev.airingStatus != "unknown" -> prev.airingStatus
+                else -> "unknown"
+            }
+            val unit = if (prev != null) {
+                prev.copy(
+                    unitType = unitType,
+                    title = s.title.ifBlank { prev.title },
+                    episodeOffset = if (prev.episodeOffset > 0) prev.episodeOffset else epOffset,
+                    totalEpisodes = epCount ?: prev.totalEpisodes,
+                    airedCount = VaultRollupEngine.guardAiredCount(prev.airedCount, epCount ?: prev.totalEpisodes, prev.isOngoing, nextAiringStatus),
+                    airingStatus = nextAiringStatus,
+                    sortOrder = idx,
+                    updatedAt = nowMs
+                )
+            } else {
+                SeasonUnitEntity(
+                    unitId = VaultRollupEngine.unitIdFor(parentWorkId, primaryProviderId, s.seasonNumber, partNum),
+                    parentWorkId = parentWorkId,
+                    providerId = primaryProviderId,
+                    unitType = unitType,
+                    seasonNumber = s.seasonNumber,
+                    partNumber = partNum,
+                    title = s.title.ifBlank { "Season ${s.seasonNumber}" },
+                    episodeOffset = epOffset,
+                    watchedCount = 0,
+                    totalEpisodes = epCount,
+                    airedCount = null,
+                    runtimeMin = defaultRuntimeMin,
+                    airingStatus = nextAiringStatus,
+                    isOngoing = false,
+                    releaseDate = "",
+                    unitStatus = "watchlist",
+                    watchCount = 0,
+                    isActive = !hasActive && idx == 0,
+                    sortOrder = idx,
+                    updatedAt = nowMs
+                )
+            }
+            out.add(unit)
+            if (epCount != null && epCount > 0) runningOffset = epCount
+        }
+        // Keep any existing user-tracked unit that wasn't returned in remoteSeasons
+        existingByKey.values.forEach { leftover -> out.add(leftover) }
+        return out.sortedWith(compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder }))
     }
 
     private suspend fun applyAutoPauseIfEnabled(now: Long) {
@@ -732,7 +1060,7 @@ class NovaRepository(
             }
         }
         dao.upsertSetting(SettingEntity(KEY_LAST_AUTO_SWEEP_AT, now.toString()))
-        val items = dao.getAllActiveItems()
+        val items = getActiveWorksSnapshot()
         var movedCount = 0
         for (item in items) {
             val decision = StatusAutomationEngine.evaluateLifecycleTransition(
@@ -749,8 +1077,8 @@ class NovaRepository(
                 releaseDate = item.releaseDate,
                 nowUtcMs = now
             ) ?: continue
-            dao.updateItem(
-                item.copy(
+            dao.updateWork(
+                item.work.copy(
                     status = decision.nextStatus,
                     holdReason = decision.holdReason,
                     updatedAt = now
@@ -762,30 +1090,32 @@ class NovaRepository(
     }
 
     /**
-     * Safely stamps missing `franchise_id` values from curated blueprints without altering
+     * Safely stamps missing `franchise_group_id` values from curated blueprints without altering
      * user status, progress, or deleting any Vault records.
      */
     suspend fun backfillMissingFranchiseIds(catalog: StoryBlueprintCatalog): Int {
         if (catalog.blueprints.isEmpty()) return 0
-        val items = dao.getAllActiveItems()
+        val items = getActiveWorksSnapshot()
         var stamped = 0
+        val now = NovaTextUtils.utcNowMs()
         for (item in items) {
-            val resolvedKey = catalog.findForProvider(
+            val bp = catalog.findForProvider(
                 source = item.source,
                 providerId = item.providerId,
                 franchiseKey = item.franchiseId,
                 title = item.title
-            )?.key ?: continue
-            val current = item.franchiseId?.trim()?.lowercase().orEmpty()
-            if (current != resolvedKey.lowercase() && (current.isBlank() || current == "marvel")) {
-                dao.updateItem(item.copy(franchiseId = resolvedKey))
+            ) ?: continue
+            val current = item.franchiseGroup?.groupKey?.trim()?.lowercase().orEmpty()
+            if (current != bp.key.lowercase() && (current.isBlank() || current == "marvel")) {
+                val group = linkOrCreateFranchiseGroup(bp.key, bp.name, bannerUrl = bp.logoUrl, nowMs = now)
+                dao.updateWork(item.work.copy(franchiseGroupId = group.groupId, updatedAt = now))
                 stamped++
             }
         }
         return stamped
     }
 
-    suspend fun getItemById(id: String): MediaItemEntity? = dao.getItemById(id)
+    suspend fun getItemById(id: String): VaultWorkView? = getViewById(id)
 
     suspend fun getSetting(key: String, default: String): String = dao.getSetting(key) ?: default
     suspend fun setSetting(key: String, value: String) = dao.upsertSetting(SettingEntity(key, value))
@@ -800,14 +1130,19 @@ class NovaRepository(
     suspend fun clearDraft(key: String = "plus_sheet") = dao.deleteDraft(key)
 
     /** Add or deduplicate a provider/custom item (Blueprint 3.5, D-01..D-03, Ghost Memory). */
-    suspend fun addItem(item: MediaItemEntity, tagNames: List<String> = emptyList()): AddItemOutcome {
+    suspend fun addItem(item: VaultWorkView, tagNames: List<String> = emptyList()): AddItemOutcome {
         val normSource = item.source.lowercase().trim()
         val normProviderId = item.providerId.trim()
-        val canonicalItem = item.copy(source = normSource, providerId = normProviderId)
-        if (normProviderId.isNotBlank()) {
-            dao.findActiveByProviderAndType(normSource, normProviderId, canonicalItem.mediaType)?.let { return AddItemOutcome.Duplicate(it) }
-            dao.findTrashedByProviderAndType(normSource, normProviderId, canonicalItem.mediaType)?.let { return AddItemOutcome.InTrash(it) }
-            val activeSameType = dao.getAllActiveItems().filter { it.mediaType.equals(canonicalItem.mediaType, ignoreCase = true) }
+        val storedPid = VaultWorkView.canonicalStoredProviderId(item.workId, normSource, normProviderId)
+        val canonicalItem = item.withFields(source = normSource, providerId = storedPid)
+        if (normProviderId.isNotBlank() && !normSource.equals("custom", ignoreCase = true)) {
+            dao.findActiveWorkByProviderAndType(normSource, storedPid, canonicalItem.mediaType)?.let {
+                return AddItemOutcome.Duplicate(it.toView())
+            }
+            dao.findTrashedWorkByProviderAndType(normSource, storedPid, canonicalItem.mediaType)?.let {
+                return AddItemOutcome.InTrash(it.toView())
+            }
+            val activeSameType = getActiveWorksSnapshot().filter { it.mediaType.equals(canonicalItem.mediaType, ignoreCase = true) }
             CanonicalMediaMatcher.findExactTypeMatch(
                 activeItems = activeSameType,
                 mediaType = canonicalItem.mediaType,
@@ -816,13 +1151,15 @@ class NovaRepository(
                 title = canonicalItem.title
             )?.let { return AddItemOutcome.Duplicate(it) }
         }
-        dao.findActiveByNormalizedTitle(canonicalItem.titleNorm, canonicalItem.mediaType)?.let { return AddItemOutcome.Duplicate(it) }
+        dao.findActiveWorkByNormalizedTitle(canonicalItem.titleNorm, canonicalItem.mediaType)?.let {
+            return AddItemOutcome.Duplicate(it.toView())
+        }
 
         val ghostKey = CanonicalMediaMatcher.canonicalKey(normSource, normProviderId)
-        val restoredItem = if (normProviderId.isNotBlank()) {
+        val restoredItem = if (normProviderId.isNotBlank() && !normSource.equals("custom", ignoreCase = true)) {
             val ghost = dao.getGhostMemory(ghostKey)
             if (ghost != null && canonicalItem.primaryProgress == 0) {
-                canonicalItem.copy(
+                canonicalItem.withFields(
                     status = ghost.status,
                     season = ghost.season,
                     episode = ghost.episode,
@@ -861,7 +1198,7 @@ class NovaRepository(
                 else -> restoredItem.status
             }
             val finalMin = if (nextStatus == "completed" && resolved.runtimeMin > 0) resolved.runtimeMin else clampedMin
-            restoredItem.copy(
+            restoredItem.withFields(
                 mediaType = "movie",
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
@@ -877,7 +1214,7 @@ class NovaRepository(
                 notesPageLimit = noteCapacity
             )
         } else {
-            restoredItem.copy(
+            restoredItem.withFields(
                 mediaType = normalizedType,
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
@@ -886,27 +1223,43 @@ class NovaRepository(
             )
         }
 
+        var returnedItem = finalItem
         db.withTransaction {
-            dao.upsertItem(finalItem)
+            val rawGroupHint = finalItem.franchiseId?.takeIf { it.isNotBlank() }
+            val resolvedGroup = if (rawGroupHint != null && dao.getFranchiseGroupById(rawGroupHint) == null) {
+                linkOrCreateFranchiseGroup(
+                    groupKeyRaw = rawGroupHint,
+                    displayName = rawGroupHint.replace('_', ' ').replaceFirstChar { it.uppercase() },
+                    tmdbCollectionId = finalItem.tmdbCollectionId,
+                    bannerUrl = finalItem.backdropUrl,
+                    nowMs = finalItem.createdAt
+                )
+            } else null
+            val persisted = if (resolvedGroup != null) {
+                finalItem.withFields(franchiseId = resolvedGroup.groupId, updatedAt = finalItem.updatedAt)
+                    .copy(franchiseGroup = resolvedGroup)
+            } else finalItem
+            returnedItem = persisted
+            persistView(persisted)
             if (tagNames.isNotEmpty()) {
-                attachTagsByNames(finalItem.id, tagNames)
+                attachTagsByNames(persisted.id, tagNames)
             }
-            attachSmartTagsSilently(finalItem)
-            if (finalItem.primaryProgress > 0) {
+            attachSmartTagsSilently(persisted)
+            if (persisted.primaryProgress > 0) {
                 dao.insertProgressLog(
                     ProgressLogEntity(
                         id = UUID.randomUUID().toString(),
-                        itemId = finalItem.id,
-                        mediaType = finalItem.mediaType,
-                        delta = finalItem.primaryProgress,
-                        runtimeMin = if (finalItem.isMovie) 1 else TodayWatchTimeEngine.safeRuntimeMinutes(finalItem.mediaType, finalItem.runtimeMin),
+                        itemId = persisted.id,
+                        mediaType = persisted.mediaType,
+                        delta = persisted.primaryProgress,
+                        runtimeMin = if (persisted.isMovie) 1 else TodayWatchTimeEngine.safeRuntimeMinutes(persisted.mediaType, persisted.runtimeMin),
                         kind = TodayWatchTimeEngine.INITIAL_IMPORT_KIND,
-                        atUtc = finalItem.createdAt
+                        atUtc = persisted.createdAt
                     )
                 )
             }
         }
-        return AddItemOutcome.Added(finalItem)
+        return AddItemOutcome.Added(returnedItem)
     }
 
     suspend fun addFromSummary(
@@ -997,7 +1350,7 @@ class NovaRepository(
             }
         } else 0
 
-        val item = MediaItemEntity(
+        val item = VaultWorkView.create(
             id = UUID.randomUUID().toString(),
             source = summary.source,
             providerId = summary.providerId,
@@ -1007,6 +1360,7 @@ class NovaRepository(
             altTitlesJson = JSONArray(summary.altTitles).toString(),
             status = effectiveStatus,
             isOngoing = safeIsOngoing,
+            season = summary.seasonNumber?.coerceAtLeast(1) ?: 1,
             episode = resolvedEpisode,
             totalEpisodes = if (authoritativeType == "movie") 1 else if (authoritativeType == "manga") null else summary.totalEpisodes,
             chapter = resolvedChapter,
@@ -1029,7 +1383,12 @@ class NovaRepository(
             accentA = accentA,
             accentB = accentB,
             airedCount = if (authoritativeType in setOf("anime", "series")) {
-                TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
+                VaultRollupEngine.guardAiredCount(
+                    TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing),
+                    summary.totalEpisodes,
+                    safeIsOngoing,
+                    summary.airingStatus
+                )
             } else null,
             nextAiringAt = summary.nextAiringAtUtcMs,
             nextAiringEp = summary.nextAiringEp,
@@ -1057,10 +1416,10 @@ class NovaRepository(
         return outcome
     }
 
-    suspend fun updateItemAndTags(item: MediaItemEntity, tagNames: List<String>? = null) {
+    suspend fun updateItemAndTags(item: VaultWorkView, tagNames: List<String>? = null) {
         val now = NovaTextUtils.utcNowMs()
         db.withTransaction {
-            val previous = dao.getItemById(item.id)
+            val previous = getViewById(item.id)
             val isUnreleased = TrackingEngine.isUnreleased(
                 airingStatus = item.airingStatus,
                 isOngoing = item.isOngoing,
@@ -1081,14 +1440,15 @@ class NovaRepository(
             } else null
             val safeEpisode = if (isUnreleased) 0 else if (!item.isMovie && !item.mediaType.equals("manga", ignoreCase = true) && airedCap != null) item.episode.coerceIn(0, airedCap) else item.episode
             val safeChapter = if (isUnreleased) 0 else if (item.mediaType.equals("manga", ignoreCase = true) && airedCap != null) item.chapter.coerceIn(0, airedCap) else item.chapter
-            val updatedItem = item.copy(
+            val updatedItem = item.withFields(
                 status = if (isUnreleased) "watchlist" else item.status,
                 episode = safeEpisode,
                 chapter = safeChapter,
                 watchCount = if (isUnreleased) 0 else item.watchCount,
                 updatedAt = now
             )
-            dao.upsertItem(updatedItem)
+            persistView(updatedItem)
+            syncAiRecapPartialFlags(updatedItem)
             if (previous != null) {
                 val sameUnitFamily = previous.isMovie == updatedItem.isMovie &&
                     (previous.mediaType.equals("manga", ignoreCase = true) == updatedItem.mediaType.equals("manga", ignoreCase = true)) &&
@@ -1152,12 +1512,12 @@ class NovaRepository(
         itemId: String,
         targetProgress: Int,
         unlockPlusOne: Boolean = false
-    ): MediaItemEntity? {
-        val item = dao.getItemById(itemId) ?: return null
+    ): VaultWorkView? {
+        val item = getViewById(itemId) ?: return null
         val now = NovaTextUtils.utcNowMs()
 
         if (TrackingEngine.isUnreleased(item.airingStatus, item.isOngoing, item.airedCount, item.primaryTotal, releaseDate = item.releaseDate)) {
-            val sanitized = item.copy(
+            val sanitized = item.withFields(
                 status = "watchlist",
                 episode = 0,
                 chapter = 0,
@@ -1166,7 +1526,7 @@ class NovaRepository(
                 updatedAt = now
             )
             if (sanitized != item) {
-                dao.updateItem(sanitized)
+                db.withTransaction { persistView(sanitized) }
             }
             return sanitized
         }
@@ -1188,7 +1548,7 @@ class NovaRepository(
                 clampedMinutes == 0 -> 0
                 else -> item.watchCount
             }
-            val updated = item.copy(
+            val updated = item.withFields(
                 episode = clampedMinutes,
                 watchCount = nextWatchCount,
                 status = nextStatus,
@@ -1197,7 +1557,7 @@ class NovaRepository(
                 lastProgressAt = now
             )
             db.withTransaction {
-                dao.updateItem(updated)
+                persistView(updated)
                 if (deltaMin != 0) {
                     dao.insertProgressLog(
                         ProgressLogEntity(
@@ -1243,14 +1603,14 @@ class NovaRepository(
         val nextHoldReason = if (nextStatus == "watching" || nextStatus == "watchlist" || nextStatus == "completed") "" else item.holdReason
 
         val updated = when (item.mediaType.lowercase()) {
-            "manga" -> item.copy(
+            "manga" -> item.withFields(
                 chapter = result.nextProgress,
                 status = nextStatus,
                 holdReason = nextHoldReason,
                 updatedAt = now,
                 lastProgressAt = now
             )
-            else -> item.copy(
+            else -> item.withFields(
                 episode = result.nextProgress,
                 status = nextStatus,
                 holdReason = nextHoldReason,
@@ -1260,7 +1620,8 @@ class NovaRepository(
         }
 
         db.withTransaction {
-            dao.updateItem(updated)
+            persistView(updated)
+            syncAiRecapPartialFlags(updated)
             if (result.delta != 0) {
                 dao.insertProgressLog(
                     ProgressLogEntity(
@@ -1279,17 +1640,20 @@ class NovaRepository(
     }
 
     suspend fun incrementVolume(itemId: String, delta: Int) {
-        val item = dao.getItemById(itemId) ?: return
         val now = NovaTextUtils.utcNowMs()
-        dao.updateItem(item.copy(volume = (item.volume + delta).coerceAtLeast(0), updatedAt = now, lastProgressAt = now))
+        db.withTransaction {
+            val item = getViewById(itemId) ?: return@withTransaction
+            val updated = item.withFields(volume = (item.volume + delta).coerceAtLeast(0), updatedAt = now, lastProgressAt = now)
+            persistView(updated)
+        }
     }
 
     suspend fun updateWatchlistOrder(orderedIds: List<String>) {
         val now = NovaTextUtils.utcNowMs()
         db.withTransaction {
             orderedIds.forEachIndexed { index, id ->
-                dao.getItemById(id)?.let { item ->
-                    dao.updateItem(item.copy(sortOrder = index, updatedAt = now))
+                dao.getWorkById(id)?.let { work ->
+                    dao.updateWork(work.copy(sortOrder = index, updatedAt = now))
                 }
             }
         }
@@ -1299,7 +1663,7 @@ class NovaRepository(
         val now = NovaTextUtils.utcNowMs()
         var outcome: StatusUpdateOutcome = StatusUpdateOutcome.NotFound
         db.withTransaction {
-            val item = dao.getItemById(itemId) ?: return@withTransaction
+            val item = getViewById(itemId) ?: return@withTransaction
             val isUnreleased = TrackingEngine.isUnreleased(
                 airingStatus = item.airingStatus,
                 isOngoing = item.isOngoing,
@@ -1314,8 +1678,8 @@ class NovaRepository(
                 isUnreleased = isUnreleased
             )
             if (blocked && isUnreleased) {
-                dao.updateItem(
-                    item.copy(
+                persistView(
+                    item.withFields(
                         status = "watchlist",
                         episode = 0,
                         chapter = 0,
@@ -1328,7 +1692,7 @@ class NovaRepository(
                 return@withTransaction
             }
             if (blocked) {
-                dao.updateItem(item.copy(status = effectiveStatus, holdReason = "", updatedAt = now))
+                persistView(item.withFields(status = effectiveStatus, holdReason = "", updatedAt = now))
                 outcome = StatusUpdateOutcome.BlockedOngoing(effectiveStatus, item.mediaType)
                 return@withTransaction
             }
@@ -1337,7 +1701,7 @@ class NovaRepository(
                     val targetMin = TodayWatchTimeEngine.safeRuntimeMinutes("movie", item.runtimeMin)
                     val finalMin = maxOf(item.watchedMinutes, targetMin)
                     val deltaMin = finalMin - item.watchedMinutes
-                    val updated = item.copy(
+                    val updated = item.withFields(
                         status = effectiveStatus,
                         holdReason = holdReason,
                         episode = finalMin,
@@ -1346,7 +1710,7 @@ class NovaRepository(
                         updatedAt = now,
                         lastProgressAt = if (deltaMin != 0) now else item.lastProgressAt
                     )
-                    dao.updateItem(updated)
+                    persistView(updated)
                     if (deltaMin > 0) {
                         dao.insertProgressLog(
                             ProgressLogEntity(
@@ -1373,14 +1737,14 @@ class NovaRepository(
                     val nextProgress = TrackingEngine.completedProgressFor(prevProgress, item.primaryTotal, cap)
                     val delta = nextProgress - prevProgress
                     val updated = when (item.mediaType.lowercase()) {
-                        "manga" -> item.copy(
+                        "manga" -> item.withFields(
                             status = effectiveStatus,
                             holdReason = holdReason,
                             chapter = nextProgress,
                             updatedAt = now,
                             lastProgressAt = if (delta != 0) now else item.lastProgressAt
                         )
-                        else -> item.copy(
+                        else -> item.withFields(
                             status = effectiveStatus,
                             holdReason = holdReason,
                             episode = nextProgress,
@@ -1388,7 +1752,8 @@ class NovaRepository(
                             lastProgressAt = if (delta != 0) now else item.lastProgressAt
                         )
                     }
-                    dao.updateItem(updated)
+                    persistView(updated)
+                    syncAiRecapPartialFlags(updated)
                     if (delta > 0) {
                         dao.insertProgressLog(
                             ProgressLogEntity(
@@ -1408,8 +1773,8 @@ class NovaRepository(
                 val toWatchlist = effectiveStatus.equals("watchlist", ignoreCase = true)
                 if (item.isMovie && wasCompleted && toWatchlist) {
                     val prevMin = item.watchedMinutes
-                    dao.updateItem(
-                        item.copy(
+                    persistView(
+                        item.withFields(
                             status = effectiveStatus,
                             holdReason = holdReason,
                             episode = 0,
@@ -1431,8 +1796,8 @@ class NovaRepository(
                         )
                     }
                 } else if (item.isMovie && wasCompleted) {
-                    dao.updateItem(
-                        item.copy(
+                    persistView(
+                        item.withFields(
                             status = effectiveStatus,
                             holdReason = holdReason,
                             watchCount = 0,
@@ -1440,7 +1805,7 @@ class NovaRepository(
                         )
                     )
                 } else {
-                    dao.updateItem(item.copy(status = effectiveStatus, holdReason = holdReason, updatedAt = now))
+                    persistView(item.withFields(status = effectiveStatus, holdReason = holdReason, updatedAt = now))
                 }
             }
             outcome = StatusUpdateOutcome.Updated(effectiveStatus, item.mediaType)
@@ -1449,21 +1814,21 @@ class NovaRepository(
     }
 
     suspend fun togglePin(itemId: String) {
-        val item = dao.getItemById(itemId) ?: return
-        dao.updateItem(item.copy(pinned = !item.pinned, updatedAt = NovaTextUtils.utcNowMs()))
+        val work = dao.getWorkById(itemId) ?: return
+        dao.updateWork(work.copy(pinned = !work.pinned, updatedAt = NovaTextUtils.utcNowMs()))
     }
 
     /** Soft delete -> 60-day Trash + Ghost Memory + link/radar cleanup (D-06, D-19, D-20). */
-    suspend fun softDelete(itemId: String): MediaItemEntity? {
-        val item = dao.getItemById(itemId) ?: return null
+    suspend fun softDelete(itemId: String): VaultWorkView? {
+        val item = getViewById(itemId) ?: return null
         val now = NovaTextUtils.utcNowMs()
-        val trashed = item.copy(
+        val trashed = item.withFields(
             deletedAt = now,
             trashExpiresAt = now + StatusAutomationEngine.TRASH_EXPIRY_MS,
             updatedAt = now
         )
         db.withTransaction {
-            dao.updateItem(trashed)
+            dao.updateWork(trashed.work)
             if (item.providerId.isNotBlank()) {
                 dao.upsertGhostMemory(
                     GhostMemoryEntity(
@@ -1483,21 +1848,21 @@ class NovaRepository(
     }
 
     suspend fun restoreFromTrash(itemId: String): Boolean {
-        val item = dao.getItemById(itemId) ?: return false
+        val work = dao.getWorkById(itemId) ?: return false
         val now = NovaTextUtils.utcNowMs()
-        dao.updateItem(item.copy(deletedAt = null, trashExpiresAt = null, updatedAt = now))
+        dao.updateWork(work.copy(deletedAt = null, trashExpiresAt = null, updatedAt = now))
         return true
     }
 
     suspend fun deleteForever(itemId: String) {
         db.withTransaction {
-            val item = dao.getItemById(itemId)
+            val item = getViewById(itemId)
             dao.deleteLinksForItem(itemId)
             dao.deleteNotesForItem(itemId)
             dao.deleteProgressLogsForItem(itemId)
             dao.clearTagsForItem(itemId)
             dao.deleteRadarState(itemId)
-            dao.hardDeleteItem(itemId)
+            dao.hardDeleteWork(itemId) // Cascades to season_units automatically
             dao.sweepOrphanTags()
             dao.deleteSettingByKey("radar_fp:$itemId")
             dao.getSettingsByPrefix("ongoing_alert:$itemId:").forEach { row ->
@@ -1505,7 +1870,7 @@ class NovaRepository(
             }
             if (item != null && item.providerId.isNotBlank() && !item.source.equals("custom", ignoreCase = true)) {
                 val canonicalKey = CanonicalMediaMatcher.canonicalKey(item.source, item.providerId)
-                val sharedByAnother = dao.getAllItemsIncludingDeleted().any { other ->
+                val sharedByAnother = getAllWorksSnapshotIncludingDeleted().any { other ->
                     other.id != itemId &&
                         other.providerId.isNotBlank() &&
                         !other.source.equals("custom", ignoreCase = true) &&
@@ -1733,6 +2098,230 @@ class NovaRepository(
         dao.deleteAiNotesForItemAndLanguage(itemId, storageKey)
     }
 
+    // --- Toggle-Strict Auto-Recap Queue & Stream Cursors ---
+
+    fun observeAllRecapJobs(): Flow<List<RecapJobEntity>> = dao.observeAllRecapJobs()
+    fun observeRecapJobsForWork(workId: String): Flow<List<RecapJobEntity>> = dao.observeRecapJobsForWork(workId)
+    fun observeRecapCursorsForWork(workId: String): Flow<List<RecapStreamCursorEntity>> = dao.observeRecapCursorsForWork(workId)
+    suspend fun getRecapCursor(workId: String, storageKey: String): RecapStreamCursorEntity? = dao.getRecapCursor(workId, storageKey)
+    suspend fun getRecapCursorsForWork(workId: String): List<RecapStreamCursorEntity> = dao.getRecapCursorsForWork(workId)
+    suspend fun getRecapJob(workId: String, storageKey: String): RecapJobEntity? = dao.getRecapJob(workId, storageKey)
+    suspend fun getRecapJobById(jobId: String): RecapJobEntity? = dao.getRecapJobById(jobId)
+    suspend fun getActiveRecapJobs(): List<RecapJobEntity> = dao.getActiveRecapJobs()
+    suspend fun getPausedRecapJobs(): List<RecapJobEntity> = dao.getPausedRecapJobs()
+    suspend fun getNextRunnableRecapJob(nowMs: Long): RecapJobEntity? = dao.getNextRunnableRecapJob(nowMs)
+    suspend fun getEarliestQueuedRecapJob(): RecapJobEntity? = dao.getEarliestQueuedRecapJob()
+    suspend fun getEarliestRateLimitedRecapJob(): RecapJobEntity? = dao.getEarliestRateLimitedRecapJob()
+    suspend fun upsertRecapJob(job: RecapJobEntity) = dao.upsertRecapJob(job)
+    suspend fun cancelAllActiveRecapJobsForWork(workId: String, nowMs: Long = NovaTextUtils.utcNowMs()) {
+        dao.cancelAllActiveRecapJobsForWork(workId, nowMs)
+    }
+    suspend fun cancelRecapJobsAboveTarget(workId: String, maxAllowedCount: Int, nowMs: Long = NovaTextUtils.utcNowMs()) {
+        dao.cancelRecapJobsAboveTarget(workId, maxAllowedCount, nowMs)
+    }
+    suspend fun resumeAllAuthPausedRecapJobs(nowMs: Long = NovaTextUtils.utcNowMs()) {
+        dao.resumeAllAuthPausedRecapJobs(nowMs)
+    }
+    suspend fun resumeAllOfflinePausedRecapJobs(nowMs: Long = NovaTextUtils.utcNowMs()) {
+        dao.resumeAllOfflinePausedRecapJobs(nowMs)
+    }
+    suspend fun recoverStuckRunningRecapJobs(nowMs: Long = NovaTextUtils.utcNowMs()) {
+        dao.recoverStuckRunningRecapJobs(nowMs)
+    }
+    suspend fun promoteRecapWorkPriority(workId: String) = dao.promoteWorkPriority(workId)
+    suspend fun getLatestProgressTimestampForWork(workId: String): Long? = dao.getLatestProgressTimestampForWork(workId)
+    suspend fun getRecapJobsForWork(workId: String): List<RecapJobEntity> = dao.observeRecapJobsForWork(workId).first()
+    suspend fun getAllActiveItemsOnce(): List<VaultWorkView> = activeItems.first()
+
+    /**
+     * Single atomic Room `@Transaction` committing one verified chunk:
+     * 1. Verifies `job.generationId == dbJob.generationId && dbJob.state != CANCELLED`.
+     * 2. Verifies parent `VaultWorkEntity` still exists, is not trashed, and is not dropped.
+     * 3. Verifies `chunkEnd <= currentWatchedCount` (no late spoiler leaks after rollback!).
+     * 4. For epoch-staged rebuilds (`isRebuild && completedUpToCount == 0`), wipes ONLY that stream's
+     *    previous AI notes right before committing the first valid chunk so failed rebuilds never lose notes.
+     * 5. Upserts `notes` (preserved negative `pageIndex`), updates `recap_job_queue`, updates
+     *    `recap_stream_cursors`, and auto-resolves the deduplicated `System Health` card when finished.
+     */
+    suspend fun commitRecapChunkAtomic(
+        payload: com.example.ai.RecapChunkCommitPayload,
+        allowMoviePrewatchZero: Boolean = false,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ): Boolean = db.withTransaction {
+        val id = payload.identity
+        val dbJob = dao.getRecapJob(id.workId, id.storageKey) ?: return@withTransaction false
+        if (dbJob.generationId != id.generationId || dbJob.state == com.example.ai.RecapJobState.CANCELLED) {
+            return@withTransaction false
+        }
+        val withUnits = dao.getWorkWithUnitsById(id.workId) ?: return@withTransaction false
+        if (withUnits.work.deletedAt != null || withUnits.work.status.equals("dropped", ignoreCase = true)) {
+            dao.upsertRecapJob(
+                dbJob.copy(
+                    state = com.example.ai.RecapJobState.CANCELLED,
+                    generationId = dbJob.generationId + 1,
+                    updatedAtMs = nowMs
+                )
+            )
+            resolveRecapHealthCard(id.workId, id.storageKey, nowMs)
+            return@withTransaction false
+        }
+
+        val view = withUnits.toView()
+        val liveWatched = if (view.isMovie) {
+            if (view.status.equals("completed", ignoreCase = true) || view.watchCount >= 1 || view.episode > 0) 1 else 0
+        } else {
+            view.primaryProgress.coerceAtLeast(0)
+        }
+        val validRange = if (view.isMovie && allowMoviePrewatchZero && liveWatched == 0 && id.chunkEnd == 1) {
+            true
+        } else {
+            id.chunkEnd <= liveWatched
+        }
+        if (!validRange) {
+            // Rollback occurred mid-flight — discard late chunk silently so future spoilers never leak!
+            dao.upsertRecapJob(
+                dbJob.copy(
+                    state = com.example.ai.RecapJobState.CANCELLED,
+                    generationId = dbJob.generationId + 1,
+                    updatedAtMs = nowMs
+                )
+            )
+            resolveRecapHealthCard(id.workId, id.storageKey, nowMs)
+            return@withTransaction false
+        }
+
+        val isFirstRebuildChunk = dbJob.isRebuild && dbJob.completedUpToCount == 0
+        if (isFirstRebuildChunk) {
+            dao.deleteAiNotesForItemAndLanguage(id.workId, id.storageKey)
+        }
+
+        val existingRows = dao.getAiNotesForItemAndLanguage(id.workId, id.storageKey)
+        val nextPageOffset = existingRows.size
+        val targetTotal = dbJob.targetCount.coerceAtLeast(id.chunkEnd)
+        val isCompleteNow = id.chunkEnd >= targetTotal
+
+        val pageIndex = com.example.ai.AiRecapEngine.aiPageIndexFor(id.language, nextPageOffset, id.spoilerMode)
+        val noteId = com.example.ai.AiRecapEngine.aiNoteId(id.workId, id.language, nextPageOffset, id.spoilerMode)
+        dao.upsertNotePage(
+            NotePageEntity(
+                id = noteId,
+                itemId = id.workId,
+                pageIndex = pageIndex,
+                text = payload.formattedText,
+                updatedAt = nowMs,
+                isAutoGenerated = true,
+                coveredFromEp = id.chunkStart,
+                coveredToEp = id.chunkEnd,
+                language = id.storageKey,
+                isPartial = !isCompleteNow,
+                highlightsJson = payload.highlightsJson
+            )
+        )
+
+        val prevCursor = dao.getRecapCursor(id.workId, id.storageKey)
+        val wrappedIds = runCatching {
+            org.json.JSONArray(prevCursor?.wrappedUnitIdsJson ?: "[]").let { arr ->
+                MutableList(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }.toMutableSet()
+            }
+        }.getOrDefault(mutableSetOf())
+        if (isCompleteNow && view.status.equals("completed", ignoreCase = true)) {
+            wrappedIds.add(id.unitId)
+        }
+        dao.upsertRecapCursor(
+            RecapStreamCursorEntity(
+                workId = id.workId,
+                storageKey = id.storageKey,
+                lastCoveredCount = if (isFirstRebuildChunk) id.chunkEnd else maxOf(prevCursor?.lastCoveredCount ?: 0, id.chunkEnd),
+                targetCountSnapshot = targetTotal,
+                isComplete = isCompleteNow,
+                lastUpdatedAt = nowMs,
+                recapFormatVersion = com.example.ai.RecapPromptConfig.RECAP_FORMAT_VERSION_V2,
+                lastArcTitle = payload.arcTitle,
+                lastCliffhanger = payload.cliffhangerHook,
+                activeEntitiesJson = payload.entitiesJson,
+                wrappedUnitIdsJson = org.json.JSONArray(wrappedIds.toList()).toString()
+            )
+        )
+
+        dao.upsertRecapJob(
+            dbJob.copy(
+                isRebuild = if (isCompleteNow) false else dbJob.isRebuild,
+                completedUpToCount = id.chunkEnd,
+                compactDigestJson = payload.compactDigestJson,
+                state = if (isCompleteNow) com.example.ai.RecapJobState.COMPLETED else com.example.ai.RecapJobState.QUEUED,
+                attemptCount = 0,
+                lastErrorCode = null,
+                lastErrorHuman = null,
+                dismissedForTargetCount = if (isCompleteNow) null else dbJob.dismissedForTargetCount,
+                nextRunAtMs = if (isCompleteNow) nowMs else nowMs + com.example.ai.RecapPromptConfig.POLITE_CHUNK_DELAY_MS,
+                updatedAtMs = nowMs
+            )
+        )
+
+        if (isCompleteNow) {
+            resolveRecapHealthCard(id.workId, id.storageKey, nowMs)
+        }
+        true
+    }
+
+    /**
+     * Upserts ONE deduplicated live `System Health Inbox` card per `(workId, storageKey)`.
+     * Never prints or stores raw API keys.
+     */
+    suspend fun upsertRecapHealthCard(
+        job: RecapJobEntity,
+        humanReason: String,
+        statusPill: String,
+        unitWord: String,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ) {
+        val hash = com.example.ai.RecapIdentityKey.healthHashFor(job.workId, job.storageKey)
+        val badge = com.example.ai.RecapPromptConfig.toggleBadgeLabel(job.storageKey)
+        val savedLbl = if (job.completedUpToCount > 0) "Saved $unitWord 1–${job.completedUpToCount}" else "Not saved yet"
+        val pendingStart = (job.completedUpToCount + 1).coerceAtMost(job.targetCount.coerceAtLeast(1))
+        val pendingLbl = "Pending $unitWord $pendingStart–${job.targetCount}"
+        val rawJson = org.json.JSONObject().apply {
+            put("jobId", job.jobId)
+            put("workId", job.workId)
+            put("storageKey", job.storageKey)
+            put("title", job.canonicalTitle)
+            put("badge", badge)
+            put("savedLabel", savedLbl)
+            put("pendingLabel", pendingLbl)
+            put("state", job.state)
+            put("statusPill", statusPill)
+            put("errorCode", job.lastErrorCode.orEmpty())
+            put("completedUpTo", job.completedUpToCount)
+            put("targetCount", job.targetCount)
+            put("nextRunAtMs", job.nextRunAtMs)
+        }.toString()
+
+        val existing = dao.findOpenLogByHash(hash)
+        val log = SystemLogEntity(
+            id = existing?.id ?: "recap_health_${job.workId}_${job.storageKey}",
+            hash = hash,
+            category = com.example.ai.RecapIdentityKey.CATEGORY_RECAP_PAUSED,
+            title = "${job.canonicalTitle} · $badge",
+            humanText = "$savedLbl · $pendingLbl\n$humanReason",
+            rawJson = rawJson,
+            count = (existing?.count ?: 0) + 1,
+            firstAt = existing?.firstAt ?: nowMs,
+            lastAt = nowMs,
+            readAt = null,
+            resolvedAt = null
+        )
+        dao.upsertSystemLog(log)
+    }
+
+    suspend fun resolveRecapHealthCard(
+        workId: String,
+        storageKey: String,
+        nowMs: Long = NovaTextUtils.utcNowMs()
+    ) {
+        val hash = com.example.ai.RecapIdentityKey.healthHashFor(workId, storageKey)
+        dao.resolveOpenLogsByHash(hash, nowMs)
+    }
+
     suspend fun forgetGhostMemory() = dao.clearAllGhostMemory()
     suspend fun clearMetaCache() = dao.clearAllMetaCache()
 
@@ -1955,11 +2544,11 @@ class NovaRepository(
         checkedAtMs: Long,
         markVerifiedFinal: Boolean
     ) {
-        val current = dao.getItemById(itemId) ?: return
-        dao.updateItem(
-            current.copy(
+        val work = dao.getWorkById(itemId) ?: return
+        dao.updateWork(
+            work.copy(
                 lastMetadataCheckAt = checkedAtMs,
-                isMetadataVerifiedFinal = current.isMetadataVerifiedFinal || markVerifiedFinal
+                isMetadataVerifiedFinal = work.isMetadataVerifiedFinal || markVerifiedFinal
             )
         )
     }
@@ -2005,16 +2594,21 @@ class NovaRepository(
         proposal: com.example.domain.VaultVerificationEngine.VaultFixProposal,
         autoApplied: Boolean,
         logIdToResolve: String? = null
-    ): MediaItemEntity? {
-        val current = dao.getItemById(proposal.itemId) ?: run {
+    ): VaultWorkView? {
+        val current = getViewById(proposal.itemId) ?: run {
             if (logIdToResolve != null) dao.resolveSystemLogById(logIdToResolve, NovaTextUtils.utcNowMs())
             return null
         }
         val now = NovaTextUtils.utcNowMs()
-        val updated = current.copy(
+        val updated = current.withFields(
             status = proposal.proposedStatus,
             totalEpisodes = proposal.proposedTotalEpisodes,
-            airedCount = proposal.proposedAiredCount,
+            airedCount = VaultRollupEngine.guardAiredCount(
+                proposal.proposedAiredCount,
+                proposal.proposedTotalEpisodes,
+                proposal.proposedIsOngoing,
+                proposal.proposedAiringStatus
+            ),
             airingStatus = proposal.proposedAiringStatus,
             isOngoing = proposal.proposedIsOngoing,
             nextAiringAt = proposal.proposedNextAiringAt,
@@ -2025,49 +2619,47 @@ class NovaRepository(
             providerSyncedAt = now,
             updatedAt = now
         )
-        dao.updateItem(updated)
+        db.withTransaction {
+            persistView(updated)
 
-        // Keep RadarStateEntity aligned with newly verified counts without generating fake progress_log deltas
-        val prevRadar = dao.getRadarState(updated.id)
-        val knownEp = updated.airedCount
-            ?: updated.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-            ?: updated.totalEpisodes
-            ?: prevRadar?.lastKnownEpisodeCount
-            ?: 0
-        dao.upsertRadarState(
-            RadarStateEntity(
-                itemId = updated.id,
-                lastCheckedAt = now,
-                lastKnownEpisodeCount = knownEp,
-                lastKnownSeasonCount = prevRadar?.lastKnownSeasonCount ?: (updated.totalSeasons ?: 1),
-                lastNotifiedAt = prevRadar?.lastNotifiedAt
-            )
-        )
-
-        // Reconcile AI recap partial flags against the newly verified bounds
-        syncAiRecapPartialFlags(updated)
-
-        // Resolve any open pending fix card for this item
-        if (logIdToResolve != null) {
-            dao.resolveSystemLogById(logIdToResolve, now)
-        }
-        dao.resolveOpenLogsByHash(proposal.logHash, now)
-
-        if (autoApplied) {
-            val autoProposal = proposal.copy(autoApplied = true)
-            dao.upsertSystemLog(
-                SystemLogEntity(
-                    id = UUID.randomUUID().toString(),
-                    hash = "vault_auto_${updated.id}_$now",
-                    category = com.example.domain.VaultVerificationEngine.CATEGORY_FIX_AUTO,
-                    title = updated.title,
-                    humanText = autoProposal.message,
-                    rawJson = autoProposal.toJson(),
-                    count = 1,
-                    firstAt = now,
-                    lastAt = now
+            val prevRadar = dao.getRadarState(updated.id)
+            val knownEp = updated.airedCount
+                ?: updated.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+                ?: updated.totalEpisodes
+                ?: prevRadar?.lastKnownEpisodeCount
+                ?: 0
+            dao.upsertRadarState(
+                RadarStateEntity(
+                    itemId = updated.id,
+                    lastCheckedAt = now,
+                    lastKnownEpisodeCount = knownEp,
+                    lastKnownSeasonCount = prevRadar?.lastKnownSeasonCount ?: (updated.totalSeasons ?: 1),
+                    lastNotifiedAt = prevRadar?.lastNotifiedAt
                 )
             )
+            syncAiRecapPartialFlags(updated)
+
+            if (logIdToResolve != null) {
+                dao.resolveSystemLogById(logIdToResolve, now)
+            }
+            dao.resolveOpenLogsByHash(proposal.logHash, now)
+
+            if (autoApplied) {
+                val autoProposal = proposal.copy(autoApplied = true)
+                dao.upsertSystemLog(
+                    SystemLogEntity(
+                        id = UUID.randomUUID().toString(),
+                        hash = "vault_auto_${updated.id}_$now",
+                        category = com.example.domain.VaultVerificationEngine.CATEGORY_FIX_AUTO,
+                        title = updated.title,
+                        humanText = autoProposal.message,
+                        rawJson = autoProposal.toJson(),
+                        count = 1,
+                        firstAt = now,
+                        lastAt = now
+                    )
+                )
+            }
         }
         return updated
     }
@@ -2076,7 +2668,7 @@ class NovaRepository(
      * Updates isPartial flag on existing AI recap pages when verified episode/chapter bounds
      * or user progress changes — never deletes or rewrites recap text.
      */
-    suspend fun syncAiRecapPartialFlags(item: MediaItemEntity) {
+    suspend fun syncAiRecapPartialFlags(item: VaultWorkView) {
         val aiNotes = dao.getAllAiNotesForItem(item.id)
         if (aiNotes.isEmpty()) return
         val maxKnown = if (item.mediaType.equals("manga", ignoreCase = true)) {
@@ -2099,10 +2691,12 @@ class NovaRepository(
 
     suspend fun getSystemLogById(logId: String): SystemLogEntity? = dao.getSystemLogById(logId)
 
-    /** Export complete library as tamper-evident NOVA-VAULT-BACKUP-V2 JSON string. */
+    /** Export complete library as tamper-evident NOVA-VAULT-BACKUP-V3 JSON string. */
     suspend fun exportBackupJson(includeNotes: Boolean = true): String {
         return BackupEngine.serialize(
-            items = dao.getAllItemsIncludingDeleted(),
+            vaultWorks = dao.getAllRawWorks(),
+            seasonUnits = dao.getAllRawSeasonUnits(),
+            franchiseGroups = dao.getAllFranchiseGroups(),
             tags = dao.getAllTags(),
             itemTags = dao.getAllItemTags(),
             links = dao.getAllLinks(),
@@ -2110,7 +2704,6 @@ class NovaRepository(
             progressLogs = dao.getAllProgressLogs(),
             ghostMemory = dao.getAllGhostMemory(),
             settings = dao.getAllSettings(),
-            franchises = dao.getAllFranchises(),
             radarStates = dao.getAllRadarStates(),
             drafts = dao.getAllDrafts(),
             includeNotes = includeNotes
@@ -2118,10 +2711,8 @@ class NovaRepository(
     }
 
     /**
-     * Atomic backup restore with pre-restore rollback snapshot saved internally in settings.
-     * Enforces strict NOVA v2 signature + SHA-256 verification (with authentic legacy v1 support),
-     * merges conflicts by id OR canonical source:providerId keeping newest progress, and remaps
-     * child tags/notes/links/logs/radar states onto surviving IDs.
+     * Atomic 3-Layer backup restore with pre-restore rollback snapshot saved internally in settings.
+     * Supports native NOVA v3 plus automatic verified upgrade from legacy v1 and v2 backups.
      */
     suspend fun restoreFromBackupJson(rawJson: String, replaceVault: Boolean = false): RestoreOutcome {
         val parsed = BackupEngine.parseAndValidate(rawJson)
@@ -2141,7 +2732,6 @@ class NovaRepository(
         }
 
         val payload = (parsed as BackupParseResult.Valid).payload
-        // Prepare rollback snapshot before opening transaction; persist atomically inside the transaction
         val snapshotJson = exportBackupJson()
 
         var merged = 0
@@ -2150,23 +2740,23 @@ class NovaRepository(
         db.withTransaction {
             dao.upsertSetting(SettingEntity(KEY_PRE_RESTORE_SNAPSHOT, snapshotJson))
             val preservedLocalNotes = if (replaceVault && !payload.includesNotes) dao.getAllNotes() else emptyList()
-            val preservedLocalItemsById = if (replaceVault && !payload.includesNotes) {
-                dao.getAllItemsIncludingDeleted().associateBy { it.id }
+            val preservedLocalWorksById = if (replaceVault && !payload.includesNotes) {
+                dao.getAllRawWorks().associateBy { it.workId }
             } else emptyMap()
             if (replaceVault) {
-                dao.getAllItemsIncludingDeleted().forEach {
-                    dao.clearTagsForItem(it.id)
-                    dao.deleteNotesForItem(it.id)
-                    dao.deleteLinksForItem(it.id)
-                    dao.deleteRadarState(it.id)
-                    dao.hardDeleteItem(it.id)
+                dao.getAllRawWorks().forEach {
+                    dao.clearTagsForItem(it.workId)
+                    dao.deleteNotesForItem(it.workId)
+                    dao.deleteLinksForItem(it.workId)
+                    dao.deleteRadarState(it.workId)
+                    dao.hardDeleteWork(it.workId)
                 }
                 dao.getAllTags().forEach {
                     dao.deleteItemTagsByTagId(it.id)
                     dao.deleteTagById(it.id)
                 }
                 dao.clearAllProgressLogs()
-                dao.clearAllFranchises()
+                dao.clearAllFranchiseGroups()
                 dao.clearAllDrafts()
                 dao.clearAllGhostMemory()
                 dao.clearAllSyncQueue()
@@ -2176,53 +2766,67 @@ class NovaRepository(
                     }
                 }
             }
-            val currentItems = if (replaceVault) emptyList() else dao.getAllItemsIncludingDeleted()
-            val currentById = currentItems.associateBy { it.id }.toMutableMap()
-            val currentByCanonical = mutableMapOf<String, MediaItemEntity>()
-            val currentByCustom = mutableMapOf<String, MediaItemEntity>()
-            currentItems.forEach { item ->
-                BackupEngine.canonicalProviderKey(item.source, item.providerId)?.let { key ->
-                    val prev = currentByCanonical[key]
-                    if (prev == null || item.lastProgressAt > prev.lastProgressAt) {
-                        currentByCanonical[key] = item
-                    }
-                }
-                BackupEngine.canonicalCustomKey(item.source, item.titleNorm, item.mediaType)?.let { cKey ->
-                    val prev = currentByCustom[cKey]
-                    if (prev == null || item.lastProgressAt > prev.lastProgressAt) {
-                        currentByCustom[cKey] = item
-                    }
+
+            // 1. Restore/merge FranchiseGroups first (remap groupIds on key match)
+            val existingGroupsByKey = dao.getAllFranchiseGroups().associateBy { it.groupKey }.toMutableMap()
+            val groupIdRemap = mutableMapOf<String, String>()
+            payload.franchiseGroups.forEach { g ->
+                val existing = existingGroupsByKey[g.groupKey]
+                if (existing != null) {
+                    groupIdRemap[g.groupId] = existing.groupId
+                } else {
+                    dao.upsertFranchiseGroup(g)
+                    existingGroupsByKey[g.groupKey] = g
+                    groupIdRemap[g.groupId] = g.groupId
                 }
             }
 
+            // 2. Restore/merge VaultWorks with canonical composite deduplication
+            val currentWorks = if (replaceVault) emptyList() else dao.getAllRawWorks()
+            val currentById = currentWorks.associateBy { it.workId }.toMutableMap()
+            val currentByComposite = currentWorks.associateBy {
+                "${it.mediaType}|${it.primarySource}|${it.primaryProviderId}"
+            }.toMutableMap()
+
             val idRemap = mutableMapOf<String, String>()
-            val mergedItems = payload.items.map { incoming ->
-                val canonicalKey = BackupEngine.canonicalProviderKey(incoming.source, incoming.providerId)
-                val customKey = BackupEngine.canonicalCustomKey(incoming.source, incoming.titleNorm, incoming.mediaType)
-                val existing = currentById[incoming.id]
-                    ?: canonicalKey?.let { currentByCanonical[it] }
-                    ?: customKey?.let { currentByCustom[it] }
+            val mergedWorks = payload.vaultWorks.map { rawIncoming ->
+                val incoming = rawIncoming.copy(
+                    franchiseGroupId = rawIncoming.franchiseGroupId?.let { groupIdRemap[it] ?: it }
+                )
+                val comp = "${incoming.mediaType}|${incoming.primarySource}|${incoming.primaryProviderId}"
+                val existing = currentById[incoming.workId] ?: currentByComposite[comp]
                 if (existing != null) {
                     merged++
-                    val winner = BackupEngine.mergeItem(existing, incoming).copy(id = existing.id)
-                    idRemap[incoming.id] = existing.id
-                    currentById[existing.id] = winner
-                    canonicalKey?.let { currentByCanonical[it] = winner }
-                    customKey?.let { currentByCustom[it] = winner }
+                    val winner = BackupEngine.mergeWork(existing, incoming).copy(workId = existing.workId)
+                    idRemap[incoming.workId] = existing.workId
+                    currentById[existing.workId] = winner
+                    currentByComposite["${winner.mediaType}|${winner.primarySource}|${winner.primaryProviderId}"] = winner
                     winner
                 } else {
                     added++
-                    idRemap[incoming.id] = incoming.id
-                    currentById[incoming.id] = incoming
-                    canonicalKey?.let { currentByCanonical[it] = incoming }
-                    customKey?.let { currentByCustom[it] = incoming }
+                    idRemap[incoming.workId] = incoming.workId
+                    currentById[incoming.workId] = incoming
+                    currentByComposite[comp] = incoming
                     incoming
                 }
             }
-            dao.upsertItems(mergedItems)
+            dao.upsertWorks(mergedWorks)
 
-            // CRITICAL: Remap tags by case-insensitive name so UNIQUE(name) never deletes an existing tag row
-            // and silently orphans existing item_tags pointing to its UUID.
+            // 3. Upsert SeasonUnits remapped onto surviving workIds
+            val validWorkIds = currentById.keys
+            val remappedUnits = payload.seasonUnits.mapNotNull { u ->
+                val mappedParent = idRemap[u.parentWorkId] ?: u.parentWorkId
+                if (mappedParent !in validWorkIds) null
+                else u.copy(
+                    parentWorkId = mappedParent,
+                    unitId = VaultRollupEngine.unitIdFor(mappedParent, u.providerId, u.seasonNumber, u.partNumber)
+                )
+            }
+            if (remappedUnits.isNotEmpty()) {
+                dao.upsertSeasonUnits(remappedUnits)
+            }
+
+            // 4. Tags, links, notes, progress logs, ghost memory, radar states, drafts, settings
             val existingTagsByLower = dao.getAllTags()
                 .associateBy { it.name.trim().lowercase() }
                 .toMutableMap()
@@ -2275,17 +2879,13 @@ class NovaRepository(
             } else if (replaceVault && preservedLocalNotes.isNotEmpty()) {
                 val remappedNotes = mutableMapOf<String, NotePageEntity>()
                 preservedLocalNotes.forEach { note ->
-                    val oldItem = preservedLocalItemsById[note.itemId] ?: return@forEach
-                    val canonicalKey = BackupEngine.canonicalProviderKey(oldItem.source, oldItem.providerId)
-                    val customKey = BackupEngine.canonicalCustomKey(oldItem.source, oldItem.titleNorm, oldItem.mediaType)
-                    val targetItem = currentById[oldItem.id]
-                        ?: canonicalKey?.let { currentByCanonical[it] }
-                        ?: customKey?.let { currentByCustom[it] }
-                        ?: return@forEach
-                    val key = "${targetItem.id}:${note.pageIndex}"
+                    val oldWork = preservedLocalWorksById[note.itemId] ?: return@forEach
+                    val comp = "${oldWork.mediaType}|${oldWork.primarySource}|${oldWork.primaryProviderId}"
+                    val targetWork = currentById[oldWork.workId] ?: currentByComposite[comp] ?: return@forEach
+                    val key = "${targetWork.workId}:${note.pageIndex}"
                     val prev = remappedNotes[key]
                     if (prev == null || note.updatedAt >= prev.updatedAt) {
-                        remappedNotes[key] = note.copy(itemId = targetItem.id)
+                        remappedNotes[key] = note.copy(itemId = targetWork.workId)
                     }
                 }
                 remappedNotes.values.forEach { dao.upsertNotePage(it) }
@@ -2296,9 +2896,7 @@ class NovaRepository(
                 if (mappedItemId !in currentById) null else log.copy(itemId = mappedItemId)
             }
             dao.insertProgressLogs(remappedLogs)
-
             payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
-            payload.franchises.forEach { dao.upsertFranchise(it) }
 
             val existingRadarByItem = dao.getAllRadarStates().associateBy { it.itemId }
             payload.radarStates.forEach { rs ->
@@ -2366,20 +2964,20 @@ class NovaRepository(
         }
         val payload = parsed.payload
         db.withTransaction {
-            val allCurrent = dao.getAllItemsIncludingDeleted()
+            val allCurrent = dao.getAllRawWorks()
             allCurrent.forEach {
-                dao.clearTagsForItem(it.id)
-                dao.deleteNotesForItem(it.id)
-                dao.deleteLinksForItem(it.id)
-                dao.deleteRadarState(it.id)
-                dao.hardDeleteItem(it.id)
+                dao.clearTagsForItem(it.workId)
+                dao.deleteNotesForItem(it.workId)
+                dao.deleteLinksForItem(it.workId)
+                dao.deleteRadarState(it.workId)
+                dao.hardDeleteWork(it.workId)
             }
             dao.getAllTags().forEach {
                 dao.deleteItemTagsByTagId(it.id)
                 dao.deleteTagById(it.id)
             }
             dao.clearAllProgressLogs()
-            dao.clearAllFranchises()
+            dao.clearAllFranchiseGroups()
             dao.clearAllDrafts()
             dao.clearAllGhostMemory()
             dao.clearAllSyncQueue()
@@ -2389,14 +2987,15 @@ class NovaRepository(
                     dao.deleteSettingByKey(existingSetting.key)
                 }
             }
-            dao.upsertItems(payload.items)
+            dao.upsertFranchiseGroups(payload.franchiseGroups)
+            dao.upsertWorks(payload.vaultWorks)
+            dao.upsertSeasonUnits(payload.seasonUnits)
             payload.tags.forEach { dao.upsertTag(it) }
             payload.itemTags.forEach { dao.attachTag(it) }
             payload.links.forEach { dao.upsertLink(it) }
             payload.notes.forEach { dao.upsertNotePage(it) }
             dao.insertProgressLogs(payload.progressLogs)
             payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
-            payload.franchises.forEach { dao.upsertFranchise(it) }
             payload.radarStates.forEach { dao.upsertRadarState(it) }
             payload.drafts.forEach { dao.upsertDraft(it) }
             payload.settings.forEach {
@@ -2406,7 +3005,7 @@ class NovaRepository(
         }
         return RestoreOutcome.Restored(
             mergedCount = 0,
-            addedCount = payload.items.size,
+            addedCount = payload.vaultWorks.size,
             isLegacyV1 = false,
             settingsApplied = payload.settings.size
         )
@@ -2853,7 +3452,7 @@ class NovaRepository(
      * Tier-1 cross-API artwork fallback: if an entry (typically AniList OVA/special) lacks a poster
      * or its cover fails to load, silently query TMDB for matching artwork and cache it in Room.
      */
-    suspend fun resolveFallbackArtwork(item: MediaItemEntity): Boolean {
+    suspend fun resolveFallbackArtwork(item: VaultWorkView): Boolean {
         if (!tmdb.isConfigured) return false
         val found = tmdb.fetchFallbackArtwork(
             title = item.title,
@@ -2863,8 +3462,8 @@ class NovaRepository(
         val (poster, backdrop) = found
         if (poster.isNullOrBlank()) return false
         val now = NovaTextUtils.utcNowMs()
-        dao.updateItemArtwork(
-            id = item.id,
+        dao.updateWorkArtwork(
+            workId = item.id,
             posterUrl = poster,
             backdropUrl = backdrop?.takeIf { it.isNotBlank() } ?: item.backdropUrl?.takeIf { it.isNotBlank() && it != item.posterUrl },
             updatedAt = now
@@ -2876,7 +3475,7 @@ class NovaRepository(
      * Hydrates missing poster/backdrop AND authoritative per-season counts directly from
      * the item's primary provider (AniList/TMDB), falling back to TMDB title artwork search.
      */
-    suspend fun hydrateArtworkAndSeasons(item: MediaItemEntity, posterWidth: Int = 780): MediaItemEntity? {
+    suspend fun hydrateArtworkAndSeasons(item: VaultWorkView, posterWidth: Int = 780): VaultWorkView? {
         val cleanSource = item.source.lowercase().trim()
         val cleanProviderId = item.providerId.trim()
         if (cleanSource in setOf("tmdb", "anilist") && cleanProviderId.isNotBlank()) {
@@ -2888,7 +3487,6 @@ class NovaRepository(
                         explicitAiredCount = res.data.airedCount,
                         remoteDetails = res.data
                     )
-                    // Silently distill & cache verified mystery spoiler teaser during add / Timeline Builder hydration
                     val synopsisForTeaser = res.data.fullSynopsis.ifBlank { res.data.summary.synopsis }
                     if (synopsisForTeaser.isNotBlank()) {
                         runCatching {
@@ -2908,21 +3506,20 @@ class NovaRepository(
                     if (synced != null && !synced.posterUrl.isNullOrBlank()) {
                         return synced
                     }
-                    // If provider returned no poster, fall back to TMDB cross-API artwork lookup
                     if (resolveFallbackArtwork(synced ?: item)) {
-                        return dao.getItemById(item.id)
+                        return getViewById(item.id)
                     }
                     return synced
                 }
                 is ProviderResult.Error -> {
                     if (item.posterUrl.isNullOrBlank() && resolveFallbackArtwork(item)) {
-                        return dao.getItemById(item.id)
+                        return getViewById(item.id)
                     }
                 }
             }
         } else if (item.posterUrl.isNullOrBlank()) {
             if (resolveFallbackArtwork(item)) {
-                return dao.getItemById(item.id)
+                return getViewById(item.id)
             }
         }
         return item
@@ -2958,7 +3555,7 @@ class NovaRepository(
     suspend fun loadFranchiseLogoCached(
         franchiseKey: String,
         blueprint: StoryOrderBlueprint?,
-        sampleItem: MediaItemEntity?
+        sampleItem: VaultWorkView?
     ): String? {
         val normKey = franchiseKey.lowercase().trim()
         if (normKey.isBlank()) return null
@@ -3005,7 +3602,7 @@ class NovaRepository(
      */
     suspend fun syncSavedTimelinesFromCatalog(catalog: StoryBlueprintCatalog): List<TimelineAppendPlan> {
         if (catalog.blueprints.isEmpty()) return emptyList()
-        val allRows = dao.getAllItemsIncludingDeleted()
+        val allRows = getAllWorksSnapshotIncludingDeleted()
         val active = allRows.filter { it.deletedAt == null }
         val trashed = allRows.filter { it.deletedAt != null }
         val plans = TimelineSyncEngine.computeAutoAppendPlans(
@@ -3078,7 +3675,7 @@ class NovaRepository(
 
         for (bp in catalog.blueprints) {
             if (bp.idCorrections.isEmpty()) continue
-            val allRows = dao.getAllItemsIncludingDeleted()
+            val allRows = getAllWorksSnapshotIncludingDeleted()
             val active = allRows.filter { it.deletedAt == null }
             val trashedKeys = allRows
                 .filter { it.deletedAt != null && it.providerId.isNotBlank() }
@@ -3136,7 +3733,7 @@ class NovaRepository(
                             is AddItemOutcome.Added -> {
                                 val added = outcome.item
                                 if (wrongItem.pinned) {
-                                    dao.updateItem(added.copy(pinned = true, updatedAt = now))
+                                    dao.updateWork(added.work.copy(pinned = true, updatedAt = now))
                                 }
                                 oldTagIds.forEach { tid -> dao.attachTag(ItemTagEntity(added.id, tid)) }
                                 oldNotes.forEach { n ->
@@ -3160,7 +3757,7 @@ class NovaRepository(
                 }
 
                 // Vault protection: NEVER delete a Vault entry if no verified replacement exists in Room.
-                val verifiedReplacement = replacementId?.let { dao.getItemById(it) }
+                val verifiedReplacement = replacementId?.let { getViewById(it) }
                 if (replacementId == null || verifiedReplacement == null) {
                     dao.upsertSetting(SettingEntity(com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + corr.normalizedWrongKey, ""))
                     logSystemHealth(
@@ -3196,7 +3793,7 @@ class NovaRepository(
                 dao.deleteNotesForItem(wrongItem.id)
                 dao.deleteProgressLogsForItem(wrongItem.id)
                 dao.deleteRadarState(wrongItem.id)
-                dao.hardDeleteItem(wrongItem.id)
+                dao.hardDeleteWork(wrongItem.id)
                 dao.upsertSetting(SettingEntity(com.example.domain.IdentityIntegrityGate.QUARANTINE_SETTING_PREFIX + corr.normalizedWrongKey, ""))
 
                 logSystemHealth(
@@ -3209,7 +3806,7 @@ class NovaRepository(
         }
 
         // Single-attempt background re-check for any quarantined items past cooldown or on new catalog revision
-        val activeNow = dao.getAllActiveItems()
+        val activeNow = getActiveWorksSnapshot()
         var rechecksDone = 0
         for (item in activeNow) {
             if (rechecksDone >= 3) break // Gentle API budget per sync pass
@@ -3248,14 +3845,14 @@ class NovaRepository(
 
         // Silently fix any saved unreleased title whose airingStatus was wrongly persisted as "finished"/"unknown"
         val todayIso = com.example.domain.MediaTerminology.todayIsoDate(now)
-        val remainingActive = dao.getAllActiveItems()
+        val remainingActive = getActiveWorksSnapshot()
         for (item in remainingActive) {
             val shouldBeUpcoming = com.example.domain.MediaTerminology.isFutureReleaseDate(item.releaseDate, todayIso)
             if (shouldBeUpcoming && !com.example.domain.MediaTerminology.isUnreleasedStatus(item.airingStatus)) {
                 val untouched = item.watchCount == 0 && item.episode == 0 && item.chapter == 0
                 val nextStatus = if (untouched) "watchlist" else item.status
-                dao.updateItem(
-                    item.copy(
+                persistView(
+                    item.withFields(
                         airingStatus = "upcoming",
                         status = nextStatus,
                         updatedAt = now
@@ -3278,7 +3875,7 @@ class NovaRepository(
         val now = NovaTextUtils.utcNowMs()
         val todayIso = com.example.domain.MediaTerminology.todayIsoDate(now)
         val patchMap = patches.associateBy { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
-        val active = dao.getAllActiveItems()
+        val active = getActiveWorksSnapshot()
         val coveredKeys = mutableSetOf<String>()
 
         for (item in active) {
@@ -3307,8 +3904,8 @@ class NovaRepository(
                 nextAiringEp != item.nextAiringEp
 
             if (changed) {
-                dao.updateItem(
-                    item.copy(
+                persistView(
+                    item.withFields(
                         releaseDate = nextRelease,
                         airingStatus = nextAiringStatus,
                         runtimeMin = nextRuntime,
@@ -3380,6 +3977,11 @@ class NovaRepository(
         const val KEY_USER_TAG_NAMES = "user_created_tag_names_json"
         const val KEY_REMIND_ME_KEYS = "remind_me_keys"
         const val KEY_DISCOVERED_UPCOMING_PREFIX = "discovered_upcoming:"
+        const val KEY_AUTO_RECAP_ON_PLUS_ONE = "auto_recap_on_plus_one"
+        const val KEY_AUTO_RECAP_ALL_FOUR_STREAMS = "auto_recap_all_four_streams"
+        const val KEY_RECAP_ACTIVE_LANG = "recap_active_language"
+        const val KEY_RECAP_ACTIVE_SPOILER = "recap_active_spoiler_mode"
+        const val KEY_RECAP_TONE = "recap_tone"
         const val TARGET_TAG_SCHEMA_VER = 2
         val ALL_VAULT_STATUSES = listOf("watching", "watchlist", "onhold", "completed", "dropped")
 

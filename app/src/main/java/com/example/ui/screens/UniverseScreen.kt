@@ -101,7 +101,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Scale
 import com.example.R
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSection
 import com.example.domain.CanonicalMediaMatcher
@@ -143,7 +143,7 @@ import kotlin.math.absoluteValue
 @Composable
 fun UniverseScreen(
     state: UniverseState,
-    vaultItems: List<MediaItemEntity>,
+    vaultItems: List<VaultWorkView>,
     onSelectCategory: (String) -> Unit,
     onSelectSubFilter: (String?) -> Unit = {},
     onSearchChange: (String) -> Unit,
@@ -178,7 +178,7 @@ fun UniverseScreen(
     val searchListState = rememberLazyListState()
     val vaultMap = remember(vaultItems) { CanonicalMediaMatcher.buildVaultMap(vaultItems) }
     val vaultTitleMap = remember(vaultItems) {
-        val map = HashMap<String, MediaItemEntity>(vaultItems.size * 2)
+        val map = HashMap<String, VaultWorkView>(vaultItems.size * 2)
         for (v in vaultItems) {
             val fam = if (v.mediaType == "movie") "movie" else if (v.mediaType == "manga") "manga" else "show"
             val tk = CanonicalMediaMatcher.titleKey(v.title)
@@ -1203,10 +1203,10 @@ fun UniverseScreen(
 private fun HeroInfiniteCarousel(
     poolKey: String,
     items: List<UnifiedMediaSummary>,
-    vaultMap: Map<String, MediaItemEntity>,
-    vaultTitleMap: Map<String, MediaItemEntity>,
+    vaultMap: Map<String, VaultWorkView>,
+    vaultTitleMap: Map<String, VaultWorkView>,
     onOpenSummary: (UnifiedMediaSummary) -> Unit,
-    onQuickAdd: (UnifiedMediaSummary, MediaItemEntity?) -> Unit
+    onQuickAdd: (UnifiedMediaSummary, VaultWorkView?) -> Unit
 ) {
     if (items.isEmpty()) return
     val tier = LocalNovaTier.current
@@ -1388,8 +1388,8 @@ private fun SectionHeader(title: String, meta: String) {
 @Composable
 private fun InfiniteLoopPosterRail(
     section: UnifiedSection,
-    vaultMap: Map<String, MediaItemEntity>,
-    vaultItems: List<MediaItemEntity>,
+    vaultMap: Map<String, VaultWorkView>,
+    vaultItems: List<VaultWorkView>,
     isParentSettled: Boolean,
     showLoopProgress: Boolean,
     onOpen: (UnifiedMediaSummary) -> Unit,
@@ -1545,7 +1545,7 @@ private fun InfiniteLoopPosterRail(
 @Composable
 fun UniversePosterCard(
     summary: UnifiedMediaSummary,
-    inVaultItem: MediaItemEntity?,
+    inVaultItem: VaultWorkView?,
     onOpen: () -> Unit,
     onQuickAdd: () -> Unit,
     modifier: Modifier = Modifier,

@@ -1,7 +1,7 @@
 package com.example.domain
 
 import com.example.data.local.ItemTagEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.TagEntity
 
 enum class TagFilterMode(val label: String) {
@@ -22,7 +22,7 @@ enum class TagSortOption(val label: String) {
 }
 
 data class TagFilterResult(
-    val matchingItems: List<MediaItemEntity>,
+    val matchingItems: List<VaultWorkView>,
     val dynamicCountsByTagId: Map<String, Int>,
     val countByMediaType: Map<String, Int>
 )
@@ -33,7 +33,7 @@ data class TagFilterResult(
 object SmartTagFilterEngine {
 
     fun filterAndSort(
-        allItems: List<MediaItemEntity>,
+        allItems: List<VaultWorkView>,
         allTags: List<TagEntity>,
         itemTags: List<ItemTagEntity>,
         selectedTagIds: Set<String>,

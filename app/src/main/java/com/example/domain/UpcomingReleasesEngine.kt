@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -14,7 +14,7 @@ enum class ReleaseBucket(val label: String) {
 }
 
 data class UpcomingReleaseEntry(
-    val item: MediaItemEntity,
+    val item: VaultWorkView,
     val releaseAtUtcMs: Long,
     val unitLabel: String,
     val mediaBadge: String,
@@ -49,7 +49,7 @@ object UpcomingReleasesEngine {
     fun alertScheduledKey(itemId: String): String = "$ALERT_SCHEDULED_PREFIX$itemId"
 
     fun resolveSevenDayDrops(
-        items: List<MediaItemEntity>,
+        items: List<VaultWorkView>,
         nowUtcMs: Long = NovaTextUtils.utcNowMs(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): List<UpcomingReleaseEntry> {
@@ -136,7 +136,7 @@ object UpcomingReleasesEngine {
         return arr.toString()
     }
 
-    fun formatMediaBadge(item: MediaItemEntity): String {
+    fun formatMediaBadge(item: VaultWorkView): String {
         val mt = item.mediaType.lowercase(Locale.ROOT)
         val sub = item.subtype.lowercase(Locale.ROOT)
         val country = item.originCountry.uppercase(Locale.ROOT)
@@ -149,7 +149,7 @@ object UpcomingReleasesEngine {
         }
     }
 
-    fun formatNextUnitLabel(item: MediaItemEntity): String {
+    fun formatNextUnitLabel(item: VaultWorkView): String {
         val mt = item.mediaType.lowercase(Locale.ROOT)
         if (item.isMovie || mt == "movie") return "Movie"
         if (mt == "manga") {
@@ -167,7 +167,7 @@ object UpcomingReleasesEngine {
     }
 
     private fun resolveReleaseTimestampUtc(
-        item: MediaItemEntity,
+        item: VaultWorkView,
         nowUtcMs: Long,
         timeZone: TimeZone
     ): Long? {

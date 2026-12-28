@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import java.text.Normalizer
 import java.util.Locale
@@ -538,7 +538,7 @@ object UniversalSearchEngine {
         selectedGenre: String? = null,
         selectedYear: String? = null,
         discoveryTag: String? = null,
-        vaultItems: List<MediaItemEntity> = emptyList(),
+        vaultItems: List<VaultWorkView> = emptyList(),
         didYouMeanCorpus: List<UnifiedMediaSummary> = emptyList(),
         catalog: StoryBlueprintCatalog = StoryBlueprintCatalog()
     ): SearchFilterResult {

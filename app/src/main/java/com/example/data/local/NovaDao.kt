@@ -4,62 +4,133 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface NovaDao {
-    // --- Items ---
-    @Query("SELECT * FROM items WHERE deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC")
-    fun observeActiveItems(): Flow<List<MediaItemEntity>>
+    // --- Unified 3-Layer Vault Works & Season Units ---
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC")
+    fun observeActiveWorksWithUnits(): Flow<List<WorkWithUnits>>
 
-    @Query("SELECT * FROM items WHERE deleted_at IS NULL")
-    suspend fun getAllActiveItems(): List<MediaItemEntity>
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE deleted_at IS NULL")
+    suspend fun getAllActiveWorksWithUnits(): List<WorkWithUnits>
 
-    @Query("SELECT * FROM items")
-    suspend fun getAllItemsIncludingDeleted(): List<MediaItemEntity>
+    @Transaction
+    @Query("SELECT * FROM vault_works")
+    suspend fun getAllWorksWithUnitsIncludingDeleted(): List<WorkWithUnits>
 
-    @Query("SELECT * FROM items WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC")
-    fun observeTrashItems(): Flow<List<MediaItemEntity>>
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC")
+    fun observeTrashWorksWithUnits(): Flow<List<WorkWithUnits>>
 
-    @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
-    suspend fun getItemById(id: String): MediaItemEntity?
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE work_id = :workId LIMIT 1")
+    suspend fun getWorkWithUnitsById(workId: String): WorkWithUnits?
 
-    @Query("SELECT * FROM items WHERE id = :id LIMIT 1")
-    fun observeItemById(id: String): Flow<MediaItemEntity?>
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE work_id = :workId LIMIT 1")
+    fun observeWorkWithUnitsById(workId: String): Flow<WorkWithUnits?>
 
-    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND deleted_at IS NULL LIMIT 1")
-    suspend fun findActiveByProvider(source: String, providerId: String): MediaItemEntity?
+    @Query("SELECT * FROM vault_works WHERE work_id = :workId LIMIT 1")
+    suspend fun getWorkById(workId: String): VaultWorkEntity?
 
-    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND deleted_at IS NOT NULL LIMIT 1")
-    suspend fun findTrashedByProvider(source: String, providerId: String): MediaItemEntity?
+    @Query("SELECT * FROM vault_works")
+    suspend fun getAllRawWorks(): List<VaultWorkEntity>
 
-    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NULL LIMIT 1")
-    suspend fun findActiveByProviderAndType(source: String, providerId: String, mediaType: String): MediaItemEntity?
+    @Query("SELECT * FROM vault_works WHERE deleted_at IS NULL")
+    suspend fun getAllActiveRawWorks(): List<VaultWorkEntity>
 
-    @Query("SELECT * FROM items WHERE source = :source AND provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NOT NULL LIMIT 1")
-    suspend fun findTrashedByProviderAndType(source: String, providerId: String, mediaType: String): MediaItemEntity?
+    @Query("SELECT * FROM season_units")
+    suspend fun getAllRawSeasonUnits(): List<SeasonUnitEntity>
 
-    @Query("SELECT * FROM items WHERE title_norm = :titleNorm AND media_type = :mediaType AND deleted_at IS NULL LIMIT 1")
-    suspend fun findActiveByNormalizedTitle(titleNorm: String, mediaType: String): MediaItemEntity?
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE primary_source = :source AND primary_provider_id = :providerId AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveWorkByProvider(source: String, providerId: String): WorkWithUnits?
+
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE primary_source = :source AND primary_provider_id = :providerId AND deleted_at IS NOT NULL LIMIT 1")
+    suspend fun findTrashedWorkByProvider(source: String, providerId: String): WorkWithUnits?
+
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE primary_source = :source AND primary_provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveWorkByProviderAndType(source: String, providerId: String, mediaType: String): WorkWithUnits?
+
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE primary_source = :source AND primary_provider_id = :providerId AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NOT NULL LIMIT 1")
+    suspend fun findTrashedWorkByProviderAndType(source: String, providerId: String, mediaType: String): WorkWithUnits?
+
+    @Transaction
+    @Query("SELECT * FROM vault_works WHERE title_norm = :titleNorm AND LOWER(media_type) = LOWER(:mediaType) AND deleted_at IS NULL LIMIT 1")
+    suspend fun findActiveWorkByNormalizedTitle(titleNorm: String, mediaType: String): WorkWithUnits?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertItem(item: MediaItemEntity)
+    suspend fun upsertWork(work: VaultWorkEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertItems(items: List<MediaItemEntity>)
+    suspend fun upsertWorks(works: List<VaultWorkEntity>)
 
     @Update
-    suspend fun updateItem(item: MediaItemEntity)
+    suspend fun updateWork(work: VaultWorkEntity)
 
-    @Query("UPDATE items SET poster_url = :posterUrl, backdrop_url = :backdropUrl, poster_kind = 'provider', updated_at = :updatedAt WHERE id = :id")
-    suspend fun updateItemArtwork(id: String, posterUrl: String?, backdropUrl: String?, updatedAt: Long)
+    @Query("UPDATE vault_works SET poster_url = :posterUrl, backdrop_url = :backdropUrl, poster_kind = 'provider', updated_at = :updatedAt WHERE work_id = :workId")
+    suspend fun updateWorkArtwork(workId: String, posterUrl: String?, backdropUrl: String?, updatedAt: Long)
 
-    @Query("DELETE FROM items WHERE id = :id")
-    suspend fun hardDeleteItem(id: String)
+    @Query("DELETE FROM vault_works WHERE work_id = :workId")
+    suspend fun hardDeleteWork(workId: String)
 
-    @Query("DELETE FROM items WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
+    @Query("DELETE FROM vault_works WHERE deleted_at IS NOT NULL AND trash_expires_at IS NOT NULL AND trash_expires_at <= :nowUtc")
     suspend fun purgeExpiredTrash(nowUtc: Long)
+
+    // --- Season Units ---
+    @Query("SELECT * FROM season_units WHERE parent_work_id = :workId ORDER BY sort_order ASC, season_number ASC, part_number ASC")
+    suspend fun getUnitsForWork(workId: String): List<SeasonUnitEntity>
+
+    @Query("SELECT * FROM season_units WHERE unit_id = :unitId LIMIT 1")
+    suspend fun getSeasonUnitById(unitId: String): SeasonUnitEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSeasonUnit(unit: SeasonUnitEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSeasonUnits(units: List<SeasonUnitEntity>)
+
+    @Update
+    suspend fun updateSeasonUnit(unit: SeasonUnitEntity)
+
+    @Query("DELETE FROM season_units WHERE parent_work_id = :workId")
+    suspend fun deleteUnitsForWork(workId: String)
+
+    @Query("UPDATE season_units SET is_active = CASE WHEN unit_id = :unitId THEN 1 ELSE 0 END WHERE parent_work_id = :workId")
+    suspend fun setActiveUnitForWork(workId: String, unitId: String)
+
+    // --- Franchise Groups ---
+    @Query("SELECT * FROM franchise_groups ORDER BY name ASC")
+    fun observeFranchiseGroups(): Flow<List<FranchiseGroupEntity>>
+
+    @Query("SELECT * FROM franchise_groups ORDER BY name ASC")
+    suspend fun getAllFranchiseGroups(): List<FranchiseGroupEntity>
+
+    @Query("SELECT * FROM franchise_groups WHERE group_id = :groupId LIMIT 1")
+    suspend fun getFranchiseGroupById(groupId: String): FranchiseGroupEntity?
+
+    @Query("SELECT * FROM franchise_groups WHERE group_key = :groupKey LIMIT 1")
+    suspend fun findFranchiseGroupByKey(groupKey: String): FranchiseGroupEntity?
+
+    @Query("SELECT * FROM franchise_groups WHERE tmdb_collection_id = :collectionId LIMIT 1")
+    suspend fun findFranchiseGroupByCollectionId(collectionId: String): FranchiseGroupEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFranchiseGroup(group: FranchiseGroupEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFranchiseGroups(groups: List<FranchiseGroupEntity>)
+
+    @Query("DELETE FROM franchise_groups")
+    suspend fun clearAllFranchiseGroups()
 
     // --- Tags ---
     @Query("SELECT * FROM tags ORDER BY name ASC")
@@ -120,7 +191,7 @@ interface NovaDao {
     @Query("DELETE FROM item_links WHERE from_item_id = :itemId OR to_item_id = :itemId")
     suspend fun deleteLinksForItem(itemId: String)
 
-    // --- Notes ---
+    // --- Notes (anchored to workId via item_id) ---
     @Query("SELECT * FROM notes WHERE item_id = :itemId ORDER BY page_index ASC")
     fun observeNotesForItem(itemId: String): Flow<List<NotePageEntity>>
 
@@ -170,7 +241,7 @@ interface NovaDao {
     @Query("DELETE FROM progress_log WHERE item_id = :itemId")
     suspend fun deleteProgressLogsForItem(itemId: String)
 
-    @Query("DELETE FROM progress_log WHERE item_id NOT IN (SELECT id FROM items)")
+    @Query("DELETE FROM progress_log WHERE item_id NOT IN (SELECT work_id FROM vault_works)")
     suspend fun deleteOrphanProgressLogs()
 
     @Query("DELETE FROM progress_log")
@@ -255,16 +326,6 @@ interface NovaDao {
     @Query("DELETE FROM system_logs")
     suspend fun clearAllLogs()
 
-    // --- Franchises ---
-    @Query("SELECT * FROM franchises")
-    suspend fun getAllFranchises(): List<FranchiseEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertFranchise(franchise: FranchiseEntity)
-
-    @Query("DELETE FROM franchises")
-    suspend fun clearAllFranchises()
-
     // --- Radar ---
     @Query("SELECT * FROM radar_state")
     suspend fun getAllRadarStates(): List<RadarStateEntity>
@@ -309,4 +370,82 @@ interface NovaDao {
 
     @Query("DELETE FROM sync_queue")
     suspend fun clearAllSyncQueue()
+
+    // --- Recap Job Queue (Persistent, Identity-Locked) ---
+    @Query("SELECT * FROM recap_job_queue ORDER BY priority ASC, next_run_at_ms ASC, updated_at_ms ASC")
+    fun observeAllRecapJobs(): Flow<List<RecapJobEntity>>
+
+    @Query("SELECT * FROM recap_job_queue WHERE work_id = :workId")
+    fun observeRecapJobsForWork(workId: String): Flow<List<RecapJobEntity>>
+
+    @Query("SELECT * FROM recap_job_queue WHERE work_id = :workId AND storage_key = :storageKey LIMIT 1")
+    suspend fun getRecapJob(workId: String, storageKey: String): RecapJobEntity?
+
+    @Query("SELECT * FROM recap_job_queue WHERE job_id = :jobId LIMIT 1")
+    suspend fun getRecapJobById(jobId: String): RecapJobEntity?
+
+    @Query("SELECT * FROM recap_job_queue WHERE state = 'QUEUED' AND next_run_at_ms <= :nowMs AND debounce_until_ms <= :nowMs ORDER BY priority ASC, next_run_at_ms ASC, updated_at_ms ASC LIMIT 1")
+    suspend fun getNextRunnableRecapJob(nowMs: Long): RecapJobEntity?
+
+    @Query("SELECT * FROM recap_job_queue WHERE state IN ('QUEUED', 'RUNNING', 'PAUSED_RATE_LIMIT', 'PAUSED_QUOTA', 'PAUSED_OFFLINE', 'PAUSED_AUTH', 'PAUSED_FORMAT_ERROR') ORDER BY priority ASC, next_run_at_ms ASC")
+    suspend fun getActiveRecapJobs(): List<RecapJobEntity>
+
+    @Query("SELECT * FROM recap_job_queue WHERE state IN ('PAUSED_RATE_LIMIT', 'PAUSED_QUOTA', 'PAUSED_OFFLINE', 'PAUSED_AUTH', 'PAUSED_FORMAT_ERROR') ORDER BY updated_at_ms DESC")
+    suspend fun getPausedRecapJobs(): List<RecapJobEntity>
+
+    @Query("SELECT * FROM recap_job_queue WHERE state = 'QUEUED' ORDER BY next_run_at_ms ASC LIMIT 1")
+    suspend fun getEarliestQueuedRecapJob(): RecapJobEntity?
+
+    @Query("SELECT * FROM recap_job_queue WHERE state = 'PAUSED_RATE_LIMIT' ORDER BY next_run_at_ms ASC LIMIT 1")
+    suspend fun getEarliestRateLimitedRecapJob(): RecapJobEntity?
+
+    @Query("SELECT * FROM recap_job_queue WHERE work_id = :workId")
+    suspend fun getRecapJobsForWork(workId: String): List<RecapJobEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecapJob(job: RecapJobEntity)
+
+    @Query("UPDATE recap_job_queue SET state = 'CANCELLED', generation_id = generation_id + 1, updated_at_ms = :nowMs WHERE work_id = :workId AND state IN ('QUEUED', 'RUNNING', 'PAUSED_RATE_LIMIT', 'PAUSED_QUOTA', 'PAUSED_OFFLINE', 'PAUSED_AUTH', 'PAUSED_FORMAT_ERROR')")
+    suspend fun cancelAllActiveRecapJobsForWork(workId: String, nowMs: Long)
+
+    @Query("UPDATE recap_job_queue SET state = 'CANCELLED', generation_id = generation_id + 1, updated_at_ms = :nowMs WHERE work_id = :workId AND target_count > :maxAllowedCount AND state IN ('QUEUED', 'RUNNING', 'PAUSED_RATE_LIMIT', 'PAUSED_QUOTA', 'PAUSED_OFFLINE', 'PAUSED_AUTH', 'PAUSED_FORMAT_ERROR')")
+    suspend fun cancelRecapJobsAboveTarget(workId: String, maxAllowedCount: Int, nowMs: Long)
+
+    @Query("UPDATE recap_job_queue SET state = 'QUEUED', next_run_at_ms = :nowMs, debounce_until_ms = :nowMs, attempt_count = 0, last_error_code = NULL, last_error_human = NULL, updated_at_ms = :nowMs WHERE state = 'PAUSED_AUTH'")
+    suspend fun resumeAllAuthPausedRecapJobs(nowMs: Long)
+
+    @Query("UPDATE recap_job_queue SET state = 'QUEUED', next_run_at_ms = :nowMs, debounce_until_ms = :nowMs, updated_at_ms = :nowMs WHERE state = 'PAUSED_OFFLINE'")
+    suspend fun resumeAllOfflinePausedRecapJobs(nowMs: Long)
+
+    @Query("UPDATE recap_job_queue SET state = 'QUEUED', next_run_at_ms = :nowMs, debounce_until_ms = :nowMs, updated_at_ms = :nowMs WHERE state = 'RUNNING'")
+    suspend fun recoverStuckRunningRecapJobs(nowMs: Long)
+
+    @Query("UPDATE recap_job_queue SET priority = CASE WHEN work_id = :workId THEN 0 ELSE priority + 10 END WHERE state = 'QUEUED'")
+    suspend fun promoteWorkPriority(workId: String)
+
+    // --- Recap Stream Cursors ---
+    @Query("SELECT * FROM recap_stream_cursors WHERE work_id = :workId")
+    fun observeRecapCursorsForWork(workId: String): Flow<List<RecapStreamCursorEntity>>
+
+    @Query("SELECT * FROM recap_stream_cursors WHERE work_id = :workId AND storage_key = :storageKey LIMIT 1")
+    suspend fun getRecapCursor(workId: String, storageKey: String): RecapStreamCursorEntity?
+
+    @Query("SELECT * FROM recap_stream_cursors WHERE work_id = :workId")
+    suspend fun getRecapCursorsForWork(workId: String): List<RecapStreamCursorEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecapCursor(cursor: RecapStreamCursorEntity)
+
+    @Query("DELETE FROM recap_stream_cursors WHERE work_id = :workId AND storage_key = :storageKey")
+    suspend fun deleteRecapCursor(workId: String, storageKey: String)
+
+    @Query("DELETE FROM recap_stream_cursors WHERE work_id = :workId")
+    suspend fun deleteAllRecapCursorsForWork(workId: String)
+
+    @Query("SELECT MAX(at_utc) FROM progress_log WHERE item_id = :workId")
+    suspend fun getLatestProgressTimestampForWork(workId: String): Long?
+
+    @Query("DELETE FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language AND covered_from_ep > :maxAllowedCount")
+    suspend fun deleteAiNotesAboveCount(itemId: String, language: String, maxAllowedCount: Int)
 }
+

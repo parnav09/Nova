@@ -1,6 +1,6 @@
 package com.example.domain
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 
 /**
  * Pure diff engine detecting newly added phases, sagas, movies, or anime arcs inside
@@ -23,8 +23,8 @@ object TimelineSyncEngine {
      */
     fun computeAutoAppendPlans(
         catalog: StoryBlueprintCatalog,
-        activeItems: List<MediaItemEntity>,
-        trashedItems: List<MediaItemEntity> = emptyList(),
+        activeItems: List<VaultWorkView>,
+        trashedItems: List<VaultWorkView> = emptyList(),
         todayIsoDate: String = MediaTerminology.todayIsoDate()
     ): List<TimelineAppendPlan> {
         if (activeItems.isEmpty() || catalog.blueprints.isEmpty()) return emptyList()

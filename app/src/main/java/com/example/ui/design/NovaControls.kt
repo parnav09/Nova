@@ -112,8 +112,10 @@ import coil.compose.SubcomposeAsyncImageContent
 import coil.imageLoader
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
+import coil.size.Dimension
 import coil.size.Precision
 import coil.size.Scale
+import coil.size.Size as CoilSize
 import com.example.domain.EmblemKind
 import com.example.domain.PosterUrlUpgrader
 import com.example.domain.SmartIdentityEngine
@@ -1377,9 +1379,14 @@ fun NovaPosterImage(
                 activeRawUrl
             }
         }
+        val isHeroFullFrame = portraitHeroFallbackAlignment != null
         val sizeBucket = PosterUrlUpgrader.cacheSizeBucket(decodeW)
-        val memCacheKey = remember(upgradedUrl, sizeBucket) {
-            if (upgradedUrl.isNullOrBlank()) null else "${upgradedUrl}@$sizeBucket"
+        val memCacheKey = remember(upgradedUrl, sizeBucket, isHeroFullFrame) {
+            when {
+                upgradedUrl.isNullOrBlank() -> null
+                isHeroFullFrame -> "${upgradedUrl}@${sizeBucket}@hero_full"
+                else -> "${upgradedUrl}@$sizeBucket"
+            }
         }
 
         val modelData: Any? = remember(upgradedUrl) {
@@ -1388,23 +1395,40 @@ fun NovaPosterImage(
             else File(upgradedUrl).takeIf { it.exists() }
         }
 
-        // O(1) cache check across Coil memory cache + process-wide loaded URL registry
+        // O(1) cache check: hero slots strictly verify the un-cropped @hero_full memory key
+        // so they never accidentally snap to a pre-center-cropped card/grid bitmap.
         val isCached = memCacheKey != null && (
             context.imageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null ||
-                NovaImageCache.isLoaded(upgradedUrl)
+                (!isHeroFullFrame && NovaImageCache.isLoaded(upgradedUrl))
             )
         val shouldLoadImage = modelData != null && (allowNetworkLoad || isCached)
 
-        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached, portraitHeroFallbackAlignment) {
+        val actualSlotAspect = remember(maxWidth, maxHeight, aspectRatioValue) {
+            if (maxHeight.value > 0f && maxWidth.value > 0f) {
+                (maxWidth.value / maxHeight.value).coerceIn(0.4f, 5.0f)
+            } else {
+                aspectRatioValue
+            }
+        }
+
+        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached, isHeroFullFrame) {
             if (!shouldLoadImage) null
             else ImageRequest.Builder(context)
                 .data(modelData)
                 .memoryCacheKey(memCacheKey)
                 .diskCacheKey(upgradedUrl)
-                .size(decodeW, decodeH)
-                // Avoid Coil pre-center-cropping portrait art so Compose BiasAlignment can frame faces/upper body
-                .scale(if (portraitHeroFallbackAlignment != null) Scale.FIT else Scale.FILL)
-                .precision(if (portraitHeroFallbackAlignment != null) Precision.INEXACT else if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                .apply {
+                    if (isHeroFullFrame) {
+                        // Decode bounded width with natural full height so Compose BiasAlignment frames faces cleanly
+                        size(CoilSize(maxTierDecodeW, Dimension.Undefined))
+                        scale(Scale.FIT)
+                        precision(Precision.INEXACT)
+                    } else {
+                        size(decodeW, decodeH)
+                        scale(Scale.FILL)
+                        precision(if (decodeW >= 620) Precision.EXACT else Precision.INEXACT)
+                    }
+                }
                 // Instant snap on cache hits so fast scroll up/down never flashes blank
                 .crossfade(if (isCached) 0 else tier.posterCrossfadeMs)
                 .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
@@ -1430,15 +1454,19 @@ fun NovaPosterImage(
             ) {
                 when (painter.state) {
                     is AsyncImagePainter.State.Success -> {
-                        NovaImageCache.markLoaded(upgradedUrl)
+                        if (!isHeroFullFrame) {
+                            NovaImageCache.markLoaded(upgradedUrl)
+                        }
                         val intrinsic = painter.intrinsicSize
-                        val isPortraitOrTall = intrinsic.width > 0f &&
-                            intrinsic.height > 0f &&
-                            (intrinsic.width / intrinsic.height) < 1.15f
-                        val resolvedAlignment = if (isPortraitOrTall && portraitHeroFallbackAlignment != null) {
-                            portraitHeroFallbackAlignment
-                        } else {
-                            contentAlignment
+                        val intrinsicRatio = if (intrinsic.width > 0f && intrinsic.height > 0f) {
+                            intrinsic.width / intrinsic.height
+                        } else null
+                        val isPortraitOrSquare = intrinsicRatio != null && intrinsicRatio < 1.15f
+                        val isTallerThanHeroSlot = intrinsicRatio != null && intrinsicRatio < (actualSlotAspect * 1.08f)
+                        val resolvedAlignment = when {
+                            isPortraitOrSquare && portraitHeroFallbackAlignment != null -> portraitHeroFallbackAlignment
+                            isTallerThanHeroSlot && portraitHeroFallbackAlignment != null -> contentAlignment
+                            else -> contentAlignment
                         }
                         SubcomposeAsyncImageContent(
                             alignment = resolvedAlignment,

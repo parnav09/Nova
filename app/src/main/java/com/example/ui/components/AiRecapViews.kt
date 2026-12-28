@@ -1,19 +1,21 @@
 package com.example.ui.components
 
+import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -41,8 +43,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,15 +65,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -72,17 +82,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ai.AiRecapEngine
+import com.example.ai.RecapBullet
+import com.example.ai.RecapEntityChip
 import com.example.ai.RecapHighlight
+import com.example.ai.RecapJobState
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.ai.RecapPromptConfig.SpoilerMode
+import com.example.ai.RecapTone
 import com.example.data.local.NotePageEntity
+import com.example.data.local.RecapJobEntity
+import com.example.data.local.RecapStreamCursorEntity
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFill
 import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.Onyx
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.TextPrimary
@@ -90,8 +107,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import kotlinx.coroutines.launch
 
-// Highlight colors sourced verbatim from RecapPromptConfig.HighlightCategory:
-// CHARACTER #9CC7E4 · TWIST #D9BE82 · POWER #56B6C2 · CRITICAL #C97882 · LOCATION #9AA4B2
+private const val FOURTEEN_DAYS_MS = 14L * 86_400_000L
 
 data class RecapUiState(
     val isGenerating: Boolean = false,
@@ -112,29 +128,31 @@ fun NotesModeToggle(
     onSelect: (NotesMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier.heightIn(min = 38.dp),
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xCC121319),
-        border = BorderStroke(1.dp, GlassBorder)
-    ) {
-        Row(
-            modifier = Modifier.padding(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Surface(
+            modifier = Modifier.height(34.dp),
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xCC121319),
+            border = BorderStroke(1.dp, GlassBorder)
         ) {
-            NotesModePill(
-                label = "Manual",
-                selected = mode == NotesMode.MANUAL,
-                onClick = { onSelect(NotesMode.MANUAL) },
-                testTag = "notes_mode_manual"
-            )
-            NotesModePill(
-                label = "AI",
-                selected = mode == NotesMode.AI,
-                onClick = { onSelect(NotesMode.AI) },
-                testTag = "notes_mode_ai"
-            )
+            Row(
+                modifier = Modifier.padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                NotesModePill(
+                    label = "Manual",
+                    selected = mode == NotesMode.MANUAL,
+                    onClick = { onSelect(NotesMode.MANUAL) },
+                    testTag = "notes_mode_manual"
+                )
+                NotesModePill(
+                    label = "AI",
+                    selected = mode == NotesMode.AI,
+                    onClick = { onSelect(NotesMode.AI) },
+                    testTag = "notes_mode_ai"
+                )
+            }
         }
     }
 }
@@ -156,91 +174,29 @@ private fun NotesModePill(
         animationSpec = tween(160),
         label = "notes_mode_fg"
     )
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = bg,
-        border = if (selected) BorderStroke(1.dp, GlassBorder) else null,
+    Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .heightIn(min = 32.dp)
-            .testTag(testTag)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            modifier = Modifier
+                .height(30.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(bg)
+                .padding(horizontal = 13.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
                 color = fg,
-                fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
             )
-        }
-    }
-}
-
-@Composable
-fun RecapSpoilerModeToggle(
-    spoilerMode: SpoilerMode,
-    enabled: Boolean,
-    onSelect: (SpoilerMode) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xCC121319),
-        border = BorderStroke(1.dp, GlassBorder)
-    ) {
-        Row(
-            modifier = Modifier.padding(2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SpoilerMode.entries.forEach { entry ->
-                val selected = entry == spoilerMode
-                val bg by animateColorAsState(
-                    targetValue = when {
-                        selected && entry == SpoilerMode.SPOILER_FREE ->
-                            Color(HighlightCategory.CHARACTER.fgArgb).copy(alpha = 0.18f)
-                        selected -> GlassFillBright
-                        else -> Color.Transparent
-                    },
-                    animationSpec = tween(160),
-                    label = "spoiler_mode_bg"
-                )
-                val fg by animateColorAsState(
-                    targetValue = when {
-                        selected && entry == SpoilerMode.SPOILER_FREE -> Color(HighlightCategory.CHARACTER.fgArgb)
-                        selected -> PureWhite
-                        else -> TextTertiary
-                    },
-                    animationSpec = tween(160),
-                    label = "spoiler_mode_fg"
-                )
-                Surface(
-                    onClick = { if (enabled) onSelect(entry) },
-                    shape = RoundedCornerShape(999.dp),
-                    color = bg,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .heightIn(min = 30.dp)
-                        .testTag("recap_spoiler_${entry.code}")
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (entry == SpoilerMode.SPOILER_FREE) "Spoiler-Free" else "Full",
-                            color = fg,
-                            fontSize = 10.5.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -252,38 +208,108 @@ fun RecapLanguageToggle(
     onSelect: (RecapLanguage) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xCC121319),
-        border = BorderStroke(1.dp, GlassBorder)
-    ) {
-        Row(
-            modifier = Modifier.padding(2.dp),
-            verticalAlignment = Alignment.CenterVertically
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xCC121319),
+            border = BorderStroke(1.dp, GlassBorder),
+            modifier = Modifier.height(30.dp)
         ) {
-            RecapLanguage.entries.forEach { entry ->
-                val selected = entry == language
-                Surface(
-                    onClick = { if (enabled) onSelect(entry) },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (selected) ChampagneGold.copy(alpha = 0.18f) else Color.Transparent,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .heightIn(min = 30.dp)
-                        .testTag("recap_lang_${entry.code}")
-                ) {
+            Row(modifier = Modifier.padding(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                RecapLanguage.entries.forEach { entry ->
+                    val selected = entry == language
+                    val bg by animateColorAsState(
+                        if (selected) GlassFillBright else Color.Transparent,
+                        tween(160),
+                        label = "lang_bg"
+                    )
                     Box(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = enabled) { onSelect(entry) }
+                            .testTag("recap_lang_${entry.code}"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = entry.badge,
-                            color = if (selected) ChampagneGold else TextTertiary,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(bg)
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = entry.badge,
+                                color = if (selected) ChampagneGold else TextTertiary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.4.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RecapSpoilerModeToggle(
+    spoilerMode: SpoilerMode,
+    enabled: Boolean,
+    onSelect: (SpoilerMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xCC121319),
+            border = BorderStroke(1.dp, GlassBorder),
+            modifier = Modifier.height(30.dp)
+        ) {
+            Row(modifier = Modifier.padding(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                SpoilerMode.entries.forEach { entry ->
+                    val selected = entry == spoilerMode
+                    val bg by animateColorAsState(
+                        if (selected) GlassFillBright else Color.Transparent,
+                        tween(160),
+                        label = "sp_bg"
+                    )
+                    val fg by animateColorAsState(
+                        when {
+                            selected && entry == SpoilerMode.SPOILER_FREE -> Color(HighlightCategory.CHARACTER.fgArgb)
+                            selected -> PureWhite
+                            else -> TextTertiary
+                        },
+                        tween(160),
+                        label = "sp_fg"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = enabled) { onSelect(entry) }
+                            .testTag("recap_spoiler_${entry.code}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(bg)
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = entry.label,
+                                color = fg,
+                                fontSize = 10.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -300,203 +326,187 @@ fun RecapActionButton(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        onClick = { if (isBusy) onCancel() else if (enabled) onClick() },
-        shape = RoundedCornerShape(999.dp),
-        color = when {
-            isBusy -> Color(0x28C45A68)
-            enabled -> Color(0x22D9BE82)
-            else -> GlassFill
-        },
-        border = BorderStroke(
-            1.dp,
-            when {
-                isBusy -> Color(HighlightCategory.CRITICAL.fgArgb).copy(alpha = 0.45f)
-                enabled -> ChampagneGold.copy(alpha = 0.40f)
-                else -> GlassBorder
-            }
-        ),
+    Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .heightIn(min = 34.dp)
-            .testTag("recap_action_button")
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(enabled = isBusy || enabled) {
+                if (isBusy) onCancel() else if (enabled) onClick()
+            }
+            .testTag("recap_action_button"),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        // Unified matte-obsidian + single ChampagneGold hairline accent (no harsh red clash)
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = when {
+                isBusy -> Color(0xCC181A22)
+                enabled -> Color(0x1FD9BE82)
+                else -> GlassFill
+            },
+            border = BorderStroke(
+                1.dp,
+                when {
+                    isBusy -> GlassBorder
+                    enabled -> ChampagneGold.copy(alpha = 0.42f)
+                    else -> GlassBorder
+                }
+            ),
+            modifier = Modifier.height(30.dp)
         ) {
-            Icon(
-                imageVector = if (isBusy) Icons.Rounded.Close else Icons.Rounded.AutoAwesome,
-                contentDescription = null,
-                tint = when {
-                    isBusy -> Color(HighlightCategory.CRITICAL.fgArgb)
-                    enabled -> ChampagneGold
-                    else -> TextTertiary
-                },
-                modifier = Modifier.size(13.5.dp)
-            )
-            Text(
-                text = if (isBusy) "Stop" else label,
-                color = when {
-                    isBusy -> Color(HighlightCategory.CRITICAL.fgArgb)
-                    enabled -> PureWhite
-                    else -> TextTertiary
-                },
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = if (isBusy) Icons.Rounded.Close else Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = when {
+                        isBusy -> TextSecondary
+                        enabled -> ChampagneGold
+                        else -> TextTertiary
+                    },
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = if (isBusy) "Stop" else label,
+                    color = when {
+                        isBusy -> TextPrimary
+                        enabled -> PureWhite
+                        else -> TextTertiary
+                    },
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
 
 /**
- * Luxury living generation rail:
- * - Continuous ~60fps multi-stop obsidian / icy-blue / champagne-gold / cyan shimmer sweep
- * - Subtle breathing indicator dot beside minimal concise phase text
- * - Zero verbose filler text, zero harsh neon glow
+ * Sleek ~35.dp editorial loading strip with tabular range counter and sweeping hairline bar.
  */
 @Composable
 fun RecapStepLoadingBar(
     stepText: String,
+    progressLabel: String = "",
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "recap_living_rail")
-    val shimmerOffset by infinite.animateFloat(
-        initialValue = -0.6f,
-        targetValue = 1.6f,
+    val infinite = rememberInfiniteTransition(label = "recap_editorial_strip")
+    val sweep by infinite.animateFloat(
+        initialValue = -0.45f,
+        targetValue = 1.45f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1650, easing = LinearEasing),
+            animation = tween(durationMillis = 1550, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "recap_shimmer_sweep"
+        label = "recap_sweep"
     )
     val breathe by infinite.animateFloat(
-        initialValue = 0f,
+        initialValue = 0.45f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 920, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "recap_dot_breathe"
+        label = "recap_breathe"
     )
 
     val obsidian = Color(0xFF14151C)
-    val icyBlue = Color(HighlightCategory.CHARACTER.fgArgb)
-    val gold = Color(HighlightCategory.TWIST.fgArgb)
-    val cyan = Color(HighlightCategory.POWER.fgArgb)
+    val gold = ChampagneGold
+    val cyan = FrostCyan
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xD90E0F15),
-        border = BorderStroke(1.dp, Color(0x1EFFFFFF))
+        modifier = modifier.fillMaxWidth().height(36.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xE00E0F15),
+        border = BorderStroke(1.dp, GlassBorder)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
             Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .graphicsLayer {
-                            val s = 0.85f + 0.30f * breathe
-                            scaleX = s
-                            scaleY = s
-                            alpha = 0.52f + 0.48f * breathe
-                        }
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(listOf(icyBlue, gold))
-                        )
-                )
-                AnimatedContent(
-                    targetState = stepText,
-                    transitionSpec = {
-                        (fadeIn(tween(200)) + slideInVertically(tween(220)) { it / 2 }) togetherWith
-                            (fadeOut(tween(150)) + slideOutVertically(tween(170)) { -it / 2 })
-                    },
-                    label = "recap_phase_label"
-                ) { text ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .graphicsLayer { alpha = breathe }
+                            .clip(CircleShape)
+                            .background(gold)
+                    )
                     Text(
-                        text = text,
-                        color = TextPrimary.copy(alpha = 0.92f),
-                        fontSize = 12.sp,
+                        text = stepText,
+                        color = TextPrimary,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.15.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (progressLabel.isNotBlank()) {
+                    Text(
+                        text = progressLabel,
+                        color = TextTertiary,
+                        fontSize = 10.5.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        maxLines = 1
+                    )
+                }
             }
 
-            // Continuous multi-stop shimmer rail
+            // Bottom hairline sweep
             Box(
                 modifier = Modifier
+                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(3.dp)
-                    .clip(RoundedCornerShape(999.dp))
+                    .height(2.dp)
                     .background(obsidian)
             ) {
-                val startStop = (shimmerOffset - 0.35f).coerceIn(0f, 1f)
-                val midA = (shimmerOffset - 0.12f).coerceIn(0f, 1f)
-                val midB = shimmerOffset.coerceIn(0f, 1f)
-                val midC = (shimmerOffset + 0.12f).coerceIn(0f, 1f)
-                val endStop = (shimmerOffset + 0.35f).coerceIn(0f, 1f)
-
-                val railBrush = if (endStop > startStop + 0.01f) {
+                val startStop = (sweep - 0.30f).coerceIn(0f, 1f)
+                val midStop = sweep.coerceIn(0f, 1f)
+                val endStop = (sweep + 0.30f).coerceIn(0f, 1f)
+                val brush = if (endStop > startStop + 0.01f) {
                     Brush.horizontalGradient(
                         0f to obsidian,
                         startStop to obsidian,
-                        midA to icyBlue.copy(alpha = 0.78f),
-                        midB to gold.copy(alpha = 0.95f),
-                        midC to cyan.copy(alpha = 0.78f),
-                        endStop to obsidian,
+                        midStop to gold.copy(alpha = 0.9f),
+                        endStop to cyan.copy(alpha = 0.55f),
                         1f to obsidian
                     )
                 } else {
-                    Brush.horizontalGradient(listOf(obsidian, icyBlue.copy(alpha = 0.45f), obsidian))
+                    Brush.horizontalGradient(listOf(obsidian, gold.copy(alpha = 0.4f), obsidian))
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(railBrush)
-                )
+                Box(modifier = Modifier.fillMaxSize().background(brush))
             }
         }
     }
 }
 
-/**
- * Dark-glass skeleton card matching the exact peek-pager card geometry,
- * featuring a subtle diagonal light sweep across faint rounded episode rows.
- */
 @Composable
-private fun RecapSkeletonCard(
-    modifier: Modifier = Modifier
-) {
-    val infinite = rememberInfiniteTransition(label = "recap_skeleton_sweep")
+private fun RecapSkeletonCard(modifier: Modifier = Modifier) {
+    val infinite = rememberInfiniteTransition(label = "recap_skeleton")
     val sweep by infinite.animateFloat(
-        initialValue = -400f,
-        targetValue = 1200f,
+        initialValue = -350f,
+        targetValue = 1150f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1550, easing = LinearEasing),
+            animation = tween(durationMillis = 1500, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "recap_skeleton_x"
+        label = "skel_x"
     )
-    val rowBrush = Brush.linearGradient(
-        colors = listOf(
-            Color(0x12FFFFFF),
-            Color(0x28E8EEF5),
-            Color(0x12FFFFFF)
-        ),
-        start = Offset(sweep - 260f, sweep - 260f),
+    val brush = Brush.linearGradient(
+        colors = listOf(Color(0x10FFFFFF), Color(0x24E8EEF5), Color(0x10FFFFFF)),
+        start = Offset(sweep - 220f, sweep - 220f),
         end = Offset(sweep + 120f, sweep + 120f)
     )
 
@@ -505,73 +515,26 @@ private fun RecapSkeletonCard(
         shape = RoundedCornerShape(24.dp)
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 18.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            modifier = Modifier.fillMaxSize().padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .width(96.dp)
-                        .height(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(rowBrush)
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.68f)
-                        .height(20.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(rowBrush)
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.88f)
-                        .height(12.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(rowBrush)
-                )
-            }
+            Box(Modifier.width(90.dp).height(10.dp).clip(RoundedCornerShape(6.dp)).background(brush))
+            Box(Modifier.fillMaxWidth(0.72f).height(20.dp).clip(RoundedCornerShape(8.dp)).background(brush))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(1.dp)
-                    .background(Color(0x12FFFFFF))
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x0AFFFFFF))
             )
-            repeat(5) { idx ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(42.dp)
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(rowBrush)
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(if (idx % 2 == 0) 0.96f else 0.88f)
-                                .height(12.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(rowBrush)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(if (idx % 3 == 0) 0.62f else 0.76f)
-                                .height(12.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(rowBrush)
-                        )
-                    }
-                }
+            repeat(4) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(brush)
+                )
             }
         }
     }
@@ -591,273 +554,253 @@ fun AiRecapPanel(
     onSpoilerModeChange: (SpoilerMode) -> Unit,
     onTriggerRecap: (forceRestart: Boolean) -> Unit,
     onCancelRecap: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tone: RecapTone = RecapTone.CINEMATIC,
+    activeJob: RecapJobEntity? = null,
+    streamCursor: RecapStreamCursorEntity? = null,
+    isSeasonCompleted: Boolean = false,
+    lastProgressAtMs: Long? = null,
+    onToneChange: (RecapTone) -> Unit = {},
+    onContinueJob: (String) -> Unit = {},
+    onOpenSystemHealth: () -> Unit = {},
+    onOpenByokDialog: () -> Unit = {}
 ) {
-    val unitWord = if (
-        mediaType.equals("manga", ignoreCase = true) ||
-        mediaType.equals("manhwa", ignoreCase = true)
-    ) "Ch" else "Ep"
+    val isMovie = mediaType.equals("movie", ignoreCase = true)
+    val unitWord = when {
+        mediaType.equals("manga", ignoreCase = true) || mediaType.equals("manhwa", ignoreCase = true) -> "Ch"
+        isMovie -> "Act"
+        else -> "Ep"
+    }
 
-    val maxCovered = remember(aiPages) {
-        aiPages.mapNotNull { it.coveredToEp }.maxOrNull() ?: 0
+    val maxCovered = remember(aiPages, streamCursor) {
+        maxOf(
+            aiPages.mapNotNull { it.coveredToEp }.maxOrNull() ?: 0,
+            streamCursor?.lastCoveredCount ?: 0
+        )
     }
-    val hasPartial = remember(aiPages, maxCovered, currentProgress) {
-        aiPages.any { it.isPartial } || (maxCovered in 1 until currentProgress)
+    val hasPartial = remember(aiPages, maxCovered, currentProgress, isMovie) {
+        !isMovie && (aiPages.any { it.isPartial } || (maxCovered in 1 until currentProgress))
     }
-    val canGenerate = currentProgress > 0 && (aiPages.isEmpty() || maxCovered < currentProgress || hasPartial)
+    val isOutOfSync = !isMovie && maxCovered in 1 until currentProgress
+    val canGenerate = isMovie || (currentProgress > 0 && (aiPages.isEmpty() || maxCovered < currentProgress || hasPartial))
     val buttonLabel = when {
+        isMovie && aiPages.isEmpty() -> if (currentProgress > 0) "Breakdown" else "Pre-Watch"
         aiPages.isEmpty() -> "Recap"
         hasPartial || maxCovered < currentProgress -> "Continue"
         else -> "Recap"
     }
 
-    // Silent backend-only +5 page expansion cap (never displayed as a limit warning).
-    val silentSoftCap = remember(aiPages.size) {
-        computeSoftPageCap(filledOrHighestCount = aiPages.size, baseCap = 5, step = 5)
+    val daysSinceLastProgress = remember(lastProgressAtMs) {
+        val last = lastProgressAtMs ?: return@remember 0
+        val diff = System.currentTimeMillis() - last
+        if (diff >= FOURTEEN_DAYS_MS) (diff / 86_400_000L).toInt() else 0
     }
-    // Live pager count: real pages + 1 sleek skeleton slot while generating the next page.
-    val pagerItemCount = remember(aiPages.size, isCurrentItemGenerating, silentSoftCap) {
-        val rawCount = aiPages.size + if (isCurrentItemGenerating) 1 else 0
-        rawCount.coerceAtLeast(1).coerceAtMost(silentSoftCap)
+
+    val showToneMenu = remember { mutableStateOf(false) }
+    val pagerItemCount = remember(aiPages.size, isCurrentItemGenerating) {
+        (aiPages.size + if (isCurrentItemGenerating && aiPages.isEmpty()) 1 else 0).coerceAtLeast(1)
     }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pagerItemCount })
     val scope = rememberCoroutineScope()
     var showJumpSheet by remember { mutableStateOf(false) }
 
-    // Smoothly focus the latest skeleton card when a new chunk begins, then crossfade in place.
-    LaunchedEffect(aiPages.size, isCurrentItemGenerating) {
-        if (isCurrentItemGenerating && aiPages.isNotEmpty() && pagerItemCount > 1) {
-            val target = (pagerItemCount - 1).coerceAtLeast(0)
-            if (pagerState.currentPage != target) {
-                pagerState.animateScrollToPage(target)
+    val isPausedJob = activeJob?.state in RecapJobState.pausedStates
+    val errorMatchesSelection = recapState.activeItemId == null ||
+        (recapState.activeLanguage == language && recapState.activeSpoilerMode == spoilerMode)
+    val inlineError = recapState.errorMessage?.takeIf { errorMatchesSelection }
+
+    val editorialStepLabel = remember(activeJob, recapState, unitWord, currentProgress) {
+        when {
+            activeJob?.state == RecapJobState.RUNNING -> {
+                val from = (activeJob.completedUpToCount + 1).coerceAtLeast(1)
+                val to = activeJob.targetCount.coerceAtLeast(from)
+                if (isMovie) "Crafting movie recap" else "Analyzing $unitWord $from–$to"
             }
+            activeJob?.state == RecapJobState.QUEUED -> "Queued in background"
+            recapState.stepText.isNotBlank() -> recapState.stepText
+            else -> "Preparing recap"
         }
+    }
+    val editorialProgressCounter = remember(activeJob, unitWord, currentProgress, isMovie) {
+        if (isMovie) ""
+        else if (activeJob != null && activeJob.targetCount > 0) {
+            "$unitWord ${activeJob.completedUpToCount}/${activeJob.targetCount}"
+        } else if (currentProgress > 0) {
+            "$unitWord $maxCovered/$currentProgress"
+        } else ""
     }
 
     Column(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Row 1: Language toggle (left) + Recap/Continue action (right) — generous breathing room on all widths
+        // Unified single-row matte-obsidian AI toolbar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            RecapLanguageToggle(
-                language = language,
-                enabled = !isCurrentItemGenerating,
-                onSelect = onLanguageChange
-            )
-            RecapActionButton(
-                label = buttonLabel,
-                isBusy = isCurrentItemGenerating,
-                enabled = currentProgress > 0 && (canGenerate || aiPages.isNotEmpty()),
-                onClick = { onTriggerRecap(false) },
-                onCancel = onCancelRecap
-            )
-        }
-
-        // Row 2: Restrained Spoiler Mode toggle + conditional "Spoiler-free" badge (ONLY when active) & saved range
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            RecapSpoilerModeToggle(
-                spoilerMode = spoilerMode,
-                enabled = !isCurrentItemGenerating,
-                onSelect = onSpoilerModeChange
-            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (spoilerMode == SpoilerMode.SPOILER_FREE) {
+                RecapLanguageToggle(
+                    language = language,
+                    enabled = !isCurrentItemGenerating,
+                    onSelect = onLanguageChange
+                )
+                RecapSpoilerModeToggle(
+                    spoilerMode = spoilerMode,
+                    enabled = !isCurrentItemGenerating,
+                    onSelect = onSpoilerModeChange
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Box {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color(HighlightCategory.CHARACTER.bgArgb),
-                        border = BorderStroke(
-                            1.dp,
-                            Color(HighlightCategory.CHARACTER.fgArgb).copy(alpha = 0.28f)
-                        )
+                        onClick = { showToneMenu.value = true },
+                        shape = CircleShape,
+                        color = Color(0xCC121319),
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(30.dp)
+                            .testTag("recap_tone_button")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Shield,
-                                contentDescription = null,
-                                tint = Color(HighlightCategory.CHARACTER.fgArgb),
-                                modifier = Modifier.size(11.dp)
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Recap tone: ${tone.label}",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(14.dp)
                             )
-                            Text(
-                                text = "Spoiler-free",
-                                color = Color(HighlightCategory.CHARACTER.fgArgb),
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = showToneMenu.value,
+                        onDismissRequest = { showToneMenu.value = false },
+                        containerColor = Onyx
+                    ) {
+                        RecapTone.entries.forEach { preset ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = preset.label,
+                                        color = if (preset == tone) ChampagneGold else TextPrimary,
+                                        fontWeight = if (preset == tone) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                onClick = {
+                                    showToneMenu.value = false
+                                    onToneChange(preset)
+                                }
                             )
                         }
                     }
                 }
-                if (maxCovered > 0) {
-                    Text(
-                        text = if (hasPartial) "$unitWord 1–$maxCovered · Partial" else "$unitWord 1–$maxCovered",
-                        color = if (hasPartial) Color(HighlightCategory.TWIST.fgArgb) else TextTertiary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                RecapActionButton(
+                    label = buttonLabel,
+                    isBusy = isCurrentItemGenerating,
+                    enabled = canGenerate || aiPages.isNotEmpty(),
+                    onClick = { onTriggerRecap(false) },
+                    onCancel = onCancelRecap
+                )
             }
         }
 
-        // Luxury living shimmer progress bar
+        // Sleek ~36.dp editorial loading strip (keeps saved partials visible underneath!)
         AnimatedVisibility(
-            visible = isCurrentItemGenerating && recapState.stepText.isNotBlank(),
-            enter = fadeIn(tween(200)),
-            exit = fadeOut(tween(200)),
+            visible = isCurrentItemGenerating,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
             modifier = Modifier.padding(horizontal = 16.dp)
         ) {
-            RecapStepLoadingBar(stepText = recapState.stepText)
+            RecapStepLoadingBar(
+                stepText = editorialStepLabel,
+                progressLabel = editorialProgressCounter
+            )
         }
 
-        // Inline recoverable error banner (preserves all saved checkpoints + debug token copy)
-        val err = recapState.errorMessage
-        if (!isCurrentItemGenerating && !err.isNullOrBlank()) {
-            val context = LocalContext.current
-            val debugTokenToCopy = if (
-                com.example.BuildConfig.DEBUG && err.contains("App Check", ignoreCase = true)
-            ) {
-                remember(err) { com.example.platform.getStoredAppCheckDebugToken(context) }
-            } else null
-
+        // Quiet inline paused / queued / partial / error banner
+        if (!isCurrentItemGenerating && (isPausedJob || !inlineError.isNullOrBlank())) {
+            val isAuthIssue = activeJob?.state == RecapJobState.PAUSED_AUTH ||
+                inlineError?.contains("API key", ignoreCase = true) == true
+            val messageText = when {
+                isPausedJob && activeJob != null -> {
+                    val savedPart = if (activeJob.completedUpToCount > 0) "Saved through $unitWord ${activeJob.completedUpToCount} · " else ""
+                    val pendingPart = "${unitWord} ${activeJob.completedUpToCount + 1}–${activeJob.targetCount} paused"
+                    "$savedPart$pendingPart · ${activeJob.lastErrorHuman ?: "Ready in System Health"}"
+                }
+                else -> inlineError.orEmpty()
+            }
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = Color(HighlightCategory.CRITICAL.bgArgb),
-                border = BorderStroke(1.dp, Color(HighlightCategory.CRITICAL.fgArgb).copy(alpha = 0.35f)),
+                color = Color(0xE0111219),
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.28f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
+                    .testTag("recap_paused_banner")
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = err,
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        lineHeight = 16.5.sp,
-                        modifier = Modifier.fillMaxWidth()
+                        text = messageText,
+                        color = TextSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
                     )
-                    if (debugTokenToCopy != null || currentProgress > 0) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (debugTokenToCopy != null) {
-                                Surface(
-                                    onClick = {
-                                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(
-                                            android.content.ClipData.newPlainText("App Check Debug Token", debugTokenToCopy)
-                                        )
-                                        android.widget.Toast.makeText(
-                                            context,
-                                            "Debug token copied",
-                                            android.widget.Toast.LENGTH_SHORT
-                                        ).show()
-                                    },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = GlassFillBright,
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .heightIn(min = 32.dp)
-                                        .testTag("copy_appcheck_debug_token")
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Copy Token",
-                                            color = FrostCyan,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                            if (currentProgress > 0) {
-                                Surface(
-                                    onClick = { onTriggerRecap(false) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = GlassFillBright,
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .heightIn(min = 32.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (maxCovered > 0) "Continue" else "Retry",
-                                            color = ChampagneGold,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Restrained 5-token legend (visible once pages exist)
-        if (aiPages.isNotEmpty()) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-            ) {
-                HighlightCategory.legendOrder.forEach { cat ->
-                    val (fg, _) = categoryColors(cat)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Box(
+                    if (isAuthIssue) {
+                        Text(
+                            text = "Key",
+                            color = ChampagneGold,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
-                                .size(5.5.dp)
-                                .clip(CircleShape)
-                                .background(fg)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenByokDialog)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    } else if (activeJob != null) {
+                        Text(
+                            text = "Inbox",
+                            color = FrostCyan,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenSystemHealth)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                         Text(
-                            text = cat.label,
-                            color = TextTertiary,
-                            fontSize = 10.sp,
-                            letterSpacing = 0.2.sp
+                            text = "Continue",
+                            color = ChampagneGold,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onContinueJob(activeJob.jobId) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
             }
         }
 
-        // Main peek-pager content area with smooth crossfade from skeleton -> finished card
+        // Main peek pager or editorial empty card
         if (aiPages.isEmpty() && !isCurrentItemGenerating) {
             Box(
                 modifier = Modifier
@@ -883,8 +826,12 @@ fun AiRecapPanel(
                             tint = ChampagneGold.copy(alpha = 0.78f),
                             modifier = Modifier.size(28.dp)
                         )
+                        if (spoilerMode == SpoilerMode.SPOILER_FREE) {
+                            SpoilerFreeBadge()
+                        }
                         Text(
                             text = when {
+                                isMovie && currentProgress <= 0 -> "Pre-watch briefing ready"
                                 currentProgress <= 0 -> "Nothing logged yet"
                                 spoilerMode == SpoilerMode.SPOILER_FREE -> "No spoiler-free ${language.displayName} recap"
                                 else -> "No ${language.displayName} recap yet"
@@ -897,12 +844,14 @@ fun AiRecapPanel(
                         )
                         Text(
                             text = when {
+                                isMovie && currentProgress <= 0 ->
+                                    "Tap Pre-Watch for a spoiler-free primer before you start the film."
                                 currentProgress <= 0 ->
-                                    "Advance past $unitWord 0 and tap Recap for episode-by-episode notes."
+                                    "Advance past $unitWord 0 and tap Recap for beat-by-beat notes."
                                 spoilerMode == SpoilerMode.SPOILER_FREE ->
-                                    "Tap Recap for light, twist-free ${unitWord}-by-${unitWord} notes through $unitWord $currentProgress."
+                                    "Tap Recap for light, twist-free notes through $unitWord $currentProgress."
                                 else ->
-                                    "Tap Recap for crisp ${unitWord}-by-${unitWord} notes strictly through $unitWord $currentProgress. Manual notes stay untouched."
+                                    "Tap Recap for crisp ${unitWord}-by-${unitWord} beats strictly through $unitWord $currentProgress."
                             },
                             color = TextSecondary,
                             fontSize = 12.5.sp,
@@ -920,8 +869,8 @@ fun AiRecapPanel(
                 val pageEntity = aiPages.getOrNull(pageIndex)
                 AnimatedContent(
                     targetState = pageEntity,
-                    transitionSpec = { fadeIn(tween(340)) togetherWith fadeOut(tween(220)) },
-                    label = "recap_card_crossfade_$pageIndex"
+                    transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) },
+                    label = "recap_card_$pageIndex"
                 ) { entity ->
                     if (entity == null) {
                         RecapSkeletonCard()
@@ -933,31 +882,81 @@ fun AiRecapPanel(
                             unitWord = unitWord,
                             currentProgress = currentProgress,
                             language = language,
-                            showRebuildFooter = !isCurrentItemGenerating && pageIndex == aiPages.lastIndex && currentProgress > 0,
+                            spoilerMode = spoilerMode,
+                            maxCovered = maxCovered,
+                            isOutOfSync = isOutOfSync && pageIndex == aiPages.lastIndex,
+                            isSeasonCompleted = isSeasonCompleted && pageIndex == aiPages.lastIndex,
+                            daysSinceLastProgress = if (pageIndex == 0) daysSinceLastProgress else 0,
+                            showRebuildFooter = !isCurrentItemGenerating && pageIndex == aiPages.lastIndex,
                             onRebuild = { onTriggerRecap(true) }
                         )
                     }
                 }
             }
 
-            // Minimal obsidian page indicator + tap-to-jump
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                NovaPageIndicator(
-                    currentPage = pagerState.currentPage,
-                    pageCount = pagerItemCount,
-                    accentColor = if (spoilerMode == SpoilerMode.SPOILER_FREE) {
-                        Color(HighlightCategory.CHARACTER.fgArgb)
-                    } else {
-                        ChampagneGold
-                    },
-                    onTapJump = { if (aiPages.size > 1) showJumpSheet = true },
-                    testTag = "ai_notes_page_indicator"
-                )
+            // Adaptive bottom dock: HIDE "Page 1 of 1" on single-page AI Recap -> slim utility footer
+            if (pagerItemCount > 1) {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    NovaPageIndicator(
+                        currentPage = pagerState.currentPage,
+                        pageCount = pagerItemCount,
+                        accentColor = if (spoilerMode == SpoilerMode.SPOILER_FREE) {
+                            Color(HighlightCategory.CHARACTER.fgArgb)
+                        } else {
+                            ChampagneGold
+                        },
+                        useTabularFormat = true,
+                        onTapJump = { if (aiPages.size > 1) showJumpSheet = true },
+                        testTag = "ai_notes_page_indicator"
+                    )
+                }
+            } else {
+                val updatedAgo = remember(aiPages.lastOrNull()?.updatedAt) {
+                    val ts = aiPages.lastOrNull()?.updatedAt ?: 0L
+                    if (ts > 0L) DateUtils.getRelativeTimeSpanString(ts).toString() else ""
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = buildString {
+                            if (updatedAgo.isNotBlank()) append("Updated $updatedAgo")
+                            if (maxCovered > 0 && !isMovie) {
+                                if (isNotEmpty()) append(" · ")
+                                append("$unitWord 1–$maxCovered")
+                            }
+                        }.ifBlank { "Ready" },
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                    if (!isCurrentItemGenerating && aiPages.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onTriggerRecap(true) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Rebuild recap",
+                                tint = TextTertiary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text("Rebuild", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
             }
         }
     }
@@ -972,8 +971,8 @@ fun AiRecapPanel(
                 NovaJumpPageItem(
                     index = idx,
                     badge = formatEpBadge("$unitWord $fromEp") + if (toEp > fromEp) "–${toEp.toString().padStart(2, '0')}" else "",
-                    title = parsed.arcTitle,
-                    subtitle = parsed.statusLine,
+                    title = parsed.hookTitle.ifBlank { parsed.arcTitle },
+                    subtitle = parsed.scopeLabel.ifBlank { parsed.statusLine },
                     isPartial = page.isPartial
                 )
             }
@@ -992,6 +991,7 @@ fun AiRecapPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AiRecapPageCard(
     page: NotePageEntity,
@@ -1000,6 +1000,11 @@ private fun AiRecapPageCard(
     unitWord: String,
     currentProgress: Int,
     language: RecapLanguage,
+    spoilerMode: SpoilerMode,
+    maxCovered: Int,
+    isOutOfSync: Boolean,
+    isSeasonCompleted: Boolean,
+    daysSinceLastProgress: Int,
     showRebuildFooter: Boolean,
     onRebuild: () -> Unit
 ) {
@@ -1009,6 +1014,7 @@ private fun AiRecapPageCard(
     val parsed = remember(page.highlightsJson, rangeLabel) {
         AiRecapEngine.decodeHighlightsMetadata(page.highlightsJson, rangeLabel)
     }
+    var selectedEntity by remember(page.id) { mutableStateOf<RecapEntityChip?>(null) }
 
     SpatialGlassSurface(
         modifier = Modifier.fillMaxSize(),
@@ -1017,126 +1023,143 @@ private fun AiRecapPageCard(
         Box(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 28.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 30.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                item(key = "header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                item(key = "hero_header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (totalArcs > 1) {
-                                    "ARC $arcNumber · $rangeLabel"
-                                } else {
-                                    rangeLabel
-                                },
-                                color = Color(HighlightCategory.TWIST.fgArgb),
+                                text = parsed.scopeLabel.ifBlank {
+                                    if (totalArcs > 1) "ARC $arcNumber · $rangeLabel" else rangeLabel
+                                }.uppercase(),
+                                color = ChampagneGold,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.2.sp
+                                letterSpacing = 1.2.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (page.isPartial) {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = Color(HighlightCategory.TWIST.bgArgb),
-                                    border = BorderStroke(
-                                        1.dp,
-                                        Color(HighlightCategory.TWIST.fgArgb).copy(alpha = 0.35f)
-                                    )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (spoilerMode == SpoilerMode.SPOILER_FREE) {
+                                    SpoilerFreeBadge()
+                                }
+                                if (isOutOfSync) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = ChampagneGold.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f))
+                                    ) {
+                                        Text(
+                                            text = "Out of sync ($unitWord $maxCovered → $currentProgress)",
+                                            color = ChampagneGold,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (daysSinceLastProgress >= 14) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = FrostCyan.copy(alpha = 0.10f),
+                                border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.25f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
+                                    Icon(Icons.Rounded.History, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(12.dp))
                                     Text(
-                                        text = "Partial",
-                                        color = Color(HighlightCategory.TWIST.fgArgb),
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        text = "Back after $daysSinceLastProgress days · 30s Refresher",
+                                        color = FrostCyan,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
                             }
                         }
+
                         Text(
-                            text = parsed.arcTitle,
+                            text = parsed.hookTitle.ifBlank { parsed.arcTitle },
                             color = PureWhite,
                             fontFamily = OutfitFontFamily,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp,
-                            lineHeight = 22.sp,
+                            fontSize = 18.sp,
+                            lineHeight = 23.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (parsed.statusLine.isNotBlank()) {
-                            Spacer(Modifier.height(1.dp))
+
+                        if (parsed.priorArcBridge.isNotBlank()) {
                             Text(
-                                text = parsed.statusLine,
-                                color = Color(HighlightCategory.LOCATION.fgArgb),
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                fontWeight = FontWeight.Medium
+                                text = parsed.priorArcBridge,
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.5.sp
                             )
                         }
-                        Spacer(Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(Color(0x14FFFFFF))
-                        )
                     }
                 }
 
+                // 2-line 10-Second Pulse (TL;DR)
+                if (parsed.tldrLines.isNotEmpty() || parsed.statusLine.isNotBlank()) {
+                    item(key = "pulse_tldr") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xCC12131B),
+                            border = BorderStroke(1.dp, GlassBorder)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "10-SECOND PULSE",
+                                    color = TextTertiary,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp
+                                )
+                                val lines = if (parsed.tldrLines.isNotEmpty()) parsed.tldrLines.take(2) else listOf(parsed.statusLine)
+                                lines.forEach { line ->
+                                    Text(
+                                        text = line,
+                                        color = TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Expandable Beat Cards (v2) or graceful plain-text fallback
                 if (parsed.bullets.isNotEmpty()) {
                     itemsIndexed(
                         items = parsed.bullets,
                         key = { idx, b -> "${page.id}_${b.epRef}_$idx" }
-                    ) { _, bullet ->
-                        val bulletStyled = remember(bullet.content, bullet.highlights) {
-                            buildHighlightedRecapText(bullet.content, bullet.highlights)
-                        }
-                        val formattedBadge = remember(bullet.epRef) {
-                            formatEpBadge(bullet.epRef)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            if (formattedBadge.isNotBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(7.dp),
-                                    color = Color(0x1E9AA4B2),
-                                    border = BorderStroke(0.5.dp, Color(0x289AA4B2)),
-                                    modifier = Modifier.padding(top = 2.dp)
-                                ) {
-                                    Text(
-                                        text = formattedBadge,
-                                        color = Color(HighlightCategory.LOCATION.fgArgb),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.3.sp,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = bulletStyled,
-                                color = TextPrimary,
-                                fontSize = 13.5.sp,
-                                lineHeight = 21.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                    ) { idx, bullet ->
+                        RecapBeatCard(
+                            bullet = bullet,
+                            initiallyExpanded = idx == parsed.bullets.lastIndex || parsed.bullets.size <= 3,
+                            allowTwistBlur = spoilerMode == SpoilerMode.FULL && bullet.isMajorTwist
+                        )
                     }
                 } else {
                     item(key = "legacy_text") {
-                        val legacyStyled = remember(page.text, parsed.legacyHighlights) {
-                            buildHighlightedRecapText(page.text, parsed.legacyHighlights)
-                        }
                         Text(
-                            text = legacyStyled,
+                            text = buildHighlightedRecapText(page.text, parsed.legacyHighlights),
                             color = TextPrimary,
                             fontSize = 13.5.sp,
                             lineHeight = 21.5.sp
@@ -1144,12 +1167,143 @@ private fun AiRecapPageCard(
                     }
                 }
 
-                if (showRebuildFooter) {
+                // Tappable Key Entity Chips ("In Play Right Now")
+                if (parsed.entities.isNotEmpty()) {
+                    item(key = "entities_strip") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "IN PLAY RIGHT NOW",
+                                color = TextTertiary,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.2.sp
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                parsed.entities.take(5).forEach { entity ->
+                                    val selected = selectedEntity?.name == entity.name
+                                    Surface(
+                                        onClick = {
+                                            selectedEntity = if (selected) null else entity
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) FrostCyan.copy(alpha = 0.45f) else GlassBorder
+                                        ),
+                                        modifier = Modifier.heightIn(min = 32.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = entity.name,
+                                                color = if (selected) FrostCyan else TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            AnimatedVisibility(visible = selectedEntity != null) {
+                                selectedEntity?.let { ent ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xCC12131B),
+                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.25f))
+                                    ) {
+                                        Text(
+                                            text = "${ent.name} — ${ent.statusLine}",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            modifier = Modifier.fillMaxWidth().padding(11.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Next-Up Cliffhanger Hook
+                if (parsed.cliffhangerHook.isNotBlank()) {
+                    item(key = "cliffhanger") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = ChampagneGold.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.24f))
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "NEXT-UP HOOK",
+                                    color = ChampagneGold,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp
+                                )
+                                Text(
+                                    text = parsed.cliffhangerHook,
+                                    color = TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Season / Volume Wrapped card when completed
+                if (isSeasonCompleted) {
+                    item(key = "season_wrapped") {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color(0xFF101116),
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f))
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = "SEASON WRAPPED",
+                                    color = ChampagneGold,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.4.sp
+                                )
+                                Text(
+                                    text = "Completed $rangeLabel in ${language.displayName}.",
+                                    color = PureWhite,
+                                    fontFamily = OutfitFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp
+                                )
+                                if (parsed.nextCheckpointSummary.isNotBlank()) {
+                                    Text(
+                                        text = parsed.nextCheckpointSummary,
+                                        color = TextSecondary,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (showRebuildFooter && totalArcs > 1) {
                     item(key = "rebuild_footer") {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Row(
@@ -1161,37 +1315,179 @@ private fun AiRecapPageCard(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "Rebuild AI recap",
-                                    tint = TextTertiary,
-                                    modifier = Modifier.size(13.5.dp)
-                                )
-                                Text(
-                                    text = "Rebuild ${language.displayName} from $unitWord 1",
-                                    color = TextTertiary,
-                                    fontSize = 11.5.sp
-                                )
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Rebuild AI recap", tint = TextTertiary, modifier = Modifier.size(13.dp))
+                                Text("Rebuild ${language.displayName} from $unitWord 1", color = TextTertiary, fontSize = 11.5.sp)
                             }
                         }
                     }
                 }
             }
 
-            // Subtle bottom edge fade so scrolled episode lines dissolve cleanly into obsidian
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(22.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color(0xCC0A0A0E))
-                        )
-                    )
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC0A0A0E))))
             )
         }
     }
+}
+
+@Composable
+private fun RecapBeatCard(
+    bullet: RecapBullet,
+    initiallyExpanded: Boolean,
+    allowTwistBlur: Boolean
+) {
+    var expanded by remember(bullet.epRef) { mutableStateOf(initiallyExpanded) }
+    var twistRevealed by remember(bullet.epRef) { mutableStateOf(!allowTwistBlur) }
+    val styledContent = remember(bullet.content, bullet.highlights) {
+        buildHighlightedRecapText(bullet.content, bullet.highlights)
+    }
+    val badge = remember(bullet.epRef) { formatEpBadge(bullet.epRef) }
+    val pillColor = remember(bullet.semanticPill) { semanticPillColor(bullet.semanticPill) }
+
+    Surface(
+        onClick = {
+            if (!twistRevealed) twistRevealed = true
+            else expanded = !expanded
+        },
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xC811121A),
+        border = BorderStroke(
+            1.dp,
+            if (bullet.isMajorTwist && twistRevealed) ChampagneGold.copy(alpha = 0.35f) else GlassBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (badge.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = Color(0x1E9AA4B2)
+                        ) {
+                            Text(
+                                text = badge,
+                                color = Color(HighlightCategory.LOCATION.fgArgb),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = pillColor.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = bullet.semanticPill.ifBlank { "Setup" },
+                            color = pillColor,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (bullet.title.isNotBlank()) {
+                        Text(
+                            text = bullet.title,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse beat" else "Expand beat",
+                    tint = TextTertiary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            if (expanded) {
+                Box {
+                    Text(
+                        text = styledContent,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                        modifier = if (!twistRevealed) Modifier.blur(10.dp) else Modifier
+                    )
+                    if (!twistRevealed) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xDD101118))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Rounded.Visibility, contentDescription = null, tint = ChampagneGold, modifier = Modifier.size(13.dp))
+                            Text("Tap to reveal twist", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpoilerFreeBadge() {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = Color(HighlightCategory.CHARACTER.bgArgb),
+        border = BorderStroke(1.dp, Color(HighlightCategory.CHARACTER.fgArgb).copy(alpha = 0.28f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = Color(HighlightCategory.CHARACTER.fgArgb),
+                modifier = Modifier.size(9.5.dp)
+            )
+            Text(
+                text = "Spoiler-free",
+                color = Color(HighlightCategory.CHARACTER.fgArgb),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+private fun semanticPillColor(pill: String): Color = when (pill.trim().lowercase()) {
+    "twist" -> Color(HighlightCategory.TWIST.fgArgb)
+    "fight", "power-up", "power up" -> Color(HighlightCategory.POWER.fgArgb)
+    "emotional", "critical" -> Color(HighlightCategory.CRITICAL.fgArgb)
+    "romance" -> Color(0xFFD99BA8)
+    "lore" -> Color(HighlightCategory.CHARACTER.fgArgb)
+    else -> Color(HighlightCategory.LOCATION.fgArgb)
 }
 
 private fun categoryColors(category: HighlightCategory): Pair<Color, Color> =

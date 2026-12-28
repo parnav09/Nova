@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -86,7 +87,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultRollupEngine
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.CanonMode
@@ -135,12 +137,12 @@ import org.json.JSONArray
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailsScreen(
-    localItem: MediaItemEntity?,
+    localItem: VaultWorkView?,
     fallbackSummary: UnifiedMediaSummary?,
     remoteDetails: UnifiedMediaDetails?,
     isLoadingRemote: Boolean,
     stats: VaultStats,
-    allItems: List<MediaItemEntity> = emptyList(),
+    allItems: List<VaultWorkView> = emptyList(),
     blueprintCatalog: StoryBlueprintCatalog = StoryBlueprintCatalog(),
     globalSkipFiller: Boolean = true,
     perFranchiseSkipFiller: Map<String, Boolean> = emptyMap(),
@@ -155,14 +157,15 @@ fun DetailsScreen(
     onBack: () -> Unit,
     onAddOrOpenPlus: (UnifiedMediaSummary) -> Unit,
     onEditItem: (String) -> Unit,
-    onStepProgress: (MediaItemEntity, Int) -> Unit,
+    onStepProgress: (VaultWorkView, Int) -> Unit,
     onOpenNotes: (String, String, Int) -> Unit,
     onOpenRelation: (UnifiedMediaSummary) -> Unit,
     onAddSuggestedPath: (String?, List<UnifiedMediaSummary>, String?, String?) -> Unit,
     castChangeKindByKey: Map<String, com.example.domain.CastChangeKind> = emptyMap(),
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: (String, String) -> Unit = { _, _ -> },
-    spoilerShatterSoundEnabled: Boolean = true
+    spoilerShatterSoundEnabled: Boolean = true,
+    onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> }
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -338,8 +341,12 @@ fun DetailsScreen(
                         shape = RoundedCornerShape(0.dp),
                         targetWidthPx = 1080,
                         targetHeightPx = 945,
-                        contentAlignment = if (heroIsKnownLandscape) Alignment.Center else androidx.compose.ui.BiasAlignment(0f, -0.42f),
-                        portraitHeroFallbackAlignment = androidx.compose.ui.BiasAlignment(0f, -0.42f),
+                        contentAlignment = if (heroIsKnownLandscape) {
+                            androidx.compose.ui.BiasAlignment(0f, -0.38f)
+                        } else {
+                            androidx.compose.ui.BiasAlignment(0f, -0.88f)
+                        },
+                        portraitHeroFallbackAlignment = androidx.compose.ui.BiasAlignment(0f, -0.88f),
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer { translationY = parallaxOffset }
@@ -546,6 +553,80 @@ fun DetailsScreen(
                                         ) {
                                             Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
                                             Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                // Season / Split-Cour Switcher — Details screen only, never clutters list cards
+                                val sortedUnits = remember(localItem.units) {
+                                    localItem.units.sortedWith(
+                                        compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder })
+                                    )
+                                }
+                                if (!localItem.isMovie && sortedUnits.size > 1) {
+                                    val activeUnitId = localItem.activeUnit?.unitId
+                                    LazyRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("details_season_unit_switcher"),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        items(sortedUnits, key = { it.unitId }) { unit ->
+                                            val isSelected = unit.unitId == activeUnitId
+                                            val chipBg by animateColorAsState(
+                                                targetValue = if (isSelected) accent.copy(alpha = 0.22f) else OnyxRaised.copy(alpha = 0.72f),
+                                                animationSpec = tween(180),
+                                                label = "season_unit_bg"
+                                            )
+                                            val chipBorder by animateColorAsState(
+                                                targetValue = if (isSelected) accent.copy(alpha = 0.78f) else GlassBorder.copy(alpha = 0.65f),
+                                                animationSpec = tween(180),
+                                                label = "season_unit_border"
+                                            )
+                                            val chipTextColor by animateColorAsState(
+                                                targetValue = if (isSelected) PureWhite else TextSecondary,
+                                                animationSpec = tween(180),
+                                                label = "season_unit_text"
+                                            )
+                                            Surface(
+                                                onClick = {
+                                                    if (!isSelected) {
+                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                        onSwitchSeasonUnit(localItem.workId, unit.unitId)
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = chipBg,
+                                                border = BorderStroke(1.dp, chipBorder),
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("season_unit_chip_${unit.seasonNumber}_${unit.partNumber}")
+                                            ) {
+                                                val totalLbl = unit.totalEpisodes?.takeIf { it > 0 }?.let { (it + unit.episodeOffset).toString() } ?: "?"
+                                                val dispWatched = unit.watchedCount + unit.episodeOffset
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = VaultRollupEngine.formatUnitChipLabel(unit),
+                                                        color = chipTextColor,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                    Text(
+                                                        text = "$dispWatched/$totalLbl",
+                                                        color = if (isSelected) accent else TextTertiary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1560,7 +1641,7 @@ fun DetailsScreen(
                     onClick = {
                         if (isUnreleased) {
                             haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                            onStepProgress(localItem.copy(airingStatus = airingStatus), 1)
+                            onStepProgress(localItem.withFields(airingStatus = airingStatus), 1)
                             return@Surface
                         }
                         if (isCompletedOrCap) {
@@ -1570,7 +1651,7 @@ fun DetailsScreen(
                         }
                         if (atAiredLimit) {
                             haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                            onStepProgress(localItem.copy(airedCount = effectiveAiredCount), 1)
+                            onStepProgress(localItem.withFields(airedCount = effectiveAiredCount), 1)
                             return@Surface
                         }
                         if (actionLocked) return@Surface

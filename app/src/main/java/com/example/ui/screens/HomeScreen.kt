@@ -86,7 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.FuzzySearchEngine
 import com.example.domain.HomeStackEngine
 import com.example.domain.HomeStackEntry
@@ -127,7 +127,7 @@ import org.json.JSONArray
 
 @Composable
 fun HomeScreen(
-    allItems: List<MediaItemEntity>,
+    allItems: List<VaultWorkView>,
     filter: HomeFilterState,
     stats: VaultStats,
     remindersOn: Boolean,
@@ -141,23 +141,23 @@ fun HomeScreen(
     onOpenDetails: (String) -> Unit,
     onOpenPlus: () -> Unit,
     onEditItem: (String) -> Unit,
-    onStepProgress: (MediaItemEntity, Int) -> Unit,
-    onOpenMiniPad: (MediaItemEntity) -> Unit,
+    onStepProgress: (VaultWorkView, Int) -> Unit,
+    onOpenMiniPad: (VaultWorkView) -> Unit,
     onSetStatus: (String, String) -> Unit,
     onTogglePin: (String) -> Unit,
-    onDeleteItem: (MediaItemEntity) -> Unit,
+    onDeleteItem: (VaultWorkView) -> Unit,
     onDismissReminder: (String) -> Unit,
     onGoToTimelines: () -> Unit,
     onGoToProfile: () -> Unit,
     onOpenStack: (HomeStackEntry.Stacked) -> Unit,
-    onResolveMissingArtwork: (MediaItemEntity) -> Unit = {},
+    onResolveMissingArtwork: (VaultWorkView) -> Unit = {},
     blueprintCatalog: com.example.domain.StoryBlueprintCatalog? = null,
     onOpenUpcomingReleases: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var searchExpanded by remember { mutableStateOf(false) }
-    var contextMenuItem by remember { mutableStateOf<MediaItemEntity?>(null) }
-    var lastContextMenuItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var contextMenuItem by remember { mutableStateOf<VaultWorkView?>(null) }
+    var lastContextMenuItem by remember { mutableStateOf<VaultWorkView?>(null) }
     if (contextMenuItem != null) {
         lastContextMenuItem = contextMenuItem
     }
@@ -222,7 +222,7 @@ fun HomeScreen(
     val stackedEntries = remember(displayedItems, effectiveSortMode, isManualReorder, filter.status, blueprintCatalog) {
         if (isManualReorder) {
             val ordered = displayedItems.sortedWith(
-                compareBy<MediaItemEntity> { !it.pinned }
+                compareBy<VaultWorkView> { !it.pinned }
                     .thenBy { it.sortOrder }
                     .thenByDescending { it.updatedAt }
             )
@@ -909,7 +909,7 @@ private fun ContextActionRow(
 
 @Composable
 private fun CrownHeroCard(
-    item: MediaItemEntity,
+    item: VaultWorkView,
     onResume: () -> Unit,
     onResolveMissingArtwork: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -1012,7 +1012,7 @@ private fun CrownHeroCard(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun VaultBentoCard(
-    item: MediaItemEntity,
+    item: VaultWorkView,
     reorderMode: Boolean,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,

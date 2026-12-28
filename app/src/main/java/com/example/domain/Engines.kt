@@ -947,6 +947,47 @@ object ContentClassifierAndRuntimeResolver {
         }
     }
 
+    const val TMDB_ANIMATION_GENRE_ID = 16
+
+    fun isPureKDrama(
+        originCountry: String?,
+        genres: List<String> = emptyList(),
+        genreIds: Set<Int> = emptySet()
+    ): Boolean {
+        val countryTokens = originCountry.orEmpty()
+            .uppercase(Locale.ROOT)
+            .split(',', '/', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if ("KR" !in countryTokens) return false
+        if (TMDB_ANIMATION_GENRE_ID in genreIds) return false
+        if (genres.any { it.contains("animat", ignoreCase = true) }) return false
+        return true
+    }
+
+    fun classifyReadingSubtype(originCountry: String?): String {
+        val tokens = originCountry.orEmpty()
+            .uppercase(Locale.ROOT)
+            .split(',', '/', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return when {
+            "KR" in tokens -> "manhwa"
+            tokens.any { it == "CN" || it == "TW" || it == "HK" } -> "manhua"
+            else -> "manga"
+        }
+    }
+
+    fun formatReadingBadge(originCountry: String?, subtype: String? = null): String = when {
+        subtype.equals("manhwa", ignoreCase = true) -> "Manhwa"
+        subtype.equals("manhua", ignoreCase = true) -> "Manhua"
+        else -> when (classifyReadingSubtype(originCountry)) {
+            "manhwa" -> "Manhwa"
+            "manhua" -> "Manhua"
+            else -> "Manga"
+        }
+    }
+
     fun formatMediaTypeBadge(
         mediaType: String,
         providerFormat: String? = null,
@@ -970,8 +1011,8 @@ object ContentClassifierAndRuntimeResolver {
                 }
                 if (isAnimeMovie) "Anime Movie" else "Movie"
             }
-            "manga" -> "Manga"
-            "series" -> "Series"
+            "manga" -> formatReadingBadge(originCountry, subtype)
+            "series" -> if (sub == "kdrama" || isPureKDrama(originCountry, genres)) "K-Drama" else "Series"
             else -> "Anime"
         }
     }
@@ -991,7 +1032,8 @@ object ContentClassifierAndRuntimeResolver {
         originCountry: String?,
         genres: List<String>,
         totalEpisodes: Int?,
-        source: String? = null
+        source: String? = null,
+        genreIds: Set<Int> = emptySet()
     ): String {
         val type = mediaType.lowercase(Locale.ROOT)
         val fmt = providerFormat?.uppercase(Locale.ROOT).orEmpty()
@@ -1000,7 +1042,7 @@ object ContentClassifierAndRuntimeResolver {
         val lowerGenres = genres.map { it.lowercase(Locale.ROOT) }
 
         return when (type) {
-            "manga" -> "manga"
+            "manga" -> classifyReadingSubtype(originCountry)
             "movie" -> if (
                 src == "anilist" ||
                 (country == "JP" && lowerGenres.any { it.contains("animat") })
@@ -1013,9 +1055,11 @@ object ContentClassifierAndRuntimeResolver {
                 else -> "anime_tv"
             }
             else -> when {
+                isPureKDrama(originCountry, genres, genreIds) -> "kdrama"
                 lowerGenres.any { it.contains("documentary") } -> "documentary"
                 lowerGenres.any { it.contains("reality") || it.contains("talk") } -> "reality_talk"
-                lowerGenres.any { it.contains("animation") || it.contains("kids") } -> "animation_western"
+                lowerGenres.any { it.contains("animation") || it.contains("kids") } || TMDB_ANIMATION_GENRE_ID in genreIds ->
+                    if (country.contains("KR")) "animation_korean" else "animation_western"
                 lowerGenres.any { it.contains("comedy") || it.contains("sitcom") } &&
                     country !in asianCountries -> "sitcom_comedy"
                 country in asianCountries -> "drama_asian"

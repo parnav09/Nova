@@ -145,6 +145,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Initialize private BYOK key store before ViewModels / UI check ApiConfigRegistry.
+        com.example.data.remote.GeminiByokKeyStore.init(applicationContext)
         // Must run before App Check, setContent, ViewModels, or any Firebase AI Logic call.
         com.example.platform.ensureFirebaseAppWithDiagnostics(applicationContext)
         com.example.platform.configureAppCheck(this, intent)
@@ -224,6 +226,10 @@ fun NovaApp(viewModel: NovaViewModel) {
     val unreadHealthCount by viewModel.unreadHealthCount.collectAsStateWithLifecycle()
     val activeToast by viewModel.activeToast.collectAsStateWithLifecycle()
     val extremeJumpConfirm by viewModel.extremeJumpConfirm.collectAsStateWithLifecycle()
+    val showByokDialog by viewModel.showByokDialog.collectAsStateWithLifecycle()
+    val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
+    val hasCustomByokKey by viewModel.hasCustomByokKey.collectAsStateWithLifecycle()
+    val maskedCustomByokKey by viewModel.maskedCustomByokKey.collectAsStateWithLifecycle()
     val timelineBuilderProgress by viewModel.timelineBuilderProgress.collectAsStateWithLifecycle()
     val pendingExternalRestore by viewModel.pendingExternalRestore.collectAsStateWithLifecycle()
     val externalRestoreError by viewModel.externalRestoreError.collectAsStateWithLifecycle()
@@ -405,6 +411,17 @@ fun NovaApp(viewModel: NovaViewModel) {
                         )
                     )
                 }
+            }
+
+            if (showByokDialog) {
+                com.example.ui.components.GeminiByokKeyDialog(
+                    hasCustomKey = hasCustomByokKey,
+                    maskedCustomKey = maskedCustomByokKey,
+                    hasBuiltInKey = hasGeminiKey && !hasCustomByokKey,
+                    onSave = viewModel::saveGeminiByokKey,
+                    onClear = viewModel::clearGeminiByokKey,
+                    onDismiss = viewModel::dismissByokDialog
+                )
             }
 
             // Glassmorphic Extreme-Jump Confirmation Dialog (unknown ongoing titles > 1500)
@@ -849,6 +866,11 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val reviewFixesBeforeApply by viewModel.reviewFixesBeforeApply.collectAsStateWithLifecycle()
     val pendingFixCount by viewModel.pendingFixCount.collectAsStateWithLifecycle()
     val verificationLastRunAt by viewModel.verificationLastRunAt.collectAsStateWithLifecycle()
+    val autoRecapOnPlusOne by viewModel.autoRecapOnPlusOne.collectAsStateWithLifecycle()
+    val autoRecapAllFourStreams by viewModel.autoRecapAllFourStreams.collectAsStateWithLifecycle()
+    val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
+    val hasCustomByokKey by viewModel.hasCustomByokKey.collectAsStateWithLifecycle()
+    val maskedCustomByokKey by viewModel.maskedCustomByokKey.collectAsStateWithLifecycle()
 
     ProfileScreen(
         displayName = displayName,
@@ -901,7 +923,15 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         pendingFixCount = pendingFixCount,
         verificationLastRunAt = verificationLastRunAt,
         onReviewFixesChange = viewModel::setReviewFixesBeforeApply,
-        onVerifyVaultNow = viewModel::runVaultVerificationNow
+        onVerifyVaultNow = viewModel::runVaultVerificationNow,
+        autoRecapOnPlusOne = autoRecapOnPlusOne,
+        autoRecapAllFourStreams = autoRecapAllFourStreams,
+        hasGeminiKey = hasGeminiKey,
+        hasCustomByokKey = hasCustomByokKey,
+        maskedCustomByokKey = maskedCustomByokKey,
+        onAutoRecapOnPlusOneChange = viewModel::setAutoRecapOnPlusOne,
+        onAutoRecapAllFourStreamsChange = viewModel::setAutoRecapAllFourStreams,
+        onOpenByokKeyDialog = viewModel::openByokDialog
     )
 }
 
@@ -995,7 +1025,8 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     castChangeKindByKey = detailCastChanges,
                     remindedKeys = remindMeKeys,
                     onToggleRemindMe = viewModel::toggleRemindMe,
-                    spoilerShatterSoundEnabled = spoilerShatterSoundEnabled
+                    spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
+                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit
                 )
             }
             is SubRoute.Notes -> {
@@ -1038,8 +1069,25 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     )
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
                 val recapState by viewModel.recapUiState.collectAsStateWithLifecycle()
+                val allRecapJobs by viewModel.recapJobs.collectAsStateWithLifecycle()
+                val recapLang by viewModel.recapActiveLang.collectAsStateWithLifecycle()
+                val recapSpoiler by viewModel.recapActiveSpoilerMode.collectAsStateWithLifecycle()
+                val recapTone by viewModel.recapTone.collectAsStateWithLifecycle()
+                val recapCursorsForWork by remember(route.itemId) {
+                    viewModel.observeRecapCursorsForWork(route.itemId)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
                 val targetItem = remember(activeItems, route.itemId) {
                     activeItems.firstOrNull { it.id == route.itemId }
+                }
+                val recapJobsForWork = remember(allRecapJobs, route.itemId) {
+                    allRecapJobs.filter { it.workId == route.itemId }
+                }
+                val lastProgressAtMs by androidx.compose.runtime.produceState<Long?>(initialValue = null, route.itemId) {
+                    value = viewModel.getLatestProgressTimestampForWork(route.itemId)
+                }
+                androidx.compose.runtime.DisposableEffect(route.itemId) {
+                    viewModel.setActiveRecapFocusWork(route.itemId)
+                    onDispose { viewModel.setActiveRecapFocusWork(null) }
                 }
                 val currentProgress = targetItem?.let { item ->
                     if (item.isMovie) {
@@ -1048,6 +1096,8 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                         item.primaryProgress.coerceAtLeast(0)
                     }
                 } ?: 0
+                val heroWashUrl = targetItem?.backdropUrl?.takeIf { it.isNotBlank() }
+                    ?: targetItem?.posterUrl?.takeIf { it.isNotBlank() }
                 SecretNotesScreen(
                     title = route.title,
                     pageLimit = route.pageLimit,
@@ -1058,16 +1108,33 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onBack = { viewModel.handleBack() },
                     mediaType = targetItem?.mediaType ?: "anime",
                     currentProgress = currentProgress,
+                    heroBackdropUrl = heroWashUrl,
+                    isSeasonCompleted = targetItem?.status.equals("completed", ignoreCase = true),
+                    lastProgressAtMs = lastProgressAtMs,
+                    initialLang = recapLang,
+                    initialSpoilerMode = recapSpoiler,
+                    recapTone = recapTone,
+                    recapJobsForWork = recapJobsForWork,
+                    recapCursorsForWork = recapCursorsForWork,
                     aiNotesEn = aiNotesEn,
                     aiNotesHing = aiNotesHing,
                     aiNotesEnSafe = aiNotesEnSafe,
                     aiNotesHingSafe = aiNotesHingSafe,
                     recapState = recapState,
                     isCurrentItemGenerating = recapState.isGenerating && recapState.activeItemId == route.itemId,
+                    onSelectionChange = { lang, spoiler ->
+                        viewModel.setActiveRecapSelection(route.itemId, lang, spoiler)
+                    },
+                    onToneChange = viewModel::setRecapTone,
                     onTriggerRecap = { lang, spoilerMode, forceRestart ->
                         viewModel.startAiRecap(route.itemId, lang, forceRestart, spoilerMode)
                     },
-                    onCancelRecap = viewModel::cancelAiRecap
+                    onCancelRecap = { lang, spoilerMode ->
+                        viewModel.cancelAiRecap(route.itemId, lang, spoilerMode)
+                    },
+                    onContinueJob = viewModel::continueRecapJob,
+                    onOpenSystemHealth = { viewModel.pushRoute(SubRoute.SystemHealth) },
+                    onOpenByokDialog = viewModel::openByokDialog
                 )
             }
             is SubRoute.SuperTag -> {
@@ -1136,6 +1203,7 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
             }
             SubRoute.SystemHealth -> {
                 val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
+                val recapJobs by viewModel.recapJobs.collectAsStateWithLifecycle()
                 SystemHealthScreen(
                     logs = systemLogs,
                     onMarkRead = viewModel::markHealthLogsRead,
@@ -1143,7 +1211,12 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onBack = { viewModel.handleBack() },
                     onApplyFix = viewModel::applyVaultFix,
                     onDismissLog = viewModel::dismissHealthLog,
-                    onVerifyNow = viewModel::runVaultVerificationNow
+                    onVerifyNow = viewModel::runVaultVerificationNow,
+                    recapJobs = recapJobs,
+                    onContinueRecapJob = viewModel::continueRecapJob,
+                    onContinueAllPausedRecapJobs = viewModel::continueAllPausedRecapJobs,
+                    onDismissRecapJob = viewModel::dismissRecapJob,
+                    onOpenByokDialog = viewModel::openByokDialog
                 )
             }
             SubRoute.DataSources -> DataSourcesScreen(onBack = { viewModel.handleBack() })
