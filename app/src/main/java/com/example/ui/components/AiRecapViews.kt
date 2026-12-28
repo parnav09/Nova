@@ -90,9 +90,17 @@ import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.ai.RecapPromptConfig.SpoilerMode
 import com.example.ai.RecapTone
+import com.example.data.local.EpisodeMemoryEntity
+import com.example.data.local.EpisodeRecapPageEntity
+import com.example.data.local.MediaAssetRefEntity
 import com.example.data.local.NotePageEntity
+import com.example.data.local.ProgressLogEntity
 import com.example.data.local.RecapJobEntity
 import com.example.data.local.RecapStreamCursorEntity
+import com.example.data.local.SeasonUnitEntity
+import com.example.data.media.EffectiveImageTier
+import com.example.data.media.MediaRehydrationSummary
+import com.example.data.remote.UnifiedCastMember
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.FrostCyan
@@ -493,7 +501,7 @@ fun RecapStepLoadingBar(
 }
 
 @Composable
-private fun RecapSkeletonCard(modifier: Modifier = Modifier) {
+internal fun RecapSkeletonCard(modifier: Modifier = Modifier) {
     val infinite = rememberInfiniteTransition(label = "recap_skeleton")
     val sweep by infinite.animateFloat(
         initialValue = -350f,
@@ -563,7 +571,23 @@ fun AiRecapPanel(
     onToneChange: (RecapTone) -> Unit = {},
     onContinueJob: (String) -> Unit = {},
     onOpenSystemHealth: () -> Unit = {},
-    onOpenByokDialog: () -> Unit = {}
+    onOpenByokDialog: () -> Unit = {},
+    workTitle: String = "",
+    units: List<SeasonUnitEntity> = emptyList(),
+    activeUnit: SeasonUnitEntity? = null,
+    episodePages: List<EpisodeRecapPageEntity> = emptyList(),
+    episodeMemories: List<EpisodeMemoryEntity> = emptyList(),
+    mediaRefMap: Map<String, MediaAssetRefEntity> = emptyMap(),
+    progressLogs: List<ProgressLogEntity> = emptyList(),
+    castRoster: List<UnifiedCastMember> = emptyList(),
+    heroBackdropUrl: String? = null,
+    imageTier: EffectiveImageTier = EffectiveImageTier.BALANCED_HD,
+    rehydrationSummary: MediaRehydrationSummary = MediaRehydrationSummary(),
+    onSelectUnit: (String) -> Unit = {},
+    onSaveEpisodeMemory: (unitId: String, pageUnitNumber: Int, rating10: Int?, reactionTag: String?, noteText: String) -> Unit = { _, _, _, _, _ -> },
+    onOpenFullCast: (() -> Unit)? = null,
+    onUpgradeLegacyBatch: () -> Unit = {},
+    onDismissRehydrationBanner: () -> Unit = {}
 ) {
     val isMovie = mediaType.equals("movie", ignoreCase = true)
     val unitWord = when {
@@ -572,9 +596,27 @@ fun AiRecapPanel(
         else -> "Ep"
     }
 
-    val maxCovered = remember(aiPages, streamCursor) {
+    val maxSoloCovered = remember(episodePages) {
+        episodePages.maxOfOrNull { it.pageUnitNumber } ?: 0
+    }
+    val hasSoloJournalPages = episodePages.isNotEmpty()
+    // Hide superseded legacy batch cards once solo v3 pages cover the exact range
+    val visibleLegacyPages = remember(aiPages, maxSoloCovered) {
+        if (maxSoloCovered <= 0) aiPages
+        else aiPages.filter { (it.coveredToEp ?: 0) > maxSoloCovered }
+    }
+    val showLegacyUpgradeButton = remember(visibleLegacyPages, isCurrentItemGenerating) {
+        !isCurrentItemGenerating && visibleLegacyPages.any { page ->
+            val from = page.coveredFromEp ?: 1
+            val to = page.coveredToEp ?: from
+            to > from || !hasSoloJournalPages
+        }
+    }
+
+    val maxCovered = remember(aiPages, episodePages, streamCursor) {
         maxOf(
             aiPages.mapNotNull { it.coveredToEp }.maxOrNull() ?: 0,
+            maxSoloCovered,
             streamCursor?.lastCoveredCount ?: 0
         )
     }
@@ -597,8 +639,8 @@ fun AiRecapPanel(
     }
 
     val showToneMenu = remember { mutableStateOf(false) }
-    val pagerItemCount = remember(aiPages.size, isCurrentItemGenerating) {
-        (aiPages.size + if (isCurrentItemGenerating && aiPages.isEmpty()) 1 else 0).coerceAtLeast(1)
+    val pagerItemCount = remember(visibleLegacyPages.size, isCurrentItemGenerating) {
+        (visibleLegacyPages.size + if (isCurrentItemGenerating && visibleLegacyPages.isEmpty()) 1 else 0).coerceAtLeast(1)
     }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pagerItemCount })
     val scope = rememberCoroutineScope()
@@ -800,8 +842,34 @@ fun AiRecapPanel(
             }
         }
 
-        // Main peek pager or editorial empty card
-        if (aiPages.isEmpty() && !isCurrentItemGenerating) {
+        // Main 1-Ep Glass Journal Book OR legacy batch fallback / editorial empty card
+        if (hasSoloJournalPages && visibleLegacyPages.isEmpty()) {
+            EpisodeJournalBook(
+                workTitle = workTitle.ifBlank { "Journal" },
+                mediaType = mediaType,
+                units = units,
+                activeUnit = activeUnit,
+                pages = episodePages,
+                memories = episodeMemories,
+                mediaRefMap = mediaRefMap,
+                progressLogs = progressLogs,
+                castRoster = castRoster,
+                heroBackdropUrl = heroBackdropUrl,
+                currentProgress = currentProgress,
+                language = language,
+                spoilerMode = spoilerMode,
+                imageTier = imageTier,
+                rehydrationSummary = rehydrationSummary,
+                isGenerating = isCurrentItemGenerating,
+                onSelectUnit = onSelectUnit,
+                onSaveEpisodeMemory = onSaveEpisodeMemory,
+                onOpenFullCast = onOpenFullCast,
+                onRebuild = { onTriggerRecap(true) },
+                onDismissRehydrationBanner = onDismissRehydrationBanner,
+                onOpenSystemHealth = onOpenSystemHealth,
+                modifier = Modifier.weight(1f)
+            )
+        } else if (aiPages.isEmpty() && episodePages.isEmpty() && !isCurrentItemGenerating) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -866,7 +934,7 @@ fun AiRecapPanel(
                 state = pagerState,
                 modifier = Modifier.weight(1f)
             ) { pageIndex, _ ->
-                val pageEntity = aiPages.getOrNull(pageIndex)
+                val pageEntity = visibleLegacyPages.getOrNull(pageIndex)
                 AnimatedContent(
                     targetState = pageEntity,
                     transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) },
@@ -878,16 +946,18 @@ fun AiRecapPanel(
                         AiRecapPageCard(
                             page = entity,
                             arcNumber = pageIndex + 1,
-                            totalArcs = aiPages.size,
+                            totalArcs = visibleLegacyPages.size,
                             unitWord = unitWord,
                             currentProgress = currentProgress,
                             language = language,
                             spoilerMode = spoilerMode,
                             maxCovered = maxCovered,
-                            isOutOfSync = isOutOfSync && pageIndex == aiPages.lastIndex,
-                            isSeasonCompleted = isSeasonCompleted && pageIndex == aiPages.lastIndex,
+                            isOutOfSync = isOutOfSync && pageIndex == visibleLegacyPages.lastIndex,
+                            isSeasonCompleted = isSeasonCompleted && pageIndex == visibleLegacyPages.lastIndex,
                             daysSinceLastProgress = if (pageIndex == 0) daysSinceLastProgress else 0,
-                            showRebuildFooter = !isCurrentItemGenerating && pageIndex == aiPages.lastIndex,
+                            showRebuildFooter = !isCurrentItemGenerating && pageIndex == visibleLegacyPages.lastIndex,
+                            showUpgradeButton = showLegacyUpgradeButton,
+                            onUpgradeLegacyBatch = onUpgradeLegacyBatch,
                             onRebuild = { onTriggerRecap(true) }
                         )
                     }
@@ -937,23 +1007,44 @@ fun AiRecapPanel(
                         fontSize = 11.sp,
                         style = TextStyle(fontFeatureSettings = "tnum")
                     )
-                    if (!isCurrentItemGenerating && aiPages.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { onTriggerRecap(true) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Rebuild recap",
-                                tint = TextTertiary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text("Rebuild", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (showLegacyUpgradeButton) {
+                            Surface(
+                                onClick = onUpgradeLegacyBatch,
+                                shape = RoundedCornerShape(999.dp),
+                                color = ChampagneGold.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("upgrade_legacy_recap_button")
+                            ) {
+                                Text(
+                                    text = "Upgrade to 1-Ep Pages",
+                                    color = ChampagneGold,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        if (!isCurrentItemGenerating && aiPages.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { onTriggerRecap(true) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Rebuild recap",
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text("Rebuild", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }
@@ -1006,6 +1097,8 @@ private fun AiRecapPageCard(
     isSeasonCompleted: Boolean,
     daysSinceLastProgress: Int,
     showRebuildFooter: Boolean,
+    showUpgradeButton: Boolean = false,
+    onUpgradeLegacyBatch: () -> Unit = {},
     onRebuild: () -> Unit
 ) {
     val fromEp = page.coveredFromEp ?: 1
@@ -1304,8 +1397,28 @@ private fun AiRecapPageCard(
                     item(key = "rebuild_footer") {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                            horizontalArrangement = Arrangement.Center
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (showUpgradeButton) {
+                                Surface(
+                                    onClick = onUpgradeLegacyBatch,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = ChampagneGold.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("upgrade_legacy_recap_multi_button")
+                                ) {
+                                    Text(
+                                        text = "Upgrade to 1-Ep Pages",
+                                        color = ChampagneGold,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()

@@ -13,6 +13,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -96,6 +98,7 @@ import com.example.ui.theme.WatchlistGold
 import kotlinx.coroutines.launch
 import java.io.File
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileScreen(
     displayName: String,
@@ -163,6 +166,12 @@ fun ProfileScreen(
     onAutoRecapOnPlusOneChange: (Boolean) -> Unit = {},
     onAutoRecapAllFourStreamsChange: (Boolean) -> Unit = {},
     onOpenByokKeyDialog: () -> Unit = {},
+    imageQualityMode: com.example.data.media.ImageQualityMode = com.example.data.media.ImageQualityMode.AUTO_ADAPTIVE,
+    diskCacheCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.MB_300,
+    diskCacheUsageBytes: Long = 0L,
+    onImageQualityModeChange: (com.example.data.media.ImageQualityMode) -> Unit = {},
+    onDiskCacheCapChange: (com.example.data.media.DiskCacheCap) -> Unit = {},
+    onClearImageCache: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -728,6 +737,127 @@ fun ProfileScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text("Forget Deleted", color = DroppedSoftRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5a. Media & Artwork (Adaptive 4K Quality & LRU Disk Cache Cap)
+        item {
+            val cacheUsedMb = diskCacheUsageBytes / (1024f * 1024f)
+            SettingsCard("Media & Artwork") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Image Quality", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = imageQualityMode.subtitle,
+                        color = TextTertiary,
+                        fontSize = 11.sp
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        com.example.data.media.ImageQualityMode.entries.forEach { mode ->
+                            val selected = mode == imageQualityMode
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, hapticsEnabled, activeTier)
+                                    onImageQualityModeChange(mode)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) ChampagneGold.copy(alpha = 0.16f) else GlassFillBright,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) ChampagneGold.copy(alpha = 0.55f) else GlassBorder
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("image_quality_${mode.code}")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 13.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        color = if (selected) ChampagneGold else TextSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Disk Cache Cap", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "${String.format("%.1f", cacheUsedMb)} / ${diskCacheCap.label}",
+                            color = TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        com.example.data.media.DiskCacheCap.entries.forEach { cap ->
+                            val selected = cap == diskCacheCap
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, hapticsEnabled, activeTier)
+                                    onDiskCacheCapChange(cap)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) FrostCyan.copy(alpha = 0.5f) else GlassBorder
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("disk_cache_cap_${cap.mb}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = cap.label,
+                                        color = if (selected) FrostCyan else TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            haptics.warning(view, hapticsEnabled, activeTier)
+                            onClearImageCache()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = GlassFillBright,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .heightIn(min = 48.dp)
+                            .testTag("clear_image_cache_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Clear Image Cache (keeps metadata refs)",
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }

@@ -5,10 +5,17 @@ import androidx.room.withTransaction
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
 import com.example.data.local.DraftEntity
+import com.example.data.local.EpisodeMemoryEntity
+import com.example.data.local.EpisodeRecapPageEntity
 import com.example.data.local.FranchiseGroupEntity
 import com.example.data.local.GhostMemoryEntity
 import com.example.data.local.ItemLinkEntity
 import com.example.data.local.ItemTagEntity
+import com.example.data.local.MediaAssetKind
+import com.example.data.local.MediaAssetRefEntity
+import com.example.data.local.MediaAssetRefKey
+import com.example.data.local.MediaRehydrationJobEntity
+import com.example.data.local.MediaRehydrationState
 import com.example.data.local.MetaCacheEntity
 import com.example.data.local.NotePageEntity
 import com.example.data.local.NovaDao
@@ -2115,6 +2122,140 @@ class NovaRepository(
     suspend fun upsertRecapJob(job: RecapJobEntity) = dao.upsertRecapJob(job)
     suspend fun cancelAllActiveRecapJobsForWork(workId: String, nowMs: Long = NovaTextUtils.utcNowMs()) {
         dao.cancelAllActiveRecapJobsForWork(workId, nowMs)
+        dao.deleteMediaRehydrationJobsForWork(workId)
+    }
+
+    // --- Per-Season Episode Journal, Stream-Shared Memory & Media Refs (Room v7) ---
+    fun observeEpisodeRecapPages(workId: String, unitId: String, storageKey: String): Flow<List<EpisodeRecapPageEntity>> =
+        dao.observeEpisodeRecapPages(workId, unitId, storageKey)
+
+    suspend fun getEpisodeRecapPagesForUnitStream(
+        workId: String,
+        unitId: String,
+        storageKey: String
+    ): List<EpisodeRecapPageEntity> = dao.getEpisodeRecapPagesForUnitStream(workId, unitId, storageKey)
+
+    suspend fun upsertEpisodeRecapPages(pages: List<EpisodeRecapPageEntity>) {
+        if (pages.isNotEmpty()) dao.upsertEpisodeRecapPages(pages)
+    }
+
+    suspend fun deleteEpisodeRecapPagesAboveCount(workId: String, unitId: String, storageKey: String, maxAllowed: Int) {
+        dao.deleteEpisodeRecapPagesAboveCount(workId, unitId, storageKey, maxAllowed)
+    }
+
+    fun observeEpisodeMemoriesForUnit(workId: String, unitId: String): Flow<List<EpisodeMemoryEntity>> =
+        dao.observeEpisodeMemoriesForUnit(workId, unitId)
+
+    suspend fun saveEpisodeMemory(
+        workId: String,
+        unitId: String,
+        pageUnitNumber: Int,
+        rating10: Int?,
+        reactionTag: String?,
+        noteText: String
+    ) {
+        val cleanNote = NovaTextUtils.sanitizePlainText(noteText).take(400)
+        val cleanTag = reactionTag?.trim()?.takeIf { it.isNotEmpty() }?.take(24)
+        val cleanRating = rating10?.takeIf { it in 1..10 }
+        if (cleanRating == null && cleanTag == null && cleanNote.isEmpty()) {
+            dao.deleteEpisodeMemory(workId, unitId, pageUnitNumber)
+        } else {
+            dao.upsertEpisodeMemory(
+                EpisodeMemoryEntity(
+                    workId = workId,
+                    unitId = unitId,
+                    pageUnitNumber = pageUnitNumber,
+                    rating10 = cleanRating,
+                    reactionTag = cleanTag,
+                    noteText = cleanNote,
+                    updatedAt = NovaTextUtils.utcNowMs()
+                )
+            )
+        }
+    }
+
+    fun observeAllMediaAssetRefs(): Flow<List<MediaAssetRefEntity>> = dao.observeAllMediaAssetRefs()
+    suspend fun getMediaAssetRef(refId: String): MediaAssetRefEntity? = dao.getMediaAssetRef(refId)
+    suspend fun upsertMediaAssetRef(ref: MediaAssetRefEntity) = dao.upsertMediaAssetRef(ref)
+    suspend fun upsertMediaAssetRefs(refs: List<MediaAssetRefEntity>) {
+        if (refs.isNotEmpty()) dao.upsertMediaAssetRefs(refs)
+    }
+    fun observeProgressLogsForWork(workId: String): Flow<List<ProgressLogEntity>> =
+        dao.observeProgressLogsForWork(workId)
+
+    /**
+     * Safe workId-scoped cast/character resolver: NEVER trusts raw numeric IDs from an LLM.
+     * Matches strictly against the fetched roster of the single work by normalized name/alias.
+     */
+    fun matchInPlayCastMember(
+        entityName: String,
+        castRoster: List<UnifiedCastMember>
+    ): UnifiedCastMember? {
+        val normTarget = NovaTextUtils.normalizeTitle(entityName)
+        if (normTarget.length < 2 || castRoster.isEmpty()) return null
+        // 1. Exact normalized full name match
+        castRoster.firstOrNull { NovaTextUtils.normalizeTitle(it.name) == normTarget }?.let { return it }
+        // 2. Clean containment match for uniquely matching character names (avoids ambiguous surnames)
+        val tokenMatches = castRoster.filter { member ->
+            val mNorm = NovaTextUtils.normalizeTitle(member.name)
+            mNorm.isNotEmpty() && (mNorm.contains(normTarget) || normTarget.contains(mNorm))
+        }
+        return if (tokenMatches.size == 1) tokenMatches.first() else null
+    }
+
+    /**
+     * Deterministically recomputes `recap_stream_cursors` inside an existing DB transaction
+     * from restored solo `episode_recap_pages` + legacy `notes` so restored vaults never
+     * carry stale cursors or dangling queue pointers.
+     */
+    private suspend fun recomputeRecapStreamCursorsLocked(validWorkIds: Set<String>) {
+        val allPages = dao.getAllEpisodeRecapPages().filter { it.workId in validWorkIds }
+        val allNotes = dao.getAllNotes().filter { it.itemId in validWorkIds && it.isAutoGenerated }
+        val streams = setOf("en", "hing", "en_sf", "hing_sf")
+        val groupedMax = mutableMapOf<Pair<String, String>, Int>()
+        val groupedUpdated = mutableMapOf<Pair<String, String>, Long>()
+        val groupedFormat = mutableMapOf<Pair<String, String>, Int>()
+        val groupedHook = mutableMapOf<Pair<String, String>, String>()
+
+        allNotes.forEach { n ->
+            val lang = n.language?.trim()?.lowercase() ?: return@forEach
+            if (lang !in streams) return@forEach
+            val key = n.itemId to lang
+            val cov = (n.coveredToEp ?: 0).coerceAtLeast(0)
+            if (cov >= (groupedMax[key] ?: 0)) {
+                groupedMax[key] = cov
+                groupedUpdated[key] = maxOf(groupedUpdated[key] ?: 0L, n.updatedAt)
+                groupedFormat[key] = maxOf(groupedFormat[key] ?: 1, if (n.highlightsJson != null) 2 else 1)
+            }
+        }
+        allPages.forEach { p ->
+            val key = p.workId to p.storageKey
+            val num = p.pageUnitNumber.coerceAtLeast(0)
+            if (num >= (groupedMax[key] ?: 0)) {
+                groupedMax[key] = num
+                groupedUpdated[key] = maxOf(groupedUpdated[key] ?: 0L, p.updatedAt)
+                groupedFormat[key] = 3
+                if (p.nextUpHook.isNotBlank()) groupedHook[key] = p.nextUpHook
+            }
+        }
+        groupedMax.forEach { (key, cov) ->
+            val (wId, sk) = key
+            dao.upsertRecapCursor(
+                RecapStreamCursorEntity(
+                    workId = wId,
+                    storageKey = sk,
+                    lastCoveredCount = cov,
+                    targetCountSnapshot = cov,
+                    isComplete = cov > 0,
+                    lastUpdatedAt = groupedUpdated[key] ?: 0L,
+                    recapFormatVersion = groupedFormat[key] ?: 1,
+                    lastArcTitle = "",
+                    lastCliffhanger = groupedHook[key].orEmpty(),
+                    activeEntitiesJson = "[]",
+                    wrappedUnitIdsJson = "[]"
+                )
+            )
+        }
     }
     suspend fun cancelRecapJobsAboveTarget(workId: String, maxAllowedCount: Int, nowMs: Long = NovaTextUtils.utcNowMs()) {
         dao.cancelRecapJobsAboveTarget(workId, maxAllowedCount, nowMs)
@@ -2691,7 +2832,7 @@ class NovaRepository(
 
     suspend fun getSystemLogById(logId: String): SystemLogEntity? = dao.getSystemLogById(logId)
 
-    /** Export complete library as tamper-evident NOVA-VAULT-BACKUP-V3 JSON string. */
+    /** Export complete library as zero-image tamper-evident NOVA-VAULT-BACKUP-V4 JSON string. */
     suspend fun exportBackupJson(includeNotes: Boolean = true): String {
         return BackupEngine.serialize(
             vaultWorks = dao.getAllRawWorks(),
@@ -2706,6 +2847,9 @@ class NovaRepository(
             settings = dao.getAllSettings(),
             radarStates = dao.getAllRadarStates(),
             drafts = dao.getAllDrafts(),
+            episodeRecapPages = dao.getAllEpisodeRecapPages(),
+            episodeMemories = dao.getAllEpisodeMemories(),
+            mediaAssetRefs = dao.getAllMediaAssetRefs(),
             includeNotes = includeNotes
         )
     }
@@ -2760,6 +2904,12 @@ class NovaRepository(
                 dao.clearAllDrafts()
                 dao.clearAllGhostMemory()
                 dao.clearAllSyncQueue()
+                dao.clearAllEpisodeRecapPages()
+                dao.clearAllEpisodeMemories()
+                dao.clearAllMediaAssetRefs()
+                dao.clearAllMediaRehydrationJobs()
+                dao.clearAllRecapJobs()
+                dao.clearAllRecapCursors()
                 dao.getAllSettings().forEach { existingSetting ->
                     if (BackupEngine.isExportableSettingKey(existingSetting.key)) {
                         dao.deleteSettingByKey(existingSetting.key)
@@ -2812,15 +2962,17 @@ class NovaRepository(
             }
             dao.upsertWorks(mergedWorks)
 
-            // 3. Upsert SeasonUnits remapped onto surviving workIds
+            // 3. Upsert SeasonUnits remapped onto surviving workIds (and track unitId remap for V4 pages/memories)
             val validWorkIds = currentById.keys
+            val unitIdRemap = mutableMapOf<String, String>()
             val remappedUnits = payload.seasonUnits.mapNotNull { u ->
                 val mappedParent = idRemap[u.parentWorkId] ?: u.parentWorkId
                 if (mappedParent !in validWorkIds) null
-                else u.copy(
-                    parentWorkId = mappedParent,
-                    unitId = VaultRollupEngine.unitIdFor(mappedParent, u.providerId, u.seasonNumber, u.partNumber)
-                )
+                else {
+                    val newUnitId = VaultRollupEngine.unitIdFor(mappedParent, u.providerId, u.seasonNumber, u.partNumber)
+                    unitIdRemap[u.unitId] = newUnitId
+                    u.copy(parentWorkId = mappedParent, unitId = newUnitId)
+                }
             }
             if (remappedUnits.isNotEmpty()) {
                 dao.upsertSeasonUnits(remappedUnits)
@@ -2942,6 +3094,98 @@ class NovaRepository(
                     }
                 }
             }
+            // 5. Restore normalized mediaRefMap + synthesize lazy seeds for V1/V2/V3 imports
+            val nowMs = NovaTextUtils.utcNowMs()
+            val seedRefs = mutableListOf<MediaAssetRefEntity>()
+            val queueEntries = mutableListOf<MediaRehydrationJobEntity>()
+            val restoredUnitByWorkAndOriginal = mutableMapOf<String, String>()
+            remappedUnits.forEach { ru ->
+                restoredUnitByWorkAndOriginal[ru.unitId] = ru.unitId
+            }
+
+            if (payload.mediaRefMap.isNotEmpty()) {
+                dao.upsertMediaAssetRefs(payload.mediaRefMap)
+                val workIdByProvider = currentById.values.associateBy {
+                    "${it.primarySource}:${it.primaryProviderId}"
+                }
+                payload.mediaRefMap.forEach { ref ->
+                    val ownerWork = workIdByProvider["${ref.provider}:${ref.providerWorkId}"]
+                    if (ownerWork != null && ref.localResolvedUrl.isNullOrBlank()) {
+                        queueEntries.add(
+                            MediaRehydrationJobEntity(
+                                refId = ref.refId,
+                                workId = ownerWork.workId,
+                                unitId = "",
+                                priority = 10,
+                                state = MediaRehydrationState.QUEUED,
+                                nextRunAtMs = nowMs,
+                                updatedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+            } else {
+                // Backward-compatible V1/V2/V3 import: synthesize minimal backdrop/poster refs from provider IDs
+                currentById.values.forEach { w ->
+                    if (w.primarySource in setOf("tmdb", "anilist") && w.primaryProviderId.isNotBlank() &&
+                        !w.primaryProviderId.startsWith("local:")
+                    ) {
+                        val refId = MediaAssetRefKey.buildRefId(
+                            provider = w.primarySource,
+                            kind = MediaAssetKind.BACKDROP,
+                            providerWorkId = w.primaryProviderId
+                        )
+                        val ref = MediaAssetRefEntity(
+                            refId = refId,
+                            provider = MediaAssetRefKey.normalizeProvider(w.primarySource),
+                            kind = MediaAssetKind.BACKDROP,
+                            providerWorkId = w.primaryProviderId,
+                            remotePath = w.backdropUrl ?: w.posterUrl,
+                            aspectHint = "16:9",
+                            preferredQualityHint = "original",
+                            checksumOrUpdatedAt = nowMs,
+                            localResolvedUrl = null,
+                            lastVerifiedAt = 0L
+                        )
+                        seedRefs.add(ref)
+                        queueEntries.add(
+                            MediaRehydrationJobEntity(
+                                refId = refId,
+                                workId = w.workId,
+                                unitId = "",
+                                priority = 15,
+                                state = MediaRehydrationState.QUEUED,
+                                nextRunAtMs = nowMs,
+                                updatedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+                if (seedRefs.isNotEmpty()) dao.upsertMediaAssetRefs(seedRefs.distinctBy { it.refId })
+            }
+
+            // 6. Restore dedicated episodeRecapPages & stream-shared episodeMemories
+            if (payload.includesNotes) {
+                val remappedPages = payload.episodeRecapPages.mapNotNull { p ->
+                    val mappedWork = idRemap[p.workId] ?: p.workId
+                    if (mappedWork !in currentById) null
+                    else p.copy(workId = mappedWork, unitId = unitIdRemap[p.unitId] ?: p.unitId)
+                }
+                if (remappedPages.isNotEmpty()) dao.upsertEpisodeRecapPages(remappedPages)
+
+                val remappedMemories = payload.episodeMemories.mapNotNull { m ->
+                    val mappedWork = idRemap[m.workId] ?: m.workId
+                    if (mappedWork !in currentById) null
+                    else m.copy(workId = mappedWork, unitId = unitIdRemap[m.unitId] ?: m.unitId)
+                }
+                if (remappedMemories.isNotEmpty()) dao.upsertEpisodeMemories(remappedMemories)
+            }
+
+            // 7. Recompute recap_stream_cursors deterministically & queue lazy artwork rehydration
+            recomputeRecapStreamCursorsLocked(currentById.keys)
+            if (queueEntries.isNotEmpty()) {
+                dao.upsertMediaRehydrationJobs(queueEntries.distinctBy { it.refId })
+            }
             dao.sweepOrphanTags()
         }
         return RestoreOutcome.Restored(
@@ -2982,6 +3226,12 @@ class NovaRepository(
             dao.clearAllGhostMemory()
             dao.clearAllSyncQueue()
             dao.clearAllLogs()
+            dao.clearAllEpisodeRecapPages()
+            dao.clearAllEpisodeMemories()
+            dao.clearAllMediaAssetRefs()
+            dao.clearAllMediaRehydrationJobs()
+            dao.clearAllRecapJobs()
+            dao.clearAllRecapCursors()
             dao.getAllSettings().forEach { existingSetting ->
                 if (BackupEngine.isExportableSettingKey(existingSetting.key)) {
                     dao.deleteSettingByKey(existingSetting.key)
@@ -2994,6 +3244,9 @@ class NovaRepository(
             payload.itemTags.forEach { dao.attachTag(it) }
             payload.links.forEach { dao.upsertLink(it) }
             payload.notes.forEach { dao.upsertNotePage(it) }
+            if (payload.episodeRecapPages.isNotEmpty()) dao.upsertEpisodeRecapPages(payload.episodeRecapPages)
+            if (payload.episodeMemories.isNotEmpty()) dao.upsertEpisodeMemories(payload.episodeMemories)
+            if (payload.mediaRefMap.isNotEmpty()) dao.upsertMediaAssetRefs(payload.mediaRefMap)
             dao.insertProgressLogs(payload.progressLogs)
             payload.ghostMemory.forEach { dao.upsertGhostMemory(it) }
             payload.radarStates.forEach { dao.upsertRadarState(it) }
@@ -3001,6 +3254,7 @@ class NovaRepository(
             payload.settings.forEach {
                 if (BackupEngine.isExportableSettingKey(it.key)) dao.upsertSetting(it)
             }
+            recomputeRecapStreamCursorsLocked(payload.vaultWorks.map { it.workId }.toSet())
             dao.upsertSetting(SettingEntity(KEY_PRE_RESTORE_SNAPSHOT, ""))
         }
         return RestoreOutcome.Restored(

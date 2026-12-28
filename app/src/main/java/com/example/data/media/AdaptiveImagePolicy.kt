@@ -1,0 +1,252 @@
+package com.example.data.media
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.StatFs
+import com.example.domain.TmdbEndpoints
+
+/**
+ * User-configurable image quality mode persisted in settings.
+ * Fresh installs default to [AUTO_ADAPTIVE].
+ */
+enum class ImageQualityMode(val code: String, val label: String, val subtitle: String) {
+    AUTO_ADAPTIVE(
+        "auto",
+        "Auto Adaptive",
+        "4K/HD on high-RAM Wi-Fi, Balanced HD on constrained devices"
+    ),
+    ORIGINAL_4K(
+        "original_4k",
+        "4K Original",
+        "Highest source stills & extraLarge portraits (viewport-decoded)"
+    ),
+    BALANCED_HD(
+        "balanced_hd",
+        "Balanced HD",
+        "Crisp w1280/w780 artwork with faster loads"
+    ),
+    DATA_SAVER(
+        "data_saver",
+        "Data Saver",
+        "Compact stills & portraits to conserve data"
+    );
+
+    companion object {
+        fun fromCode(raw: String?): ImageQualityMode = when (raw?.trim()?.lowercase()) {
+            "original_4k", "4k", "original" -> ORIGINAL_4K
+            "balanced_hd", "balanced", "hd" -> BALANCED_HD
+            "data_saver", "saver", "low" -> DATA_SAVER
+            else -> AUTO_ADAPTIVE
+        }
+    }
+}
+
+/**
+ * User-configurable LRU disk cache cap for Coil's high-res/4K master cache.
+ * Fresh installs default to [MB_300].
+ */
+enum class DiskCacheCap(val mb: Int, val label: String) {
+    MB_150(150, "150 MB"),
+    MB_300(300, "300 MB"),
+    MB_500(500, "500 MB"),
+    GB_1(1024, "1 GB");
+
+    val bytes: Long get() = mb.toLong() * 1024L * 1024L
+
+    companion object {
+        fun fromMb(raw: Int?): DiskCacheCap = values().firstOrNull { it.mb == raw } ?: MB_300
+        fun fromString(raw: String?): DiskCacheCap = fromMb(raw?.trim()?.toIntOrNull())
+    }
+}
+
+enum class EffectiveImageTier {
+    HIGH_4K,
+    BALANCED_HD,
+    SAVER
+}
+
+/**
+ * Device-aware image tier resolver & URL selector.
+ * Adapts to RAM (>= 6 GB), system Data Saver, Eco-Vault mode, and user override.
+ */
+object AdaptiveImagePolicy {
+    const val SETTING_QUALITY_MODE = "image_quality_mode"
+    const val SETTING_DISK_CACHE_MB = "image_disk_cache_mb"
+    const val HIGH_RAM_THRESHOLD_BYTES = 5_800_000_000L // ~6 GB physical RAM (accounts for reserved kernel memory)
+
+    fun resolveTier(
+        context: Context,
+        mode: ImageQualityMode,
+        isEcoVault: Boolean
+    ): EffectiveImageTier = when (mode) {
+        ImageQualityMode.ORIGINAL_4K -> EffectiveImageTier.HIGH_4K
+        ImageQualityMode.BALANCED_HD -> EffectiveImageTier.BALANCED_HD
+        ImageQualityMode.DATA_SAVER -> EffectiveImageTier.SAVER
+        ImageQualityMode.AUTO_ADAPTIVE -> {
+            if (isEcoVault || isDataSaverEnabled(context)) {
+                EffectiveImageTier.BALANCED_HD
+            } else if (isHighRamDevice(context)) {
+                EffectiveImageTier.HIGH_4K
+            } else {
+                EffectiveImageTier.BALANCED_HD
+            }
+        }
+    }
+
+    fun isHighRamDevice(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        if (am.isLowRamDevice) return false
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        return info.totalMem >= HIGH_RAM_THRESHOLD_BYTES
+    }
+
+    fun isDataSaverEnabled(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return cm.isActiveNetworkMetered &&
+            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+    }
+
+    /** Recommends a safe memory cache percentage of app heap (15–20% for 4K anti-OOM safety). */
+    fun recommendedMemoryCachePercent(context: Context): Double {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 0.16
+        return if (am.isLowRamDevice || !isHighRamDevice(context)) 0.15 else 0.20
+    }
+
+    /** Caps disk cache safely against available storage on small devices. */
+    fun safeDiskCacheBytes(context: Context, requested: DiskCacheCap): Long {
+        val requestedBytes = requested.bytes
+        val availBytes = runCatching {
+            val stat = StatFs(context.cacheDir.absolutePath)
+            stat.availableBytes
+        }.getOrDefault(requestedBytes * 4L)
+        // Never consume more than 25% of remaining free space on tiny devices, floor 64 MB
+        val safeMax = (availBytes / 4L).coerceAtLeast(64L * 1024L * 1024L)
+        return requestedBytes.coerceAtMost(safeMax)
+    }
+
+    /**
+     * Resolves a TMDB image path/URL according to the effective quality tier.
+     * Supports `ep_still`, `backdrop`, `poster`, and `cast_profile`.
+     */
+    fun buildTmdbImageUrl(
+        remotePathOrUrl: String?,
+        tier: EffectiveImageTier,
+        isBackdropOrStill: Boolean,
+        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
+    ): String? {
+        val raw = remotePathOrUrl?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "null") return null
+        val sizeToken = if (isBackdropOrStill) {
+            when (tier) {
+                EffectiveImageTier.HIGH_4K -> "original"
+                EffectiveImageTier.BALANCED_HD -> "w1280"
+                EffectiveImageTier.SAVER -> "w500"
+            }
+        } else {
+            when (tier) {
+                EffectiveImageTier.HIGH_4K -> "original"
+                EffectiveImageTier.BALANCED_HD -> "w780"
+                EffectiveImageTier.SAVER -> "w342"
+            }
+        }
+        val cleanBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
+        return if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            val regex = Regex("(https?://[^/]+(?:/[^/]+)*/t/p)/(w\\d+|original)/")
+            val match = regex.find(raw)
+            if (match != null) raw.replaceFirst(match.value, "$cleanBase/$sizeToken/") else raw
+        } else {
+            val path = if (raw.startsWith("/")) raw else "/$raw"
+            "$cleanBase/$sizeToken$path"
+        }
+    }
+
+    /** Upgrades AniList cover/character URLs according to the effective quality tier. */
+    fun upgradeAniListUrl(rawUrl: String?, tier: EffectiveImageTier): String? {
+        val url = rawUrl?.trim().orEmpty()
+        if (url.isEmpty() || url == "null") return null
+        if (!url.contains("anilistcdn/")) return url
+        val coverTarget = when (tier) {
+            EffectiveImageTier.HIGH_4K -> "/cover/extraLarge/"
+            EffectiveImageTier.BALANCED_HD -> "/cover/large/"
+            EffectiveImageTier.SAVER -> "/cover/medium/"
+        }
+        val charTarget = when (tier) {
+            EffectiveImageTier.HIGH_4K -> "/character/large/"
+            EffectiveImageTier.BALANCED_HD -> "/character/large/"
+            EffectiveImageTier.SAVER -> "/character/medium/"
+        }
+        return url
+            .replace(Regex("/cover/(small|medium|large|extraLarge)/"), coverTarget)
+            .replace(Regex("/character/(small|medium|large)/"), charTarget)
+    }
+
+    /**
+     * Real spoiler masking helper for API 24–30 (and fallback software bitmaps):
+     * downsamples an artwork bitmap down to a tiny ~44px-wide buffer and applies a fast
+     * box/stack blur pass so bright twist frames can never bleed through under Safe mode
+     * or unrevealed Twist banners.
+     */
+    fun createSpoilerBlurredBitmap(source: Bitmap, targetWidth: Int = 44, radius: Int = 3): Bitmap {
+        val safeW = source.width.coerceAtLeast(1)
+        val safeH = source.height.coerceAtLeast(1)
+        val scaledW = targetWidth.coerceIn(16, 72)
+        val scaledH = ((safeH.toFloat() / safeW.toFloat()) * scaledW).toInt().coerceIn(12, 72)
+        val soft = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && source.config == Bitmap.Config.HARDWARE) {
+            source.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            source
+        }
+        val small = Bitmap.createScaledBitmap(soft, scaledW, scaledH, true)
+        val mutable = if (small.isMutable) small else small.copy(Bitmap.Config.ARGB_8888, true)
+        if (mutable !== small) small.recycle()
+        if (soft !== source) soft.recycle()
+        fastBoxBlurInPlace(mutable, radius.coerceIn(1, 5))
+        return mutable
+    }
+
+    private fun fastBoxBlurInPlace(bitmap: Bitmap, radius: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pix = IntArray(w * h)
+        bitmap.getPixels(pix, 0, w, 0, 0, w, h)
+        val tmp = IntArray(w * h)
+        val div = radius * 2 + 1
+
+        // Horizontal + vertical 2-pass box blur (ultra-fast on ~44×25 buffer)
+        repeat(2) {
+            for (y in 0 until h) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    var r = 0; var g = 0; var b = 0
+                    for (k in -radius..radius) {
+                        val cx = (x + k).coerceIn(0, w - 1)
+                        val c = pix[rowOff + cx]
+                        r += (c shr 16) and 0xFF
+                        g += (c shr 8) and 0xFF
+                        b += c and 0xFF
+                    }
+                    tmp[rowOff + x] = (0xFF shl 24) or ((r / div) shl 16) or ((g / div) shl 8) or (b / div)
+                }
+            }
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    var r = 0; var g = 0; var b = 0
+                    for (k in -radius..radius) {
+                        val cy = (y + k).coerceIn(0, h - 1)
+                        val c = tmp[cy * w + x]
+                        r += (c shr 16) and 0xFF
+                        g += (c shr 8) and 0xFF
+                        b += c and 0xFF
+                    }
+                    pix[y * w + x] = (0xFF shl 24) or ((r / div) shl 16) or ((g / div) shl 8) or (b / div)
+                }
+            }
+        }
+        bitmap.setPixels(pix, 0, w, 0, 0, w, h)
+    }
+}

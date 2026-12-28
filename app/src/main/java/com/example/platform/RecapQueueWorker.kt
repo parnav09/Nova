@@ -30,7 +30,7 @@ class RecapQueueWorker(
         GeminiByokKeyStore.init(applicationContext)
         val db = NovaDatabase.getInstance(applicationContext)
         val repo = NovaRepository(db, db.novaDao())
-        val nextDelayMs = RecapQueueCoordinator.drainQueue(repo)
+        val nextDelayMs = RecapQueueCoordinator.drainQueue(repo, appContext = applicationContext)
         if (nextDelayMs != null && nextDelayMs > 0L) {
             scheduleDrain(
                 context = applicationContext,

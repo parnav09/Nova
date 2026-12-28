@@ -267,6 +267,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _maskedCustomByokKey = MutableStateFlow("")
     val maskedCustomByokKey: StateFlow<String> = _maskedCustomByokKey.asStateFlow()
 
+    // --- Adaptive 4K Image Pipeline & Zero-Image V4 Rehydration State ---
+    private val _imageQualityMode = MutableStateFlow(com.example.data.media.ImageQualityMode.AUTO_ADAPTIVE)
+    val imageQualityMode: StateFlow<com.example.data.media.ImageQualityMode> = _imageQualityMode.asStateFlow()
+
+    private val _diskCacheCap = MutableStateFlow(com.example.data.media.DiskCacheCap.MB_300)
+    val diskCacheCap: StateFlow<com.example.data.media.DiskCacheCap> = _diskCacheCap.asStateFlow()
+
+    private val _diskCacheUsageBytes = MutableStateFlow(0L)
+    val diskCacheUsageBytes: StateFlow<Long> = _diskCacheUsageBytes.asStateFlow()
+
+    val mediaRehydrationSummary: StateFlow<com.example.data.media.MediaRehydrationSummary> =
+        com.example.data.media.MediaRehydrationCoordinator.summary
+
     private val _primaryModelOverride = MutableStateFlow("")
     val primaryModelOverride: StateFlow<String> = _primaryModelOverride.asStateFlow()
 
@@ -880,7 +893,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _recapTone.value = com.example.ai.RecapTone.fromCode(
             repo.getSetting(NovaRepository.KEY_RECAP_TONE, com.example.ai.RecapTone.CINEMATIC.code)
         )
+        _imageQualityMode.value = com.example.data.media.ImageQualityMode.fromCode(
+            repo.getSetting(com.example.data.media.AdaptiveImagePolicy.SETTING_QUALITY_MODE, "auto")
+        )
+        val savedCap = com.example.data.media.DiskCacheCap.fromString(
+            repo.getSetting(com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB, "300")
+        )
+        _diskCacheCap.value = savedCap
+        com.example.ui.design.NovaImagePipeline.updateDiskCacheCap(getApplication(), savedCap)
+        refreshDiskCacheUsage()
         refreshGeminiKeyState()
+        viewModelScope.launch(Dispatchers.IO) {
+            com.example.data.media.MediaRehydrationCoordinator.refreshSummary(getApplication())
+        }
     }
 
     private fun refreshGeminiKeyState() {
@@ -4482,6 +4507,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { child.deleteRecursively() }
                 }
             }
+            _diskCacheUsageBytes.value = com.example.ui.design.NovaImagePipeline.currentDiskCacheBytes(getApplication())
             withContext(Dispatchers.Main) {
                 showToast("Cache cleared (backups preserved)", accent = CompletedMint)
             }
@@ -4728,6 +4754,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { repo.normalizeLegacyTagsIfNeeded(catalog, force = res.isLegacyV1) }
                     _userCreatedTagNamesLower.value = repo.getUserCreatedTagNamesLower()
                     ensureFranchiseLogosLoaded(catalog)
+                    // Politely rehydrate zero-image V4 metadata refs in background (single grouped Health card if offline/429)
+                    com.example.platform.MediaRehydrationWorker.enqueue(getApplication(), replace = true)
                 }
                 val prefix = when {
                     replaceVault -> "Replaced Vault:"
@@ -4994,6 +5022,116 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 forceRebuild = forceRestart,
                 toneOverride = _recapTone.value
             )
+        }
+    }
+
+    // --- Adaptive 4K Image Settings & Per-Season Episode Journal Helpers ---
+    fun setImageQualityMode(mode: com.example.data.media.ImageQualityMode) {
+        _imageQualityMode.value = mode
+        viewModelScope.launch {
+            repo.setSetting(com.example.data.media.AdaptiveImagePolicy.SETTING_QUALITY_MODE, mode.code)
+        }
+    }
+
+    fun setDiskCacheCap(cap: com.example.data.media.DiskCacheCap) {
+        _diskCacheCap.value = cap
+        getApplication<Application>()
+            .getSharedPreferences("nova_media_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putInt(com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB, cap.mb)
+            .apply()
+        com.example.ui.design.NovaImagePipeline.updateDiskCacheCap(getApplication(), cap)
+        viewModelScope.launch {
+            repo.setSetting(com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB, cap.mb.toString())
+            refreshDiskCacheUsage()
+        }
+    }
+
+    fun refreshDiskCacheUsage() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _diskCacheUsageBytes.value = com.example.ui.design.NovaImagePipeline.currentDiskCacheBytes(getApplication())
+        }
+    }
+
+    fun clearImageCacheOnly() {
+        viewModelScope.launch(Dispatchers.IO) {
+            com.example.ui.design.NovaImagePipeline.clearCachesSafely(getApplication())
+            _diskCacheUsageBytes.value = com.example.ui.design.NovaImagePipeline.currentDiskCacheBytes(getApplication())
+            withContext(Dispatchers.Main) {
+                showToast("Image cache cleared (metadata refs kept)", accent = CompletedMint)
+            }
+        }
+    }
+
+    fun resolveEffectiveImageTier(): com.example.data.media.EffectiveImageTier =
+        com.example.data.media.AdaptiveImagePolicy.resolveTier(
+            context = getApplication(),
+            mode = _imageQualityMode.value,
+            isEcoVault = tierConfig.value.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT
+        )
+
+    fun observeEpisodeRecapPages(workId: String, unitId: String, storageKey: String) =
+        repo.observeEpisodeRecapPages(workId, unitId, storageKey)
+
+    fun observeEpisodeMemoriesForUnit(workId: String, unitId: String) =
+        repo.observeEpisodeMemoriesForUnit(workId, unitId)
+
+    fun observeAllMediaAssetRefs() = repo.observeAllMediaAssetRefs()
+
+    fun observeProgressLogsForWork(workId: String) = repo.observeProgressLogsForWork(workId)
+
+    fun saveEpisodeMemory(
+        workId: String,
+        unitId: String,
+        pageUnitNumber: Int,
+        rating10: Int?,
+        reactionTag: String?,
+        noteText: String
+    ) {
+        viewModelScope.launch {
+            repo.saveEpisodeMemory(workId, unitId, pageUnitNumber, rating10, reactionTag, noteText)
+            showToast("Memory saved", accent = CompletedMint)
+        }
+    }
+
+    fun triggerLegacyRecapUpgrade(
+        itemId: String,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        spoilerMode: com.example.ai.RecapPromptConfig.SpoilerMode
+    ) {
+        if (!ApiConfigRegistry.current.hasGeminiApiKey) {
+            openByokDialog()
+            return
+        }
+        viewModelScope.launch {
+            val work = repo.getItemById(itemId) ?: return@launch
+            com.example.ai.RecapQueueCoordinator.enqueueLegacyUpgrade(
+                context = getApplication(),
+                repo = repo,
+                work = work,
+                activeLanguage = language,
+                activeSpoilerMode = spoilerMode
+            )
+            showToast("Upgrading to 1-Ep Pages…", accent = com.example.ui.theme.ChampagneGold)
+        }
+    }
+
+    fun resumeMediaRehydration() {
+        viewModelScope.launch {
+            com.example.data.media.MediaRehydrationCoordinator.resumeAll(getApplication())
+            com.example.platform.MediaRehydrationWorker.enqueue(getApplication(), replace = true)
+        }
+    }
+
+    fun dismissMediaRehydrationBanner() {
+        viewModelScope.launch {
+            com.example.data.media.MediaRehydrationCoordinator.dismissBanner()
+        }
+    }
+
+    fun dismissMediaRehydrationHealth() {
+        viewModelScope.launch {
+            com.example.data.media.MediaRehydrationCoordinator.dismissGroupedHealth(getApplication())
         }
     }
 

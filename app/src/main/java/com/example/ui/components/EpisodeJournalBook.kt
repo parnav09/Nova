@@ -1,0 +1,1973 @@
+package com.example.ui.components
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.text.format.DateUtils
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.example.ai.AiRecapEngine
+import com.example.ai.ParsedEpisodePage
+import com.example.ai.RecapBullet
+import com.example.ai.RecapEntityChip
+import com.example.ai.RecapHighlight
+import com.example.ai.RecapPromptConfig.HighlightCategory
+import com.example.ai.RecapPromptConfig.RecapLanguage
+import com.example.ai.RecapPromptConfig.SpoilerMode
+import com.example.data.local.EpisodeMemoryEntity
+import com.example.data.local.EpisodeRecapPageEntity
+import com.example.data.local.MediaAssetRefEntity
+import com.example.data.local.ProgressLogEntity
+import com.example.data.local.SeasonUnitEntity
+import com.example.data.local.VaultRollupEngine
+import com.example.data.media.AdaptiveImagePolicy
+import com.example.data.media.EffectiveImageTier
+import com.example.data.media.MediaRehydrationSummary
+import com.example.data.remote.UnifiedCastMember
+import com.example.ui.design.NovaImagePipeline
+import com.example.ui.design.SpatialGlassSurface
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.ChampagneGoldSoft
+import com.example.ui.theme.CompletedMint
+import com.example.ui.theme.FrostCyan
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
+import com.example.ui.theme.GlassFillModalSheet
+import com.example.ui.theme.Onyx
+import com.example.ui.theme.OnyxRaised
+import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PureWhite
+import com.example.ui.theme.ScrimModal
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.VoidBlack
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val REACTION_TAGS = listOf("Peak", "Twist", "Emotional", "Hype", "Cozy", "Rewatch")
+
+/**
+ * Formats an episode/chapter/act display label respecting split-cour `episodeOffset`,
+ * Manga volume omission for Manhwa/Manhua, and Movies.
+ */
+fun formatJournalDisplayLabel(
+    page: EpisodeRecapPageEntity,
+    unit: SeasonUnitEntity?,
+    mediaType: String
+): String {
+    val cleanRaw = page.displayLabel.trim()
+    val normType = mediaType.lowercase()
+    val isMovie = normType == "movie"
+    val isManhwaOrManhua = normType == "manhwa" || normType == "manhua"
+    val isManga = normType == "manga"
+    val offset = unit?.episodeOffset ?: 0
+    val num = page.pageUnitNumber
+    if (isMovie) {
+        return cleanRaw.ifBlank { if (num <= 0) "PRE-WATCH" else "ACT $num" }
+    }
+    if (isManhwaOrManhua) {
+        return "CHAPTER ${num.toString().padStart(2, '0')}"
+    }
+    if (isManga) {
+        // Keep clean CH · VOL badge when present, omit empty/null volume labels
+        return if (cleanRaw.isNotBlank() && !cleanRaw.contains("VOL 0", ignoreCase = true) && !cleanRaw.contains("null", ignoreCase = true)) {
+            cleanRaw.uppercase()
+        } else {
+            "CHAPTER ${num.toString().padStart(2, '0')}"
+        }
+    }
+    // Anime / Series / K-Drama (apply split-cour episodeOffset display cleanly when > 0)
+    if (offset > 0) {
+        return "EPISODE ${(offset + num).toString().padStart(2, '0')}"
+    }
+    return cleanRaw.ifBlank { "EPISODE ${num.toString().padStart(2, '0')}" }.uppercase()
+}
+
+private fun decodePulseLines(json: String): List<String> = runCatching {
+    val arr = JSONArray(json)
+    buildList {
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) add(s)
+        }
+    }
+}.getOrDefault(emptyList())
+
+private fun decodeBeats(json: String): List<RecapBullet> = runCatching {
+    val arr = JSONArray(json)
+    buildList {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val hlArr = obj.optJSONArray("highlights") ?: JSONArray()
+            val highlights = buildList {
+                for (j in 0 until hlArr.length()) {
+                    val h = hlArr.optJSONObject(j) ?: continue
+                    val txt = h.optString("text").trim()
+                    if (txt.isEmpty()) continue
+                    val cat = HighlightCategory.fromKey(h.optString("category"))
+                    add(RecapHighlight(txt, cat))
+                }
+            }
+            add(
+                RecapBullet(
+                    epRef = obj.optString("epRef").trim(),
+                    content = obj.optString("content").trim(),
+                    highlights = highlights,
+                    title = obj.optString("title").trim(),
+                    semanticPill = obj.optString("semanticPill", "Setup").trim(),
+                    isMajorTwist = obj.optBoolean("isMajorTwist", false)
+                )
+            )
+        }
+    }
+}.getOrDefault(emptyList())
+
+private fun decodeEntityChips(json: String): List<RecapEntityChip> = runCatching {
+    val arr = JSONArray(json)
+    buildList {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val name = obj.optString("name").trim()
+            if (name.isEmpty()) continue
+            val roleArr = obj.optJSONArray("episodeRoleSummary") ?: JSONArray()
+            val bullets = buildList {
+                for (j in 0 until roleArr.length()) {
+                    val line = roleArr.optString(j).trim()
+                    if (line.isNotEmpty()) add(line)
+                }
+            }
+            add(
+                RecapEntityChip(
+                    name = name,
+                    statusLine = obj.optString("statusLine").trim(),
+                    entityType = obj.optString("entityType", "CHARACTER").trim(),
+                    roleBadge = obj.optString("roleBadge", "Support").trim(),
+                    episodeRoleSummary = bullets
+                )
+            )
+        }
+    }
+}.getOrDefault(emptyList())
+
+private fun resolveMediaUrl(
+    ref: MediaAssetRefEntity?,
+    fallbackBackdropUrl: String?,
+    imageTier: EffectiveImageTier
+): String? {
+    val candidate = ref?.localResolvedUrl?.takeIf { it.isNotBlank() }
+        ?: ref?.remotePath?.takeIf { it.isNotBlank() }
+        ?: fallbackBackdropUrl?.takeIf { it.isNotBlank() }
+        ?: return null
+    val isTmdb = ref?.provider.equals("tmdb", true) || candidate.contains("tmdb.org") || candidate.startsWith("/")
+    return if (isTmdb) {
+        AdaptiveImagePolicy.buildTmdbImageUrl(candidate, imageTier, isBackdropOrStill = true)
+    } else {
+        AdaptiveImagePolicy.upgradeAniListUrl(candidate, imageTier)
+    }
+}
+
+/**
+ * Collector-grade per-season `1 Episode = 1 Personal Page` glassmorphic journal book.
+ * Preserves the exact `EPISODE 6` visual rhythm while adding adaptive 4K imagery,
+ * real spoiler masking across API 24–37+, stream-shared `My Ep Memory`,
+ * interactive `IN PLAY RIGHT NOW` character spotlights, and Jump Grid navigation.
+ */
+@Composable
+fun EpisodeJournalBook(
+    workTitle: String,
+    mediaType: String,
+    units: List<SeasonUnitEntity>,
+    activeUnit: SeasonUnitEntity?,
+    pages: List<EpisodeRecapPageEntity>,
+    memories: List<EpisodeMemoryEntity>,
+    mediaRefMap: Map<String, MediaAssetRefEntity>,
+    progressLogs: List<ProgressLogEntity>,
+    castRoster: List<UnifiedCastMember>,
+    heroBackdropUrl: String?,
+    currentProgress: Int,
+    language: RecapLanguage,
+    spoilerMode: SpoilerMode,
+    imageTier: EffectiveImageTier,
+    rehydrationSummary: MediaRehydrationSummary,
+    isGenerating: Boolean,
+    onSelectUnit: (String) -> Unit,
+    onSaveEpisodeMemory: (unitId: String, pageUnitNumber: Int, rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
+    onOpenFullCast: (() -> Unit)?,
+    onRebuild: () -> Unit,
+    onDismissRehydrationBanner: () -> Unit,
+    onOpenSystemHealth: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isMovie = mediaType.equals("movie", true)
+    val sortedPages = remember(pages) { pages.sortedBy { it.pageUnitNumber } }
+    val memoryByPage = remember(memories) { memories.associateBy { it.pageUnitNumber } }
+    val skipCoverPage = isMovie && units.size <= 1 && currentProgress <= 0
+
+    // Total pages: optional Page 0 Season Cover + 1 page per episode
+    val totalPagerCount = if (skipCoverPage) {
+        sortedPages.size.coerceAtLeast(1)
+    } else {
+        (1 + sortedPages.size).coerceAtLeast(1)
+    }
+
+    // Default landing page: LATEST watched episode page (swipe left to Page 0 Cover)
+    val initialLandingIndex = remember(activeUnit?.unitId, totalPagerCount, skipCoverPage) {
+        if (sortedPages.isEmpty()) 0 else (totalPagerCount - 1).coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(
+        initialPage = initialLandingIndex,
+        pageCount = { totalPagerCount }
+    )
+
+    // Keep landing anchored cleanly on latest episode when switching seasons
+    LaunchedEffect(activeUnit?.unitId) {
+        if (sortedPages.isNotEmpty()) {
+            pagerState.scrollToPage((totalPagerCount - 1).coerceAtLeast(0))
+        }
+    }
+
+    var showJumpGrid by remember { mutableStateOf(false) }
+    var showCastSheet by remember { mutableStateOf(false) }
+    var showSeasonMenu by remember { mutableStateOf(false) }
+    var activeCharacterModal by remember { mutableStateOf<Triple<List<RecapEntityChip>, Int, String>?>(null) }
+
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Subtle Season Switcher Pill + Jump Grid icon row (only shown when multi-unit or multiple pages)
+        if (units.size > 1 || sortedPages.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (units.size > 1 && activeUnit != null) {
+                    Box {
+                        Surface(
+                            onClick = { showSeasonMenu = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = GlassFillBright,
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .testTag("journal_season_switcher")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = VaultRollupEngine.formatUnitChipLabel(activeUnit),
+                                    color = ChampagneGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Switch season",
+                                    tint = ChampagneGold,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showSeasonMenu,
+                            onDismissRequest = { showSeasonMenu = false },
+                            containerColor = Onyx
+                        ) {
+                            units.forEach { u ->
+                                val selected = u.unitId == activeUnit.unitId
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "${VaultRollupEngine.formatUnitChipLabel(u)} · ${u.watchedCount}/${u.totalEpisodes ?: "?"}",
+                                            color = if (selected) ChampagneGold else TextPrimary,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    onClick = {
+                                        showSeasonMenu = false
+                                        onSelectUnit(u.unitId)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.width(4.dp))
+                }
+
+                if (sortedPages.size > 1) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showJumpGrid = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("journal_open_grid_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GridView,
+                                contentDescription = "Open episode grid",
+                                tint = FrostCyan,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Jump",
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quiet dismissible artwork rehydration banner
+        AnimatedVisibility(
+            visible = rehydrationSummary.isActive || (rehydrationSummary.isPaused && !rehydrationSummary.dismissed),
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+            modifier = Modifier.padding(horizontal = 16.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OnyxRaised,
+                border = BorderStroke(
+                    1.dp,
+                    if (rehydrationSummary.isPaused) ChampagneGold.copy(alpha = 0.3f) else GlassBorder
+                ),
+                modifier = Modifier.fillMaxWidth().testTag("journal_rehydration_strip")
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = rehydrationSummary.statusText,
+                        color = if (rehydrationSummary.isPaused) ChampagneGold else TextSecondary,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(
+                                if (rehydrationSummary.isPaused) Modifier.clickable(onClick = onOpenSystemHealth)
+                                else Modifier
+                            )
+                    )
+                    IconButton(onClick = onDismissRehydrationBanner) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss artwork status",
+                            tint = TextTertiary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Main fluid glass book pager (beyondViewportPageCount = 1 for silky transitions & 4K RAM safety)
+        HorizontalPager(
+            state = pagerState,
+            beyondViewportPageCount = 1,
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            pageSpacing = 12.dp,
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) { pageIdx ->
+            val offsetFraction = ((pagerState.currentPage - pageIdx) + pagerState.currentPageOffsetFraction)
+                .coerceIn(-1f, 1f)
+
+            if (!skipCoverPage && pageIdx == 0) {
+                SeasonCoverJournalPage(
+                    workTitle = workTitle,
+                    mediaType = mediaType,
+                    unit = activeUnit,
+                    pages = sortedPages,
+                    mediaRefMap = mediaRefMap,
+                    fallbackBackdropUrl = heroBackdropUrl,
+                    currentProgress = currentProgress,
+                    spoilerMode = spoilerMode,
+                    imageTier = imageTier,
+                    onJumpToPage = { epPageIdx ->
+                        scope.launch { pagerState.animateScrollToPage(epPageIdx + 1) }
+                    }
+                )
+            } else {
+                val epIdx = if (skipCoverPage) pageIdx else pageIdx - 1
+                val epPage = sortedPages.getOrNull(epIdx)
+                if (epPage == null) {
+                    RecapSkeletonCard()
+                } else {
+                    val memoryKey = if (isMovie) 0 else epPage.pageUnitNumber
+                    val memory = memoryByPage[memoryKey]
+                    val loggedAtMs = remember(progressLogs, epPage.pageUnitNumber) {
+                        progressLogs.sortedByDescending { it.atUtc }.firstOrNull()?.atUtc
+                    }
+                    val nextPageIndex = if (epIdx + 1 < sortedPages.size) pageIdx + 1 else null
+                    val stillRef = epPage.mediaRefId?.let { mediaRefMap[it] }
+                    val resolvedUrl = remember(stillRef, heroBackdropUrl, imageTier) {
+                        resolveMediaUrl(stillRef, heroBackdropUrl, imageTier)
+                    }
+                    val displayLabel = remember(epPage, activeUnit, mediaType) {
+                        formatJournalDisplayLabel(epPage, activeUnit, mediaType)
+                    }
+                    EpisodeSingleJournalCard(
+                        workTitle = workTitle,
+                        page = epPage,
+                        displayLabel = displayLabel,
+                        mediaType = mediaType,
+                        unit = activeUnit,
+                        memory = memory,
+                        memoryPageNumber = memoryKey,
+                        loggedAtMs = loggedAtMs,
+                        stillUrl = resolvedUrl,
+                        parallaxOffset = offsetFraction,
+                        castRoster = castRoster,
+                        spoilerMode = spoilerMode,
+                        imageTier = imageTier,
+                        currentProgress = currentProgress,
+                        hasNextWatchedPage = nextPageIndex != null,
+                        showRebuildFooter = !isGenerating && epIdx == sortedPages.lastIndex,
+                        onNextHookClick = {
+                            if (nextPageIndex != null) {
+                                scope.launch { pagerState.animateScrollToPage(nextPageIndex) }
+                            }
+                        },
+                        onSaveMemory = { rating, tag, note ->
+                            onSaveEpisodeMemory(
+                                epPage.unitId,
+                                memoryKey,
+                                rating,
+                                tag,
+                                note
+                            )
+                        },
+                        onSelectEntity = { entList, idx ->
+                            activeCharacterModal = Triple(entList, idx, displayLabel)
+                        },
+                        onOpenFullCast = if (castRoster.isNotEmpty()) {
+                            {
+                                onOpenFullCast?.invoke() ?: run { showCastSheet = true }
+                            }
+                        } else null,
+                        onShareCard = { isMasked ->
+                            scope.launch {
+                                val file = EpisodeShareCardExporter.exportCard(
+                                    context = context,
+                                    payload = EpisodeShareCardPayload(
+                                        workTitle = workTitle,
+                                        displayLabel = displayLabel,
+                                        hookTitle = epPage.hookTitle,
+                                        pulseLines = decodePulseLines(epPage.pulseLinesJson),
+                                        rating10 = memory?.rating10,
+                                        reactionTag = memory?.reactionTag,
+                                        isSpoilerMasked = isMasked,
+                                        stillUrl = resolvedUrl
+                                    )
+                                )
+                                EpisodeShareCardExporter.launchShareSheet(
+                                    context = context,
+                                    cardFile = file,
+                                    title = "$workTitle · $displayLabel"
+                                )
+                            }
+                        },
+                        onRebuild = onRebuild
+                    )
+                }
+            }
+        }
+
+        // Compact bottom page dock (tap to open Episode Scrubber Grid)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val activeLabel = remember(pagerState.currentPage, sortedPages, skipCoverPage, activeUnit, mediaType) {
+                if (!skipCoverPage && pagerState.currentPage == 0) {
+                    "Cover"
+                } else {
+                    val epIdx = if (skipCoverPage) pagerState.currentPage else pagerState.currentPage - 1
+                    sortedPages.getOrNull(epIdx)?.let { formatJournalDisplayLabel(it, activeUnit, mediaType) } ?: "Page"
+                }
+            }
+            Surface(
+                onClick = { if (sortedPages.isNotEmpty()) showJumpGrid = true },
+                shape = RoundedCornerShape(999.dp),
+                color = OnyxRaised,
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.heightIn(min = 34.dp).testTag("journal_page_dock")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = activeLabel,
+                        color = ChampagneGold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                    Text(
+                        text = "${pagerState.currentPage + 1} / $totalPagerCount",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum")
+                    )
+                }
+            }
+        }
+    }
+
+    // Spring-expanded IN PLAY character detail modal
+    activeCharacterModal?.let { (entities, idx, label) ->
+        InPlayCharacterDetailModal(
+            entities = entities,
+            initialIndex = idx,
+            castRoster = castRoster,
+            displayLabel = label,
+            imageTier = imageTier,
+            onOpenFullCast = if (castRoster.isNotEmpty()) {
+                {
+                    onOpenFullCast?.invoke() ?: run { showCastSheet = true }
+                }
+            } else null,
+            onDismiss = { activeCharacterModal = null }
+        )
+    }
+
+    // Episode Scrubber / Grid Jump Sheet
+    if (showJumpGrid) {
+        EpisodeJumpGridSheet(
+            title = workTitle,
+            unit = activeUnit,
+            mediaType = mediaType,
+            pages = sortedPages,
+            memoriesByPage = memoryByPage,
+            mediaRefMap = mediaRefMap,
+            fallbackBackdropUrl = heroBackdropUrl,
+            spoilerMode = spoilerMode,
+            imageTier = imageTier,
+            currentEpIndex = if (skipCoverPage) pagerState.currentPage else pagerState.currentPage - 1,
+            onSelectEpIndex = { epIdx ->
+                showJumpGrid = false
+                val target = if (skipCoverPage) epIdx else epIdx + 1
+                scope.launch { pagerState.animateScrollToPage(target.coerceIn(0, totalPagerCount - 1)) }
+            },
+            onDismiss = { showJumpGrid = false }
+        )
+    }
+
+    // Fallback lazy-paginated full cast sheet for "+N Cast" when caller didn't supply one
+    if (showCastSheet && castRoster.isNotEmpty()) {
+        CastCharactersSheet(
+            title = workTitle,
+            cast = castRoster,
+            useGridModeByDefault = castRoster.size >= 24,
+            onDismiss = { showCastSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun SeasonCoverJournalPage(
+    workTitle: String,
+    mediaType: String,
+    unit: SeasonUnitEntity?,
+    pages: List<EpisodeRecapPageEntity>,
+    mediaRefMap: Map<String, MediaAssetRefEntity>,
+    fallbackBackdropUrl: String?,
+    currentProgress: Int,
+    spoilerMode: SpoilerMode,
+    imageTier: EffectiveImageTier,
+    onJumpToPage: (Int) -> Unit
+) {
+    val label = unit?.let { VaultRollupEngine.formatUnitChipLabel(it) } ?: mediaType.uppercase()
+    val total = unit?.totalEpisodes
+    val twistCount = remember(pages) { pages.count { it.isMajorTwist } }
+    val headerImgUrl = remember(fallbackBackdropUrl, imageTier) {
+        resolveMediaUrl(null, fallbackBackdropUrl, imageTier)
+    }
+
+    SpatialGlassSurface(
+        modifier = Modifier.fillMaxSize(),
+        shape = RoundedCornerShape(24.dp)
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item(key = "cover_hero") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                        .background(OnyxRaised)
+                ) {
+                    AdaptiveSpoilerBannerImage(
+                        imageUrl = headerImgUrl,
+                        contentDescription = "$workTitle cover",
+                        isSpoilerMasked = false,
+                        parallaxOffset = 0f,
+                        watermarkText = label
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, VoidBlack.copy(alpha = 0.35f), VoidBlack)
+                                )
+                            )
+                    )
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "$label · JOURNAL COVER",
+                            color = ChampagneGold,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.3.sp
+                        )
+                        Text(
+                            text = workTitle,
+                            color = PureWhite,
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 21.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            item(key = "cover_stats") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CoverStatPill(
+                        label = "PROGRESS",
+                        value = if (total != null && total > 0) "$currentProgress / $total" else "$currentProgress",
+                        accent = FrostCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    CoverStatPill(
+                        label = "PAGES",
+                        value = "${pages.size}",
+                        accent = ChampagneGold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (twistCount > 0) {
+                        CoverStatPill(
+                            label = "TWISTS",
+                            value = "$twistCount",
+                            accent = ChampagneGold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (pages.isNotEmpty()) {
+                item(key = "cover_strip") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "EPISODE GALLERY",
+                            color = TextTertiary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            itemsIndexed(
+                                items = pages,
+                                key = { _, p -> "${p.unitId}_${p.pageUnitNumber}" }
+                            ) { idx, p ->
+                                val ref = p.mediaRefId?.let { mediaRefMap[it] }
+                                val thumbUrl = remember(ref, fallbackBackdropUrl, imageTier) {
+                                    resolveMediaUrl(ref, fallbackBackdropUrl, imageTier)
+                                }
+                                val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
+                                Column(
+                                    modifier = Modifier
+                                        .width(118.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onJumpToPage(idx) },
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(16f / 9f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(OnyxRaised)
+                                            .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
+                                    ) {
+                                        AdaptiveSpoilerBannerImage(
+                                            imageUrl = thumbUrl,
+                                            contentDescription = p.displayLabel,
+                                            isSpoilerMasked = shouldMask,
+                                            parallaxOffset = 0f,
+                                            watermarkText = p.pageUnitNumber.toString().padStart(2, '0'),
+                                            compact = true
+                                        )
+                                        if (p.isMajorTwist) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(6.dp)
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(ChampagneGold)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = p.displayLabel.ifBlank { "Ep ${p.pageUnitNumber}" },
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoverStatPill(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = OnyxRaised,
+        border = BorderStroke(1.dp, GlassBorder),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                color = TextTertiary,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
+            )
+            Text(
+                text = value,
+                color = accent,
+                fontFamily = OutfitFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EpisodeSingleJournalCard(
+    workTitle: String,
+    page: EpisodeRecapPageEntity,
+    displayLabel: String,
+    mediaType: String,
+    unit: SeasonUnitEntity?,
+    memory: EpisodeMemoryEntity?,
+    memoryPageNumber: Int,
+    loggedAtMs: Long?,
+    stillUrl: String?,
+    parallaxOffset: Float,
+    castRoster: List<UnifiedCastMember>,
+    spoilerMode: SpoilerMode,
+    imageTier: EffectiveImageTier,
+    currentProgress: Int,
+    hasNextWatchedPage: Boolean,
+    showRebuildFooter: Boolean,
+    onNextHookClick: () -> Unit,
+    onSaveMemory: (rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
+    onSelectEntity: (List<RecapEntityChip>, Int) -> Unit,
+    onOpenFullCast: (() -> Unit)?,
+    onShareCard: (isSpoilerMasked: Boolean) -> Unit,
+    onRebuild: () -> Unit
+) {
+    val pulseLines = remember(page.pulseLinesJson) { decodePulseLines(page.pulseLinesJson) }
+    val beats = remember(page.beatsJson) { decodeBeats(page.beatsJson) }
+    val entities = remember(page.entitiesJson) { decodeEntityChips(page.entitiesJson) }
+    val isSafeMode = spoilerMode == SpoilerMode.SPOILER_FREE
+    var twistBannerRevealed by remember(page.unitId, page.pageUnitNumber, spoilerMode) {
+        mutableStateOf(!(page.isMajorTwist && spoilerMode == SpoilerMode.FULL))
+    }
+    val bannerMasked = isSafeMode || !twistBannerRevealed
+    val numeralWatermark = remember(page.pageUnitNumber, unit?.episodeOffset) {
+        val displayed = (unit?.episodeOffset ?: 0) + page.pageUnitNumber
+        if (displayed > 0) displayed.toString().padStart(2, '0') else ""
+    }
+
+    SpatialGlassSurface(
+        modifier = Modifier.fillMaxSize(),
+        shape = RoundedCornerShape(24.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. Adaptive 16:9 parallax banner + EPISODE 06 header badge
+                item(key = "ep_banner") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                            .background(OnyxRaised)
+                            .then(
+                                if (!isSafeMode && !twistBannerRevealed) {
+                                    Modifier.clickable { twistBannerRevealed = true }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                    ) {
+                        AdaptiveSpoilerBannerImage(
+                            imageUrl = stillUrl,
+                            contentDescription = "$workTitle $displayLabel",
+                            isSpoilerMasked = bannerMasked,
+                            parallaxOffset = parallaxOffset,
+                            watermarkText = numeralWatermark
+                        )
+
+                        // Seamless bottom fade into VoidBlack
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            VoidBlack.copy(alpha = 0.25f),
+                                            Color.Transparent,
+                                            VoidBlack.copy(alpha = 0.90f)
+                                        )
+                                    )
+                                )
+                        )
+
+                        // Top header bar: EPISODE 06 pill + Spoiler-free / Share
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = VoidBlack.copy(alpha = 0.72f),
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = displayLabel,
+                                    color = ChampagneGold,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (isSafeMode) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = VoidBlack.copy(alpha = 0.72f),
+                                        border = BorderStroke(1.dp, Color(HighlightCategory.CHARACTER.fgArgb).copy(alpha = 0.4f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Shield,
+                                                contentDescription = null,
+                                                tint = Color(HighlightCategory.CHARACTER.fgArgb),
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                            Text(
+                                                text = "Safe",
+                                                color = Color(HighlightCategory.CHARACTER.fgArgb),
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onShareCard(bannerMasked) },
+                                    modifier = Modifier.testTag("journal_share_button_${page.pageUnitNumber}")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(VoidBlack.copy(alpha = 0.70f))
+                                            .border(0.75.dp, GlassBorder, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.IosShare,
+                                            contentDescription = "Share episode card",
+                                            tint = TextPrimary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Spoiler tap-to-reveal overlay for watched Twist episodes in Full mode
+                        if (!isSafeMode && !twistBannerRevealed) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = VoidBlack.copy(alpha = 0.85f),
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f)),
+                                modifier = Modifier.align(Alignment.Center)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Visibility,
+                                        contentDescription = null,
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Tap to reveal twist frame",
+                                        color = ChampagneGold,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Preserved EPISODE 6 Title + short prior context bridge
+                item(key = "ep_title_bridge") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = page.hookTitle.ifBlank { displayLabel },
+                            color = PureWhite,
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 19.sp,
+                            lineHeight = 24.sp
+                        )
+                        if (page.prevBridge.isNotBlank()) {
+                            Text(
+                                text = page.prevBridge,
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
+                    }
+                }
+
+                // 3. 10-SECOND PULSE glass card
+                if (pulseLines.isNotEmpty()) {
+                    item(key = "ep_pulse") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "10-SECOND PULSE",
+                                    color = TextTertiary,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp
+                                )
+                                pulseLines.take(2).forEach { line ->
+                                    Text(
+                                        text = line,
+                                        color = TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Beat / Twist reveal cards
+                if (beats.isNotEmpty()) {
+                    itemsIndexed(
+                        items = beats,
+                        key = { idx, b -> "${page.unitId}_${page.pageUnitNumber}_b_${idx}_${b.epRef}" }
+                    ) { _, bullet ->
+                        JournalBeatRevealCard(
+                            bullet = bullet,
+                            allowTwistBlur = spoilerMode == SpoilerMode.FULL && bullet.isMajorTwist,
+                            modifier = Modifier.padding(horizontal = 18.dp)
+                        )
+                    }
+                }
+
+                // 5. Interactive IN PLAY RIGHT NOW character/entity strip + "+N Cast"
+                if (entities.isNotEmpty() || castRoster.isNotEmpty()) {
+                    item(key = "ep_in_play") {
+                        InPlayCharacterStrip(
+                            entities = entities,
+                            castRoster = castRoster,
+                            totalCastCount = castRoster.size,
+                            imageTier = imageTier,
+                            onSelectEntityIndex = { idx -> onSelectEntity(entities, idx) },
+                            onOpenFullCast = onOpenFullCast,
+                            modifier = Modifier.padding(horizontal = 18.dp)
+                        )
+                    }
+                }
+
+                // 6. Clickable NEXT-UP HOOK
+                if (page.nextUpHook.isNotBlank()) {
+                    item(key = "ep_next_hook") {
+                        val unitShort = if (mediaType.equals("manga", true) || mediaType.equals("manhwa", true) || mediaType.equals("manhua", true)) "Ch" else "Ep"
+                        val nextDisplayedNum = (unit?.episodeOffset ?: 0) + page.pageUnitNumber + 1
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = ChampagneGold.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                                .then(
+                                    if (hasNextWatchedPage) {
+                                        Modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = onNextHookClick)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasNextWatchedPage) "NEXT-UP HOOK" else "NEXT-UP · WATCH $unitShort $nextDisplayedNum TO UNLOCK",
+                                        color = ChampagneGold,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.1.sp
+                                    )
+                                    Text(
+                                        text = page.nextUpHook,
+                                        color = TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                                if (hasNextWatchedPage) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "Next episode page",
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = ChampagneGold.copy(alpha = 0.6f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 7. Quiet Collapsed Stream-Shared "My Ep Memory" Footer
+                item(key = "ep_memory_footer") {
+                    EpisodeMemoryFooterCard(
+                        memory = memory,
+                        isMovieUnit = mediaType.equals("movie", true) && memoryPageNumber == 0,
+                        loggedAtMs = loggedAtMs,
+                        onSave = onSaveMemory,
+                        modifier = Modifier.padding(horizontal = 18.dp)
+                    )
+                }
+
+                if (showRebuildFooter) {
+                    item(key = "journal_rebuild_footer") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onRebuild)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Rebuild episode pages",
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Rebuild pages",
+                                    color = TextTertiary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(22.dp)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, VoidBlack.copy(alpha = 0.85f))))
+            )
+        }
+    }
+}
+
+/**
+ * Adaptive 16:9 image renderer with real spoiler masking on BOTH API 31+ (`RenderEffect`)
+ * AND API 24–30 (pre-downsampled tiny box-blurred bitmap + obsidian frost seal).
+ * Never lets bright twist frames bleed through.
+ */
+@Composable
+private fun AdaptiveSpoilerBannerImage(
+    imageUrl: String?,
+    contentDescription: String,
+    isSpoilerMasked: Boolean,
+    parallaxOffset: Float,
+    watermarkText: String,
+    compact: Boolean = false
+) {
+    val context = LocalContext.current
+    var failed by remember(imageUrl) { mutableStateOf(false) }
+
+    // On API 24–30 when masked, decode a tiny downsampled box-blurred bitmap from disk cache if available
+    val legacyBlurredBitmap by produceState<Bitmap?>(initialValue = null, imageUrl, isSpoilerMasked) {
+        if (!isSpoilerMasked || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || imageUrl.isNullOrBlank()) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            val file = NovaImagePipeline.openCachedMasterFile(context, imageUrl) ?: return@withContext null
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching null
+                val blurred = AdaptiveImagePolicy.createSpoilerBlurredBitmap(raw, targetWidth = 44, radius = 3)
+                raw.recycle()
+                blurred
+            }.getOrNull()
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(OnyxRaised)) {
+        // Watermark numeral / ambient obsidian gradient always underneath
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.linearGradient(
+                        listOf(OnyxRaised, Onyx, VoidBlack)
+                    )
+                ),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            if (watermarkText.isNotBlank()) {
+                Text(
+                    text = watermarkText,
+                    color = TextTertiary.copy(alpha = if (compact) 0.16f else 0.12f),
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Black,
+                    fontSize = if (compact) 28.sp else 92.sp,
+                    modifier = Modifier.padding(end = if (compact) 8.dp else 18.dp)
+                )
+            }
+        }
+
+        if (!imageUrl.isNullOrBlank() && !failed) {
+            if (isSpoilerMasked && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                // Real API 24–30 spoiler masking: show pre-blurred bitmap or solid frosted obsidian
+                if (legacyBlurredBitmap != null) {
+                    Image(
+                        bitmap = legacyBlurredBitmap!!.asImageBitmap(),
+                        contentDescription = contentDescription,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = FilterQuality.Low,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VoidBlack.copy(alpha = if (legacyBlurredBitmap != null) 0.56f else 0.88f))
+                )
+            } else {
+                val request = remember(context, imageUrl) {
+                    ImageRequest.Builder(context)
+                        .data(imageUrl)
+                        .crossfade(true)
+                        .build()
+                }
+                // Ambient soft wash behind cropped banner so mismatched aspects never look harsh
+                if (!compact && !isSpoilerMasked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AsyncImage(
+                        model = request,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        alpha = 0.35f,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .blur(22.dp)
+                    )
+                }
+                AsyncImage(
+                    model = request,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.High,
+                    onError = { failed = true },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = parallaxOffset * 28f
+                            scaleX = 1.06f
+                            scaleY = 1.06f
+                        }
+                        .then(
+                            if (isSpoilerMasked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                Modifier.blur(26.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
+                )
+                if (isSpoilerMasked) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(VoidBlack.copy(alpha = 0.45f))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JournalBeatRevealCard(
+    bullet: RecapBullet,
+    allowTwistBlur: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var revealed by remember(bullet.epRef, allowTwistBlur) { mutableStateOf(!allowTwistBlur) }
+    val styled = remember(bullet.content, bullet.highlights) {
+        buildJournalHighlightedText(bullet.content, bullet.highlights)
+    }
+    val pillColor = remember(bullet.semanticPill) {
+        when (bullet.semanticPill.trim().lowercase()) {
+            "twist" -> Color(HighlightCategory.TWIST.fgArgb)
+            "fight", "power-up", "power up" -> Color(HighlightCategory.POWER.fgArgb)
+            "emotional", "critical" -> Color(HighlightCategory.CRITICAL.fgArgb)
+            "lore" -> Color(HighlightCategory.CHARACTER.fgArgb)
+            else -> Color(HighlightCategory.LOCATION.fgArgb)
+        }
+    }
+
+    Surface(
+        onClick = { if (!revealed) revealed = true },
+        shape = RoundedCornerShape(16.dp),
+        color = OnyxRaised,
+        border = BorderStroke(
+            1.dp,
+            if (bullet.isMajorTwist && revealed) ChampagneGold.copy(alpha = 0.36f) else GlassBorder
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (bullet.epRef.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = GlassFillBright
+                    ) {
+                        Text(
+                            text = formatEpBadge(bullet.epRef),
+                            color = Color(HighlightCategory.LOCATION.fgArgb),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = pillColor.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = bullet.semanticPill.ifBlank { "Beat" },
+                        color = pillColor,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+                if (bullet.title.isNotBlank()) {
+                    Text(
+                        text = bullet.title,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Box {
+                if (!revealed && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = VoidBlack.copy(alpha = 0.90f),
+                        modifier = Modifier.fillMaxWidth().height(54.dp)
+                    ) {}
+                } else {
+                    Text(
+                        text = styled,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                        modifier = if (!revealed) Modifier.blur(10.dp) else Modifier
+                    )
+                }
+                if (!revealed) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(VoidBlack.copy(alpha = 0.88f))
+                            .border(0.75.dp, ChampagneGold.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = ChampagneGold,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Tap to reveal twist",
+                            color = ChampagneGold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EpisodeMemoryFooterCard(
+    memory: EpisodeMemoryEntity?,
+    isMovieUnit: Boolean,
+    loggedAtMs: Long?,
+    onSave: (rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var rating by remember(memory?.rating10) { mutableStateOf(memory?.rating10) }
+    var tag by remember(memory?.reactionTag) { mutableStateOf(memory?.reactionTag) }
+    var noteDraft by remember(memory?.noteText) { mutableStateOf(memory?.noteText.orEmpty()) }
+    val hasContent = memory != null && (memory.rating10 != null || !memory.reactionTag.isNullOrBlank() || memory.noteText.isNotBlank())
+    val watchedAgo = remember(loggedAtMs) {
+        if (loggedAtMs != null && loggedAtMs > 0L) {
+            DateUtils.getRelativeTimeSpanString(loggedAtMs).toString()
+        } else ""
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = OnyxRaised,
+        border = BorderStroke(
+            1.dp,
+            if (hasContent) FrostCyan.copy(alpha = 0.25f) else GlassBorder
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
+            .testTag("ep_memory_footer_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (hasContent) Icons.Rounded.EditNote else Icons.Rounded.BookmarkBorder,
+                        contentDescription = null,
+                        tint = if (hasContent) FrostCyan else TextTertiary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isMovieUnit) "My Movie Memory" else "My Ep Memory",
+                        color = if (hasContent) PureWhite else TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (memory?.rating10 != null) {
+                        Text(
+                            text = "★ ${memory.rating10}/10",
+                            color = ChampagneGold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (!memory?.reactionTag.isNullOrBlank()) {
+                        Text(
+                            text = "· ${memory?.reactionTag}",
+                            color = FrostCyan,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (watchedAgo.isNotBlank() && !expanded) {
+                        Text(
+                            text = watchedAgo,
+                            color = TextTertiary,
+                            fontSize = 10.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Collapse memory" else "Expand memory",
+                        tint = TextTertiary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+
+            if (expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (watchedAgo.isNotBlank()) {
+                        Text(
+                            text = "Logged $watchedAgo · shared across all 4 recap streams",
+                            color = TextTertiary,
+                            fontSize = 10.5.sp
+                        )
+                    }
+
+                    // 1–10 compact rating row
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items((1..10).toList(), key = { it }) { score ->
+                            val selected = rating == score
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        rating = if (selected) null else score
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) ChampagneGoldSoft else GlassFillBright,
+                                    border = BorderStroke(
+                                        0.75.dp,
+                                        if (selected) ChampagneGold.copy(alpha = 0.55f) else GlassBorder
+                                    ),
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "$score",
+                                            color = if (selected) ChampagneGold else TextSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Reaction tags
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        REACTION_TAGS.forEach { label ->
+                            val selected = tag == label
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { tag = if (selected) null else label },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                    border = BorderStroke(
+                                        0.75.dp,
+                                        if (selected) FrostCyan.copy(alpha = 0.45f) else GlassBorder
+                                    )
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) FrostCyan else TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 1–2 line personal note
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(VoidBlack.copy(alpha = 0.55f))
+                            .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 11.dp, vertical = 9.dp)
+                    ) {
+                        if (noteDraft.isEmpty()) {
+                            Text(
+                                text = "One quick thought from this episode...",
+                                color = TextTertiary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = noteDraft,
+                            onValueChange = { noteDraft = it.take(400) },
+                            textStyle = TextStyle(color = TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp),
+                            cursorBrush = SolidColor(FrostCyan),
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth().testTag("ep_memory_note_input")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Surface(
+                            onClick = {
+                                onSave(rating, tag, noteDraft)
+                                expanded = false
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = FrostCyan.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier.heightIn(min = 38.dp).testTag("ep_memory_save_button")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Save Memory",
+                                    color = FrostCyan,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeJumpGridSheet(
+    title: String,
+    unit: SeasonUnitEntity?,
+    mediaType: String,
+    pages: List<EpisodeRecapPageEntity>,
+    memoriesByPage: Map<Int, EpisodeMemoryEntity>,
+    mediaRefMap: Map<String, MediaAssetRefEntity>,
+    fallbackBackdropUrl: String?,
+    spoilerMode: SpoilerMode,
+    imageTier: EffectiveImageTier,
+    currentEpIndex: Int,
+    onSelectEpIndex: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(ScrimModal)
+                .clickable(onClick = onDismiss)
+                .padding(horizontal = 16.dp, vertical = 32.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = GlassFillModalSheet,
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .clickable(enabled = false) {}
+                    .testTag("episode_jump_grid_sheet")
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Jump to Episode",
+                                color = PureWhite,
+                                fontFamily = OutfitFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                text = "$title · ${pages.size} pages",
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close grid", tint = TextSecondary)
+                        }
+                    }
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        contentPadding = PaddingValues(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
+                    ) {
+                        items(pages.size, key = { pages[it].pageUnitNumber }) { idx ->
+                            val p = pages[idx]
+                            val ref = p.mediaRefId?.let { mediaRefMap[it] }
+                            val thumb = remember(ref, fallbackBackdropUrl, imageTier) {
+                                resolveMediaUrl(ref, fallbackBackdropUrl, imageTier)
+                            }
+                            val hasMemory = memoriesByPage[if (mediaType.equals("movie", true)) 0 else p.pageUnitNumber] != null
+                            val selected = idx == currentEpIndex
+                            val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
+                            val numText = ((unit?.episodeOffset ?: 0) + p.pageUnitNumber).toString().padStart(2, '0')
+
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) ChampagneGoldSoft else OnyxRaised)
+                                    .border(
+                                        1.dp,
+                                        if (selected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder,
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { onSelectEpIndex(idx) }
+                                    .padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                ) {
+                                    AdaptiveSpoilerBannerImage(
+                                        imageUrl = thumb,
+                                        contentDescription = p.displayLabel,
+                                        isSpoilerMasked = shouldMask,
+                                        parallaxOffset = 0f,
+                                        watermarkText = numText,
+                                        compact = true
+                                    )
+                                    Row(
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        if (p.isMajorTwist) {
+                                            Box(Modifier.size(6.dp).clip(CircleShape).background(ChampagneGold))
+                                        }
+                                        if (hasMemory) {
+                                            Box(Modifier.size(6.dp).clip(CircleShape).background(FrostCyan))
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = formatJournalDisplayLabel(p, unit, mediaType),
+                                    color = if (selected) ChampagneGold else TextPrimary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildJournalHighlightedText(
+    rawText: String,
+    highlights: List<RecapHighlight>
+): AnnotatedString {
+    if (highlights.isEmpty() || rawText.isBlank()) return AnnotatedString(rawText)
+    return buildAnnotatedString {
+        append(rawText)
+        val occupied = BooleanArray(rawText.length)
+        val sorted = highlights
+            .filter { it.text.length >= 2 }
+            .sortedWith(
+                compareByDescending<RecapHighlight> { it.category.priority }
+                    .thenByDescending { it.text.length }
+            )
+            .take(com.example.ai.RecapPromptConfig.MAX_HIGHLIGHTS_PER_BULLET)
+        for (h in sorted) {
+            val idx = rawText.indexOf(h.text, ignoreCase = false)
+            if (idx < 0) continue
+            val end = (idx + h.text.length).coerceAtMost(rawText.length)
+            var overlaps = false
+            for (i in idx until end) {
+                if (occupied[i]) { overlaps = true; break }
+            }
+            if (!overlaps) {
+                for (i in idx until end) occupied[i] = true
+                addStyle(
+                    style = SpanStyle(
+                        color = Color(h.category.fgArgb),
+                        background = Color(h.category.bgArgb),
+                        fontWeight = FontWeight.Medium
+                    ),
+                    start = idx,
+                    end = end
+                )
+            }
+        }
+    }
+}

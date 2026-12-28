@@ -33,6 +33,15 @@ object RecapPromptConfig {
     const val BASE_BACKOFF_MS = 2_000L
     const val MAX_HIGHLIGHTS_PER_BULLET = 5
     const val RECAP_FORMAT_VERSION_V2 = 2
+    const val RECAP_FORMAT_VERSION_V3 = 3
+
+    /** Quota-safe chunk sizing per media type while outputting 1 Episode = 1 Page inside episodePages[]. */
+    fun chunkSizeForMediaToken(mediaToken: String): Int = when (mediaToken.uppercase()) {
+        "KDRAMA" -> 3
+        "MANGA", "MANHWA", "MANHUA" -> 10
+        "MOVIE" -> 1
+        else -> 5 // ANIME / SERIES
+    }
 
     enum class RecapLanguage(val code: String, val badge: String, val displayName: String) {
         EN("en", "EN", "English"),
@@ -120,8 +129,9 @@ object RecapPromptConfig {
         7. Semantic Pill & Entity Highlighting:
            - Each beat gets exactly 1 semanticPill from: `Twist`, `Fight`, `Lore`, `Emotional`, `Power-Up`, `Romance`, `Setup`.
            - Include 1-4 exact character-for-character substring highlights per beat (`CHARACTER`, `TWIST`, `POWER`, `CRITICAL`, `LOCATION`); split paired names and never overlap spans.
-        8. Key Entities ("In Play Right Now"): Return 3-5 active characters, factions, or abilities strictly introduced by `chunkEnd` with a 1-line zero-future-spoiler `statusLine`.
-        9. Output Contract: Return ONLY valid JSON strictly matching the response schema (`recapFormatVersion: 2`).
+        8. Key Entities ("In Play Right Now"): Return 4-6 active characters, factions, threats, or abilities strictly introduced by `chunkEnd` with a 1-line zero-future-spoiler `statusLine` and episode-scoped role summary bullets. Never invent external database IDs.
+        9. Dedicated Per-Episode Pages (`episodePages[]`): Return ONE self-contained EPISODE-6-style page object per episode/chapter/act in `[chunkStart..chunkEnd]` (`unitNumber`, `displayLabel`, `hookTitle`, `prevBridge`, 2 `pulseLines`, `beats[]`, 4-6 page-scoped `entities[]` with `entityType`, `roleBadge`, `canonicalName`, `episodeRoleSummary[]`, `statusLine`, and `nextUpHook`). For movies (1/1 watched), emit Act 1, Act 2, Act 3, Ending & Post-Credit pages (never "Ep 1").
+        10. Output Contract: Return ONLY valid JSON strictly matching the response schema (`recapFormatVersion: 3`).
     """.trimIndent()
 
     fun normalizeMediaTypeToken(mediaType: String, subtype: String = "", originCountry: String = ""): String {
@@ -178,8 +188,39 @@ object RecapPromptConfig {
                 JSONObject()
                     .put("name", JSONObject().put("type", "STRING"))
                     .put("statusLine", JSONObject().put("type", "STRING"))
+                    .put("entityType", JSONObject().put("type", "STRING"))
+                    .put("roleBadge", JSONObject().put("type", "STRING"))
+                    .put(
+                        "episodeRoleSummary",
+                        JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING"))
+                    )
             )
             .put("required", JSONArray(listOf("name", "statusLine")))
+
+        val episodePageObj = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("unitNumber", JSONObject().put("type", "INTEGER"))
+                    .put("displayLabel", JSONObject().put("type", "STRING"))
+                    .put("hookTitle", JSONObject().put("type", "STRING"))
+                    .put("prevBridge", JSONObject().put("type", "STRING"))
+                    .put("pulseLines", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("beats", JSONObject().put("type", "ARRAY").put("items", beatObj))
+                    .put("entities", JSONObject().put("type", "ARRAY").put("items", entityObj))
+                    .put("nextUpHook", JSONObject().put("type", "STRING"))
+                    .put("isMajorTwist", JSONObject().put("type", "BOOLEAN"))
+            )
+            .put(
+                "required",
+                JSONArray(
+                    listOf(
+                        "unitNumber", "displayLabel", "hookTitle", "pulseLines",
+                        "beats", "entities", "nextUpHook", "isMajorTwist"
+                    )
+                )
+            )
 
         return JSONObject()
             .put("type", "OBJECT")
@@ -198,6 +239,7 @@ object RecapPromptConfig {
                     .put("tldrLines", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
                     .put("beats", JSONObject().put("type", "ARRAY").put("items", beatObj))
                     .put("entities", JSONObject().put("type", "ARRAY").put("items", entityObj))
+                    .put("episodePages", JSONObject().put("type", "ARRAY").put("items", episodePageObj))
                     .put("cliffhangerHook", JSONObject().put("type", "STRING"))
                     .put("nextCheckpointSummary", JSONObject().put("type", "STRING"))
             )

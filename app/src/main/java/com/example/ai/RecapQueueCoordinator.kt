@@ -249,6 +249,28 @@ object RecapQueueCoordinator {
         RecapQueueWorker.scheduleDrain(context, replaceExisting = true, initialDelayMs = 0L)
     }
 
+    /**
+     * Manual, user-triggered `"Upgrade to 1-Ep Pages"` action for legacy multi-episode batches.
+     * Stages under `generationId++` so legacy batch text stays visible until solo pages commit.
+     * Upgrades the currently viewed stream first (zero surprise 4x quota spike).
+     */
+    suspend fun enqueueLegacyUpgrade(
+        context: Context,
+        repo: NovaRepository,
+        work: VaultWorkView,
+        activeLanguage: RecapPromptConfig.RecapLanguage,
+        activeSpoilerMode: RecapPromptConfig.SpoilerMode
+    ) {
+        enqueueManualRecap(
+            context = context,
+            repo = repo,
+            work = work,
+            language = activeLanguage,
+            spoilerMode = activeSpoilerMode,
+            forceRebuild = true
+        )
+    }
+
     suspend fun continueJob(context: Context, repo: NovaRepository, jobId: String) {
         val job = repo.getRecapJobById(jobId) ?: return
         val now = NovaTextUtils.utcNowMs()
@@ -345,7 +367,8 @@ object RecapQueueCoordinator {
      */
     suspend fun drainQueue(
         repo: NovaRepository,
-        engine: AiRecapEngine = AiRecapEngine()
+        engine: AiRecapEngine = AiRecapEngine(),
+        appContext: Context? = null
     ): Long? {
         if (!recapMutex.tryLock()) return null
         try {
@@ -442,11 +465,95 @@ object RecapQueueCoordinator {
                         previouslyIntroducedNames = priorNames,
                         isRetrySmaller = slice.isRetrySmaller
                     )
+                    val commitNowMs = NovaTextUtils.utcNowMs()
                     repo.commitRecapChunkAtomic(
                         payload = payload,
                         allowMoviePrewatchZero = work.isMovie,
-                        nowMs = NovaTextUtils.utcNowMs()
+                        nowMs = commitNowMs
                     )
+                    // Commit dedicated 1 Episode = 1 Personal Page rows (text NEVER waits on image lookups!)
+                    if (payload.episodePages.isNotEmpty()) {
+                        val epByNum = verifiedEpisodes.associateBy { it.number }
+                        val soloEntities = payload.episodePages.map { page ->
+                            val rawStillPath = epByNum[page.unitNumber]?.stillPath
+                            val refId = if (appContext != null &&
+                                work.source in setOf("tmdb", "anilist") &&
+                                work.providerId.isNotBlank() && !work.providerId.startsWith("local:")
+                            ) {
+                                runCatching {
+                                    com.example.data.media.MediaRehydrationCoordinator.ensureEpisodeStillRef(
+                                        context = appContext,
+                                        provider = work.source,
+                                        providerWorkId = work.providerId,
+                                        seasonNumber = identity.seasonNumber,
+                                        episodeNumber = page.unitNumber,
+                                        remotePath = rawStillPath,
+                                        workId = work.workId,
+                                        unitId = identity.unitId,
+                                        enqueueIfMissing = true
+                                    )
+                                }.getOrNull()
+                            } else null
+
+                            val pulseJson = org.json.JSONArray().apply { page.pulseLines.forEach { put(it) } }.toString()
+                            val beatsJson = org.json.JSONArray().apply {
+                                page.beats.forEach { b ->
+                                    put(
+                                        org.json.JSONObject().apply {
+                                            put("epRef", b.epRef)
+                                            put("title", b.title)
+                                            put("semanticPill", b.semanticPill)
+                                            put("content", b.content)
+                                            put("isMajorTwist", b.isMajorTwist)
+                                            put(
+                                                "highlights",
+                                                org.json.JSONArray().apply {
+                                                    b.highlights.forEach { h ->
+                                                        put(org.json.JSONObject().put("text", h.text).put("category", h.category.jsonKey))
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    )
+                                }
+                            }.toString()
+                            val entJson = org.json.JSONArray().apply {
+                                page.entities.forEach { e ->
+                                    put(
+                                        org.json.JSONObject().apply {
+                                            put("name", e.name)
+                                            put("statusLine", e.statusLine)
+                                            put("entityType", e.entityType)
+                                            put("roleBadge", e.roleBadge)
+                                            put("episodeRoleSummary", org.json.JSONArray().apply {
+                                                e.episodeRoleSummary.forEach { put(it) }
+                                            })
+                                        }
+                                    )
+                                }
+                            }.toString()
+
+                            com.example.data.local.EpisodeRecapPageEntity(
+                                workId = identity.workId,
+                                unitId = identity.unitId,
+                                pageUnitNumber = page.unitNumber,
+                                storageKey = identity.storageKey,
+                                displayLabel = page.displayLabel,
+                                hookTitle = page.hookTitle,
+                                prevBridge = page.prevBridge,
+                                pulseLinesJson = pulseJson,
+                                beatsJson = beatsJson,
+                                entitiesJson = entJson,
+                                nextUpHook = page.nextUpHook,
+                                mediaRefId = refId,
+                                isMajorTwist = page.isMajorTwist,
+                                generationId = identity.generationId,
+                                recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V3,
+                                updatedAt = commitNowMs
+                            )
+                        }
+                        repo.upsertEpisodeRecapPages(soloEntities)
+                    }
                     // Polite inter-chunk / inter-job jitter to prevent burst 429s
                     val jitter = Random.nextLong(
                         RecapPromptConfig.INTER_JOB_JITTER_MIN_MS,

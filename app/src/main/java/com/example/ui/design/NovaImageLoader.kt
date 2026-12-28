@@ -114,36 +114,45 @@ private class ImageRetryInterceptor(
     }
 }
 
-/** Installs the shared high-capacity Coil ImageLoader with automatic retry & generous caching. */
+/** Installs the shared adaptive Coil ImageLoader with automatic retry, raw disk master retention, and configurable LRU cap. */
 object NovaImagePipeline {
     @Volatile
     private var installed = false
 
-    fun install(context: Context) {
-        if (installed) return
+    @Volatile
+    private var currentCapMb: Int = com.example.data.media.DiskCacheCap.MB_300.mb
+
+    fun install(
+        context: Context,
+        diskCacheCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.MB_300
+    ) {
+        if (installed && currentCapMb == diskCacheCap.mb) return
         synchronized(this) {
-            if (installed) return
+            if (installed && currentCapMb == diskCacheCap.mb) return
             val appCtx = context.applicationContext
             val okHttp = OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .addInterceptor(ImageRetryInterceptor(maxRetries = 2))
                 .build()
 
+            val memPercent = com.example.data.media.AdaptiveImagePolicy.recommendedMemoryCachePercent(appCtx)
+            val diskBytes = com.example.data.media.AdaptiveImagePolicy.safeDiskCacheBytes(appCtx, diskCacheCap)
+
             val loader = ImageLoader.Builder(appCtx)
                 .okHttpClient(okHttp)
                 .memoryCache {
                     MemoryCache.Builder(appCtx)
-                        .maxSizePercent(0.30)
+                        .maxSizePercent(memPercent)
                         .strongReferencesEnabled(true)
                         .build()
                 }
                 .diskCache {
                     DiskCache.Builder()
                         .directory(File(appCtx.cacheDir, "nova_image_cache"))
-                        .maxSizeBytes(150L * 1024L * 1024L)
+                        .maxSizeBytes(diskBytes)
                         .build()
                 }
                 .respectCacheHeaders(false)
@@ -151,11 +160,44 @@ object NovaImagePipeline {
                 .build()
 
             Coil.setImageLoader(loader)
+            currentCapMb = diskCacheCap.mb
             installed = true
         }
     }
 
-    /** Safely clears Coil memory + disk cache without deleting unrelated files such as backups/. */
+    /** Rebuilds the Coil ImageLoader with a newly selected LRU disk cache cap without wiping DB metadata refs. */
+    fun updateDiskCacheCap(context: Context, cap: com.example.data.media.DiskCacheCap) {
+        if (currentCapMb == cap.mb && installed) return
+        synchronized(this) {
+            installed = false
+        }
+        install(context, cap)
+    }
+
+    /** Returns approximate current size of Coil's disposable disk cache in bytes. */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun currentDiskCacheBytes(context: Context): Long = runCatching {
+        Coil.imageLoader(context.applicationContext).diskCache?.size ?: 0L
+    }.getOrDefault(0L)
+
+    /**
+     * Safely reads the untouched raw disk-cached master image file for high-res zoom or
+     * Shareable Episode Glass Card exports (returns null if not yet cached offline).
+     */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    fun openCachedMasterFile(context: Context, diskKeyOrUrl: String?): File? {
+        val key = diskKeyOrUrl?.trim().orEmpty()
+        if (key.isEmpty()) return null
+        return runCatching {
+            val disk = Coil.imageLoader(context.applicationContext).diskCache ?: return null
+            disk.openSnapshot(key)?.use { snapshot ->
+                val f = snapshot.data.toFile()
+                if (f.exists() && f.length() > 0L) f else null
+            }
+        }.getOrNull()
+    }
+
+    /** Safely clears Coil memory + disk cache without deleting DB metadata refs or backups/. */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun clearCachesSafely(context: Context) {
         NovaImageCache.clear()
@@ -166,3 +208,4 @@ object NovaImagePipeline {
         }
     }
 }
+

@@ -55,7 +55,22 @@ data class RecapBullet(
 
 data class RecapEntityChip(
     val name: String,
-    val statusLine: String
+    val statusLine: String,
+    val entityType: String = "CHARACTER",
+    val roleBadge: String = "Support",
+    val episodeRoleSummary: List<String> = emptyList()
+)
+
+data class ParsedEpisodePage(
+    val unitNumber: Int,
+    val displayLabel: String,
+    val hookTitle: String,
+    val prevBridge: String = "",
+    val pulseLines: List<String> = emptyList(),
+    val beats: List<RecapBullet> = emptyList(),
+    val entities: List<RecapEntityChip> = emptyList(),
+    val nextUpHook: String = "",
+    val isMajorTwist: Boolean = false
 )
 
 data class ParsedRecapMetadata(
@@ -72,7 +87,8 @@ data class ParsedRecapMetadata(
     val tldrLines: List<String> = emptyList(),
     val entities: List<RecapEntityChip> = emptyList(),
     val cliffhangerHook: String = "",
-    val tone: String = RecapTone.CINEMATIC.code
+    val tone: String = RecapTone.CINEMATIC.code,
+    val episodePages: List<ParsedEpisodePage> = emptyList()
 )
 
 data class RecapChunkCommitPayload(
@@ -86,7 +102,8 @@ data class RecapChunkCommitPayload(
     val highlightsJson: String,
     val compactDigestJson: String,
     val introducedNames: Set<String>,
-    val modelUsed: String
+    val modelUsed: String,
+    val episodePages: List<ParsedEpisodePage> = emptyList()
 )
 
 /**
@@ -374,10 +391,144 @@ class AiRecapEngine(
                     val e = entArr.optJSONObject(i) ?: continue
                     val n = e.optString("name", "").trim()
                     val s = e.optString("statusLine", "").trim()
-                    if (n.isNotEmpty()) add(RecapEntityChip(n, s))
+                    val eType = e.optString("entityType", "CHARACTER").trim().ifBlank { "CHARACTER" }
+                    val rBadge = e.optString("roleBadge", "Support").trim().ifBlank { "Support" }
+                    val summaryArr = e.optJSONArray("episodeRoleSummary")
+                    val rolePoints = buildList {
+                        if (summaryArr != null) {
+                            for (k in 0 until summaryArr.length()) {
+                                val pt = summaryArr.optString(k, "").trim()
+                                if (pt.isNotEmpty()) add(pt)
+                            }
+                        }
+                    }.take(4)
+                    if (n.isNotEmpty()) add(RecapEntityChip(n, s, eType, rBadge, rolePoints))
                 }
             }
         }.take(6)
+
+        // Parse native `episodePages[]` (1 Episode = 1 Page); synthesize cleanly from `beats[]` if omitted
+        val rawPagesArr = root.optJSONArray("episodePages")
+        val parsedPages = buildList {
+            if (rawPagesArr != null && rawPagesArr.length() > 0) {
+                for (i in 0 until rawPagesArr.length()) {
+                    val p = rawPagesArr.optJSONObject(i) ?: continue
+                    val pUnitNum = p.optInt("unitNumber", identity.chunkStart + i).coerceAtLeast(0)
+                    val pLabel = p.optString("displayLabel", "").trim()
+                        .ifBlank { "$unitWord ${pUnitNum.toString().padStart(2, '0')}" }
+                    val pHook = p.optString("hookTitle", "").trim().ifBlank { pLabel }
+                    val pPrev = p.optString("prevBridge", "").trim()
+                    val pPulse = buildList {
+                        p.optJSONArray("pulseLines")?.let { arr ->
+                            for (k in 0 until arr.length()) {
+                                val ln = arr.optString(k, "").trim()
+                                if (ln.isNotEmpty()) add(ln)
+                            }
+                        }
+                    }.take(2)
+                    val pBeats = buildList {
+                        p.optJSONArray("beats")?.let { bArr ->
+                            for (j in 0 until bArr.length()) {
+                                val b = bArr.optJSONObject(j) ?: continue
+                                val content = b.optString("content", "").trim()
+                                if (content.isEmpty()) continue
+                                val pill = b.optString("semanticPill", "Setup").trim().ifBlank { "Setup" }
+                                val twist = if (identity.spoilerMode == SpoilerMode.SPOILER_FREE) false
+                                    else b.optBoolean("isMajorTwist", false)
+                                val hl = buildList {
+                                    b.optJSONArray("highlights")?.let { hArr ->
+                                        for (hIdx in 0 until hArr.length()) {
+                                            val hObj = hArr.optJSONObject(hIdx) ?: continue
+                                            val txt = hObj.optString("text", "").trim()
+                                            if (txt.isNotEmpty() && content.contains(txt)) {
+                                                add(RecapHighlight(txt, HighlightCategory.fromKey(hObj.optString("category", "CHARACTER"))))
+                                            }
+                                        }
+                                    }
+                                }.distinctBy { it.text.lowercase() }.take(RecapPromptConfig.MAX_HIGHLIGHTS_PER_BULLET)
+                                add(
+                                    RecapBullet(
+                                        epRef = b.optString("epRef", pLabel).trim().ifBlank { pLabel },
+                                        content = content,
+                                        highlights = hl,
+                                        title = b.optString("title", "").trim(),
+                                        semanticPill = pill,
+                                        isMajorTwist = twist
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    val pEntities = buildList {
+                        p.optJSONArray("entities")?.let { eArr ->
+                            for (j in 0 until eArr.length()) {
+                                val eObj = eArr.optJSONObject(j) ?: continue
+                                val name = eObj.optString("name", "").trim()
+                                if (name.isEmpty()) continue
+                                val pts = buildList {
+                                    eObj.optJSONArray("episodeRoleSummary")?.let { sArr ->
+                                        for (sIdx in 0 until sArr.length()) {
+                                            val line = sArr.optString(sIdx, "").trim()
+                                            if (line.isNotEmpty()) add(line)
+                                        }
+                                    }
+                                }.take(4)
+                                add(
+                                    RecapEntityChip(
+                                        name = name,
+                                        statusLine = eObj.optString("statusLine", "").trim(),
+                                        entityType = eObj.optString("entityType", "CHARACTER").trim().ifBlank { "CHARACTER" },
+                                        roleBadge = eObj.optString("roleBadge", "Support").trim().ifBlank { "Support" },
+                                        episodeRoleSummary = pts
+                                    )
+                                )
+                            }
+                        }
+                    }.take(6)
+                    val pTwist = if (identity.spoilerMode == SpoilerMode.SPOILER_FREE) false
+                        else (p.optBoolean("isMajorTwist", false) || pBeats.any { it.isMajorTwist })
+                    if (pBeats.isNotEmpty()) {
+                        add(
+                            ParsedEpisodePage(
+                                unitNumber = pUnitNum,
+                                displayLabel = pLabel,
+                                hookTitle = pHook,
+                                prevBridge = pPrev,
+                                pulseLines = pPulse,
+                                beats = pBeats,
+                                entities = pEntities.ifEmpty { entities },
+                                nextUpHook = p.optString("nextUpHook", "").trim(),
+                                isMajorTwist = pTwist
+                            )
+                        )
+                    }
+                }
+            }
+        }.ifEmpty {
+            // Fallback synthesis: emit one solo EPISODE-6-style page per beat
+            bullets.mapIndexed { idx, b ->
+                val epNum = (identity.chunkStart + idx).coerceAtLeast(1)
+                val label = when {
+                    unitWord.equals("Act", true) -> b.epRef.uppercase().ifBlank { "ACT ${idx + 1}" }
+                    unitWord.equals("Ch", true) -> "CHAPTER ${epNum.toString().padStart(2, '0')}"
+                    else -> "EPISODE ${epNum.toString().padStart(2, '0')}"
+                }
+                ParsedEpisodePage(
+                    unitNumber = epNum,
+                    displayLabel = label,
+                    hookTitle = b.title.ifBlank { hookTitle.ifBlank { label } },
+                    prevBridge = if (idx == 0) priorArcBridge else bullets.getOrNull(idx - 1)?.content?.take(120).orEmpty(),
+                    pulseLines = listOfNotNull(
+                        b.content.take(110).takeIf { it.isNotBlank() },
+                        tldrLines.getOrNull(0)?.take(110)
+                    ).distinct().take(2),
+                    beats = listOf(b),
+                    entities = entities.take(6),
+                    nextUpHook = if (idx == bullets.lastIndex) cliffhangerHook else "",
+                    isMajorTwist = if (identity.spoilerMode == SpoilerMode.SPOILER_FREE) false else b.isMajorTwist
+                )
+            }
+        }
 
         return ParsedRecapMetadata(
             arcTitle = hookTitle.ifBlank { scopeLabel },
@@ -385,13 +536,18 @@ class AiRecapEngine(
             nextCheckpointSummary = nextSummary,
             spoilerMode = identity.spoilerMode,
             bullets = bullets,
-            recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V2,
+            recapFormatVersion = if (rawPagesArr != null && rawPagesArr.length() > 0) {
+                RecapPromptConfig.RECAP_FORMAT_VERSION_V3
+            } else {
+                RecapPromptConfig.RECAP_FORMAT_VERSION_V2
+            },
             hookTitle = hookTitle.ifBlank { scopeLabel },
             scopeLabel = scopeLabel,
             priorArcBridge = priorArcBridge,
             tldrLines = tldrLines,
             entities = entities,
-            cliffhangerHook = cliffhangerHook
+            cliffhangerHook = cliffhangerHook,
+            episodePages = parsedPages
         )
     }
 
@@ -498,7 +654,8 @@ class AiRecapEngine(
             highlightsJson = metadataJson,
             compactDigestJson = compactDigest,
             introducedNames = introduced,
-            modelUsed = modelUsed
+            modelUsed = modelUsed,
+            episodePages = meta.episodePages
         )
     }
 

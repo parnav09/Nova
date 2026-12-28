@@ -29,9 +29,13 @@ import org.json.JSONArray
         SyncQueueEntity::class,
         SettingEntity::class,
         RecapJobEntity::class,
-        RecapStreamCursorEntity::class
+        RecapStreamCursorEntity::class,
+        EpisodeRecapPageEntity::class,
+        EpisodeMemoryEntity::class,
+        MediaAssetRefEntity::class,
+        MediaRehydrationJobEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class NovaDatabase : RoomDatabase() {
@@ -574,6 +578,108 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `episode_recap_pages` (
+                        `work_id` TEXT NOT NULL,
+                        `unit_id` TEXT NOT NULL,
+                        `page_unit_number` INTEGER NOT NULL,
+                        `storage_key` TEXT NOT NULL,
+                        `display_label` TEXT NOT NULL,
+                        `hook_title` TEXT NOT NULL,
+                        `prev_bridge` TEXT NOT NULL,
+                        `pulse_lines_json` TEXT NOT NULL,
+                        `beats_json` TEXT NOT NULL,
+                        `entities_json` TEXT NOT NULL,
+                        `next_up_hook` TEXT NOT NULL,
+                        `media_ref_id` TEXT,
+                        `is_major_twist` INTEGER NOT NULL DEFAULT 0,
+                        `generation_id` INTEGER NOT NULL DEFAULT 1,
+                        `recap_format_version` INTEGER NOT NULL DEFAULT 3,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`work_id`, `unit_id`, `page_unit_number`, `storage_key`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_episode_recap_pages_work_id_unit_id_storage_key_page_unit_number` ON `episode_recap_pages` (`work_id`, `unit_id`, `storage_key`, `page_unit_number`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_episode_recap_pages_unit_id_storage_key` ON `episode_recap_pages` (`unit_id`, `storage_key`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `episode_memories` (
+                        `work_id` TEXT NOT NULL,
+                        `unit_id` TEXT NOT NULL,
+                        `page_unit_number` INTEGER NOT NULL,
+                        `rating_10` INTEGER,
+                        `reaction_tag` TEXT,
+                        `note_text` TEXT NOT NULL,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`work_id`, `unit_id`, `page_unit_number`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_episode_memories_work_id_unit_id` ON `episode_memories` (`work_id`, `unit_id`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_asset_refs` (
+                        `ref_id` TEXT NOT NULL,
+                        `provider` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `provider_work_id` TEXT NOT NULL,
+                        `season_number` INTEGER NOT NULL DEFAULT -1,
+                        `episode_number` INTEGER NOT NULL DEFAULT -1,
+                        `entity_id` TEXT NOT NULL DEFAULT '',
+                        `remote_path` TEXT,
+                        `aspect_hint` TEXT,
+                        `preferred_quality_hint` TEXT,
+                        `checksum_or_updated_at` INTEGER NOT NULL,
+                        `local_resolved_url` TEXT,
+                        `last_verified_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`ref_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_media_asset_refs_provider_kind_provider_work_id_season_number_episode_number_entity_id` ON `media_asset_refs` (`provider`, `kind`, `provider_work_id`, `season_number`, `episode_number`, `entity_id`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_asset_refs_provider_provider_work_id` ON `media_asset_refs` (`provider`, `provider_work_id`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_rehydration_queue` (
+                        `ref_id` TEXT NOT NULL,
+                        `work_id` TEXT NOT NULL,
+                        `unit_id` TEXT NOT NULL,
+                        `priority` INTEGER NOT NULL,
+                        `state` TEXT NOT NULL,
+                        `attempt_count` INTEGER NOT NULL DEFAULT 0,
+                        `next_run_at_ms` INTEGER NOT NULL DEFAULT 0,
+                        `last_error` TEXT,
+                        `updated_at_ms` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`ref_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_rehydration_queue_state_priority_next_run_at_ms` ON `media_rehydration_queue` (`state`, `priority`, `next_run_at_ms`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_rehydration_queue_work_id` ON `media_rehydration_queue` (`work_id`)"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: NovaDatabase? = null
 
@@ -584,7 +690,14 @@ abstract class NovaDatabase : RoomDatabase() {
                     NovaDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

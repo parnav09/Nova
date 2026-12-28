@@ -156,7 +156,12 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
-        NovaImagePipeline.install(this)
+        val savedCapMb = getSharedPreferences("nova_media_prefs", android.content.Context.MODE_PRIVATE)
+            .getInt(
+                com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB,
+                com.example.data.media.DiskCacheCap.MB_300.mb
+            )
+        NovaImagePipeline.install(this, com.example.data.media.DiskCacheCap.fromMb(savedCapMb))
         handleIncomingIntent(intent)
         setContent {
             NovaApp(viewModel = viewModel)
@@ -876,6 +881,9 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
     val hasCustomByokKey by viewModel.hasCustomByokKey.collectAsStateWithLifecycle()
     val maskedCustomByokKey by viewModel.maskedCustomByokKey.collectAsStateWithLifecycle()
+    val imageQualityMode by viewModel.imageQualityMode.collectAsStateWithLifecycle()
+    val diskCacheCap by viewModel.diskCacheCap.collectAsStateWithLifecycle()
+    val diskCacheUsageBytes by viewModel.diskCacheUsageBytes.collectAsStateWithLifecycle()
 
     ProfileScreen(
         displayName = displayName,
@@ -936,7 +944,13 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         maskedCustomByokKey = maskedCustomByokKey,
         onAutoRecapOnPlusOneChange = viewModel::setAutoRecapOnPlusOne,
         onAutoRecapAllFourStreamsChange = viewModel::setAutoRecapAllFourStreams,
-        onOpenByokKeyDialog = viewModel::openByokDialog
+        onOpenByokKeyDialog = viewModel::openByokDialog,
+        imageQualityMode = imageQualityMode,
+        diskCacheCap = diskCacheCap,
+        diskCacheUsageBytes = diskCacheUsageBytes,
+        onImageQualityModeChange = viewModel::setImageQualityMode,
+        onDiskCacheCapChange = viewModel::setDiskCacheCap,
+        onClearImageCache = viewModel::clearImageCacheOnly
     )
 }
 
@@ -1103,6 +1117,44 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 } ?: 0
                 val heroWashUrl = targetItem?.backdropUrl?.takeIf { it.isNotBlank() }
                     ?: targetItem?.posterUrl?.takeIf { it.isNotBlank() }
+                val workUnits = remember(targetItem?.units) { targetItem?.units.orEmpty() }
+                var selectedUnitId by remember(route.itemId, targetItem?.activeUnit?.unitId) {
+                    androidx.compose.runtime.mutableStateOf(targetItem?.activeUnit?.unitId ?: workUnits.firstOrNull()?.unitId.orEmpty())
+                }
+                val activeUnit = remember(workUnits, selectedUnitId, targetItem?.activeUnit) {
+                    workUnits.firstOrNull { it.unitId == selectedUnitId } ?: targetItem?.activeUnit ?: workUnits.firstOrNull()
+                }
+                val activeStorageKey = remember(recapLang, recapSpoiler) {
+                    com.example.ai.RecapPromptConfig.storageKeyFor(recapLang, recapSpoiler)
+                }
+                val effectiveUnitId = activeUnit?.unitId.orEmpty()
+                val episodePages by remember(route.itemId, effectiveUnitId, activeStorageKey) {
+                    viewModel.observeEpisodeRecapPages(route.itemId, effectiveUnitId, activeStorageKey)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val episodeMemories by remember(route.itemId, effectiveUnitId) {
+                    viewModel.observeEpisodeMemoriesForUnit(route.itemId, effectiveUnitId)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val allMediaRefs by remember {
+                    viewModel.observeAllMediaAssetRefs()
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val mediaRefMap = remember(allMediaRefs) { allMediaRefs.associateBy { it.refId } }
+                val progressLogsForWork by remember(route.itemId) {
+                    viewModel.observeProgressLogsForWork(route.itemId)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val castRoster by androidx.compose.runtime.produceState<List<com.example.data.remote.UnifiedCastMember>>(
+                    initialValue = emptyList(),
+                    targetItem?.source,
+                    targetItem?.providerId
+                ) {
+                    val src = targetItem?.source.orEmpty()
+                    val pid = targetItem?.providerId.orEmpty()
+                    value = if (src.isNotBlank() && pid.isNotBlank()) {
+                        runCatching { viewModel.repo.getCachedCast(src, pid) }.getOrDefault(emptyList())
+                    } else emptyList()
+                }
+                val imageQualityMode by viewModel.imageQualityMode.collectAsStateWithLifecycle()
+                val rehydrationSummary by viewModel.mediaRehydrationSummary.collectAsStateWithLifecycle()
+                val imageTier = remember(imageQualityMode) { viewModel.resolveEffectiveImageTier() }
                 SecretNotesScreen(
                     title = route.title,
                     pageLimit = route.pageLimit,
@@ -1139,7 +1191,24 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     },
                     onContinueJob = viewModel::continueRecapJob,
                     onOpenSystemHealth = { viewModel.pushRoute(SubRoute.SystemHealth) },
-                    onOpenByokDialog = viewModel::openByokDialog
+                    onOpenByokDialog = viewModel::openByokDialog,
+                    units = workUnits,
+                    activeUnit = activeUnit,
+                    episodePages = episodePages,
+                    episodeMemories = episodeMemories,
+                    mediaRefMap = mediaRefMap,
+                    progressLogs = progressLogsForWork,
+                    castRoster = castRoster,
+                    imageTier = imageTier,
+                    rehydrationSummary = rehydrationSummary,
+                    onSelectUnit = { selectedUnitId = it },
+                    onSaveEpisodeMemory = { unitId, pageNum, rating, tag, note ->
+                        viewModel.saveEpisodeMemory(route.itemId, unitId, pageNum, rating, tag, note)
+                    },
+                    onUpgradeLegacyBatch = {
+                        viewModel.triggerLegacyRecapUpgrade(route.itemId, recapLang, recapSpoiler)
+                    },
+                    onDismissRehydrationBanner = viewModel::dismissMediaRehydrationBanner
                 )
             }
             is SubRoute.SuperTag -> {
@@ -1209,6 +1278,7 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
             SubRoute.SystemHealth -> {
                 val systemLogs by viewModel.systemLogs.collectAsStateWithLifecycle()
                 val recapJobs by viewModel.recapJobs.collectAsStateWithLifecycle()
+                val rehydrationSummary by viewModel.mediaRehydrationSummary.collectAsStateWithLifecycle()
                 SystemHealthScreen(
                     logs = systemLogs,
                     onMarkRead = viewModel::markHealthLogsRead,
@@ -1221,7 +1291,10 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onContinueRecapJob = viewModel::continueRecapJob,
                     onContinueAllPausedRecapJobs = viewModel::continueAllPausedRecapJobs,
                     onDismissRecapJob = viewModel::dismissRecapJob,
-                    onOpenByokDialog = viewModel::openByokDialog
+                    onOpenByokDialog = viewModel::openByokDialog,
+                    mediaRehydrationSummary = rehydrationSummary,
+                    onResumeMediaRehydration = viewModel::resumeMediaRehydration,
+                    onDismissMediaRehydration = viewModel::dismissMediaRehydrationHealth
                 )
             }
             SubRoute.DataSources -> DataSourcesScreen(onBack = { viewModel.handleBack() })

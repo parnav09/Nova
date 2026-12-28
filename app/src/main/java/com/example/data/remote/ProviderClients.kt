@@ -117,13 +117,16 @@ data class VerifiedEpisodeInfo(
     val number: Int,
     val title: String,
     val overview: String = "",
-    val season: Int = 1
+    val season: Int = 1,
+    val stillPath: String? = null
 )
 
 data class VerifiedRecapContext(
     val providerTitle: String,
     val seriesSynopsis: String,
-    val episodes: List<VerifiedEpisodeInfo>
+    val episodes: List<VerifiedEpisodeInfo>,
+    val seasonPosterPath: String? = null,
+    val movieBackdrops: List<String> = emptyList()
 )
 
 /**
@@ -1581,6 +1584,7 @@ class TmdbClient(
                     )
                 }
                 val seasonName = root.optString("name", "").takeIf { !it.equals("null", true) }.orEmpty()
+                val seasonPosterPath = root.optString("poster_path", "").takeIf { it.isNotBlank() && !it.equals("null", true) }
                 val overview = NovaTextUtils.sanitizePlainText(
                     root.optString("overview", "").takeIf { !it.equals("null", true) }.orEmpty()
                 ).take(900)
@@ -1595,12 +1599,15 @@ class TmdbClient(
                         val epOv = NovaTextUtils.sanitizePlainText(
                             epObj.optString("overview", "").takeIf { !it.equals("null", true) }.orEmpty()
                         ).take(320)
+                        val stillPath = epObj.optString("still_path", "")
+                            .takeIf { it.isNotBlank() && !it.equals("null", true) }
                         eps.add(
                             VerifiedEpisodeInfo(
                                 number = epNum,
                                 title = epName.ifBlank { "Episode $epNum" },
                                 overview = epOv,
-                                season = safeSeason
+                                season = safeSeason,
+                                stillPath = stillPath
                             )
                         )
                     }
@@ -1609,7 +1616,8 @@ class TmdbClient(
                     VerifiedRecapContext(
                         providerTitle = seasonName,
                         seriesSynopsis = overview,
-                        episodes = eps.sortedBy { it.number }
+                        episodes = eps.sortedBy { it.number },
+                        seasonPosterPath = seasonPosterPath
                     )
                 )
             }
@@ -1621,6 +1629,100 @@ class TmdbClient(
             ProviderResult.Error("anomaly", t.message ?: "TMDB episode fetch error")
         }
     }
+
+    /** Self-healing single-episode still lookup used by MediaRehydrationCoordinator on 404/restore. */
+    suspend fun fetchEpisodeStillPath(
+        tvProviderId: String,
+        seasonNumber: Int,
+        episodeNumber: Int
+    ): ProviderResult<String?> = withContext(Dispatchers.IO) {
+        if (!isConfigured) return@withContext ProviderResult.Error("source", "TMDB unavailable")
+        if (isCoolingDown()) {
+            return@withContext ProviderResult.Error("api_limit", "Cooling down (${cooldownRemainingSeconds()}s)", 429)
+        }
+        try {
+            rateLimiter.awaitSlot()
+            val req = buildRequest("/tv/$tvProviderId/season/${seasonNumber.coerceAtLeast(0)}/episode/$episodeNumber/images")
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (res.code == 429) {
+                    val waitSec = res.header("Retry-After")?.toLongOrNull()?.coerceIn(2L, 45L) ?: 8L
+                    cooldownUntilMs = System.currentTimeMillis() + waitSec * 1000L
+                    return@withContext ProviderResult.Error("api_limit", "TMDB 429", 429)
+                }
+                if (res.code == 404) return@withContext ProviderResult.Error("not_found", "TMDB 404", 404)
+                if (!res.isSuccessful) return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                val root = JSONObject(res.body?.string().orEmpty())
+                val stills = root.optJSONArray("stills")
+                var bestPath: String? = null
+                var bestWidth = -1
+                if (stills != null) {
+                    for (i in 0 until stills.length()) {
+                        val s = stills.optJSONObject(i) ?: continue
+                        val fp = s.optString("file_path", "").takeIf { it.isNotBlank() && !it.equals("null", true) } ?: continue
+                        val w = s.optInt("width", 0)
+                        if (w > bestWidth) {
+                            bestWidth = w
+                            bestPath = fp
+                        }
+                    }
+                }
+                ProviderResult.Success(bestPath)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (io: IOException) {
+            ProviderResult.Error("network", "Offline")
+        } catch (t: Throwable) {
+            ProviderResult.Error("anomaly", t.message ?: "TMDB still error")
+        }
+    }
+
+    /** Fetches high-res movie backdrop/still paths for Act 1..3/Ending pages. */
+    suspend fun fetchMovieBackdropPaths(movieProviderId: String, maxCount: Int = 6): ProviderResult<List<String>> =
+        withContext(Dispatchers.IO) {
+            if (!isConfigured) return@withContext ProviderResult.Error("source", "TMDB unavailable")
+            if (isCoolingDown()) {
+                return@withContext ProviderResult.Error("api_limit", "Cooling down (${cooldownRemainingSeconds()}s)", 429)
+            }
+            try {
+                rateLimiter.awaitSlot()
+                val req = buildRequest("/movie/$movieProviderId/images?include_image_language=en,null")
+                httpClient.newCall(req).awaitResponse().use { res ->
+                    if (res.code == 429) {
+                        val waitSec = res.header("Retry-After")?.toLongOrNull()?.coerceIn(2L, 45L) ?: 8L
+                        cooldownUntilMs = System.currentTimeMillis() + waitSec * 1000L
+                        return@withContext ProviderResult.Error("api_limit", "TMDB 429", 429)
+                    }
+                    if (res.code == 404) return@withContext ProviderResult.Error("not_found", "TMDB 404", 404)
+                    if (!res.isSuccessful) return@withContext ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
+                    val root = JSONObject(res.body?.string().orEmpty())
+                    val backdrops = root.optJSONArray("backdrops")
+                    val scored = mutableListOf<Pair<Double, String>>()
+                    if (backdrops != null) {
+                        for (i in 0 until backdrops.length()) {
+                            val b = backdrops.optJSONObject(i) ?: continue
+                            val fp = b.optString("file_path", "").takeIf { it.isNotBlank() && !it.equals("null", true) } ?: continue
+                            val w = b.optInt("width", 0)
+                            val lang = b.optString("iso_639_1", "")
+                            val score = (if (lang.isBlank() || lang == "null") 1000.0 else 0.0) +
+                                w.toDouble() + (b.optDouble("vote_average", 0.0) * 50.0)
+                            scored.add(score to fp)
+                        }
+                    }
+                    val top = scored.sortedByDescending { it.first }
+                        .map { it.second }
+                        .distinct()
+                        .take(maxCount.coerceIn(1, 10))
+                    ProviderResult.Success(top)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (io: IOException) {
+                ProviderResult.Error("network", "Offline")
+            } catch (t: Throwable) {
+                ProviderResult.Error("anomaly", t.message ?: "TMDB images error")
+            }
+        }
 
     /**
      * Fetches the official transparent title/franchise logo from TMDB images endpoint

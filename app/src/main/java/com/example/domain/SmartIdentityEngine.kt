@@ -564,20 +564,25 @@ object TmdbEndpoints {
 object PosterUrlUpgrader {
     private val tmdbSizeRegex = Regex("(https?://[^/]+(?:/[^/]+)*/t/p)/(w\\d+|original)/")
     private val aniListCoverLowRegex = Regex("/cover/(small|medium)/")
+    private val aniListCoverLargeRegex = Regex("/cover/(small|medium|large)/")
     private val aniListCharLowRegex = Regex("/character/(small|medium)/")
 
     fun upgradeForWidth(
         url: String?,
         targetWidthPx: Int,
         isBackdrop: Boolean = false,
-        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
+        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl,
+        preferExtraLarge: Boolean = false
     ): String? {
         if (url.isNullOrBlank()) return url
 
         if (url.contains("anilistcdn/")) {
-            return url
-                .replace(aniListCoverLowRegex, "/cover/large/")
-                .replace(aniListCharLowRegex, "/character/large/")
+            val withCover = if (preferExtraLarge && targetWidthPx >= 620) {
+                url.replace(aniListCoverLargeRegex, "/cover/extraLarge/")
+            } else {
+                url.replace(aniListCoverLowRegex, "/cover/large/")
+            }
+            return withCover.replace(aniListCharLowRegex, "/character/large/")
         }
 
         val match = tmdbSizeRegex.find(url) ?: return url
@@ -617,3 +622,4 @@ object PosterUrlUpgrader {
         else -> "lg"
     }
 }
+

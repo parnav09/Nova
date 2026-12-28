@@ -31,9 +31,13 @@ data class BackupPayload(
     val settings: List<SettingEntity>,
     val radarStates: List<RadarStateEntity> = emptyList(),
     val drafts: List<DraftEntity> = emptyList(),
+    val episodeRecapPages: List<EpisodeRecapPageEntity> = emptyList(),
+    val episodeMemories: List<EpisodeMemoryEntity> = emptyList(),
+    val mediaRefMap: List<MediaAssetRefEntity> = emptyList(),
     val backupId: String = "",
     val isLegacyV1: Boolean = false,
     val isConvertedFromV2: Boolean = false,
+    val isConvertedFromV3: Boolean = false,
     val exportTimeUtc: Long = 0L,
     val includesNotes: Boolean = true
 )
@@ -44,12 +48,13 @@ sealed class BackupParseResult {
 }
 
 object BackupEngine {
+    const val FORMAT_SIGNATURE_V4 = "NOVA-VAULT-BACKUP-V4"
     const val FORMAT_SIGNATURE_V3 = "NOVA-VAULT-BACKUP-V3"
     const val FORMAT_SIGNATURE_V2 = "NOVA-VAULT-BACKUP-V2"
-    const val FORMAT_SIGNATURE = FORMAT_SIGNATURE_V3
+    const val FORMAT_SIGNATURE = FORMAT_SIGNATURE_V4
     const val APP_IDENTITY = "nova-anime-tracker"
     const val APP_PACKAGE_ID = "com.aistudio.animetrackernova"
-    const val CURRENT_SCHEMA_VERSION = 3
+    const val CURRENT_SCHEMA_VERSION = 4
     const val INTEGRITY_ALGO = "SHA-256"
 
     private val EXCLUDED_SETTING_KEYS = setOf(
@@ -69,7 +74,13 @@ object BackupEngine {
         "last_backup_at",
         "timeline_skip_filler",
         "timeline_filler_overrides_json",
-        "backend_schema_version"
+        "backend_schema_version",
+        "gemini_api_key",
+        "gemini_byok_key",
+        "gemini_primary_model_override",
+        "gemini_fallback_model_override",
+        "tmdb_api_key",
+        "tmdb_bearer_token"
     )
 
     private val EXCLUDED_SETTING_PREFIXES = listOf(
@@ -80,11 +91,19 @@ object BackupEngine {
         "radar_digest_",
         "discovery_bundle_",
         "cache_",
-        "etag_"
+        "etag_",
+        "api_key",
+        "byok_",
+        "secret_",
+        "token_"
     )
 
     fun isExportableSettingKey(key: String): Boolean {
         if (key.isBlank() || key in EXCLUDED_SETTING_KEYS) return false
+        val low = key.lowercase()
+        if (low.contains("api_key") || low.contains("bearer") || low.contains("byok") || low.contains("secret")) {
+            return false
+        }
         return EXCLUDED_SETTING_PREFIXES.none { key.startsWith(it, ignoreCase = true) }
     }
 
@@ -122,11 +141,17 @@ object BackupEngine {
         nowUtcMs: Long = NovaTextUtils.utcNowMs(),
         radarStates: List<RadarStateEntity> = emptyList(),
         drafts: List<DraftEntity> = emptyList(),
+        episodeRecapPages: List<EpisodeRecapPageEntity> = emptyList(),
+        episodeMemories: List<EpisodeMemoryEntity> = emptyList(),
+        mediaAssetRefs: List<MediaAssetRefEntity> = emptyList(),
         backupId: String = UUID.randomUUID().toString(),
         includeNotes: Boolean = true
     ): String {
         val exportableSettings = settings.filter { isExportableSettingKey(it.key) }
         val exportedNotes = if (includeNotes) notes else emptyList()
+        val exportedPages = if (includeNotes) episodeRecapPages else emptyList()
+        val exportedMemories = if (includeNotes) episodeMemories else emptyList()
+        val dedupMediaRefs = mediaAssetRefs.associateBy { it.refId }.values.toList()
 
         val payload = JSONObject()
         payload.put("franchiseGroups", JSONArray().apply {
@@ -347,10 +372,86 @@ object BackupEngine {
             }
         })
 
+        // Deterministic season anchors (no volatile local auto-increment IDs)
+        val worksById = vaultWorks.associateBy { it.workId }
+        payload.put("seasonAnchors", JSONArray().apply {
+            seasonUnits.forEach { u ->
+                val parent = worksById[u.parentWorkId]
+                put(JSONObject().apply {
+                    put("unitId", u.unitId)
+                    put("provider", parent?.primarySource ?: "anilist")
+                    put("providerWorkId", parent?.primaryProviderId ?: u.providerId)
+                    put("providerSeasonId", u.providerId)
+                    put("seasonNumber", u.seasonNumber)
+                    put("partNumber", u.partNumber)
+                    put("episodeOffset", u.episodeOffset)
+                    put("unitType", u.unitType)
+                })
+            }
+        })
+
+        // Normalized zero-binary mediaRefMap shared across all 4 AI streams & recurring cast
+        payload.put("mediaRefMap", JSONObject().apply {
+            dedupMediaRefs.forEach { ref ->
+                put(ref.refId, JSONObject().apply {
+                    put("refId", ref.refId)
+                    put("provider", ref.provider)
+                    put("kind", ref.kind)
+                    put("providerWorkId", ref.providerWorkId)
+                    put("seasonNumber", ref.seasonNumber)
+                    put("episodeNumber", ref.episodeNumber)
+                    put("entityId", ref.entityId)
+                    put("remotePath", ref.remotePath ?: JSONObject.NULL)
+                    put("aspectHint", ref.aspectHint ?: JSONObject.NULL)
+                    put("preferredQualityHint", ref.preferredQualityHint ?: JSONObject.NULL)
+                    put("updatedAt", ref.checksumOrUpdatedAt)
+                })
+            }
+        })
+
+        // Dedicated 1 Episode = 1 Personal Page records
+        payload.put("episodeRecapPages", JSONArray().apply {
+            exportedPages.forEach { p ->
+                put(JSONObject().apply {
+                    put("workId", p.workId)
+                    put("unitId", p.unitId)
+                    put("pageUnitNumber", p.pageUnitNumber)
+                    put("storageKey", p.storageKey)
+                    put("displayLabel", p.displayLabel)
+                    put("hookTitle", p.hookTitle)
+                    put("prevBridge", p.prevBridge)
+                    put("pulseLinesJson", p.pulseLinesJson)
+                    put("beatsJson", p.beatsJson)
+                    put("entitiesJson", p.entitiesJson)
+                    put("nextUpHook", p.nextUpHook)
+                    put("mediaRefId", p.mediaRefId ?: JSONObject.NULL)
+                    put("isMajorTwist", p.isMajorTwist)
+                    put("generationId", p.generationId)
+                    put("recapFormatVersion", p.recapFormatVersion)
+                    put("updatedAt", p.updatedAt)
+                })
+            }
+        })
+
+        // Stream-shared My Ep Memory records (independent of storageKey)
+        payload.put("episodeMemories", JSONArray().apply {
+            exportedMemories.forEach { m ->
+                put(JSONObject().apply {
+                    put("workId", m.workId)
+                    put("unitId", m.unitId)
+                    put("pageUnitNumber", m.pageUnitNumber)
+                    put("rating10", m.rating10 ?: JSONObject.NULL)
+                    put("reactionTag", m.reactionTag ?: JSONObject.NULL)
+                    put("noteText", m.noteText)
+                    put("updatedAt", m.updatedAt)
+                })
+            }
+        })
+
         val checksum = computeSha256Hex(canonicalJson(payload))
 
         val root = JSONObject()
-        root.put("formatSignature", FORMAT_SIGNATURE_V3)
+        root.put("formatSignature", FORMAT_SIGNATURE_V4)
         root.put("appIdentity", APP_IDENTITY)
         root.put("appPackageId", APP_PACKAGE_ID)
         root.put("backupId", backupId)
@@ -360,6 +461,7 @@ object BackupEngine {
         root.put("integrityAlgo", INTEGRITY_ALGO)
         root.put("checksum", checksum)
         root.put("includesNotes", includeNotes)
+        root.put("containsImageBinaries", false)
         root.put(
             "counts",
             JSONObject().apply {
@@ -369,6 +471,9 @@ object BackupEngine {
                 put("items", vaultWorks.size)
                 put("tags", tags.size)
                 put("notes", exportedNotes.size)
+                put("episodeRecapPages", exportedPages.size)
+                put("episodeMemories", exportedMemories.size)
+                put("mediaRefMap", dedupMediaRefs.size)
                 put("progressLogs", progressLogs.size)
                 put("radarStates", radarStates.size)
                 put("drafts", drafts.size)
@@ -395,14 +500,19 @@ object BackupEngine {
         val backupId: String
         val isLegacyV1: Boolean
         val isConvertedFromV2: Boolean
+        val isConvertedFromV3: Boolean
 
         when {
-            signature == FORMAT_SIGNATURE_V3 || signature == FORMAT_SIGNATURE_V2 -> {
+            signature == FORMAT_SIGNATURE_V4 || signature == FORMAT_SIGNATURE_V3 || signature == FORMAT_SIGNATURE_V2 -> {
                 if (identity != APP_IDENTITY || root.optString("appPackageId", "") != APP_PACKAGE_ID) {
                     return BackupParseResult.Invalid("Backup identity mismatch", code = "foreign")
                 }
                 val parsedVer = root.optInt("schemaVersion", -1)
-                val expectedVer = if (signature == FORMAT_SIGNATURE_V3) 3 else 2
+                val expectedVer = when (signature) {
+                    FORMAT_SIGNATURE_V4 -> 4
+                    FORMAT_SIGNATURE_V3 -> 3
+                    else -> 2
+                }
                 if (parsedVer != expectedVer) {
                     return BackupParseResult.Invalid(
                         "Unsupported backup schema version ($parsedVer)",
@@ -432,6 +542,7 @@ object BackupEngine {
                 backupId = NovaTextUtils.sanitizePlainText(root.optString("backupId", ""))
                 isLegacyV1 = false
                 isConvertedFromV2 = (signature == FORMAT_SIGNATURE_V2)
+                isConvertedFromV3 = (signature == FORMAT_SIGNATURE_V3)
             }
             signature.isNotEmpty() -> {
                 return BackupParseResult.Invalid("Unrecognized backup signature ($signature)", code = "foreign")
@@ -442,6 +553,7 @@ object BackupEngine {
                 backupId = ""
                 isLegacyV1 = true
                 isConvertedFromV2 = false
+                isConvertedFromV3 = false
             }
             else -> {
                 return BackupParseResult.Invalid(
@@ -456,8 +568,8 @@ object BackupEngine {
         val seasonUnits = mutableListOf<SeasonUnitEntity>()
         val remapWorkIds = mutableMapOf<String, String>()
 
-        if (schemaVersion == 3) {
-            // Native 3-Layer V3 parse
+        if (schemaVersion == 3 || schemaVersion == 4) {
+            // Native 3-Layer V3 / V4 parse
             dataObj.optJSONArray("franchiseGroups")?.let { arr ->
                 val seenKeys = mutableSetOf<String>()
                 for (i in 0 until arr.length()) {
@@ -958,6 +1070,105 @@ object BackupEngine {
             }
         }
 
+        val mediaRefs = mutableListOf<MediaAssetRefEntity>()
+        dataObj.optJSONObject("mediaRefMap")?.let { mapObj ->
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val o = mapObj.optJSONObject(key) ?: continue
+                val provider = MediaAssetRefKey.normalizeProvider(o.optString("provider", "tmdb"))
+                val kind = o.optString("kind", MediaAssetKind.EP_STILL).trim().lowercase()
+                val providerWorkId = o.optString("providerWorkId", "").trim()
+                if (providerWorkId.isEmpty()) continue
+                val seasonNum = if (o.isNull("seasonNumber")) MediaAssetRefKey.NO_SEASON else o.optInt("seasonNumber", MediaAssetRefKey.NO_SEASON)
+                val epNum = if (o.isNull("episodeNumber")) MediaAssetRefKey.NO_EPISODE else o.optInt("episodeNumber", MediaAssetRefKey.NO_EPISODE)
+                val entityId = if (o.isNull("entityId")) MediaAssetRefKey.NO_ENTITY else o.optString("entityId", "").trim()
+                val refId = MediaAssetRefKey.buildRefId(provider, kind, providerWorkId, seasonNum, epNum, entityId)
+                val remotePath = if (o.isNull("remotePath")) null else o.optString("remotePath").takeIf {
+                    it.isNotBlank() && !it.startsWith("data:image", ignoreCase = true)
+                }
+                mediaRefs.add(
+                    MediaAssetRefEntity(
+                        refId = refId,
+                        provider = provider,
+                        kind = kind,
+                        providerWorkId = providerWorkId,
+                        seasonNumber = if (seasonNum >= 0) seasonNum else MediaAssetRefKey.NO_SEASON,
+                        episodeNumber = if (epNum >= 0) epNum else MediaAssetRefKey.NO_EPISODE,
+                        entityId = entityId,
+                        remotePath = remotePath,
+                        aspectHint = if (o.isNull("aspectHint")) null else o.optString("aspectHint").takeIf { it.isNotBlank() },
+                        preferredQualityHint = if (o.isNull("preferredQualityHint")) null else o.optString("preferredQualityHint").takeIf { it.isNotBlank() },
+                        checksumOrUpdatedAt = o.optLong("updatedAt", now),
+                        localResolvedUrl = null, // Rehydrated device-adaptively after restore
+                        lastVerifiedAt = 0L
+                    )
+                )
+            }
+        }
+
+        val episodePages = mutableListOf<EpisodeRecapPageEntity>()
+        val validWorkIdsForExtras = vaultWorks.map { it.workId }.toSet()
+        dataObj.optJSONArray("episodeRecapPages")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val rawWorkId = o.optString("workId", "")
+                val workId = remapWorkIds[rawWorkId] ?: rawWorkId
+                if (workId !in validWorkIdsForExtras) continue
+                val unitId = o.optString("unitId", "").trim()
+                if (unitId.isEmpty()) continue
+                val storageKey = o.optString("storageKey", "en").trim().lowercase()
+                if (storageKey !in setOf("en", "hing", "en_sf", "hing_sf")) continue
+                val pageNum = o.optInt("pageUnitNumber", -1)
+                if (pageNum < 0) continue
+                episodePages.add(
+                    EpisodeRecapPageEntity(
+                        workId = workId,
+                        unitId = unitId,
+                        pageUnitNumber = pageNum,
+                        storageKey = storageKey,
+                        displayLabel = NovaTextUtils.sanitizePlainText(o.optString("displayLabel", "EPISODE $pageNum")),
+                        hookTitle = NovaTextUtils.sanitizePlainText(o.optString("hookTitle", "")),
+                        prevBridge = NovaTextUtils.sanitizePlainText(o.optString("prevBridge", "")),
+                        pulseLinesJson = sanitizeJsonArrayOrDefault(o.optString("pulseLinesJson", "[]"), "[]"),
+                        beatsJson = sanitizeJsonArrayOrDefault(o.optString("beatsJson", "[]"), "[]"),
+                        entitiesJson = sanitizeJsonArrayOrDefault(o.optString("entitiesJson", "[]"), "[]"),
+                        nextUpHook = NovaTextUtils.sanitizePlainText(o.optString("nextUpHook", "")),
+                        mediaRefId = if (o.isNull("mediaRefId")) null else o.optString("mediaRefId").takeIf { it.isNotBlank() },
+                        isMajorTwist = o.optBoolean("isMajorTwist", false),
+                        generationId = o.optLong("generationId", 1L).coerceAtLeast(1L),
+                        recapFormatVersion = o.optInt("recapFormatVersion", 3).coerceAtLeast(1),
+                        updatedAt = o.optLong("updatedAt", now)
+                    )
+                )
+            }
+        }
+
+        val episodeMemories = mutableListOf<EpisodeMemoryEntity>()
+        dataObj.optJSONArray("episodeMemories")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val rawWorkId = o.optString("workId", "")
+                val workId = remapWorkIds[rawWorkId] ?: rawWorkId
+                if (workId !in validWorkIdsForExtras) continue
+                val unitId = o.optString("unitId", "").trim()
+                if (unitId.isEmpty()) continue
+                val pageNum = o.optInt("pageUnitNumber", -1)
+                if (pageNum < 0) continue
+                episodeMemories.add(
+                    EpisodeMemoryEntity(
+                        workId = workId,
+                        unitId = unitId,
+                        pageUnitNumber = pageNum,
+                        rating10 = if (o.isNull("rating10")) null else o.optInt("rating10").takeIf { it in 1..10 },
+                        reactionTag = if (o.isNull("reactionTag")) null else NovaTextUtils.sanitizePlainText(o.optString("reactionTag", "")).takeIf { it.isNotBlank() },
+                        noteText = NovaTextUtils.sanitizePlainText(o.optString("noteText", "")),
+                        updatedAt = o.optLong("updatedAt", now)
+                    )
+                )
+            }
+        }
+
         return BackupParseResult.Valid(
             BackupPayload(
                 schemaVersion = CURRENT_SCHEMA_VERSION,
@@ -973,9 +1184,13 @@ object BackupEngine {
                 settings = settings,
                 radarStates = radarStates,
                 drafts = drafts,
+                episodeRecapPages = episodePages,
+                episodeMemories = episodeMemories,
+                mediaRefMap = mediaRefs.distinctBy { it.refId },
                 backupId = backupId,
                 isLegacyV1 = isLegacyV1,
                 isConvertedFromV2 = isConvertedFromV2,
+                isConvertedFromV3 = isConvertedFromV3,
                 exportTimeUtc = root.optLong("exportTimeUtc", 0L).takeIf { it > 0L }
                     ?: root.optLong("exportedAt", 0L).coerceAtLeast(0L),
                 includesNotes = includesNotes

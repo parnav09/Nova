@@ -21,14 +21,19 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -93,10 +98,12 @@ fun CastCharactersSheet(
     title: String,
     cast: List<UnifiedCastMember>,
     changeKindByKey: Map<String, CastChangeKind> = emptyMap(),
+    useGridModeByDefault: Boolean = false,
     onDismiss: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf(CastRoleFilter.ALL) }
+    var gridMode by remember(useGridModeByDefault) { mutableStateOf(useGridModeByDefault) }
 
     val availableFilters = remember(cast) {
         buildList {
@@ -162,16 +169,31 @@ fun CastCharactersSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("cast_sheet_close_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close cast sheet",
-                        tint = TextPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (cast.size >= 12) {
+                        IconButton(
+                            onClick = { gridMode = !gridMode },
+                            modifier = Modifier.testTag("cast_sheet_layout_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (gridMode) Icons.Rounded.ViewAgenda else Icons.Rounded.GridView,
+                                contentDescription = if (gridMode) "Switch to list view" else "Switch to grid view",
+                                tint = FrostCyan,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("cast_sheet_close_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close cast sheet",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 
@@ -329,6 +351,62 @@ fun CastCharactersSheet(
                             fontSize = 12.sp,
                             color = TextSecondary
                         )
+                    }
+                }
+            } else if (gridMode) {
+                val sortedGrid = remember(filteredCast) {
+                    filteredCast.sortedWith(compareBy<UnifiedCastMember> { it.order }.thenBy { it.name })
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .weight(1f),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    gridItems(
+                        items = sortedGrid,
+                        key = { CastSyncEngine.memberKey(it) }
+                    ) { member ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF10121A))
+                                .border(0.75.dp, Color(0xFF1E2230), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CastPortraitAvatar(
+                                name = member.name,
+                                imageUrl = member.imageUrl,
+                                size = 56.dp,
+                                requestWidthPx = 220,
+                                contentDescription = member.name
+                            )
+                            Text(
+                                text = member.name,
+                                fontFamily = OutfitFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (member.role.isNotBlank()) {
+                                Text(
+                                    text = member.role,
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 10.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             } else {

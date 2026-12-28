@@ -71,6 +71,7 @@ import com.example.ai.RecapTone
 import com.example.data.local.ItemTagEntity
 import com.example.data.local.RecapJobEntity
 import com.example.data.local.RecapStreamCursorEntity
+import com.example.data.local.SeasonUnitEntity
 import com.example.data.local.VaultWorkView
 import com.example.data.local.NotePageEntity
 import com.example.data.local.SystemLogEntity
@@ -167,7 +168,20 @@ fun SecretNotesScreen(
     onCancelRecap: (RecapPromptConfig.RecapLanguage, RecapPromptConfig.SpoilerMode) -> Unit = { _, _ -> },
     onContinueJob: (String) -> Unit = {},
     onOpenSystemHealth: () -> Unit = {},
-    onOpenByokDialog: () -> Unit = {}
+    onOpenByokDialog: () -> Unit = {},
+    units: List<SeasonUnitEntity> = emptyList(),
+    activeUnit: SeasonUnitEntity? = null,
+    episodePages: List<com.example.data.local.EpisodeRecapPageEntity> = emptyList(),
+    episodeMemories: List<com.example.data.local.EpisodeMemoryEntity> = emptyList(),
+    mediaRefMap: Map<String, com.example.data.local.MediaAssetRefEntity> = emptyMap(),
+    progressLogs: List<com.example.data.local.ProgressLogEntity> = emptyList(),
+    castRoster: List<com.example.data.remote.UnifiedCastMember> = emptyList(),
+    imageTier: com.example.data.media.EffectiveImageTier = com.example.data.media.EffectiveImageTier.BALANCED_HD,
+    rehydrationSummary: com.example.data.media.MediaRehydrationSummary = com.example.data.media.MediaRehydrationSummary(),
+    onSelectUnit: (String) -> Unit = {},
+    onSaveEpisodeMemory: (unitId: String, pageUnitNumber: Int, rating10: Int?, reactionTag: String?, noteText: String) -> Unit = { _, _, _, _, _ -> },
+    onUpgradeLegacyBatch: () -> Unit = {},
+    onDismissRehydrationBanner: () -> Unit = {}
 ) {
     var mode by remember { mutableStateOf(com.example.ui.components.NotesMode.MANUAL) }
     var selectedLang by remember(initialLang) { mutableStateOf(initialLang) }
@@ -536,6 +550,21 @@ fun SecretNotesScreen(
                     onContinueJob = onContinueJob,
                     onOpenSystemHealth = onOpenSystemHealth,
                     onOpenByokDialog = onOpenByokDialog,
+                    workTitle = title,
+                    units = units,
+                    activeUnit = activeUnit,
+                    episodePages = episodePages,
+                    episodeMemories = episodeMemories,
+                    mediaRefMap = mediaRefMap,
+                    progressLogs = progressLogs,
+                    castRoster = castRoster,
+                    heroBackdropUrl = heroBackdropUrl,
+                    imageTier = imageTier,
+                    rehydrationSummary = rehydrationSummary,
+                    onSelectUnit = onSelectUnit,
+                    onSaveEpisodeMemory = onSaveEpisodeMemory,
+                    onUpgradeLegacyBatch = onUpgradeLegacyBatch,
+                    onDismissRehydrationBanner = onDismissRehydrationBanner,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -755,7 +784,10 @@ fun SystemHealthScreen(
     onContinueRecapJob: (String) -> Unit = {},
     onContinueAllPausedRecapJobs: () -> Unit = {},
     onDismissRecapJob: (String) -> Unit = {},
-    onOpenByokDialog: () -> Unit = {}
+    onOpenByokDialog: () -> Unit = {},
+    mediaRehydrationSummary: com.example.data.media.MediaRehydrationSummary = com.example.data.media.MediaRehydrationSummary(),
+    onResumeMediaRehydration: () -> Unit = {},
+    onDismissMediaRehydration: () -> Unit = {}
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -769,6 +801,7 @@ fun SystemHealthScreen(
     val nonAuthPausedCount = remember(pausedRecapJobs) {
         pausedRecapJobs.count { it.state != RecapJobState.PAUSED_AUTH }
     }
+    val showGroupedArtworkCard = mediaRehydrationSummary.isPaused || mediaRehydrationSummary.isActive
     val pendingFixes = remember(logs) {
         logs.filter { it.category == VaultVerificationEngine.CATEGORY_FIX_PENDING }
     }
@@ -779,7 +812,8 @@ fun SystemHealthScreen(
         logs.filter {
             it.category != VaultVerificationEngine.CATEGORY_FIX_PENDING &&
                 it.category != VaultVerificationEngine.CATEGORY_FIX_AUTO &&
-                it.category != RecapIdentityKey.CATEGORY_RECAP_PAUSED
+                it.category != RecapIdentityKey.CATEGORY_RECAP_PAUSED &&
+                it.category != com.example.data.media.MediaRehydrationCoordinator.CATEGORY_MEDIA_REHYDRATE
         }.take(5)
     }
 
@@ -811,7 +845,7 @@ fun SystemHealthScreen(
             }
         }
 
-        if (pausedRecapJobs.isEmpty() && pendingFixes.isEmpty() && autoUpdates.isEmpty() && generalLogs.isEmpty()) {
+        if (!showGroupedArtworkCard && pausedRecapJobs.isEmpty() && pendingFixes.isEmpty() && autoUpdates.isEmpty() && generalLogs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
@@ -832,6 +866,94 @@ fun SystemHealthScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Single deduplicated grouped card for paused/active artwork rehydration
+                if (showGroupedArtworkCard) {
+                    item(key = "grouped_media_rehydration_card") {
+                        val isPausedArt = mediaRehydrationSummary.isPaused
+                        val artAccent = if (isPausedArt) ChampagneGold else FrostCyan
+                        SpatialGlassSurface(
+                            modifier = Modifier.fillMaxWidth().testTag("grouped_artwork_health_card"),
+                            shape = RoundedCornerShape(20.dp),
+                            auroraAccent = artAccent
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = artAccent.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, artAccent.copy(alpha = 0.35f))
+                                    ) {
+                                        Text(
+                                            text = if (isPausedArt) "Artwork Paused" else "Restoring Artwork",
+                                            color = artAccent,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "${mediaRehydrationSummary.completed} / ${mediaRehydrationSummary.total}",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Text(
+                                    text = mediaRehydrationSummary.statusText,
+                                    color = PureWhite,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.5.sp
+                                )
+                                Text(
+                                    text = "Your journal text, notes, and ratings remain fully readable offline. Missing 404 stills fall back silently to obsidian gradients.",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = onDismissMediaRehydration,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("dismiss_artwork_rehydration_button")
+                                    ) {
+                                        Text("Dismiss", color = TextTertiary, fontSize = 12.sp)
+                                    }
+                                    if (isPausedArt) {
+                                        Surface(
+                                            onClick = onResumeMediaRehydration,
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = FrostCyan.copy(alpha = 0.16f),
+                                            border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.42f)),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("resume_artwork_rehydration_button")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(horizontal = 14.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("Resume", color = FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (pausedRecapJobs.isNotEmpty()) {
                     item(key = "paused_recaps_header") {
                         Row(

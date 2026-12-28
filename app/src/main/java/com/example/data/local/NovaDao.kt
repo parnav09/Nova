@@ -447,5 +447,123 @@ interface NovaDao {
 
     @Query("DELETE FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language AND covered_from_ep > :maxAllowedCount")
     suspend fun deleteAiNotesAboveCount(itemId: String, language: String, maxAllowedCount: Int)
-}
 
+    // --- Episode Recap Pages (1 Episode = 1 Personal Page, Room v7) ---
+    @Query("SELECT * FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId AND storage_key = :storageKey ORDER BY page_unit_number ASC")
+    fun observeEpisodeRecapPages(workId: String, unitId: String, storageKey: String): Flow<List<EpisodeRecapPageEntity>>
+
+    @Query("SELECT * FROM episode_recap_pages WHERE work_id = :workId AND storage_key = :storageKey ORDER BY unit_id ASC, page_unit_number ASC")
+    suspend fun getEpisodeRecapPagesForWorkStream(workId: String, storageKey: String): List<EpisodeRecapPageEntity>
+
+    @Query("SELECT * FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId AND storage_key = :storageKey ORDER BY page_unit_number ASC")
+    suspend fun getEpisodeRecapPagesForUnitStream(workId: String, unitId: String, storageKey: String): List<EpisodeRecapPageEntity>
+
+    @Query("SELECT * FROM episode_recap_pages ORDER BY work_id ASC, unit_id ASC, storage_key ASC, page_unit_number ASC")
+    suspend fun getAllEpisodeRecapPages(): List<EpisodeRecapPageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEpisodeRecapPages(pages: List<EpisodeRecapPageEntity>)
+
+    @Query("DELETE FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId AND storage_key = :storageKey AND page_unit_number > :maxAllowedCount")
+    suspend fun deleteEpisodeRecapPagesAboveCount(workId: String, unitId: String, storageKey: String, maxAllowedCount: Int)
+
+    @Query("DELETE FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId AND storage_key = :storageKey AND generation_id < :generationId")
+    suspend fun deleteOlderGenerationEpisodePages(workId: String, unitId: String, storageKey: String, generationId: Long)
+
+    @Query("DELETE FROM episode_recap_pages WHERE work_id = :workId")
+    suspend fun deleteAllEpisodeRecapPagesForWork(workId: String)
+
+    @Query("DELETE FROM episode_recap_pages")
+    suspend fun clearAllEpisodeRecapPages()
+
+    // --- Episode Memories (Stream-Shared per SeasonUnit + Episode, Room v7) ---
+    @Query("SELECT * FROM episode_memories WHERE work_id = :workId AND unit_id = :unitId ORDER BY page_unit_number ASC")
+    fun observeEpisodeMemoriesForUnit(workId: String, unitId: String): Flow<List<EpisodeMemoryEntity>>
+
+    @Query("SELECT * FROM episode_memories WHERE work_id = :workId ORDER BY unit_id ASC, page_unit_number ASC")
+    suspend fun getEpisodeMemoriesForWork(workId: String): List<EpisodeMemoryEntity>
+
+    @Query("SELECT * FROM episode_memories ORDER BY work_id ASC, unit_id ASC, page_unit_number ASC")
+    suspend fun getAllEpisodeMemories(): List<EpisodeMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEpisodeMemory(memory: EpisodeMemoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEpisodeMemories(memories: List<EpisodeMemoryEntity>)
+
+    @Query("DELETE FROM episode_memories WHERE work_id = :workId AND unit_id = :unitId AND page_unit_number = :pageUnitNumber")
+    suspend fun deleteEpisodeMemory(workId: String, unitId: String, pageUnitNumber: Int)
+
+    @Query("DELETE FROM episode_memories WHERE work_id = :workId")
+    suspend fun deleteAllEpisodeMemoriesForWork(workId: String)
+
+    @Query("DELETE FROM episode_memories")
+    suspend fun clearAllEpisodeMemories()
+
+    // --- Media Asset Refs (Normalized Deduplicated Metadata, Room v7) ---
+    @Query("SELECT * FROM media_asset_refs")
+    fun observeAllMediaAssetRefs(): Flow<List<MediaAssetRefEntity>>
+
+    @Query("SELECT * FROM media_asset_refs")
+    suspend fun getAllMediaAssetRefs(): List<MediaAssetRefEntity>
+
+    @Query("SELECT * FROM media_asset_refs WHERE ref_id = :refId LIMIT 1")
+    suspend fun getMediaAssetRef(refId: String): MediaAssetRefEntity?
+
+    @Query("SELECT * FROM media_asset_refs WHERE provider = :provider AND provider_work_id = :providerWorkId")
+    suspend fun getMediaAssetRefsForProviderWork(provider: String, providerWorkId: String): List<MediaAssetRefEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMediaAssetRef(ref: MediaAssetRefEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMediaAssetRefs(refs: List<MediaAssetRefEntity>)
+
+    @Query("DELETE FROM media_asset_refs")
+    suspend fun clearAllMediaAssetRefs()
+
+    // --- Media Rehydration Queue (Grouped Paused Reporting, Room v7) ---
+    @Query("SELECT * FROM media_rehydration_queue ORDER BY priority ASC, next_run_at_ms ASC")
+    fun observeAllMediaRehydrationJobs(): Flow<List<MediaRehydrationJobEntity>>
+
+    @Query("SELECT * FROM media_rehydration_queue WHERE state = 'QUEUED' AND next_run_at_ms <= :nowMs ORDER BY priority ASC, next_run_at_ms ASC, updated_at_ms ASC LIMIT :limit")
+    suspend fun getNextRunnableMediaRehydrationJobs(nowMs: Long, limit: Int = 1): List<MediaRehydrationJobEntity>
+
+    @Query("SELECT * FROM media_rehydration_queue")
+    suspend fun getAllMediaRehydrationJobs(): List<MediaRehydrationJobEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMediaRehydrationJob(job: MediaRehydrationJobEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMediaRehydrationJobs(jobs: List<MediaRehydrationJobEntity>)
+
+    @Query("UPDATE media_rehydration_queue SET priority = CASE WHEN work_id = :workId THEN 0 ELSE priority + 5 END WHERE state = 'QUEUED'")
+    suspend fun promoteMediaRehydrationForWork(workId: String)
+
+    @Query("UPDATE media_rehydration_queue SET state = 'QUEUED', next_run_at_ms = :nowMs, attempt_count = 0, last_error = NULL, updated_at_ms = :nowMs WHERE state IN ('PAUSED_OFFLINE', 'PAUSED_RATE_LIMIT')")
+    suspend fun resumeAllPausedMediaRehydrationJobs(nowMs: Long)
+
+    @Query("DELETE FROM media_rehydration_queue WHERE state IN ('PAUSED_OFFLINE', 'PAUSED_RATE_LIMIT', 'FAILED_404', 'DONE')")
+    suspend fun clearDismissedOrDoneMediaRehydrationJobs()
+
+    @Query("DELETE FROM media_rehydration_queue WHERE work_id = :workId")
+    suspend fun deleteMediaRehydrationJobsForWork(workId: String)
+
+    @Query("DELETE FROM media_rehydration_queue")
+    suspend fun clearAllMediaRehydrationJobs()
+
+    // --- Progress Log Lookup for My Ep Memory Timestamps ---
+    @Query("SELECT * FROM progress_log WHERE item_id = :workId ORDER BY at_utc DESC")
+    fun observeProgressLogsForWork(workId: String): Flow<List<ProgressLogEntity>>
+
+    @Query("DELETE FROM recap_job_queue")
+    suspend fun clearAllRecapJobs()
+
+    @Query("DELETE FROM recap_stream_cursors")
+    suspend fun clearAllRecapCursors()
+
+    @Query("SELECT * FROM recap_stream_cursors")
+    suspend fun getAllRecapCursors(): List<RecapStreamCursorEntity>
+}
