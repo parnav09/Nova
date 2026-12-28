@@ -50,6 +50,7 @@ jobs:
           import os
           import re
           import sys
+          import urllib.error
           import urllib.parse
           import urllib.request
           from collections import defaultdict
@@ -59,11 +60,26 @@ jobs:
           ALLOWED_STREAMS = {"en", "hing", "en_sf", "hing_sf"}
           SAFE_SEG = re.compile(r"^[a-z0-9_-]{1,120}$")
 
-          base_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-          service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-          if not base_url or not service_key:
+          raw_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+          if raw_url.lower().endswith("/rest/v1"):
+              raw_url = raw_url[:-len("/rest/v1")].rstrip("/")
+          base_url = raw_url
+          api_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+          if not base_url or not api_key:
               print("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret.", file=sys.stderr)
               sys.exit(1)
+
+          def is_jwt_key(key: str) -> bool:
+              return key.startswith("eyJ") and key.count(".") == 2
+
+          def classify_key_type(key: str) -> str:
+              if is_jwt_key(key):
+                  return "legacy_jwt"
+              if key.startswith("sb_secret_"):
+                  return "sb_secret"
+              if key.startswith("sb_publishable_"):
+                  return "sb_publishable"
+              return "unknown"
 
           def clean_seg(raw: str, fallback: str) -> str:
               val = re.sub(r"[^a-z0-9_-]", "-", (raw or "").strip().lower()).strip("-")
@@ -75,24 +91,43 @@ jobs:
           def fetch_all(table: str, select_cols: str, order_by: str, page_size: int = 500):
               rows = []
               offset = 0
+              endpoint_path = f"/rest/v1/{table}"
+              key_type = classify_key_type(api_key)
               headers = {
-                  "apikey": service_key,
-                  "Authorization": f"Bearer {service_key}",
+                  "User-Agent": "nova-recap-library-backup/1.0",
                   "Accept": "application/json",
+                  "apikey": api_key,
               }
+              # Legacy service_role keys are JWTs; newer sb_secret_... keys use apikey only.
+              if is_jwt_key(api_key):
+                  headers["Authorization"] = f"Bearer {api_key}"
               while True:
                   params = urllib.parse.urlencode({
                       "select": select_cols,
                       "order": order_by,
                   })
-                  url = f"{base_url}/rest/v1/{table}?{params}"
+                  url = f"{base_url}{endpoint_path}?{params}"
                   req = urllib.request.Request(url, headers={
                       **headers,
                       "Range-Unit": "items",
                       "Range": f"{offset}-{offset + page_size - 1}",
                   })
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      batch = json.loads(resp.read().decode("utf-8"))
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          raw_body = resp.read().decode("utf-8")
+                          batch = json.loads(raw_body) if raw_body.strip() else []
+                  except urllib.error.HTTPError as e:
+                      err_body = ""
+                      try:
+                          err_body = e.read().decode("utf-8", errors="replace")[:500]
+                      except Exception:
+                          err_body = "<unreadable body>"
+                      print(
+                          f"Supabase HTTPError {e.code} on {endpoint_path} "
+                          f"(key_type={key_type}): {err_body}",
+                          file=sys.stderr,
+                      )
+                      raise
                   if not isinstance(batch, list) or not batch:
                       break
                   rows.extend(batch)

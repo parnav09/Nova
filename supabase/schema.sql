@@ -118,13 +118,14 @@ CREATE POLICY "Public read shared_recap_pages"
     TO anon, authenticated
     USING (true);
 
--- Explicit table-level privilege tightening (no direct client INSERT/UPDATE/DELETE)
+-- Explicit schema & table-level privilege tightening (no direct client INSERT/UPDATE/DELETE)
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.recap_works FROM anon, authenticated;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.shared_recap_pages FROM anon, authenticated;
 REVOKE ALL ON public.recap_generation_locks FROM anon, authenticated;
 
-GRANT SELECT ON public.recap_works TO anon, authenticated;
-GRANT SELECT ON public.shared_recap_pages TO anon, authenticated;
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT SELECT ON TABLE public.recap_works, public.shared_recap_pages TO anon, authenticated;
+GRANT SELECT ON TABLE public.recap_works, public.shared_recap_pages TO service_role;
 
 -- -----------------------------------------------------------------------------
 -- 3. Atomic RPC: claim_recap_pages
