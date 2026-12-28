@@ -1,0 +1,191 @@
+# =============================================================================
+# TARGET REPOSITORY: parnav09/nova-recap-library
+# TARGET PATH:       .github/workflows/backup-recaps.yml
+#
+# Do NOT run this workflow inside parnav09/AnimeTrackerNova.
+# Copy this file into parnav09/nova-recap-library/.github/workflows/backup-recaps.yml
+#
+# Required Secrets inside parnav09/nova-recap-library:
+#   - SUPABASE_URL              (e.g. https://<project-ref>.supabase.co)
+#   - SUPABASE_SERVICE_ROLE_KEY (server-side secret ONLY — never put in Android APK!)
+#
+# Uses the built-in GITHUB_TOKEN inside nova-recap-library (no cross-repo PAT needed).
+# =============================================================================
+
+name: Backup Shared Recaps from Supabase
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # Daily at 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backup-recaps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  export-supabase-recaps:
+    runs-on: ubuntu-latest
+    if: github.repository == 'parnav09/nova-recap-library'
+
+    steps:
+      - name: Checkout nova-recap-library
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Export public recap tables (paginated, deterministic JSON)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+          from collections import defaultdict
+          from pathlib import Path
+
+          ALLOWED_MEDIA = {"anime", "movies", "series", "kdrama", "manga"}
+          ALLOWED_STREAMS = {"en", "hing", "en_sf", "hing_sf"}
+          SAFE_SEG = re.compile(r"^[a-z0-9_-]{1,120}$")
+
+          base_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+          service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+          if not base_url or not service_key:
+              print("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret.", file=sys.stderr)
+              sys.exit(1)
+
+          def clean_seg(raw: str, fallback: str) -> str:
+              val = re.sub(r"[^a-z0-9_-]", "-", (raw or "").strip().lower()).strip("-")
+              val = val[:120]
+              if not SAFE_SEG.match(val):
+                  return fallback
+              return val
+
+          def fetch_all(table: str, select_cols: str, order_by: str, page_size: int = 500):
+              rows = []
+              offset = 0
+              headers = {
+                  "apikey": service_key,
+                  "Authorization": f"Bearer {service_key}",
+                  "Accept": "application/json",
+              }
+              while True:
+                  params = urllib.parse.urlencode({
+                      "select": select_cols,
+                      "order": order_by,
+                  })
+                  url = f"{base_url}/rest/v1/{table}?{params}"
+                  req = urllib.request.Request(url, headers={
+                      **headers,
+                      "Range-Unit": "items",
+                      "Range": f"{offset}-{offset + page_size - 1}",
+                  })
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      batch = json.loads(resp.read().decode("utf-8"))
+                  if not isinstance(batch, list) or not batch:
+                      break
+                  rows.extend(batch)
+                  if len(batch) < page_size:
+                      break
+                  offset += page_size
+              return rows
+
+          out_root = Path("recaps").resolve()
+          out_root.mkdir(parents=True, exist_ok=True)
+
+          def safe_write_json(rel_parts, payload):
+              target = out_root.joinpath(*rel_parts).resolve()
+              if not str(target).startswith(str(out_root) + os.sep):
+                  raise ValueError(f"Refusing path outside recaps/: {target}")
+              target.parent.mkdir(parents=True, exist_ok=True)
+              rendered = json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+              if not target.exists() or target.read_text(encoding="utf-8") != rendered:
+                  target.write_text(rendered, encoding="utf-8")
+                  return True
+              return False
+
+          works = fetch_all(
+              "recap_works",
+              "work_key,provider,provider_work_id,media_type,canonical_title,folder_slug,metadata_json,updated_at",
+              "work_key.asc",
+          )
+          pages = fetch_all(
+              "shared_recap_pages",
+              "work_key,unit_key,stream_key,page_unit_number,episode_page_json,recap_format_version,content_hash,created_at",
+              "work_key.asc,unit_key.asc,stream_key.asc,page_unit_number.asc",
+          )
+
+          work_map = {}
+          changed = 0
+          for w in works:
+              wk = w.get("work_key") or ""
+              media = (w.get("media_type") or "anime").strip().lower()
+              if media not in ALLOWED_MEDIA:
+                  media = "anime"
+              slug = clean_seg(w.get("folder_slug") or wk.replace(":", "-"), f"work-{abs(hash(wk))}")
+              work_map[wk] = (media, slug)
+              meta_payload = {
+                  "canonical_title": w.get("canonical_title", ""),
+                  "folder_slug": slug,
+                  "media_type": media,
+                  "metadata": w.get("metadata_json") or {},
+                  "provider": w.get("provider", ""),
+                  "provider_work_id": w.get("provider_work_id", ""),
+                  "work_key": wk,
+              }
+              if safe_write_json([media, slug, "metadata.json"], meta_payload):
+                  changed += 1
+
+          grouped = defaultdict(list)
+          for p in pages:
+              wk = p.get("work_key") or ""
+              if wk not in work_map:
+                  continue
+              stream_key = (p.get("stream_key") or "").strip().lower()
+              if stream_key not in ALLOWED_STREAMS:
+                  continue
+              unit_key = clean_seg(p.get("unit_key") or "s01", "s01")
+              grouped[(wk, unit_key, stream_key)].append({
+                  "content_hash": p.get("content_hash", ""),
+                  "episode_page_json": p.get("episode_page_json") or {},
+                  "page_unit_number": int(p.get("page_unit_number") or 0),
+                  "recap_format_version": int(p.get("recap_format_version") or 3),
+              })
+
+          for (wk, unit_key, stream_key), items in sorted(grouped.items()):
+              media, slug = work_map[wk]
+              items.sort(key=lambda x: x["page_unit_number"])
+              stream_payload = {
+                  "pages": items,
+                  "stream_key": stream_key,
+                  "unit_key": unit_key,
+                  "work_key": wk,
+              }
+              if safe_write_json([media, slug, unit_key, f"{stream_key}.json"], stream_payload):
+                  changed += 1
+
+          print(f"Export complete: {len(works)} works, {len(pages)} pages, {changed} files updated.")
+          PY
+
+      - name: Commit backup only when JSON changed
+        run: |
+          if [ -z "$(git status --porcelain recaps/)" ]; then
+            echo "No changes in recaps/ — skipping commit."
+            exit 0
+          fi
+          git config user.name "nova-recap-backup-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add recaps/
+          git commit -m "backup: sync shared recaps from Supabase"
+          git push

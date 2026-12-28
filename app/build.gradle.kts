@@ -42,6 +42,28 @@ android {
       .replace("\n", "")
       .replace("\r", "")
     buildConfigField("String", "GEMINI_API_KEY", "\"$escapedGeminiKey\"")
+
+    // Shared Recap Backend (public URL + publishable/anon key ONLY — never service_role!)
+    fun resolveOptionalConfig(key: String): String {
+      val localPropsFile = rootProject.file("local.properties")
+      if (localPropsFile.isFile) {
+        val props = Properties()
+        localPropsFile.inputStream().use { props.load(it) }
+        val fromLocal = props.getProperty(key)?.trim().orEmpty()
+        if (fromLocal.isNotEmpty()) return fromLocal
+      }
+      val fromProp = (project.findProperty(key) as? String)?.trim().orEmpty()
+      if (fromProp.isNotEmpty()) return fromProp
+      return System.getenv(key)?.trim().orEmpty()
+    }
+    fun escapeBuildConfigString(raw: String): String = raw
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+      .replace("\n", "")
+      .replace("\r", "")
+
+    buildConfigField("String", "SUPABASE_URL", "\"${escapeBuildConfigString(resolveOptionalConfig("SUPABASE_URL"))}\"")
+    buildConfigField("String", "SUPABASE_ANON_KEY", "\"${escapeBuildConfigString(resolveOptionalConfig("SUPABASE_ANON_KEY"))}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -99,6 +121,8 @@ secrets {
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
   ignoreList.add("GEMINI_API_KEY")
+  ignoreList.add("SUPABASE_URL")
+  ignoreList.add("SUPABASE_ANON_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

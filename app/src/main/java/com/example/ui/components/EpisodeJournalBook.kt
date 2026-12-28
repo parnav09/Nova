@@ -48,7 +48,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -62,11 +64,15 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,14 +85,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -104,11 +113,15 @@ import coil.request.ImageRequest
 import com.example.ai.AiRecapEngine
 import com.example.ai.ParsedEpisodePage
 import com.example.ai.RecapBullet
+import com.example.ai.RecapChunkPlanner
 import com.example.ai.RecapEntityChip
 import com.example.ai.RecapHighlight
+import com.example.ai.RecapPageSource
+import com.example.ai.RecapPromptConfig
 import com.example.ai.RecapPromptConfig.HighlightCategory
 import com.example.ai.RecapPromptConfig.RecapLanguage
 import com.example.ai.RecapPromptConfig.SpoilerMode
+import com.example.ai.RecapSourceRegistry
 import com.example.data.local.EpisodeMemoryEntity
 import com.example.data.local.EpisodeRecapPageEntity
 import com.example.data.local.MediaAssetRefEntity
@@ -340,7 +353,11 @@ fun EpisodeJournalBook(
     onDismissRehydrationBanner: () -> Unit,
     onOpenSystemHealth: () -> Unit,
     modifier: Modifier = Modifier,
-    onActivePageLabelChanged: ((String) -> Unit)? = null
+    onActivePageLabelChanged: ((String) -> Unit)? = null,
+    onRegeneratePage: ((pageUnitNumber: Int) -> Unit)? = null,
+    hasPrebuiltLibraryEntry: ((pageUnitNumber: Int) -> Boolean) = { false },
+    onCheckPrebuiltLibrary: ((unitId: String, pageUnitNumber: Int, onResult: (Boolean) -> Unit) -> Unit)? = null,
+    onUsePrebuiltLibrary: ((pageUnitNumber: Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -594,6 +611,17 @@ fun EpisodeJournalBook(
                     val displayLabel = remember(epPage, activeUnit, mediaType) {
                         formatJournalDisplayLabel(epPage, activeUnit, mediaType)
                     }
+                    val activeStorageKey = remember(language, spoilerMode) {
+                        RecapPromptConfig.storageKeyFor(language, spoilerMode)
+                    }
+                    val pageSource = remember(epPage.workId, epPage.unitId, epPage.pageUnitNumber, activeStorageKey, epPage.updatedAt) {
+                        RecapSourceRegistry.getSource(
+                            workId = epPage.workId,
+                            unitId = epPage.unitId,
+                            pageUnitNumber = epPage.pageUnitNumber,
+                            storageKey = activeStorageKey
+                        )
+                    }
                     EpisodeSingleJournalCard(
                         workTitle = workTitle,
                         page = epPage,
@@ -610,7 +638,9 @@ fun EpisodeJournalBook(
                         imageTier = imageTier,
                         currentProgress = currentProgress,
                         hasNextWatchedPage = nextPageIndex != null,
-                        showRebuildFooter = !isGenerating && epIdx == sortedPages.lastIndex,
+                        isGenerating = isGenerating,
+                        pageSource = pageSource,
+                        hasPrebuiltLibraryEntry = hasPrebuiltLibraryEntry(epPage.pageUnitNumber),
                         onNextHookClick = {
                             if (nextPageIndex != null) {
                                 scope.launch { pagerState.animateScrollToPage(nextPageIndex) }
@@ -655,7 +685,14 @@ fun EpisodeJournalBook(
                                 )
                             }
                         },
-                        onRebuild = onRebuild
+                        onRegeneratePage = {
+                            onRegeneratePage?.invoke(epPage.pageUnitNumber) ?: onRebuild()
+                        },
+                        onRebuild = onRebuild,
+                        onCheckPrebuiltLibrary = onCheckPrebuiltLibrary?.let { cb ->
+                            { onResult -> cb(epPage.unitId, epPage.pageUnitNumber, onResult) }
+                        },
+                        onUsePrebuiltLibrary = onUsePrebuiltLibrary?.let { cb -> { cb(epPage.pageUnitNumber) } }
                     )
                 }
             }
@@ -1008,13 +1045,18 @@ private fun EpisodeSingleJournalCard(
     imageTier: EffectiveImageTier,
     currentProgress: Int,
     hasNextWatchedPage: Boolean,
-    showRebuildFooter: Boolean,
+    isGenerating: Boolean,
+    pageSource: RecapPageSource,
+    hasPrebuiltLibraryEntry: Boolean,
     onNextHookClick: () -> Unit,
     onSaveMemory: (rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
     onSelectEntity: (List<RecapEntityChip>, Int) -> Unit,
     onOpenFullCast: (() -> Unit)?,
     onShareCard: (isSpoilerMasked: Boolean) -> Unit,
-    onRebuild: () -> Unit
+    onRegeneratePage: () -> Unit,
+    onRebuild: () -> Unit,
+    onCheckPrebuiltLibrary: (((Boolean) -> Unit) -> Unit)?,
+    onUsePrebuiltLibrary: (() -> Unit)?
 ) {
     val pulseLines = remember(page.pulseLinesJson) { decodePulseLines(page.pulseLinesJson) }
     val beats = remember(page.beatsJson) { decodeBeats(page.beatsJson) }
@@ -1346,35 +1388,21 @@ private fun EpisodeSingleJournalCard(
                     )
                 }
 
-                if (showRebuildFooter) {
-                    item(key = "journal_rebuild_footer") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable(onClick = onRebuild)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "Rebuild episode pages",
-                                    tint = TextTertiary,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = "Rebuild pages",
-                                    color = TextTertiary,
-                                    fontSize = 11.5.sp
-                                )
-                            }
-                        }
-                    }
+                item(key = "journal_source_actions_footer") {
+                    RecapSourceActionsFooter(
+                        mediaType = mediaType,
+                        unit = unit,
+                        page = page,
+                        currentProgress = currentProgress,
+                        pageSource = pageSource,
+                        isGenerating = isGenerating,
+                        hasPrebuiltLibraryEntry = hasPrebuiltLibraryEntry,
+                        onRegeneratePage = onRegeneratePage,
+                        onRebuildSeason = onRebuild,
+                        onCheckPrebuiltLibrary = onCheckPrebuiltLibrary,
+                        onUsePrebuiltLibrary = onUsePrebuiltLibrary,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
+                    )
                 }
             }
 
@@ -1641,7 +1669,6 @@ private fun JournalBeatRevealCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EpisodeMemoryFooterCard(
     memory: EpisodeMemoryEntity?,
@@ -1650,15 +1677,58 @@ private fun EpisodeMemoryFooterCard(
     onSave: (rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptics = LocalHapticFeedback.current
+    val memoryToken = Triple(memory?.unitId, memory?.pageUnitNumber, memory?.updatedAt)
     var expanded by remember { mutableStateOf(false) }
-    var rating by remember(memory?.rating10) { mutableStateOf(memory?.rating10) }
-    var tag by remember(memory?.reactionTag) { mutableStateOf(memory?.reactionTag) }
-    var noteDraft by remember(memory?.noteText) { mutableStateOf(memory?.noteText.orEmpty()) }
-    val hasContent = memory != null && (memory.rating10 != null || !memory.reactionTag.isNullOrBlank() || memory.noteText.isNotBlank())
+    var rating by remember(memoryToken) { mutableStateOf(memory?.rating10) }
+    var tag by remember(memoryToken) { mutableStateOf(memory?.reactionTag?.takeIf { it.isNotBlank() }) }
+    var noteDraft by remember(memoryToken) { mutableStateOf(memory?.noteText.orEmpty()) }
+    var isNoteFocused by remember { mutableStateOf(false) }
+
+    val savedRating = memory?.rating10
+    val savedTag = memory?.reactionTag?.takeIf { it.isNotBlank() }
+    val savedNote = memory?.noteText?.trim().orEmpty()
+    val maxNoteLen = remember(savedNote) { maxOf(200, savedNote.length) }
+    val hasContent = memory != null && (savedRating != null || savedTag != null || savedNote.isNotEmpty())
+    val isDirty = rating != savedRating || tag != savedTag || noteDraft.trim() != savedNote
+
     val watchedAgo = remember(loggedAtMs) {
         if (loggedAtMs != null && loggedAtMs > 0L) {
             DateUtils.getRelativeTimeSpanString(loggedAtMs).toString()
         } else ""
+    }
+
+    val collapsedPreview = remember(savedRating, savedTag, savedNote) {
+        buildAnnotatedString {
+            var needsDot = false
+            if (savedRating != null) {
+                pushStyle(SpanStyle(color = ChampagneGold, fontWeight = FontWeight.Bold))
+                append("★ $savedRating/10")
+                pop()
+                needsDot = true
+            }
+            if (savedTag != null) {
+                if (needsDot) {
+                    pushStyle(SpanStyle(color = TextTertiary))
+                    append(" · ")
+                    pop()
+                }
+                pushStyle(SpanStyle(color = FrostCyan, fontWeight = FontWeight.Medium))
+                append(savedTag)
+                pop()
+                needsDot = true
+            }
+            if (savedNote.isNotEmpty()) {
+                if (needsDot) {
+                    pushStyle(SpanStyle(color = TextTertiary))
+                    append(" · ")
+                    pop()
+                }
+                pushStyle(SpanStyle(color = TextSecondary))
+                append("\"$savedNote\"")
+                pop()
+            }
+        }
     }
 
     Surface(
@@ -1666,7 +1736,11 @@ private fun EpisodeMemoryFooterCard(
         color = OnyxRaised,
         border = BorderStroke(
             1.dp,
-            if (hasContent) FrostCyan.copy(alpha = 0.25f) else GlassBorder
+            when {
+                isDirty && expanded -> FrostCyan.copy(alpha = 0.42f)
+                hasContent -> FrostCyan.copy(alpha = 0.24f)
+                else -> GlassBorder
+            }
         ),
         modifier = modifier
             .fillMaxWidth()
@@ -1674,6 +1748,7 @@ private fun EpisodeMemoryFooterCard(
             .testTag("ep_memory_footer_card")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            // Header + optional single-line collapsed summary preview
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1685,42 +1760,65 @@ private fun EpisodeMemoryFooterCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = if (hasContent) Icons.Rounded.EditNote else Icons.Rounded.BookmarkBorder,
                         contentDescription = null,
                         tint = if (hasContent) FrostCyan else TextTertiary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(17.dp)
                     )
-                    Text(
-                        text = if (isMovieUnit) "My Movie Memory" else "My Ep Memory",
-                        color = if (hasContent) PureWhite else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (memory?.rating10 != null) {
-                        Text(
-                            text = "★ ${memory.rating10}/10",
-                            color = ChampagneGold,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    if (!memory?.reactionTag.isNullOrBlank()) {
-                        Text(
-                            text = "· ${memory?.reactionTag}",
-                            color = FrostCyan,
-                            fontSize = 11.sp
-                        )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = if (isMovieUnit) "My Movie Memory" else "My Ep Memory",
+                                color = if (hasContent) PureWhite else TextSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            if (isDirty && !expanded) {
+                                Text(
+                                    text = "· Unsaved",
+                                    color = ChampagneGold,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        if (!expanded) {
+                            if (hasContent) {
+                                Text(
+                                    text = collapsedPreview,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else {
+                                Text(
+                                    text = "Tap to add rating or thought",
+                                    color = TextTertiary,
+                                    fontSize = 10.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (watchedAgo.isNotBlank() && !expanded) {
+                    if (watchedAgo.isNotBlank() && !expanded && !hasContent) {
                         Text(
                             text = watchedAgo,
                             color = TextTertiary,
@@ -1732,7 +1830,7 @@ private fun EpisodeMemoryFooterCard(
                         imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                         contentDescription = if (expanded) "Collapse memory" else "Expand memory",
                         tint = TextTertiary,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -1744,137 +1842,683 @@ private fun EpisodeMemoryFooterCard(
                         .padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (watchedAgo.isNotBlank()) {
+                    // Calm human-friendly privacy & sync caption
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
-                            text = "Logged $watchedAgo · shared across all 4 recap streams",
+                            text = if (watchedAgo.isNotBlank()) "Watched $watchedAgo · Personal & private" else "Personal & private",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Synced across EN/HING & Full/Safe",
                             color = TextTertiary,
-                            fontSize = 10.5.sp
+                            fontSize = 10.sp
                         )
                     }
 
-                    // 1–10 compact rating row
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items((1..10).toList(), key = { it }) { score ->
-                            val selected = rating == score
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        rating = if (selected) null else score
-                                    },
-                                contentAlignment = Alignment.Center
+                    // 1–10 Rating Selector (2×5 balanced grid — zero clipping on narrow phones)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Your Rating",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (rating != null) "$rating / 10" else "Tap to rate",
+                                color = if (rating != null) ChampagneGold else TextTertiary,
+                                fontSize = 11.sp,
+                                fontWeight = if (rating != null) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                        listOf(1..5, 6..10).forEach { rowScores ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (selected) ChampagneGoldSoft else GlassFillBright,
-                                    border = BorderStroke(
-                                        0.75.dp,
-                                        if (selected) ChampagneGold.copy(alpha = 0.55f) else GlassBorder
-                                    ),
-                                    modifier = Modifier.size(30.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "$score",
-                                            color = if (selected) ChampagneGold else TextSecondary,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
+                                rowScores.forEach { score ->
+                                    val selected = rating == score
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                rating = if (selected) null else score
+                                            }
+                                            .testTag("ep_memory_rating_$score"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) ChampagneGoldSoft else GlassFillBright,
+                                            border = BorderStroke(
+                                                0.85.dp,
+                                                if (selected) ChampagneGold.copy(alpha = 0.62f) else GlassBorder
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = "$score",
+                                                    color = if (selected) ChampagneGold else TextSecondary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Reaction tags
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        REACTION_TAGS.forEach { label ->
-                            val selected = tag == label
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { tag = if (selected) null else label },
-                                contentAlignment = Alignment.Center
+                    // Balanced 3×2 mood / reaction chips (zero orphan wrapping)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        REACTION_TAGS.chunked(3).forEach { rowTags ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
-                                    border = BorderStroke(
-                                        0.75.dp,
-                                        if (selected) FrostCyan.copy(alpha = 0.45f) else GlassBorder
-                                    )
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (selected) FrostCyan else TextSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
+                                rowTags.forEach { label ->
+                                    val selected = tag == label
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                tag = if (selected) null else label
+                                            }
+                                            .testTag("ep_memory_tag_${label.lowercase()}"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                            border = BorderStroke(
+                                                0.85.dp,
+                                                if (selected) FrostCyan.copy(alpha = 0.5f) else GlassBorder
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(36.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = label,
+                                                    color = if (selected) FrostCyan else TextSecondary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // 1–2 line personal note
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(VoidBlack.copy(alpha = 0.55f))
-                            .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 11.dp, vertical = 9.dp)
-                    ) {
-                        if (noteDraft.isEmpty()) {
-                            Text(
-                                text = "One quick thought from this episode...",
-                                color = TextTertiary,
-                                fontSize = 12.sp
+                    // 1–2 line personal note with focus border + gentle near-limit char counter
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(VoidBlack.copy(alpha = 0.58f))
+                                .border(
+                                    width = if (isNoteFocused) 1.dp else 0.75.dp,
+                                    color = if (isNoteFocused) FrostCyan.copy(alpha = 0.55f) else GlassBorder,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            if (noteDraft.isEmpty()) {
+                                Text(
+                                    text = "One quick thought from this episode…",
+                                    color = TextTertiary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = noteDraft,
+                                onValueChange = { noteDraft = it.take(maxNoteLen) },
+                                textStyle = TextStyle(color = TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp),
+                                cursorBrush = SolidColor(FrostCyan),
+                                maxLines = 3,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { isNoteFocused = it.isFocused }
+                                    .testTag("ep_memory_note_input")
                             )
                         }
-                        BasicTextField(
-                            value = noteDraft,
-                            onValueChange = { noteDraft = it.take(400) },
-                            textStyle = TextStyle(color = TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp),
-                            cursorBrush = SolidColor(FrostCyan),
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth().testTag("ep_memory_note_input")
-                        )
+                        if (noteDraft.length >= 150) {
+                            Text(
+                                text = "${noteDraft.length}/$maxNoteLen",
+                                color = if (noteDraft.length >= maxNoteLen) ChampagneGold else TextTertiary,
+                                fontSize = 10.sp,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.fillMaxWidth().padding(end = 2.dp)
+                            )
+                        }
                     }
 
+                    // Explicit save states: Unsaved -> Save Memory | Saved & clean -> Saved ✓ + Clear
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Surface(
-                            onClick = {
-                                onSave(rating, tag, noteDraft)
-                                expanded = false
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            color = FrostCyan.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.45f)),
-                            modifier = Modifier.heightIn(min = 38.dp).testTag("ep_memory_save_button")
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                                contentAlignment = Alignment.Center
+                        if (hasContent && !isDirty) {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSave(null, null, "")
+                                    }
+                                    .padding(horizontal = 8.dp)
+                                    .testTag("ep_memory_clear_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Clear memory",
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(14.dp)
+                                )
                                 Text(
-                                    text = "Save Memory",
-                                    color = FrostCyan,
+                                    text = "Clear",
+                                    color = TextTertiary,
                                     fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+
+                        when {
+                            isDirty -> {
+                                Surface(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onSave(rating, tag, noteDraft.trim())
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = FrostCyan.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ep_memory_save_button")
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Save Memory",
+                                            color = FrostCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                            hasContent -> {
+                                Row(
+                                    modifier = Modifier
+                                        .padding(horizontal = 6.dp, vertical = 12.dp)
+                                        .testTag("ep_memory_saved_indicator"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Memory saved",
+                                        tint = CompletedMint.copy(alpha = 0.9f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Saved",
+                                        color = CompletedMint.copy(alpha = 0.9f),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            else -> {
+                                Text(
+                                    text = "Not saved yet",
+                                    color = TextTertiary,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp)
                                 )
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Calm dark-luxury footer replacing the detached `Rebuild pages` button.
+ * Displays source provenance (`AI Recap` vs future `Library Recap`) and opens a compact
+ * scope-clear bottom sheet for `Regenerate Ep X` vs `Rebuild season`.
+ */
+@Composable
+private fun RecapSourceActionsFooter(
+    mediaType: String,
+    unit: SeasonUnitEntity?,
+    page: EpisodeRecapPageEntity,
+    currentProgress: Int,
+    pageSource: RecapPageSource,
+    isGenerating: Boolean,
+    hasPrebuiltLibraryEntry: Boolean,
+    onRegeneratePage: () -> Unit,
+    onRebuildSeason: () -> Unit,
+    onCheckPrebuiltLibrary: (((Boolean) -> Unit) -> Unit)?,
+    onUsePrebuiltLibrary: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    var showSheet by remember { mutableStateOf(false) }
+    var sharedAvailableForSheet by remember(page.unitId, page.pageUnitNumber, hasPrebuiltLibraryEntry) {
+        mutableStateOf(hasPrebuiltLibraryEntry)
+    }
+    LaunchedEffect(showSheet, pageSource, page.unitId, page.pageUnitNumber) {
+        if (showSheet && pageSource == RecapPageSource.USER_OVERRIDDEN && onCheckPrebuiltLibrary != null) {
+            onCheckPrebuiltLibrary { available ->
+                sharedAvailableForSheet = available
+            }
+        } else if (!showSheet) {
+            sharedAvailableForSheet = hasPrebuiltLibraryEntry
+        }
+    }
+    val isMovie = mediaType.equals("movie", true)
+    val isPrint = com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)
+    val absNumber = (unit?.episodeOffset ?: 0) + page.pageUnitNumber
+    val shortTarget = when {
+        isMovie -> "Movie"
+        isPrint -> "Ch ${absNumber.toString().padStart(2, '0')}"
+        else -> "Ep ${absNumber.toString().padStart(2, '0')}"
+    }
+    val seasonLabel = when {
+        isMovie -> "Movie"
+        unit != null && unit.partNumber > 0 -> "S${unit.seasonNumber} · P${unit.partNumber}"
+        unit != null -> "S${unit.seasonNumber}"
+        else -> "Season"
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        HorizontalDivider(
+            color = GlassBorder.copy(alpha = 0.65f),
+            thickness = 0.75.dp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (pageSource == RecapPageSource.LIBRARY_PREBUILT) CompletedMint.copy(alpha = 0.8f)
+                            else FrostCyan.copy(alpha = 0.65f)
+                        )
+                )
+                Text(
+                    text = "${pageSource.footerPrefix} · $shortTarget",
+                    color = TextTertiary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Surface(
+                onClick = { if (!isGenerating) showSheet = true },
+                enabled = !isGenerating,
+                shape = RoundedCornerShape(999.dp),
+                color = GlassFillBright,
+                border = BorderStroke(0.85.dp, GlassBorder),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("recap_source_regenerate_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Recap options for $shortTarget",
+                        tint = if (isGenerating) TextTertiary else TextSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (isGenerating) "Updating…" else "Regenerate $shortTarget",
+                        color = if (isGenerating) TextTertiary else TextPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSheet) {
+        val eligibleWatched = if (isMovie) 1 else currentProgress.coerceAtLeast(page.pageUnitNumber)
+        val chunkSize = RecapChunkPlanner.chunkSizeFor(mediaType, mediaType)
+        val estimatedCalls = if (isMovie) 1 else ((eligibleWatched + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        RecapPageActionsSheet(
+            shortTarget = shortTarget,
+            seasonLabel = seasonLabel,
+            isMovie = isMovie,
+            estimatedSeasonCalls = estimatedCalls,
+            eligibleWatchedCount = eligibleWatched,
+            hasPrebuiltLibraryEntry = pageSource == RecapPageSource.USER_OVERRIDDEN && sharedAvailableForSheet,
+            onRegeneratePage = {
+                showSheet = false
+                onRegeneratePage()
+            },
+            onRebuildSeason = {
+                showSheet = false
+                onRebuildSeason()
+            },
+            onUsePrebuiltLibrary = onUsePrebuiltLibrary?.let { cb ->
+                {
+                    showSheet = false
+                    cb()
+                }
+            },
+            onDismiss = { showSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecapPageActionsSheet(
+    shortTarget: String,
+    seasonLabel: String,
+    isMovie: Boolean,
+    estimatedSeasonCalls: Int,
+    eligibleWatchedCount: Int,
+    hasPrebuiltLibraryEntry: Boolean,
+    onRegeneratePage: () -> Unit,
+    onRebuildSeason: () -> Unit,
+    onUsePrebuiltLibrary: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var confirmSeasonRebuild by remember { mutableStateOf(false) }
+    val callsText = if (estimatedSeasonCalls == 1) "1 call" else "$estimatedSeasonCalls calls"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Onyx,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .width(36.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(GlassBorder)
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp)
+                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Recap Actions",
+                    color = PureWhite,
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp
+                )
+                Text(
+                    text = if (isMovie) shortTarget else "$shortTarget · $seasonLabel",
+                    color = ChampagneGold,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Primary: Regenerate this page only
+            Surface(
+                onClick = onRegeneratePage,
+                shape = RoundedCornerShape(16.dp),
+                color = OnyxRaised,
+                border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 58.dp)
+                    .testTag("recap_sheet_regen_page_button")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = FrostCyan,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Regenerate this page ($shortTarget)",
+                            color = PureWhite,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Fresh AI rewrite · 1 call · replaces only $shortTarget",
+                            color = TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+            }
+
+            // Secondary: Rebuild season with inline confirmation
+            if (!isMovie) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = OnyxRaised,
+                    border = BorderStroke(
+                        1.dp,
+                        if (confirmSeasonRebuild) ChampagneGold.copy(alpha = 0.45f) else GlassBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("recap_sheet_rebuild_season_card")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 58.dp)
+                                .clickable { confirmSeasonRebuild = !confirmSeasonRebuild }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GridView,
+                                contentDescription = null,
+                                tint = ChampagneGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Rebuild season ($seasonLabel)",
+                                    color = PureWhite,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Re-generates $eligibleWatchedCount watched · $callsText",
+                                    color = TextSecondary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                        AnimatedVisibility(visible = confirmSeasonRebuild) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    onClick = { confirmSeasonRebuild = false },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = GlassFillBright,
+                                    border = BorderStroke(0.75.dp, GlassBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "Cancel",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    onClick = onRebuildSeason,
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = ChampagneGoldSoft,
+                                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("recap_sheet_confirm_rebuild_button")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "Confirm ($callsText)",
+                                            color = ChampagneGold,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Conditional hook for future pre-built GitHub Recap Library (hidden unless available)
+            if (hasPrebuiltLibraryEntry && onUsePrebuiltLibrary != null) {
+                Surface(
+                    onClick = onUsePrebuiltLibrary,
+                    shape = RoundedCornerShape(16.dp),
+                    color = OnyxRaised,
+                    border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .testTag("recap_sheet_use_library_button")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkBorder,
+                            contentDescription = null,
+                            tint = CompletedMint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Use Pre-Built Library",
+                                color = PureWhite,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Load curated recap · 0 AI calls",
+                                color = TextSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Reassurance micro-note
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = TextTertiary,
+                    modifier = Modifier.size(12.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Your My Ep Memory & Manual notes stay safe.",
+                    color = TextTertiary,
+                    fontSize = 11.sp
+                )
             }
         }
     }

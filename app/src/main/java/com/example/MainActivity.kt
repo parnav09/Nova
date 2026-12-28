@@ -145,8 +145,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Initialize private BYOK key store before ViewModels / UI check ApiConfigRegistry.
+        // Initialize private BYOK key store & recap source registry before ViewModels / UI load.
         com.example.data.remote.GeminiByokKeyStore.init(applicationContext)
+        com.example.ai.RecapSourceRegistry.init(applicationContext)
         // Must run before App Check, setContent, ViewModels, or any Firebase AI Logic call.
         com.example.platform.ensureFirebaseAppWithDiagnostics(applicationContext)
         com.example.platform.configureAppCheck(this, intent)
@@ -1186,6 +1187,9 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onTriggerRecap = { lang, spoilerMode, forceRestart ->
                         viewModel.startAiRecap(route.itemId, lang, forceRestart, spoilerMode)
                     },
+                    onRegenerateEpisodePage = { pageNum, lang, spoilerMode ->
+                        viewModel.regenerateEpisodePage(route.itemId, pageNum, lang, spoilerMode)
+                    },
                     onCancelRecap = { lang, spoilerMode ->
                         viewModel.cancelAiRecap(route.itemId, lang, spoilerMode)
                     },
@@ -1208,7 +1212,13 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onUpgradeLegacyBatch = {
                         viewModel.triggerLegacyRecapUpgrade(route.itemId, recapLang, recapSpoiler)
                     },
-                    onDismissRehydrationBanner = viewModel::dismissMediaRehydrationBanner
+                    onDismissRehydrationBanner = viewModel::dismissMediaRehydrationBanner,
+                    onCheckPrebuiltLibrary = { unitId, pageNum, lang, spoilerMode, onResult ->
+                        viewModel.checkSharedPageAvailability(route.itemId, unitId, pageNum, lang, spoilerMode, onResult)
+                    },
+                    onUsePrebuiltLibrary = { unitId, pageNum, lang, spoilerMode ->
+                        viewModel.restoreSharedLibraryPage(route.itemId, unitId, pageNum, lang, spoilerMode)
+                    }
                 )
             }
             is SubRoute.SuperTag -> {

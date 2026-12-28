@@ -184,6 +184,75 @@ fun GeminiByokKeyDialog(
                                     .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                val effectivePrimary = primaryDraft.trim().removePrefix("models/")
+                                    .ifBlank { BuildConfigApiConfigProvider.DEFAULT_GEMINI_PRIMARY_MODEL }
+                                val isFastPreset = effectivePrimary == BuildConfigApiConfigProvider.DEFAULT_GEMINI_PRIMARY_MODEL
+                                val isDeepPreset = effectivePrimary == BuildConfigApiConfigProvider.DEEP_QUALITY_MODEL
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        onClick = {
+                                            primaryDraft = ""
+                                            fallbackDraft = ""
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (isFastPreset) FrostCyan.copy(alpha = 0.14f) else Onyx,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isFastPreset) FrostCyan.copy(alpha = 0.55f) else GlassBorder
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("byok_preset_fast_chip")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Fast · Flash-Lite",
+                                                color = if (isFastPreset) FrostCyan else TextSecondary,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (isFastPreset) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            primaryDraft = BuildConfigApiConfigProvider.DEEP_QUALITY_MODEL
+                                            fallbackDraft = BuildConfigApiConfigProvider.DEFAULT_GEMINI_PRIMARY_MODEL
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (isDeepPreset) ChampagneGold.copy(alpha = 0.14f) else Onyx,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isDeepPreset) ChampagneGold.copy(alpha = 0.55f) else GlassBorder
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("byok_preset_deep_chip")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Deep · 3.6-Flash",
+                                                color = if (isDeepPreset) ChampagneGold else TextSecondary,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (isDeepPreset) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = "Primary model",
                                     color = TextSecondary,

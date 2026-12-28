@@ -185,7 +185,25 @@ fun SecretNotesScreen(
     onSelectUnit: (String) -> Unit = {},
     onSaveEpisodeMemory: (unitId: String, pageUnitNumber: Int, rating10: Int?, reactionTag: String?, noteText: String) -> Unit = { _, _, _, _, _ -> },
     onUpgradeLegacyBatch: () -> Unit = {},
-    onDismissRehydrationBanner: () -> Unit = {}
+    onDismissRehydrationBanner: () -> Unit = {},
+    onRegenerateEpisodePage: (
+        pageUnitNumber: Int,
+        RecapPromptConfig.RecapLanguage,
+        RecapPromptConfig.SpoilerMode
+    ) -> Unit = { _, _, _ -> },
+    onCheckPrebuiltLibrary: (
+        unitId: String,
+        pageUnitNumber: Int,
+        RecapPromptConfig.RecapLanguage,
+        RecapPromptConfig.SpoilerMode,
+        onResult: (Boolean) -> Unit
+    ) -> Unit = { _, _, _, _, cb -> cb(false) },
+    onUsePrebuiltLibrary: (
+        unitId: String,
+        pageUnitNumber: Int,
+        RecapPromptConfig.RecapLanguage,
+        RecapPromptConfig.SpoilerMode
+    ) -> Unit = { _, _, _, _ -> }
 ) {
     var mode by remember { mutableStateOf(com.example.ui.components.NotesMode.MANUAL) }
     var selectedLang by remember(initialLang) { mutableStateOf(initialLang) }
@@ -610,6 +628,18 @@ fun SecretNotesScreen(
                     onUpgradeLegacyBatch = onUpgradeLegacyBatch,
                     onDismissRehydrationBanner = onDismissRehydrationBanner,
                     onActivePageLabelChanged = { activeJournalPageLabel = it },
+                    onRegenerateEpisodePage = { pageNum ->
+                        onRegenerateEpisodePage(pageNum, selectedLang, selectedSpoilerMode)
+                    },
+                    onCheckPrebuiltLibrary = { unitId, pageNum, onResult ->
+                        onCheckPrebuiltLibrary(unitId, pageNum, selectedLang, selectedSpoilerMode, onResult)
+                    },
+                    onUsePrebuiltLibrary = { pageNum ->
+                        val unitId = activeUnit?.unitId ?: episodePages.firstOrNull { it.pageUnitNumber == pageNum }?.unitId.orEmpty()
+                        if (unitId.isNotBlank()) {
+                            onUsePrebuiltLibrary(unitId, pageNum, selectedLang, selectedSpoilerMode)
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }

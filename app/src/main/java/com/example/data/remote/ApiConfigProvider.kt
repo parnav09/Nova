@@ -25,6 +25,12 @@ interface ApiConfigProvider {
     val geminiBaseUrl: String
     val geminiPrimaryModel: String
     val geminiFallbackModel: String
+
+    /** Optional Supabase shared recap backend (public URL + publishable/anon key ONLY). */
+    val supabaseUrl: String
+    val supabaseAnonKey: String
+    val hasSupabaseConfig: Boolean
+        get() = supabaseUrl.startsWith("https://", ignoreCase = true) && supabaseAnonKey.length >= 20
 }
 
 /**
@@ -36,6 +42,7 @@ object GeminiByokKeyStore {
     private const val KEY_GEMINI_BYOK = "gemini_api_key_byok"
     private const val KEY_GEMINI_PRIMARY_MODEL = "gemini_primary_model_override"
     private const val KEY_GEMINI_FALLBACK_MODEL = "gemini_fallback_model_override"
+    private const val KEY_MODEL_COOLDOWNS_JSON = "gemini_model_cooldowns_json"
 
     @Volatile
     private var cachedCustomKey: String = ""
@@ -46,11 +53,20 @@ object GeminiByokKeyStore {
     @Volatile
     private var cachedFallbackModelOverride: String = ""
 
+    @Volatile
+    private var cachedCooldownsJson: String = ""
+
+    @Volatile
+    private var appPrefsContext: Context? = null
+
     fun init(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        appPrefsContext = appCtx
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         cachedCustomKey = prefs.getString(KEY_GEMINI_BYOK, null)?.trim().orEmpty()
         cachedPrimaryModelOverride = prefs.getString(KEY_GEMINI_PRIMARY_MODEL, null)?.trim().orEmpty()
         cachedFallbackModelOverride = prefs.getString(KEY_GEMINI_FALLBACK_MODEL, null)?.trim().orEmpty()
+        cachedCooldownsJson = prefs.getString(KEY_MODEL_COOLDOWNS_JSON, null)?.trim().orEmpty()
     }
 
     fun getCustomKey(context: Context? = null): String {
@@ -64,16 +80,26 @@ object GeminiByokKeyStore {
     fun saveCustomKey(context: Context, rawKey: String) {
         val cleaned = rawKey.trim()
         cachedCustomKey = cleaned
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val appCtx = context.applicationContext
+        appPrefsContext = appCtx
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
             if (cleaned.isEmpty()) remove(KEY_GEMINI_BYOK) else putString(KEY_GEMINI_BYOK, cleaned)
+            remove(KEY_MODEL_COOLDOWNS_JSON)
         }.apply()
+        cachedCooldownsJson = ""
     }
 
     fun clearCustomKey(context: Context) {
         cachedCustomKey = ""
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove(KEY_GEMINI_BYOK).apply()
+        cachedCooldownsJson = ""
+        val appCtx = context.applicationContext
+        appPrefsContext = appCtx
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .remove(KEY_GEMINI_BYOK)
+            .remove(KEY_MODEL_COOLDOWNS_JSON)
+            .apply()
     }
 
     fun getPrimaryModelOverride(context: Context? = null): String {
@@ -97,13 +123,43 @@ object GeminiByokKeyStore {
         val cleanFallback = fallbackModel.trim().removePrefix("models/")
         cachedPrimaryModelOverride = cleanPrimary
         cachedFallbackModelOverride = cleanFallback
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedCooldownsJson = ""
+        val appCtx = context.applicationContext
+        appPrefsContext = appCtx
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
             if (cleanPrimary.isEmpty()) remove(KEY_GEMINI_PRIMARY_MODEL)
             else putString(KEY_GEMINI_PRIMARY_MODEL, cleanPrimary)
             if (cleanFallback.isEmpty()) remove(KEY_GEMINI_FALLBACK_MODEL)
             else putString(KEY_GEMINI_FALLBACK_MODEL, cleanFallback)
+            remove(KEY_MODEL_COOLDOWNS_JSON)
         }.apply()
+    }
+
+    fun getModelCooldownsJson(context: Context? = null): String {
+        val ctx = context?.applicationContext ?: appPrefsContext
+        if (ctx != null && cachedCooldownsJson.isEmpty()) {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            cachedCooldownsJson = prefs.getString(KEY_MODEL_COOLDOWNS_JSON, null)?.trim().orEmpty()
+        }
+        return cachedCooldownsJson
+    }
+
+    fun saveModelCooldownsJson(json: String, context: Context? = null) {
+        cachedCooldownsJson = json
+        val ctx = context?.applicationContext ?: appPrefsContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().apply {
+            if (json.isBlank() || json == "{}") remove(KEY_MODEL_COOLDOWNS_JSON)
+            else putString(KEY_MODEL_COOLDOWNS_JSON, json)
+        }.apply()
+    }
+
+    fun clearModelCooldowns(context: Context? = null) {
+        cachedCooldownsJson = ""
+        val ctx = context?.applicationContext ?: appPrefsContext ?: return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .remove(KEY_MODEL_COOLDOWNS_JSON)
+            .apply()
     }
 
     fun hasCustomKey(context: Context? = null): Boolean = getCustomKey(context).isNotBlank()
@@ -158,11 +214,25 @@ class BuildConfigApiConfigProvider : ApiConfigProvider {
     override val geminiFallbackModel: String
         get() = GeminiByokKeyStore.getFallbackModelOverride().ifBlank { DEFAULT_GEMINI_FALLBACK_MODEL }
 
+    override val supabaseUrl: String
+        get() = runCatching { BuildConfig.SUPABASE_URL.trim().trimEnd('/') }
+            .getOrDefault("")
+            .takeIf { it.startsWith("https://", ignoreCase = true) && !it.contains("your-project-ref", ignoreCase = true) }
+            .orEmpty()
+
+    override val supabaseAnonKey: String
+        get() = runCatching { BuildConfig.SUPABASE_ANON_KEY.trim() }
+            .getOrDefault("")
+            .takeIf { it.isNotBlank() && !it.startsWith("MY_", ignoreCase = true) && !it.contains("your-supabase-anon-key", ignoreCase = true) }
+            .orEmpty()
+
     companion object {
         const val DEFAULT_ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-        const val DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-3.6-flash"
-        const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        // Flash-Lite verified fast (~1.4–2.8s) with zero Hinglish rewrites; 3.6-flash stays available as fallback / Deep Quality option.
+        const val DEFAULT_GEMINI_PRIMARY_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-3.6-flash"
+        const val DEEP_QUALITY_MODEL = "gemini-3.6-flash"
     }
 }
 

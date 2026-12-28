@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - nova-v2-audit-fixes
+    paths-ignore:
+      - 'docs/nova-recap-library/**'
+      - 'supabase/**'
   workflow_dispatch:
 
 concurrency:
@@ -86,6 +89,8 @@ jobs:
       - name: Build Debug APK (v2.0.0)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: ./gradlew :app:assembleDebug --no-daemon
 
       - name: Copy APK with distinct v2 name

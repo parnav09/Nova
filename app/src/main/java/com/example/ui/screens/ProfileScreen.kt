@@ -973,12 +973,19 @@ fun ProfileScreen(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
+                        val activePrimaryModel = com.example.data.remote.ApiConfigRegistry.current.geminiPrimaryModel
+                        val modelProfileLabel = when (activePrimaryModel) {
+                            com.example.data.remote.BuildConfigApiConfigProvider.DEFAULT_GEMINI_PRIMARY_MODEL -> "Fast · flash-lite"
+                            com.example.data.remote.BuildConfigApiConfigProvider.DEEP_QUALITY_MODEL -> "Deep · 3.6-flash"
+                            else -> activePrimaryModel
+                        }
+                        val keyStatusLabel = when {
+                            hasCustomByokKey -> "Custom key · $maskedCustomByokKey"
+                            hasGeminiKey -> "Built-in build key active"
+                            else -> "Not configured — add a key to enable AI Recaps"
+                        }
                         Text(
-                            text = when {
-                                hasCustomByokKey -> "Custom key · $maskedCustomByokKey"
-                                hasGeminiKey -> "Built-in build key active"
-                                else -> "Not configured — add a key to enable AI Recaps"
-                            },
+                            text = if (hasGeminiKey) "$keyStatusLabel · $modelProfileLabel" else keyStatusLabel,
                             color = if (hasGeminiKey) TextTertiary else ChampagneGold,
                             fontSize = 11.sp
                         )

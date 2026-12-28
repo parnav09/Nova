@@ -32,9 +32,8 @@ class RecapQueueWorker(
         val repo = NovaRepository(db, db.novaDao())
         val nextDelayMs = RecapQueueCoordinator.drainQueue(repo, appContext = applicationContext)
         if (nextDelayMs != null && nextDelayMs > 0L) {
-            scheduleDrain(
+            scheduleFollowUp(
                 context = applicationContext,
-                replaceExisting = false,
                 initialDelayMs = nextDelayMs
             )
         }
@@ -59,6 +58,24 @@ class RecapQueueWorker(
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
                 if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                req
+            )
+        }
+
+        private fun scheduleFollowUp(
+            context: Context,
+            initialDelayMs: Long
+        ) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = OneTimeWorkRequestBuilder<RecapQueueWorker>()
+                .setConstraints(constraints)
+                .setInitialDelay(initialDelayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                UNIQUE_WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
                 req
             )
         }

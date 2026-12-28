@@ -589,7 +589,11 @@ fun AiRecapPanel(
     onOpenFullCast: (() -> Unit)? = null,
     onUpgradeLegacyBatch: () -> Unit = {},
     onDismissRehydrationBanner: () -> Unit = {},
-    onActivePageLabelChanged: ((String) -> Unit)? = null
+    onActivePageLabelChanged: ((String) -> Unit)? = null,
+    onRegenerateEpisodePage: ((pageUnitNumber: Int) -> Unit)? = null,
+    hasPrebuiltLibraryEntry: ((pageUnitNumber: Int) -> Boolean) = { false },
+    onCheckPrebuiltLibrary: ((unitId: String, pageUnitNumber: Int, onResult: (Boolean) -> Unit) -> Unit)? = null,
+    onUsePrebuiltLibrary: ((pageUnitNumber: Int) -> Unit)? = null
 ) {
     val isMovie = mediaType.equals("movie", ignoreCase = true)
     val unitWord = when {
@@ -884,9 +888,24 @@ fun AiRecapPanel(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (!isAuthIssue && isPausedJob && activeJob != null) {
+                                Text(
+                                    text = "Continue",
+                                    color = FrostCyan,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onContinueJob(activeJob.jobId) }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        .testTag("recap_paused_continue_button")
+                                )
+                            }
                             Text(
                                 text = if (isAuthIssue) "Key" else "Inbox",
-                                color = FrostCyan,
+                                color = if (!isAuthIssue && isPausedJob) TextSecondary else FrostCyan,
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -987,6 +1006,10 @@ fun AiRecapPanel(
                 onSaveEpisodeMemory = onSaveEpisodeMemory,
                 onOpenFullCast = onOpenFullCast,
                 onRebuild = { onTriggerRecap(true) },
+                onRegeneratePage = onRegenerateEpisodePage,
+                hasPrebuiltLibraryEntry = hasPrebuiltLibraryEntry,
+                onCheckPrebuiltLibrary = onCheckPrebuiltLibrary,
+                onUsePrebuiltLibrary = onUsePrebuiltLibrary,
                 onDismissRehydrationBanner = onDismissRehydrationBanner,
                 onOpenSystemHealth = onOpenSystemHealth,
                 onActivePageLabelChanged = onActivePageLabelChanged,

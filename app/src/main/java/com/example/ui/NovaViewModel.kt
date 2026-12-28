@@ -919,6 +919,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         GeminiByokKeyStore.init(application)
+        com.example.ai.RecapSourceRegistry.init(application)
         refreshGeminiKeyState()
         viewModelScope.launch {
             // Hydrate saved settings silently
@@ -4913,6 +4914,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveGeminiModelOverrides(primaryModel: String, fallbackModel: String) {
         GeminiByokKeyStore.saveModelOverrides(getApplication(), primaryModel, fallbackModel)
+        com.example.ai.RecapQueueCoordinator.clearModelCooldowns(getApplication())
         refreshGeminiKeyState()
         showToast("Gemini model settings updated", accent = CompletedMint)
     }
@@ -4975,7 +4977,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         forceRestart: Boolean = false,
         spoilerMode: com.example.ai.RecapPromptConfig.SpoilerMode = com.example.ai.RecapPromptConfig.SpoilerMode.FULL
     ) {
-        if (!ApiConfigRegistry.current.hasGeminiApiKey) {
+        val hasGeminiKey = ApiConfigRegistry.current.hasGeminiApiKey
+        val canTrySharedFirst = !forceRestart && com.example.ai.SharedRecapClient.isConfigured()
+        if (!hasGeminiKey && !canTrySharedFirst) {
             _recapUiState.value = com.example.ui.components.RecapUiState(
                 isGenerating = false,
                 activeItemId = itemId,
@@ -5011,6 +5015,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 _recapUiState.value = _recapUiState.value.copy(
                     errorMessage = "Log at least $unitWord 1 before generating a recap."
                 )
+                return@launch
+            }
+            if (canTrySharedFirst) {
+                val satisfied = com.example.ai.RecapQueueCoordinator.trySharedCacheFastLane(
+                    context = getApplication(),
+                    repo = repo,
+                    work = work,
+                    language = language,
+                    spoilerMode = spoilerMode,
+                    forceRebuild = false
+                )
+                if (satisfied) {
+                    val storageKey = com.example.ai.RecapPromptConfig.storageKeyFor(language, spoilerMode)
+                    repo.resolveRecapHealthCard(work.workId, storageKey, NovaTextUtils.utcNowMs())
+                    return@launch
+                }
+            }
+            if (!ApiConfigRegistry.current.hasGeminiApiKey) {
+                _recapUiState.value = com.example.ui.components.RecapUiState(
+                    isGenerating = false,
+                    activeItemId = itemId,
+                    activeLanguage = language,
+                    activeSpoilerMode = spoilerMode,
+                    errorMessage = "Gemini API key not configured. Add one in Profile → AI Recaps."
+                )
+                openByokDialog()
                 return@launch
             }
             com.example.ai.RecapQueueCoordinator.enqueueManualRecap(
@@ -5089,8 +5119,169 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         noteText: String
     ) {
         viewModelScope.launch {
+            val isClearing = rating10 == null && reactionTag.isNullOrBlank() && noteText.isBlank()
+            val previous = if (isClearing) {
+                repo.getEpisodeMemoriesForWork(workId)
+                    .firstOrNull { it.unitId == unitId && it.pageUnitNumber == pageUnitNumber }
+            } else null
             repo.saveEpisodeMemory(workId, unitId, pageUnitNumber, rating10, reactionTag, noteText)
-            showToast("Memory saved", accent = CompletedMint)
+            if (isClearing && previous != null) {
+                showToast(
+                    message = "Memory cleared",
+                    actionLabel = "Undo",
+                    isUndo = true,
+                    accent = com.example.ui.theme.ChampagneGold,
+                    onAction = {
+                        viewModelScope.launch {
+                            repo.saveEpisodeMemory(
+                                workId = previous.workId,
+                                unitId = previous.unitId,
+                                pageUnitNumber = previous.pageUnitNumber,
+                                rating10 = previous.rating10,
+                                reactionTag = previous.reactionTag,
+                                noteText = previous.noteText
+                            )
+                            showToast("Memory restored", accent = CompletedMint)
+                        }
+                    }
+                )
+            } else if (!isClearing) {
+                showToast("Memory saved", accent = CompletedMint)
+            }
+        }
+    }
+
+    fun regenerateEpisodePage(
+        itemId: String,
+        pageUnitNumber: Int,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        spoilerMode: com.example.ai.RecapPromptConfig.SpoilerMode
+    ) {
+        if (!ApiConfigRegistry.current.hasGeminiApiKey) {
+            openByokDialog()
+            return
+        }
+        _recapActiveLang.value = language
+        _recapActiveSpoilerMode.value = spoilerMode
+        viewModelScope.launch {
+            val work = repo.getItemById(itemId) ?: return@launch
+            com.example.ai.RecapQueueCoordinator.enqueueSinglePageRegenerate(
+                context = getApplication(),
+                repo = repo,
+                work = work,
+                pageUnitNumber = pageUnitNumber,
+                language = language,
+                spoilerMode = spoilerMode,
+                toneOverride = _recapTone.value
+            )
+        }
+    }
+
+    /**
+     * Read-only Supabase lookup used ONLY when opening Recap Actions on a `USER_OVERRIDDEN` page
+     * to show `"Use Pre-Built Library"` only when a shared copy actually exists.
+     */
+    fun checkSharedPageAvailability(
+        itemId: String,
+        unitId: String,
+        pageUnitNumber: Int,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        spoilerMode: com.example.ai.RecapPromptConfig.SpoilerMode,
+        onResult: (Boolean) -> Unit
+    ) {
+        if (!com.example.ai.SharedRecapClient.isConfigured()) {
+            onResult(false)
+            return
+        }
+        val storageKey = com.example.ai.RecapPromptConfig.storageKeyFor(language, spoilerMode)
+        val localSource = com.example.ai.RecapSourceRegistry.getSource(itemId, unitId, pageUnitNumber, storageKey)
+        if (localSource != com.example.ai.RecapPageSource.USER_OVERRIDDEN) {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            val work = repo.getItemById(itemId)
+            val workKey = work?.let { com.example.ai.RecapIdentityKey.buildWorkKey(it.source, it.providerId) }
+            if (work == null || workKey == null) {
+                onResult(false)
+                return@launch
+            }
+            val unit = work.units.firstOrNull { it.unitId == unitId } ?: work.activeUnit
+            val unitKey = com.example.ai.RecapIdentityKey.buildUnitKey(
+                seasonNumber = unit?.seasonNumber ?: work.season,
+                partNumber = unit?.partNumber ?: work.partNumber,
+                unitId = unitId,
+                isMovie = work.isMovie
+            )
+            val streamKey = storageKey.trim().lowercase()
+                .takeIf { it in com.example.ai.RecapIdentityKey.ALLOWED_STREAM_KEYS } ?: "en"
+            val hit = com.example.ai.SharedRecapClient.fetchSingleSharedPage(
+                workKey = workKey,
+                unitKey = unitKey,
+                streamKey = streamKey,
+                pageUnitNumber = pageUnitNumber
+            )
+            onResult(hit != null)
+        }
+    }
+
+    /**
+     * Explicit user tap on `"Use Pre-Built Library"` — swaps only this single page back to
+     * `LIBRARY_PREBUILT`, leaving `My Ep Memory`, `Manual` notes, and all other pages untouched.
+     */
+    fun restoreSharedLibraryPage(
+        itemId: String,
+        unitId: String,
+        pageUnitNumber: Int,
+        language: com.example.ai.RecapPromptConfig.RecapLanguage,
+        spoilerMode: com.example.ai.RecapPromptConfig.SpoilerMode
+    ) {
+        if (!com.example.ai.SharedRecapClient.isConfigured()) return
+        val storageKey = com.example.ai.RecapPromptConfig.storageKeyFor(language, spoilerMode)
+        viewModelScope.launch {
+            val work = repo.getItemById(itemId) ?: return@launch
+            val workKey = com.example.ai.RecapIdentityKey.buildWorkKey(work.source, work.providerId) ?: return@launch
+            val unit = work.units.firstOrNull { it.unitId == unitId } ?: work.activeUnit
+            val unitKey = com.example.ai.RecapIdentityKey.buildUnitKey(
+                seasonNumber = unit?.seasonNumber ?: work.season,
+                partNumber = unit?.partNumber ?: work.partNumber,
+                unitId = unitId,
+                isMovie = work.isMovie
+            )
+            val streamKey = storageKey.trim().lowercase()
+                .takeIf { it in com.example.ai.RecapIdentityKey.ALLOWED_STREAM_KEYS } ?: "en"
+            val dto = com.example.ai.SharedRecapClient.fetchSingleSharedPage(
+                workKey = workKey,
+                unitKey = unitKey,
+                streamKey = streamKey,
+                pageUnitNumber = pageUnitNumber
+            ) ?: run {
+                showToast("Shared copy not available", accent = FrostCyan)
+                return@launch
+            }
+            val nowMs = NovaTextUtils.utcNowMs()
+            val genId = (repo.getRecapJob(work.workId, storageKey)?.generationId ?: 0L) + 1L
+            val entity = com.example.ai.SharedRecapClient.publicJsonToEntity(
+                workId = work.workId,
+                unitId = unitId,
+                storageKey = storageKey,
+                generationId = genId,
+                nowMs = nowMs,
+                dto = dto
+            )
+            val written = repo.commitSharedLibraryPagesAtomic(
+                workId = work.workId,
+                unitId = unitId,
+                storageKey = storageKey,
+                pages = listOf(entity),
+                targetCountSnapshot = maxOf(pageUnitNumber, work.primaryProgress),
+                allowOverwriteUserOverride = true,
+                nowMs = nowMs,
+                appContext = getApplication()
+            )
+            if (written.isNotEmpty()) {
+                showToast("Restored from Library", accent = CompletedMint)
+            }
         }
     }
 

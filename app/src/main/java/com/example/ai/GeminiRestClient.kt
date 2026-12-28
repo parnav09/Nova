@@ -39,7 +39,8 @@ data class GeminiGenerationResult(
     val modelUsed: String,
     val usage: GeminiUsageStats = GeminiUsageStats(),
     val thinkingConfigState: String = "na",
-    val httpDurationMs: Long = 0L
+    val httpDurationMs: Long = 0L,
+    val finishReason: String = "UNKNOWN"
 )
 
 /**
@@ -174,6 +175,7 @@ class GeminiRestClient(
                         message = "Gemini returned an empty or blocked response for this chunk."
                     )
                 val usage = extractUsageStats(rawBody)
+                val finishReason = extractFinishReason(rawBody)
                 val thinkingState = when {
                     tryThinkingConfig -> "applied"
                     wasThinkingStripped -> "stripped"
@@ -185,7 +187,8 @@ class GeminiRestClient(
                     modelUsed = cleanModel,
                     usage = usage,
                     thinkingConfigState = thinkingState,
-                    httpDurationMs = elapsedMs
+                    httpDurationMs = elapsedMs,
+                    finishReason = finishReason
                 )
             }
             if (!retryWithoutThinking) break
@@ -275,6 +278,16 @@ class GeminiRestClient(
         }
     }
 
+    private fun extractFinishReason(responseBody: String): String {
+        return try {
+            val candidates = JSONObject(responseBody).optJSONArray("candidates") ?: return "UNKNOWN"
+            if (candidates.length() == 0) return "UNKNOWN"
+            candidates.optJSONObject(0)?.optString("finishReason", "")?.trim()?.ifBlank { "UNKNOWN" } ?: "UNKNOWN"
+        } catch (_: Exception) {
+            "UNKNOWN"
+        }
+    }
+
     private fun extractUsageStats(responseBody: String): GeminiUsageStats {
         return try {
             val usage = JSONObject(responseBody).optJSONObject("usageMetadata") ?: return GeminiUsageStats()
@@ -293,12 +306,120 @@ class GeminiRestClient(
         val fetchedAtMs: Long
     )
 
+    data class ModelCooldownEntry(
+        val untilMs: Long,
+        val fallbackModel: String,
+        val reason: String
+    )
+
     companion object {
         private const val MODEL_CACHE_TTL_MS = 6L * 3_600_000L
+        const val COOLDOWN_TIMEOUT_OR_SERVER_MS = 20L * 60_000L
+        const val COOLDOWN_RATE_LIMIT_MS = 10L * 60_000L
         private val KEY_REDACT_REGEX = Regex("AIza[0-9A-Za-z_\\-]{10,}")
         private val GEMINI_VERSION_REGEX = Regex("^gemini-(\\d+)(?:\\.(\\d+))?")
         private val cachedModelsByKey = java.util.concurrent.ConcurrentHashMap<String, CachedModelList>()
         private val thinkingRejectedModels = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val cooldownLock = Any()
+        private val modelCooldowns = java.util.concurrent.ConcurrentHashMap<String, ModelCooldownEntry>()
+        @Volatile
+        private var cooldownsLoadedFromPrefs = false
+
+        private fun cooldownKey(baseUrl: String, model: String): String =
+            "${baseUrl.trimEnd('/')}|${model.trim().removePrefix("models/").lowercase()}"
+
+        private fun ensureCooldownsLoaded() {
+            if (cooldownsLoadedFromPrefs) return
+            synchronized(cooldownLock) {
+                if (cooldownsLoadedFromPrefs) return
+                val raw = com.example.data.remote.GeminiByokKeyStore.getModelCooldownsJson()
+                val now = System.currentTimeMillis()
+                if (raw.isNotBlank()) {
+                    runCatching {
+                        val obj = JSONObject(raw)
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val entry = obj.optJSONObject(k) ?: continue
+                            val until = entry.optLong("untilMs", 0L)
+                            val fallback = entry.optString("fallbackModel", "").trim()
+                            val reason = entry.optString("reason", "").trim()
+                            if (until > now && fallback.isNotEmpty()) {
+                                modelCooldowns[k] = ModelCooldownEntry(until, fallback, reason)
+                            }
+                        }
+                    }
+                }
+                cooldownsLoadedFromPrefs = true
+            }
+        }
+
+        private fun persistCooldownsLocked() {
+            val now = System.currentTimeMillis()
+            val out = JSONObject()
+            val iterator = modelCooldowns.entries.iterator()
+            while (iterator.hasNext()) {
+                val (k, v) = iterator.next()
+                if (v.untilMs <= now) {
+                    iterator.remove()
+                } else {
+                    out.put(
+                        k,
+                        JSONObject()
+                            .put("untilMs", v.untilMs)
+                            .put("fallbackModel", v.fallbackModel)
+                            .put("reason", v.reason)
+                    )
+                }
+            }
+            com.example.data.remote.GeminiByokKeyStore.saveModelCooldownsJson(out.toString())
+        }
+
+        fun getActiveCooldown(baseUrl: String, model: String): ModelCooldownEntry? {
+            ensureCooldownsLoaded()
+            val key = cooldownKey(baseUrl, model)
+            val entry = modelCooldowns[key] ?: return null
+            if (entry.untilMs <= System.currentTimeMillis()) {
+                synchronized(cooldownLock) {
+                    modelCooldowns.remove(key)
+                    persistCooldownsLocked()
+                }
+                return null
+            }
+            return entry
+        }
+
+        fun recordModelCooldown(baseUrl: String, model: String, fallbackModel: String, reason: String, ttlMs: Long) {
+            val cleanFallback = fallbackModel.trim().removePrefix("models/")
+            if (cleanFallback.isEmpty()) return
+            ensureCooldownsLoaded()
+            val key = cooldownKey(baseUrl, model)
+            synchronized(cooldownLock) {
+                modelCooldowns[key] = ModelCooldownEntry(
+                    untilMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(60_000L),
+                    fallbackModel = cleanFallback,
+                    reason = reason
+                )
+                persistCooldownsLocked()
+            }
+        }
+
+        fun clearModelCooldown(baseUrl: String, model: String) {
+            ensureCooldownsLoaded()
+            val key = cooldownKey(baseUrl, model)
+            synchronized(cooldownLock) {
+                modelCooldowns.remove(key)
+                persistCooldownsLocked()
+            }
+        }
+
+        fun clearAllModelCooldowns() {
+            synchronized(cooldownLock) {
+                modelCooldowns.clear()
+                cooldownsLoadedFromPrefs = true
+                com.example.data.remote.GeminiByokKeyStore.clearModelCooldowns()
+            }
+        }
 
         /** Shared singleton client preserving HTTP/2 + TLS connection pool across worker runs. */
         val sharedHttpClient: OkHttpClient by lazy {

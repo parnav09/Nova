@@ -98,7 +98,11 @@ data class RecapGenerationTelemetry(
     val geminiHttpMs: Long = 0L,
     val promptTokens: Int = -1,
     val thoughtsTokens: Int = -1,
-    val outputTokens: Int = -1
+    val outputTokens: Int = -1,
+    val primaryStatus: String = "unknown",
+    val primaryMs: Long = 0L,
+    val fallbackMs: Long = 0L,
+    val finishReason: String = "UNKNOWN"
 )
 
 data class RecapChunkCommitPayload(
@@ -130,14 +134,13 @@ class AiRecapEngine(
     private val restClient: GeminiRestClient = GeminiRestClient(),
     private val isOnlineCheck: (() -> Boolean)? = null
 ) {
-    /** Per-drain sticky fallback model so subsequent chunks skip re-paying a stalled/throttled Primary. */
-    @Volatile
-    private var stickyFallbackModel: String? = null
-
     private data class FallbackCallOutcome(
         val result: GeminiGenerationResult,
         val didFallback: Boolean,
-        val totalHttpMs: Long
+        val totalHttpMs: Long,
+        val primaryStatus: String,
+        val primaryMs: Long,
+        val fallbackMs: Long
     )
 
     /**
@@ -256,7 +259,11 @@ class AiRecapEngine(
             geminiHttpMs = totalHttpMs,
             promptTokens = effRes.usage.promptTokens,
             thoughtsTokens = effRes.usage.thoughtsTokens,
-            outputTokens = effRes.usage.outputTokens
+            outputTokens = effRes.usage.outputTokens,
+            primaryStatus = effRes.let { effectiveOutcome.primaryStatus },
+            primaryMs = rawOutcome.primaryMs + if (didHingRewrite) effectiveOutcome.primaryMs else 0L,
+            fallbackMs = rawOutcome.fallbackMs + if (didHingRewrite) effectiveOutcome.fallbackMs else 0L,
+            finishReason = effRes.finishReason
         )
         return encodeChunkPayload(
             identity = identity,
@@ -285,13 +292,17 @@ class AiRecapEngine(
             )
         }
         val cfg = ApiConfigRegistry.current
+        val baseUrl = cfg.geminiBaseUrl.trimEnd('/')
         val primary = cfg.geminiPrimaryModel.trim().removePrefix("models/")
         val fallback = cfg.geminiFallbackModel.trim().removePrefix("models/")
         val attempted = mutableSetOf<String>()
         val failureNotes = mutableListOf<String>()
         var lastException: GeminiApiException? = null
         var sawModelUnavailable = false
-        var sawPrimaryTransientOrTimeout = false
+        var primaryCooldownTtlMs = 0L
+        var primaryStatus = "unknown"
+        var primaryMs = 0L
+        var fallbackMs = 0L
         var accumulatedHttpMs = 0L
 
         suspend fun attempt(label: String, model: String, isFallbackModel: Boolean): GeminiGenerationResult? {
@@ -308,13 +319,31 @@ class AiRecapEngine(
                     maxOutputTokens = maxOutputTokens,
                     readTimeoutMs = timeoutMs
                 )
-                accumulatedHttpMs += res.httpDurationMs.takeIf { it > 0L }
+                val dur = res.httpDurationMs.takeIf { it > 0L }
                     ?: (android.os.SystemClock.elapsedRealtime() - callStart).coerceAtLeast(0L)
+                accumulatedHttpMs += dur
+                if (isFallbackModel) fallbackMs += dur else {
+                    primaryMs += dur
+                    primaryStatus = "ok"
+                }
                 res
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GeminiApiException) {
-                accumulatedHttpMs += (android.os.SystemClock.elapsedRealtime() - callStart).coerceAtLeast(0L)
+                val dur = (android.os.SystemClock.elapsedRealtime() - callStart).coerceAtLeast(0L)
+                accumulatedHttpMs += dur
+                if (isFallbackModel) fallbackMs += dur else {
+                    primaryMs += dur
+                    primaryStatus = when {
+                        e.errorCode == "TIMEOUT" -> "timeout"
+                        e.httpCode == 429 || e.kind == RecapFailureKind.TRANSIENT_429 -> "429"
+                        e.httpCode == 503 -> "503"
+                        e.httpCode == 502 -> "502"
+                        e.httpCode == 504 -> "504"
+                        e.kind == RecapFailureKind.MODEL_UNAVAILABLE || e.httpCode == 404 -> "404"
+                        else -> e.errorCode.lowercase()
+                    }
+                }
                 // Fail fast on invalid API key, daily quota exhaustion, or true offline errors
                 if (e.kind == RecapFailureKind.AUTH_INVALID || e.kind == RecapFailureKind.QUOTA_EXHAUSTED) {
                     throw e
@@ -334,14 +363,16 @@ class AiRecapEngine(
                 if (e.kind == RecapFailureKind.MODEL_UNAVAILABLE) {
                     sawModelUnavailable = true
                 }
-                if (!isFallbackModel && (
+                if (!isFallbackModel) {
+                    primaryCooldownTtlMs = when {
                         e.errorCode == "TIMEOUT" ||
-                            e.httpCode in setOf(429, 502, 503, 504) ||
-                            e.kind == RecapFailureKind.MODEL_UNAVAILABLE ||
-                            e.kind == RecapFailureKind.TRANSIENT_429
-                        )
-                ) {
-                    sawPrimaryTransientOrTimeout = true
+                            e.httpCode in setOf(502, 503, 504) ||
+                            e.kind == RecapFailureKind.MODEL_UNAVAILABLE ->
+                            GeminiRestClient.COOLDOWN_TIMEOUT_OR_SERVER_MS
+                        e.httpCode == 429 || e.kind == RecapFailureKind.TRANSIENT_429 ->
+                            GeminiRestClient.COOLDOWN_RATE_LIMIT_MS
+                        else -> 0L
+                    }
                 }
                 val codeLabel = if (e.httpCode > 0) "${e.httpCode} " else ""
                 failureNotes.add("$label ($clean): $codeLabel${e.message.orEmpty().trim()}")
@@ -350,29 +381,61 @@ class AiRecapEngine(
             }
         }
 
-        // If Primary already stalled/429/503/404 earlier in this drain, jump straight to sticky fallback.
-        val sticky = stickyFallbackModel?.takeIf { it.isNotBlank() }
-        if (sticky != null) {
-            attempt("Sticky fallback", sticky, isFallbackModel = true)?.let {
-                return FallbackCallOutcome(it, didFallback = true, totalHttpMs = accumulatedHttpMs)
+        // Cross-drain persistent cooldown: skip a known-hung / throttled Primary immediately!
+        val activeCooldown = GeminiRestClient.getActiveCooldown(baseUrl, primary)
+        if (activeCooldown != null && activeCooldown.fallbackModel.isNotBlank()) {
+            primaryStatus = "skipped_cooldown"
+            attempt("Cooldown fallback", activeCooldown.fallbackModel, isFallbackModel = true)?.let {
+                return FallbackCallOutcome(
+                    result = it,
+                    didFallback = true,
+                    totalHttpMs = accumulatedHttpMs,
+                    primaryStatus = primaryStatus,
+                    primaryMs = 0L,
+                    fallbackMs = fallbackMs
+                )
             }
-            stickyFallbackModel = null
+            // Cached fallback failed too — clear stale cooldown and retry normal chain
+            GeminiRestClient.clearModelCooldown(baseUrl, primary)
         }
 
         // 1. Primary model
         attempt("Primary", primary, isFallbackModel = false)?.let {
-            return FallbackCallOutcome(it, didFallback = false, totalHttpMs = accumulatedHttpMs)
+            return FallbackCallOutcome(
+                result = it,
+                didFallback = false,
+                totalHttpMs = accumulatedHttpMs,
+                primaryStatus = primaryStatus,
+                primaryMs = primaryMs,
+                fallbackMs = 0L
+            )
         }
 
-        // 2. Configured fallback model (short delay before switching on first miss)
+        // 2. Configured fallback model — skip hop delay completely on timeout, 150ms on non-timeout hops
         if (fallback.isNotBlank() && !fallback.equals(primary, ignoreCase = true)) {
-            onPhase?.invoke("Switching to Flash-Lite…")
-            delay(700L)
+            val friendlyName = if (fallback.contains("lite", ignoreCase = true)) "Flash-Lite" else "fallback model"
+            onPhase?.invoke("Switching to $friendlyName…")
+            if (primaryStatus != "timeout") {
+                delay(150L)
+            }
             attempt("Fallback", fallback, isFallbackModel = true)?.let {
-                if (sawPrimaryTransientOrTimeout) {
-                    stickyFallbackModel = it.modelUsed
+                if (primaryCooldownTtlMs > 0L) {
+                    GeminiRestClient.recordModelCooldown(
+                        baseUrl = baseUrl,
+                        model = primary,
+                        fallbackModel = it.modelUsed,
+                        reason = primaryStatus,
+                        ttlMs = primaryCooldownTtlMs
+                    )
                 }
-                return FallbackCallOutcome(it, didFallback = true, totalHttpMs = accumulatedHttpMs)
+                return FallbackCallOutcome(
+                    result = it,
+                    didFallback = true,
+                    totalHttpMs = accumulatedHttpMs,
+                    primaryStatus = primaryStatus,
+                    primaryMs = primaryMs,
+                    fallbackMs = fallbackMs
+                )
             }
         }
 
@@ -382,10 +445,23 @@ class AiRecapEngine(
             if (!discovered.isNullOrBlank()) {
                 onPhase?.invoke("Switching to fallback model…")
                 attempt("Auto-discovered", discovered, isFallbackModel = true)?.let {
-                    if (sawPrimaryTransientOrTimeout) {
-                        stickyFallbackModel = it.modelUsed
+                    if (primaryCooldownTtlMs > 0L) {
+                        GeminiRestClient.recordModelCooldown(
+                            baseUrl = baseUrl,
+                            model = primary,
+                            fallbackModel = it.modelUsed,
+                            reason = primaryStatus,
+                            ttlMs = primaryCooldownTtlMs
+                        )
                     }
-                    return FallbackCallOutcome(it, didFallback = true, totalHttpMs = accumulatedHttpMs)
+                    return FallbackCallOutcome(
+                        result = it,
+                        didFallback = true,
+                        totalHttpMs = accumulatedHttpMs,
+                        primaryStatus = primaryStatus,
+                        primaryMs = primaryMs,
+                        fallbackMs = fallbackMs
+                    )
                 }
             }
         }

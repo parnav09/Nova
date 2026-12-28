@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 /**
@@ -43,10 +44,92 @@ object RecapQueueCoordinator {
     val recapMutex: Mutex = Mutex()
     private const val PERF_LOG_TAG = "RecapPerf"
     private const val PERF_RING_CAPACITY = 5
+    private const val CTX_CACHE_TTL_MS = 15L * 60_000L
+    private const val CTX_CACHE_MAX_ENTRIES = 24
+
+    private data class CachedVerifiedContext(
+        val context: VerifiedRecapContext?,
+        val fetchedAtMs: Long,
+        val workId: String,
+        val unitId: String,
+        val seasonNumber: Int,
+        val maxEp: Int
+    )
+
+    private val ctxCacheLock = Any()
+    private val verifiedCtxLru = object : LinkedHashMap<String, CachedVerifiedContext>(CTX_CACHE_MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedVerifiedContext>?): Boolean =
+            size > CTX_CACHE_MAX_ENTRIES
+    }
+
     private val perfRingLock = Any()
     private val perfRingBuffer = ArrayDeque<String>(PERF_RING_CAPACITY)
     private val _recentPerfLines = MutableStateFlow<List<String>>(emptyList())
     val recentPerfLines: StateFlow<List<String>> = _recentPerfLines.asStateFlow()
+
+    fun invalidateVerifiedContextCache(workId: String? = null) {
+        synchronized(ctxCacheLock) {
+            if (workId.isNullOrBlank()) {
+                verifiedCtxLru.clear()
+            } else {
+                val it = verifiedCtxLru.entries.iterator()
+                while (it.hasNext()) {
+                    if (it.next().value.workId == workId) it.remove()
+                }
+            }
+        }
+    }
+
+    fun clearModelCooldowns(context: Context? = null) {
+        GeminiRestClient.clearAllModelCooldowns()
+        if (context != null) {
+            com.example.data.remote.GeminiByokKeyStore.clearModelCooldowns(context)
+        }
+    }
+
+    private fun getCachedVerifiedContext(workId: String, unitId: String, seasonNumber: Int, maxEp: Int): Pair<Boolean, VerifiedRecapContext?> {
+        val now = System.currentTimeMillis()
+        val exactKey = "$workId|$unitId|$seasonNumber|$maxEp"
+        synchronized(ctxCacheLock) {
+            verifiedCtxLru[exactKey]?.let { entry ->
+                if (now - entry.fetchedAtMs < CTX_CACHE_TTL_MS) {
+                    return true to entry.context
+                } else {
+                    verifiedCtxLru.remove(exactKey)
+                }
+            }
+            // Reuse a wider cached range for the exact same (workId, unitId, seasonNumber)
+            val wider = verifiedCtxLru.values.firstOrNull { entry ->
+                (now - entry.fetchedAtMs) < CTX_CACHE_TTL_MS &&
+                    entry.workId == workId &&
+                    entry.unitId == unitId &&
+                    entry.seasonNumber == seasonNumber &&
+                    entry.maxEp >= maxEp &&
+                    entry.context != null
+            }
+            if (wider != null) {
+                val sliced = wider.context?.let { ctx ->
+                    ctx.copy(episodes = ctx.episodes.filter { it.number <= maxEp })
+                }
+                return true to sliced
+            }
+            return false to null
+        }
+    }
+
+    private fun putCachedVerifiedContext(workId: String, unitId: String, seasonNumber: Int, maxEp: Int, ctx: VerifiedRecapContext?) {
+        val exactKey = "$workId|$unitId|$seasonNumber|$maxEp"
+        synchronized(ctxCacheLock) {
+            verifiedCtxLru[exactKey] = CachedVerifiedContext(
+                context = ctx,
+                fetchedAtMs = System.currentTimeMillis(),
+                workId = workId,
+                unitId = unitId,
+                seasonNumber = seasonNumber,
+                maxEp = maxEp
+            )
+        }
+    }
 
     private fun recordPerfLine(line: String, isWarning: Boolean = false) {
         if (isWarning) Log.w(PERF_LOG_TAG, line) else Log.i(PERF_LOG_TAG, line)
@@ -86,6 +169,147 @@ object RecapQueueCoordinator {
 
     fun isCurrentlyExecuting(workId: String, storageKey: String): Boolean =
         activeRunningWorkId == workId && activeRunningStorageKey == storageKey
+
+    private data class ClaimedLockInfo(
+        val workKey: String,
+        val unitKey: String,
+        val streamKey: String,
+        val pageNumbers: List<Int>,
+        val ownerClientId: String,
+        val requestId: String
+    )
+
+    private data class PeerWaitInfo(
+        val pollCount: Int,
+        val firstWaitElapsedMs: Long
+    )
+
+    private val activeClaimedLocks = ConcurrentHashMap<String, ClaimedLockInfo>()
+    private val peerWaitState = ConcurrentHashMap<String, PeerWaitInfo>()
+    private val singlePageRegenKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private suspend fun releaseLocksBestEffort(jobId: String) {
+        val info = activeClaimedLocks.remove(jobId) ?: return
+        runCatching {
+            SharedRecapClient.releaseRecapLocks(
+                workKey = info.workKey,
+                unitKey = info.unitKey,
+                streamKey = info.streamKey,
+                pageNumbers = info.pageNumbers,
+                ownerClientId = info.ownerClientId,
+                requestId = info.requestId
+            )
+        }
+    }
+
+    private suspend fun releaseLocksForWork(workId: String, repo: NovaRepository) {
+        val jobs = runCatching { repo.getRecapJobsForWork(workId) }.getOrDefault(emptyList())
+        jobs.forEach { releaseLocksBestEffort(it.jobId) }
+    }
+
+    /**
+     * Lock-free Supabase cache fast lane executed **outside** [recapMutex].
+     * Never blocks behind an active Gemini job on another show and never grabs premature locks.
+     * Commits any found shared pages locally as `LIBRARY_PREBUILT` (respecting `USER_OVERRIDDEN`).
+     *
+     * @return `true` if the entire requested range `fromCount..target` is now satisfied locally
+     * (so callers can skip enqueueing a Gemini job completely).
+     */
+    suspend fun trySharedCacheFastLane(
+        context: Context,
+        repo: NovaRepository,
+        work: VaultWorkView,
+        language: RecapPromptConfig.RecapLanguage,
+        spoilerMode: RecapPromptConfig.SpoilerMode,
+        forceRebuild: Boolean
+    ): Boolean {
+        if (forceRebuild || !SharedRecapClient.isConfigured()) return false
+        val workKey = RecapIdentityKey.buildWorkKey(work.source, work.providerId) ?: return false
+        val activeUnit = work.activeUnit
+        val isUpcomingMovie = work.isMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(work.mediaType, activeUnit)
+        if (!isUpcomingMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(activeUnit)
+        ) {
+            return false
+        }
+        val rawWatched = if (work.isMovie) {
+            if (work.status.equals("completed", true) || work.watchCount >= 1 || work.episode > 0) 1 else 0
+        } else {
+            work.primaryProgress.coerceAtLeast(0)
+        }
+        val target = when {
+            work.isMovie -> 1
+            else -> com.example.domain.ReleaseEligibilityResolver.clampRecapTarget(
+                watchedCount = rawWatched,
+                verifiedAiredCount = activeUnit?.verifiedAiredCount,
+                mediaType = work.mediaType
+            ).targetEpisode
+        }
+        if (target <= 0) return false
+
+        val storageKey = RecapPromptConfig.storageKeyFor(language, spoilerMode)
+        val unitId = activeUnit?.unitId ?: "${work.workId}_s${work.season}_p${work.partNumber}"
+        val unitKey = RecapIdentityKey.buildUnitKey(
+            seasonNumber = activeUnit?.seasonNumber ?: work.season,
+            partNumber = activeUnit?.partNumber ?: work.partNumber,
+            unitId = unitId,
+            isMovie = work.isMovie
+        )
+        val streamKey = storageKey.trim().lowercase().takeIf { it in RecapIdentityKey.ALLOWED_STREAM_KEYS } ?: "en"
+        val cursor = repo.getRecapCursor(work.workId, storageKey)
+        if (work.isMovie && cursor?.isComplete == true && cursor.targetCountSnapshot >= target) return true
+        val fromCount = (cursor?.lastCoveredCount ?: 0) + 1
+        if (fromCount > target) return true
+
+        val fetchStart = SystemClock.elapsedRealtime()
+        val hits = SharedRecapClient.fetchSharedPagesRange(
+            workKey = workKey,
+            unitKey = unitKey,
+            streamKey = streamKey,
+            fromPage = fromCount,
+            toPage = target
+        )
+        if (hits.isEmpty()) return false
+
+        val nowMs = NovaTextUtils.utcNowMs()
+        val existingJob = repo.getRecapJob(work.workId, storageKey)
+        val genId = (existingJob?.generationId ?: 0L) + 1L
+        val entities = hits.map { dto ->
+            SharedRecapClient.publicJsonToEntity(
+                workId = work.workId,
+                unitId = unitId,
+                storageKey = storageKey,
+                generationId = genId,
+                nowMs = nowMs,
+                dto = dto
+            )
+        }
+        val dbStart = SystemClock.elapsedRealtime()
+        repo.commitSharedLibraryPagesAtomic(
+            workId = work.workId,
+            unitId = unitId,
+            storageKey = storageKey,
+            pages = entities,
+            targetCountSnapshot = target,
+            allowOverwriteUserOverride = false,
+            nowMs = nowMs,
+            appContext = context.applicationContext
+        )
+        val dbCommitMs = (SystemClock.elapsedRealtime() - dbStart).coerceAtLeast(0L)
+        val totalMs = (SystemClock.elapsedRealtime() - fetchStart).coerceAtLeast(0L)
+        val hitNums = hits.map { it.pageUnitNumber }.toSet()
+        val allCovered = (fromCount..target).all { pageNum ->
+            pageNum in hitNums || !RecapSourceRegistry.canLibraryOverwrite(work.workId, unitId, pageNum, storageKey)
+        }
+        recordPerfLine(
+            "RecapPerf: work=${work.workId} stream=$storageKey range=$fromCount-$target " +
+                "model=supabase_cache fallback=false hingRewrite=false thinkingCfg=n/a " +
+                "enqueueToStartMs=0 providerFetchMs=0 geminiHttpMs=0 dbCommitMs=$dbCommitMs " +
+                "totalChunkMs=$totalMs sharedCacheHit=true sharedGapGen=${!allCovered} peerWaitMs=0"
+        )
+        return allCovered
+    }
 
     private fun publishPhase(workId: String, storageKey: String, label: String) {
         _activePhase.value = ActiveRecapPhase(
@@ -190,7 +414,7 @@ object RecapQueueCoordinator {
         spoilerMode: RecapPromptConfig.SpoilerMode
     ) {
         if (work.deletedAt != null || work.status.equals("dropped", ignoreCase = true)) return
-        if (!ApiConfigRegistry.current.hasGeminiApiKey) return
+        if (!ApiConfigRegistry.current.hasGeminiApiKey && !SharedRecapClient.isConfigured()) return
         val activeUnit = work.activeUnit
         if (activeUnit != null && com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(activeUnit)) {
             if (!(work.isMovie && com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(work.mediaType, activeUnit))) {
@@ -216,10 +440,13 @@ object RecapQueueCoordinator {
         val cursor = repo.getRecapCursor(work.workId, storageKey)
         if ((cursor?.lastCoveredCount ?: 0) >= watched && watched > 0) return
         val existing = repo.getRecapJob(work.workId, storageKey)
-        if (existing != null && existing.state in setOf(RecapJobState.QUEUED, RecapJobState.RUNNING)) return
+        if (existing != null && existing.state in setOf(RecapJobState.QUEUED, RecapJobState.RUNNING, RecapJobState.PAUSED_QUOTA, RecapJobState.PAUSED_AUTH)) {
+            return
+        }
         if (existing?.dismissedForTargetCount == watched && existing.state == RecapJobState.CANCELLED) return
 
         val now = NovaTextUtils.utcNowMs()
+        if (globalAuthBlocked || now < globalQuotaPauseUntilMs) return
         val debounce = now + RecapPromptConfig.TOGGLE_DEBOUNCE_MS
         val tone = RecapTone.fromCode(repo.getSetting(NovaRepository.KEY_RECAP_TONE, RecapTone.CINEMATIC.code))
         val completed = cursor?.lastCoveredCount ?: 0
@@ -289,6 +516,21 @@ object RecapQueueCoordinator {
         if (target <= 0) return
 
         val storageKey = RecapPromptConfig.storageKeyFor(language, spoilerMode)
+        if (!forceRebuild && SharedRecapClient.isConfigured()) {
+            val fullySatisfied = trySharedCacheFastLane(
+                context = context,
+                repo = repo,
+                work = work,
+                language = language,
+                spoilerMode = spoilerMode,
+                forceRebuild = false
+            )
+            if (fullySatisfied) {
+                repo.resolveRecapHealthCard(work.workId, storageKey, NovaTextUtils.utcNowMs())
+                return
+            }
+        }
+
         val existing = repo.getRecapJob(work.workId, storageKey)
         val cursor = repo.getRecapCursor(work.workId, storageKey)
         val completed = if (forceRebuild) 0 else (cursor?.lastCoveredCount ?: 0).coerceAtMost(target - 1)
@@ -365,6 +607,82 @@ object RecapQueueCoordinator {
         )
     }
 
+    /**
+     * Stages a single-episode/chapter/movie rewrite under `generationId++` without wiping
+     * other saved pages, `My Ep Memory`, or Manual notes. Marks the rewritten page as
+     * [RecapPageSource.USER_OVERRIDDEN] once committed so future Library syncs won't overwrite it.
+     */
+    suspend fun enqueueSinglePageRegenerate(
+        context: Context,
+        repo: NovaRepository,
+        work: VaultWorkView,
+        pageUnitNumber: Int,
+        language: RecapPromptConfig.RecapLanguage,
+        spoilerMode: RecapPromptConfig.SpoilerMode,
+        toneOverride: RecapTone? = null
+    ) {
+        val activeUnit = work.activeUnit
+        val isUpcomingMovie = work.isMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(work.mediaType, activeUnit)
+        if (!isUpcomingMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(activeUnit)
+        ) {
+            return
+        }
+        val targetEp = if (work.isMovie) 1 else pageUnitNumber.coerceAtLeast(1)
+        if (!work.isMovie) {
+            val maxWatched = work.primaryProgress.coerceAtLeast(0)
+            if (maxWatched <= 0 || targetEp > maxWatched) return
+        }
+
+        val storageKey = RecapPromptConfig.storageKeyFor(language, spoilerMode)
+        val existing = repo.getRecapJob(work.workId, storageKey)
+        val now = NovaTextUtils.utcNowMs()
+        val tone = toneOverride ?: RecapTone.fromCode(repo.getSetting(NovaRepository.KEY_RECAP_TONE, RecapTone.CINEMATIC.code))
+
+        globalQuotaPauseUntilMs = 0L
+        globalAuthBlocked = false
+
+        val jobId = existing?.jobId ?: "rjob_${work.workId}_$storageKey"
+        val nextGen = (existing?.generationId ?: 0L) + 1L
+        singlePageRegenKeys.add("$jobId:$nextGen")
+
+        repo.upsertRecapJob(
+            RecapJobEntity(
+                jobId = jobId,
+                workId = work.workId,
+                primarySource = work.source,
+                primaryProviderId = work.providerId,
+                canonicalTitle = work.title,
+                storageKey = storageKey,
+                unitId = activeUnit?.unitId ?: "${work.workId}_s${work.season}_p${work.partNumber}",
+                seasonNumber = activeUnit?.seasonNumber ?: work.season,
+                partNumber = activeUnit?.partNumber ?: work.partNumber,
+                episodeOffset = activeUnit?.episodeOffset ?: work.episodeOffset,
+                generationId = nextGen,
+                isRebuild = false,
+                priority = 0,
+                tone = tone.code,
+                startCount = targetEp,
+                completedUpToCount = (targetEp - 1).coerceAtLeast(0),
+                targetCount = targetEp,
+                compactDigestJson = existing?.compactDigestJson.orEmpty(),
+                state = RecapJobState.QUEUED,
+                dismissedForTargetCount = null,
+                attemptCount = 0,
+                lastErrorCode = null,
+                lastErrorHuman = null,
+                nextRunAtMs = now,
+                debounceUntilMs = now,
+                updatedAtMs = now
+            )
+        )
+        repo.promoteRecapWorkPriority(work.workId)
+        repo.resolveRecapHealthCard(work.workId, storageKey, now)
+        val shouldReplace = !isCurrentlyExecuting(work.workId, storageKey)
+        RecapQueueWorker.scheduleDrain(context, replaceExisting = shouldReplace, initialDelayMs = 0L)
+    }
+
     suspend fun continueJob(context: Context, repo: NovaRepository, jobId: String) {
         val job = repo.getRecapJobById(jobId) ?: return
         val now = NovaTextUtils.utcNowMs()
@@ -419,6 +737,8 @@ object RecapQueueCoordinator {
     suspend fun dismissJob(repo: NovaRepository, jobId: String) {
         val job = repo.getRecapJobById(jobId) ?: return
         val now = NovaTextUtils.utcNowMs()
+        peerWaitState.remove(jobId)
+        releaseLocksBestEffort(jobId)
         repo.upsertRecapJob(
             job.copy(
                 state = RecapJobState.CANCELLED,
@@ -433,6 +753,7 @@ object RecapQueueCoordinator {
     suspend fun onApiKeyUpdated(context: Context, repo: NovaRepository) {
         globalAuthBlocked = false
         globalQuotaPauseUntilMs = 0L
+        clearModelCooldowns(context)
         val now = NovaTextUtils.utcNowMs()
         repo.resumeAllAuthPausedRecapJobs(now)
         val paused = repo.getActiveRecapJobs()
@@ -444,12 +765,19 @@ object RecapQueueCoordinator {
 
     suspend fun onWorkRolledBack(repo: NovaRepository, workId: String, newMaxCount: Int) {
         val now = NovaTextUtils.utcNowMs()
+        invalidateVerifiedContextCache(workId)
+        releaseLocksForWork(workId, repo)
         repo.cancelRecapJobsAboveTarget(workId, newMaxCount, now)
     }
 
     suspend fun onWorkDeletedOrDropped(repo: NovaRepository, workId: String) {
         val now = NovaTextUtils.utcNowMs()
+        invalidateVerifiedContextCache(workId)
         val jobs = repo.getRecapJobsForWork(workId)
+        jobs.forEach {
+            peerWaitState.remove(it.jobId)
+            releaseLocksBestEffort(it.jobId)
+        }
         repo.cancelAllActiveRecapJobsForWork(workId, now)
         for (job in jobs) {
             repo.resolveRecapHealthCard(workId, job.storageKey, now)
@@ -471,7 +799,6 @@ object RecapQueueCoordinator {
                 { isNetworkAvailable(ctx) }
             }
         )
-        val verifiedCtxCache = mutableMapOf<String, VerifiedRecapContext?>()
         var pendingArtworkEnqueue = false
         try {
             val nowInit = NovaTextUtils.utcNowMs()
@@ -488,6 +815,12 @@ object RecapQueueCoordinator {
                     val rateLimited = repo.getEarliestRateLimitedRecapJob()
                     val nextAt = listOfNotNull(soonest?.nextRunAtMs, rateLimited?.nextRunAtMs).minOrNull()
                     return nextAt?.let { (it - now).coerceAtLeast(5_000L) }
+                }
+
+                // Fast-fail quota/auth check BEFORE touching AniList/TMDB metadata fetches
+                if (globalAuthBlocked || job.state == RecapJobState.PAUSED_AUTH) return null
+                if (now < globalQuotaPauseUntilMs || job.state == RecapJobState.PAUSED_QUOTA) {
+                    return (globalQuotaPauseUntilMs - now).coerceAtLeast(60_000L)
                 }
 
                 val work = repo.getItemById(job.workId)
@@ -515,7 +848,15 @@ object RecapQueueCoordinator {
                     isRetrySmaller = runningJob.attemptCount >= 1
                 )
 
-                val identity = RecapIdentityKey(
+                val regenKey = "${runningJob.jobId}:${runningJob.generationId}"
+                val existingCursorForPatch = repo.getRecapCursor(work.workId, runningJob.storageKey)
+                val isSinglePagePatch = !runningJob.isRebuild && (
+                    singlePageRegenKeys.contains(regenKey) ||
+                        (runningJob.startCount == runningJob.targetCount &&
+                            (existingCursorForPatch?.lastCoveredCount ?: 0) >= runningJob.targetCount)
+                    )
+
+                val baseIdentity = RecapIdentityKey(
                     workId = work.workId,
                     primarySource = work.source,
                     primaryProviderId = work.providerId,
@@ -530,25 +871,204 @@ object RecapQueueCoordinator {
                     generationId = runningJob.generationId
                 )
 
+                // Chunk-scoped Supabase shared cache lookup & collision lock (never on rebuild / single-page regen)
+                val shouldUseShared = !runningJob.isRebuild &&
+                    !isSinglePagePatch &&
+                    baseIdentity.workKey != null &&
+                    SharedRecapClient.isConfigured()
+                val ownerClientId = SharedRecapClient.getOrCreateOwnerClientId(appContext)
+                val chunkRequestId = "${runningJob.jobId}_g${runningJob.generationId}_c${slice.chunkStart}_${slice.chunkEnd}"
+                var sharedGapGen = false
+                var peerWaitMs = 0L
+                var cachedMaxPageInChunk = 0
+                var effectiveSlice = slice
+                var claimedLockInfo: ClaimedLockInfo? = null
+
+                if (shouldUseShared) {
+                    val workKey = baseIdentity.workKey!!
+                    val chunkPages = (slice.chunkStart..slice.chunkEnd).toList()
+                    val claim = SharedRecapClient.claimRecapPages(
+                        workKey = workKey,
+                        unitKey = baseIdentity.unitKey,
+                        streamKey = baseIdentity.streamKey,
+                        pageNumbers = chunkPages,
+                        ownerClientId = ownerClientId,
+                        requestId = chunkRequestId,
+                        leaseSeconds = SharedRecapClient.DEFAULT_LEASE_SECONDS
+                    )
+                    if (claim is SharedClaimResult.Resolved) {
+                        val prevWait = peerWaitState[runningJob.jobId]
+                        if (prevWait != null) {
+                            peerWaitMs = (SystemClock.elapsedRealtime() - prevWait.firstWaitElapsedMs).coerceAtLeast(0L)
+                        }
+                        if (claim.cached.isNotEmpty()) {
+                            val hitNow = NovaTextUtils.utcNowMs()
+                            val hitEntities = claim.cached.map { dto ->
+                                SharedRecapClient.publicJsonToEntity(
+                                    workId = baseIdentity.workId,
+                                    unitId = baseIdentity.unitId,
+                                    storageKey = baseIdentity.storageKey,
+                                    generationId = baseIdentity.generationId,
+                                    nowMs = hitNow,
+                                    dto = dto
+                                )
+                            }
+                            repo.commitSharedLibraryPagesAtomic(
+                                workId = baseIdentity.workId,
+                                unitId = baseIdentity.unitId,
+                                storageKey = baseIdentity.storageKey,
+                                pages = hitEntities,
+                                targetCountSnapshot = runningJob.targetCount,
+                                allowOverwriteUserOverride = false,
+                                nowMs = hitNow,
+                                appContext = appContext
+                            )
+                            cachedMaxPageInChunk = claim.cached.maxOfOrNull { it.pageUnitNumber } ?: 0
+                        }
+
+                        if (claim.claimedByYou.isEmpty() && claim.lockedByOther.isEmpty()) {
+                            // Entire chunk was satisfied from Supabase with ZERO Gemini calls
+                            peerWaitState.remove(runningJob.jobId)
+                            val nextCompleted = maxOf(runningJob.completedUpToCount, slice.chunkEnd)
+                            val isDone = nextCompleted >= runningJob.targetCount
+                            repo.upsertRecapJob(
+                                runningJob.copy(
+                                    completedUpToCount = nextCompleted,
+                                    state = if (isDone) RecapJobState.COMPLETED else RecapJobState.QUEUED,
+                                    attemptCount = 0,
+                                    lastErrorCode = null,
+                                    lastErrorHuman = null,
+                                    nextRunAtMs = NovaTextUtils.utcNowMs(),
+                                    updatedAtMs = NovaTextUtils.utcNowMs()
+                                )
+                            )
+                            if (isDone) {
+                                repo.resolveRecapHealthCard(runningJob.workId, runningJob.storageKey, NovaTextUtils.utcNowMs())
+                            }
+                            val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
+                            recordPerfLine(
+                                "RecapPerf: work=${baseIdentity.workId} stream=${baseIdentity.storageKey} " +
+                                    "range=${slice.chunkStart}-${slice.chunkEnd} model=supabase_cache fallback=false " +
+                                    "hingRewrite=false thinkingCfg=n/a enqueueToStartMs=$enqueueToStartMs " +
+                                    "providerFetchMs=0 geminiHttpMs=0 dbCommitMs=0 totalChunkMs=$totalChunkMs " +
+                                    "sharedCacheHit=true sharedGapGen=false peerWaitMs=$peerWaitMs"
+                            )
+                            isActivePrimaryRequestInFlight = false
+                            activeRunningWorkId = null
+                            activeRunningStorageKey = null
+                            if (repo.getNextRunnableRecapJob(NovaTextUtils.utcNowMs()) == null) {
+                                _activePhase.value = null
+                            }
+                            continue
+                        }
+
+                        if (claim.lockedByOther.isNotEmpty()) {
+                            // Release any partial claim immediately and poll without holding recapMutex
+                            if (claim.claimedByYou.isNotEmpty()) {
+                                runCatching {
+                                    SharedRecapClient.releaseRecapLocks(
+                                        workKey = workKey,
+                                        unitKey = baseIdentity.unitKey,
+                                        streamKey = baseIdentity.streamKey,
+                                        pageNumbers = claim.claimedByYou,
+                                        ownerClientId = ownerClientId,
+                                        requestId = chunkRequestId
+                                    )
+                                }
+                            }
+                            val pollInfo = prevWait?.copy(pollCount = prevWait.pollCount + 1)
+                                ?: PeerWaitInfo(pollCount = 1, firstWaitElapsedMs = SystemClock.elapsedRealtime())
+                            if (pollInfo.pollCount <= SharedRecapClient.MAX_PEER_WAIT_POLLS) {
+                                peerWaitState[runningJob.jobId] = pollInfo
+                                val lockedMin = claim.lockedByOther.minOrNull() ?: slice.chunkStart
+                                val lockedMax = claim.lockedByOther.maxOrNull() ?: slice.chunkEnd
+                                val labelRange = if (lockedMin == lockedMax) "$unitWord $lockedMin" else "$unitWord $lockedMin–$lockedMax"
+                                publishPhase(
+                                    work.workId,
+                                    runningJob.storageKey,
+                                    "Another member is generating $labelRange · syncing…"
+                                )
+                                val requeueAt = NovaTextUtils.utcNowMs() + SharedRecapClient.POLL_INTERVAL_MS
+                                repo.upsertRecapJob(
+                                    runningJob.copy(
+                                        state = RecapJobState.QUEUED,
+                                        nextRunAtMs = requeueAt,
+                                        updatedAtMs = NovaTextUtils.utcNowMs()
+                                    )
+                                )
+                                isActivePrimaryRequestInFlight = false
+                                activeRunningWorkId = null
+                                activeRunningStorageKey = null
+                                val anotherRunnable = repo.getNextRunnableRecapJob(NovaTextUtils.utcNowMs())
+                                if (anotherRunnable != null && anotherRunnable.jobId != runningJob.jobId) {
+                                    continue
+                                }
+                                return SharedRecapClient.POLL_INTERVAL_MS
+                            } else {
+                                // Lease wait cap exceeded — proceed with local Gemini generation fallback
+                                peerWaitState.remove(runningJob.jobId)
+                            }
+                        } else if (claim.claimedByYou.isNotEmpty()) {
+                            peerWaitState.remove(runningJob.jobId)
+                            val lockInfo = ClaimedLockInfo(
+                                workKey = workKey,
+                                unitKey = baseIdentity.unitKey,
+                                streamKey = baseIdentity.streamKey,
+                                pageNumbers = claim.claimedByYou,
+                                ownerClientId = ownerClientId,
+                                requestId = chunkRequestId
+                            )
+                            claimedLockInfo = lockInfo
+                            activeClaimedLocks[runningJob.jobId] = lockInfo
+                            if (claim.cached.isNotEmpty()) {
+                                sharedGapGen = true
+                                val gapStart = claim.claimedByYou.minOrNull() ?: slice.chunkStart
+                                val gapEnd = claim.claimedByYou.maxOrNull() ?: slice.chunkEnd
+                                effectiveSlice = slice.copy(chunkStart = gapStart, chunkEnd = gapEnd)
+                            }
+                        }
+                    }
+                }
+
+                val identity = baseIdentity.copy(
+                    chunkStart = effectiveSlice.chunkStart,
+                    chunkEnd = effectiveSlice.chunkEnd
+                )
+
+                // If Gemini key is missing on a cache miss, release any claimed locks immediately and pause cleanly
+                if (!ApiConfigRegistry.current.hasGeminiApiKey) {
+                    releaseLocksBestEffort(runningJob.jobId)
+                    val authErr = GeminiApiException(
+                        kind = RecapFailureKind.AUTH_INVALID,
+                        errorCode = "MISSING_KEY",
+                        message = "Gemini API key not configured. Add one in Profile → AI Recaps."
+                    )
+                    return handleChunkFailure(repo, runningJob, authErr, unitWord)
+                }
+
                 publishPhase(work.workId, runningJob.storageKey, "Fetching episode info…")
                 val fetchStart = SystemClock.elapsedRealtime()
-                val cacheKey = "${work.workId}|${identity.unitId}|${identity.seasonNumber}|${slice.chunkEnd}"
-                val widerMatch = verifiedCtxCache.entries.firstOrNull { (k, _) ->
-                    val prefix = "${work.workId}|${identity.unitId}|${identity.seasonNumber}|"
-                    if (!k.startsWith(prefix)) false
-                    else (k.removePrefix(prefix).toIntOrNull() ?: 0) >= slice.chunkEnd
-                }
-                val verifiedCtx = if (verifiedCtxCache.containsKey(cacheKey)) {
-                    verifiedCtxCache[cacheKey]
-                } else if (widerMatch != null) {
-                    widerMatch.value?.let { ctx ->
-                        ctx.copy(episodes = ctx.episodes.filter { it.number <= slice.chunkEnd })
-                    }
+                val (cacheHit, cachedCtx) = getCachedVerifiedContext(
+                    workId = work.workId,
+                    unitId = identity.unitId,
+                    seasonNumber = identity.seasonNumber,
+                    maxEp = effectiveSlice.chunkEnd
+                )
+                val verifiedCtx = if (cacheHit) {
+                    cachedCtx
                 } else {
                     val fetched = runCatching {
-                        repo.fetchVerifiedRecapContext(work, slice.chunkEnd)
+                        repo.fetchVerifiedRecapContext(work, effectiveSlice.chunkEnd)
                     }.getOrNull()
-                    verifiedCtxCache[cacheKey] = fetched
+                    if (fetched != null) {
+                        putCachedVerifiedContext(
+                            workId = work.workId,
+                            unitId = identity.unitId,
+                            seasonNumber = identity.seasonNumber,
+                            maxEp = effectiveSlice.chunkEnd,
+                            ctx = fetched
+                        )
+                    }
                     fetched
                 }
                 val providerFetchMs = (SystemClock.elapsedRealtime() - fetchStart).coerceAtLeast(0L)
@@ -583,14 +1103,14 @@ object RecapQueueCoordinator {
                         overallCutoffEp = runningJob.targetCount,
                         isMovieWatched = isMovieWatched,
                         franchisePriorTitles = franchisePriorTitles,
-                        crossesSeasonBoundary = slice.crossesSeasonBoundary,
+                        crossesSeasonBoundary = effectiveSlice.crossesSeasonBoundary,
                         tone = RecapTone.fromCode(runningJob.tone),
                         unitWord = unitWord,
                         seriesSynopsis = resolvedSynopsis,
                         verifiedEpisodes = verifiedEpisodes,
                         previousDigestJson = runningJob.compactDigestJson.takeIf { it.isNotBlank() },
                         previouslyIntroducedNames = priorNames,
-                        isRetrySmaller = slice.isRetrySmaller,
+                        isRetrySmaller = effectiveSlice.isRetrySmaller,
                         onPhase = { phaseLabel ->
                             publishPhase(work.workId, runningJob.storageKey, phaseLabel)
                         }
@@ -680,21 +1200,67 @@ object RecapQueueCoordinator {
                     } else emptyList()
 
                     val dbStart = SystemClock.elapsedRealtime()
-                    repo.commitRecapChunkAtomic(
+                    val committed = repo.commitRecapChunkAtomic(
                         payload = payload,
                         allowMoviePrewatchZero = work.isMovie,
                         nowMs = commitNowMs,
                         episodePages = soloEntities
                     )
+                    if (committed && soloEntities.isNotEmpty()) {
+                        if (runningJob.isRebuild || isSinglePagePatch) {
+                            RecapSourceRegistry.markRange(
+                                workId = identity.workId,
+                                unitId = identity.unitId,
+                                range = identity.chunkStart..identity.chunkEnd,
+                                storageKey = identity.storageKey,
+                                source = RecapPageSource.USER_OVERRIDDEN,
+                                context = appContext
+                            )
+                        } else if (shouldUseShared && claimedLockInfo != null) {
+                            // Strictly insert-only shared upload (ON CONFLICT DO NOTHING) — public fields only
+                            val uploaded = SharedRecapClient.commitSharedRecapPages(
+                                identity = identity,
+                                mediaType = work.mediaType,
+                                subtype = work.subtype,
+                                pages = soloEntities,
+                                ownerClientId = claimedLockInfo.ownerClientId,
+                                requestId = claimedLockInfo.requestId
+                            )
+                            if (uploaded) {
+                                activeClaimedLocks.remove(runningJob.jobId)
+                            } else {
+                                releaseLocksBestEffort(runningJob.jobId)
+                            }
+                        }
+                        singlePageRegenKeys.remove(regenKey)
+                        if (cachedMaxPageInChunk >= slice.chunkEnd && identity.chunkEnd < slice.chunkEnd) {
+                            val updatedJob = repo.getRecapJobById(runningJob.jobId)
+                            if (updatedJob != null && updatedJob.completedUpToCount < slice.chunkEnd) {
+                                val nextDone = slice.chunkEnd >= updatedJob.targetCount
+                                repo.upsertRecapJob(
+                                    updatedJob.copy(
+                                        completedUpToCount = slice.chunkEnd,
+                                        state = if (nextDone) RecapJobState.COMPLETED else RecapJobState.QUEUED,
+                                        updatedAtMs = NovaTextUtils.utcNowMs()
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        releaseLocksBestEffort(runningJob.jobId)
+                    }
                     val dbCommitMs = (SystemClock.elapsedRealtime() - dbStart).coerceAtLeast(0L)
                     val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
                     val t = payload.telemetry
+                    val postLocalMs = (totalChunkMs - providerFetchMs - t.geminiHttpMs - dbCommitMs).coerceAtLeast(0L)
                     recordPerfLine(
                         "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
                             "model=${payload.modelUsed} fallback=${t.didFallback} hingRewrite=${t.didHingRewrite} " +
-                            "thinkingCfg=${t.thinkingConfigState} enqueueToStartMs=$enqueueToStartMs " +
-                            "providerFetchMs=$providerFetchMs geminiHttpMs=${t.geminiHttpMs} dbCommitMs=$dbCommitMs " +
-                            "totalChunkMs=$totalChunkMs promptTok=${t.promptTokens} thoughtsTok=${t.thoughtsTokens} outputTok=${t.outputTokens}"
+                            "thinkingCfg=${t.thinkingConfigState} primaryStatus=${t.primaryStatus} primaryMs=${t.primaryMs} fallbackMs=${t.fallbackMs} " +
+                            "finishReason=${t.finishReason} enqueueToStartMs=$enqueueToStartMs providerFetchMs=$providerFetchMs " +
+                            "geminiHttpMs=${t.geminiHttpMs} dbCommitMs=$dbCommitMs postLocalMs=$postLocalMs totalChunkMs=$totalChunkMs " +
+                            "promptTok=${t.promptTokens} thoughtsTok=${t.thoughtsTokens} outputTok=${t.outputTokens} " +
+                            "sharedCacheHit=false sharedGapGen=$sharedGapGen peerWaitMs=$peerWaitMs"
                     )
 
                     if (soloEntities.isNotEmpty()) {
@@ -715,14 +1281,17 @@ object RecapQueueCoordinator {
                         _activePhase.value = null
                     }
                 } catch (e: CancellationException) {
+                    releaseLocksBestEffort(runningJob.jobId)
                     repo.upsertRecapJob(runningJob.copy(state = RecapJobState.QUEUED, updatedAtMs = NovaTextUtils.utcNowMs()))
                     throw e
                 } catch (e: GeminiApiException) {
+                    releaseLocksBestEffort(runningJob.jobId)
                     val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
                     recordPerfLine(
                         "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
                             "model=none error=${e.errorCode} enqueueToStartMs=$enqueueToStartMs " +
-                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs",
+                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs " +
+                            "sharedCacheHit=false sharedGapGen=$sharedGapGen peerWaitMs=$peerWaitMs",
                         isWarning = true
                     )
                     val nextDelay = handleChunkFailure(repo, runningJob, e, unitWord)
@@ -734,11 +1303,13 @@ object RecapQueueCoordinator {
                     }
                     // On isolated CONTENT_OR_PARSE_ERROR, keep draining healthy shows behind this one!
                 } catch (e: Exception) {
+                    releaseLocksBestEffort(runningJob.jobId)
                     val totalChunkMs = (SystemClock.elapsedRealtime() - chunkTotalStart).coerceAtLeast(0L)
                     recordPerfLine(
                         "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
                             "model=none error=UNEXPECTED_ERROR enqueueToStartMs=$enqueueToStartMs " +
-                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs",
+                            "providerFetchMs=$providerFetchMs totalChunkMs=$totalChunkMs " +
+                            "sharedCacheHit=false sharedGapGen=$sharedGapGen peerWaitMs=$peerWaitMs",
                         isWarning = true
                     )
                     val wrapped = GeminiApiException(
@@ -748,6 +1319,7 @@ object RecapQueueCoordinator {
                     )
                     handleChunkFailure(repo, runningJob, wrapped, unitWord)
                 } finally {
+                    releaseLocksBestEffort(runningJob.jobId)
                     isActivePrimaryRequestInFlight = false
                     activeRunningWorkId = null
                     activeRunningStorageKey = null

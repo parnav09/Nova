@@ -34,6 +34,22 @@ data class RecapIdentityKey(
     val normalizedCanonicalTitle: String
         get() = NovaTextUtils.normalizeTitle(canonicalTitle)
 
+    /** Canonical shared backend key `"{provider}:{provider_work_id}"`, or `null` for local-only works. */
+    val workKey: String?
+        get() = buildWorkKey(primarySource, primaryProviderId)
+
+    /** Canonical sanitized unit key matching `^[a-z0-9_-]{1,64}$`. */
+    val unitKey: String
+        get() = buildUnitKey(seasonNumber, partNumber, unitId)
+
+    /** Strictly isolated stream key (`en`, `hing`, `en_sf`, `hing_sf`). */
+    val streamKey: String
+        get() = storageKey.trim().lowercase().takeIf { it in ALLOWED_STREAM_KEYS } ?: "en"
+
+    /** Deterministic ID-based archive folder slug matching `^[a-z0-9_-]{1,120}$`. */
+    val folderSlug: String
+        get() = buildFolderSlug(primarySource, primaryProviderId)
+
     fun matchesEcho(echoWorkId: String?, echoTitle: String?, echoFrom: Int?, echoTo: Int?): Boolean {
         if (!echoWorkId.isNullOrBlank() && echoWorkId.trim() != workId) return false
         if (!echoTitle.isNullOrBlank()) {
@@ -54,9 +70,57 @@ data class RecapIdentityKey(
 
     companion object {
         const val CATEGORY_RECAP_PAUSED = "recap_job_paused"
+        val ALLOWED_STREAM_KEYS: Set<String> = setOf("en", "hing", "en_sf", "hing_sf")
+        private val SAFE_PROVIDER_REGEX = Regex("^[a-z0-9_-]{1,24}$")
+        private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
 
         fun healthHashFor(workId: String, storageKey: String): String =
             "recap_paused:${workId}:${storageKey.lowercase()}"
+
+        fun buildWorkKey(source: String?, providerId: String?): String? {
+            val cleanProvider = source?.trim()?.lowercase().orEmpty()
+            val cleanId = providerId?.trim().orEmpty()
+            if (cleanProvider.isEmpty() || cleanProvider == "local" || cleanId.isEmpty() || cleanId.startsWith("local:")) {
+                return null
+            }
+            if (!SAFE_PROVIDER_REGEX.matches(cleanProvider) || !SAFE_ID_REGEX.matches(cleanId)) {
+                return null
+            }
+            return "$cleanProvider:$cleanId"
+        }
+
+        fun buildUnitKey(seasonNumber: Int, partNumber: Int, unitId: String = "", isMovie: Boolean = false): String {
+            if (isMovie || unitId.endsWith("_movie", ignoreCase = true)) return "movie"
+            val s = seasonNumber.coerceAtLeast(1).toString().padStart(2, '0')
+            return if (partNumber > 0) {
+                val p = partNumber.toString().padStart(2, '0')
+                "s${s}_p$p"
+            } else {
+                "s$s"
+            }
+        }
+
+        fun buildFolderSlug(source: String?, providerId: String?): String {
+            val cleanProvider = (source?.trim()?.lowercase().orEmpty()).replace(Regex("[^a-z0-9_-]"), "-")
+            val cleanId = (providerId?.trim()?.lowercase().orEmpty()).replace(Regex("[^a-z0-9_-]"), "-")
+            val combined = "${cleanProvider.ifBlank { "src" }}-${cleanId.ifBlank { "work" }}"
+                .replace(Regex("-+"), "-")
+                .trim('-')
+                .take(120)
+            return combined.ifBlank { "work-unknown" }
+        }
+
+        fun mediaBucketFor(mediaType: String?, subtype: String?): String {
+            val mt = mediaType?.trim()?.lowercase().orEmpty()
+            val sub = subtype?.trim()?.lowercase().orEmpty()
+            return when {
+                mt == "movie" || mt == "movies" -> "movies"
+                mt == "manga" || mt == "manhwa" || mt == "manhua" || sub in setOf("manga", "manhwa", "manhua") -> "manga"
+                sub == "kdrama" || sub.contains("korean") || mt == "kdrama" -> "kdrama"
+                mt == "series" || mt == "tv" -> "series"
+                else -> "anime"
+            }
+        }
     }
 }
 
