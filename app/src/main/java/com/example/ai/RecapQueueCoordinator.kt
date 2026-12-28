@@ -137,10 +137,25 @@ object RecapQueueCoordinator {
     ) {
         if (work.deletedAt != null || work.status.equals("dropped", ignoreCase = true)) return
         if (!ApiConfigRegistry.current.hasGeminiApiKey) return
-        val watched = if (work.isMovie) {
+        val activeUnit = work.activeUnit
+        if (activeUnit != null && com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(activeUnit)) {
+            if (!(work.isMovie && com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(work.mediaType, activeUnit))) {
+                return
+            }
+        }
+        val rawWatched = if (work.isMovie) {
             if (work.status.equals("completed", true) || work.watchCount >= 1 || work.episode > 0) 1 else 0
         } else {
             work.primaryProgress.coerceAtLeast(0)
+        }
+        val watched = if (work.isMovie) {
+            rawWatched
+        } else {
+            com.example.domain.ReleaseEligibilityResolver.clampRecapTarget(
+                watchedCount = rawWatched,
+                verifiedAiredCount = activeUnit?.verifiedAiredCount,
+                mediaType = work.mediaType
+            ).targetEpisode
         }
         if (watched <= 0 && !work.isMovie) return
         val storageKey = RecapPromptConfig.storageKeyFor(language, spoilerMode)
@@ -196,12 +211,27 @@ object RecapQueueCoordinator {
         forceRebuild: Boolean,
         toneOverride: RecapTone? = null
     ) {
-        val watched = if (work.isMovie) {
+        val activeUnit = work.activeUnit
+        val isUpcomingMovie = work.isMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(work.mediaType, activeUnit)
+        if (!isUpcomingMovie && activeUnit != null &&
+            com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(activeUnit)
+        ) {
+            return
+        }
+        val rawWatched = if (work.isMovie) {
             if (work.status.equals("completed", true) || work.watchCount >= 1 || work.episode > 0) 1 else 0
         } else {
             work.primaryProgress.coerceAtLeast(0)
         }
-        val target = if (work.isMovie) 1 else watched
+        val target = when {
+            work.isMovie -> 1
+            else -> com.example.domain.ReleaseEligibilityResolver.clampRecapTarget(
+                watchedCount = rawWatched,
+                verifiedAiredCount = activeUnit?.verifiedAiredCount,
+                mediaType = work.mediaType
+            ).targetEpisode
+        }
         if (target <= 0) return
 
         val storageKey = RecapPromptConfig.storageKeyFor(language, spoilerMode)
@@ -367,10 +397,15 @@ object RecapQueueCoordinator {
      */
     suspend fun drainQueue(
         repo: NovaRepository,
-        engine: AiRecapEngine = AiRecapEngine(),
+        engine: AiRecapEngine? = null,
         appContext: Context? = null
     ): Long? {
         if (!recapMutex.tryLock()) return null
+        val activeEngine = engine ?: AiRecapEngine(
+            isOnlineCheck = appContext?.let { ctx ->
+                { isNetworkAvailable(ctx) }
+            }
+        )
         try {
             val nowInit = NovaTextUtils.utcNowMs()
             repo.recoverStuckRunningRecapJobs(nowInit)
@@ -398,8 +433,8 @@ object RecapQueueCoordinator {
                 val runningJob = job.copy(state = RecapJobState.RUNNING, updatedAtMs = now)
                 repo.upsertRecapJob(runningJob)
 
-                val isManga = work.mediaType.equals("manga", true)
-                val unitWord = if (isManga) "Ch" else if (work.isMovie) "Act" else "Ep"
+                val isPrint = com.example.domain.ReleaseEligibilityResolver.isPrintMedia(work.mediaType)
+                val unitWord = if (isPrint) "Ch" else if (work.isMovie) "Act" else "Ep"
                 val slice = RecapChunkPlanner.planNextChunk(
                     work = work,
                     fromCount = runningJob.completedUpToCount + 1,
@@ -448,7 +483,7 @@ object RecapQueueCoordinator {
                 } else emptyList()
 
                 try {
-                    val payload = engine.generateIdentityLockedChunk(
+                    val payload = activeEngine.generateIdentityLockedChunk(
                         identity = identity,
                         mediaType = work.mediaType,
                         subtype = work.subtype,
@@ -553,6 +588,11 @@ object RecapQueueCoordinator {
                             )
                         }
                         repo.upsertEpisodeRecapPages(soloEntities)
+                        if (appContext != null) {
+                            runCatching {
+                                com.example.platform.MediaRehydrationWorker.enqueue(appContext, replace = false)
+                            }
+                        }
                     }
                     // Polite inter-chunk / inter-job jitter to prevent burst 429s
                     val jitter = Random.nextLong(
@@ -647,16 +687,17 @@ object RecapQueueCoordinator {
                 backoffMs
             }
             RecapFailureKind.OFFLINE_OR_TIMEOUT -> {
+                val offlineMsg = "No internet connection. Auto-resumes when back online."
                 val paused = job.copy(
                     state = RecapJobState.PAUSED_OFFLINE,
                     attemptCount = attempts,
                     lastErrorCode = error.errorCode,
-                    lastErrorHuman = error.message,
+                    lastErrorHuman = offlineMsg,
                     nextRunAtMs = now + 30_000L,
                     updatedAtMs = now
                 )
                 repo.upsertRecapJob(paused)
-                repo.upsertRecapHealthCard(paused, "Waiting for internet. Auto-resumes on reconnect.", "Auto-resuming", unitWord, now)
+                repo.upsertRecapHealthCard(paused, offlineMsg, "Auto-resuming", unitWord, now)
                 null // WorkManager NetworkType.CONNECTED handles wake-up cleanly
             }
             RecapFailureKind.MODEL_UNAVAILABLE -> {
@@ -732,5 +773,15 @@ object RecapQueueCoordinator {
                 }
             }
         }.getOrDefault(emptySet())
+    }
+
+    private fun isNetworkAvailable(context: Context): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return@runCatching true
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
     }
 }

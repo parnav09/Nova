@@ -54,7 +54,16 @@ data class UnifiedSeasonInfo(
     val isCurrent: Boolean = false,
     val summary: UnifiedMediaSummary? = null,
     val partNumber: Int? = null,
-    val label: String = if (partNumber != null && partNumber >= 2) "S$seasonNumber P$partNumber" else "S$seasonNumber"
+    val label: String = if (partNumber != null && partNumber >= 2) "S$seasonNumber P$partNumber" else "S$seasonNumber",
+    val airDate: String = "",
+    val nextAiringAtUtcMs: Long? = null,
+    val courNumber: Int? = null,
+    val announcedTotalCours: Int? = null,
+    val plannedReleaseLabel: String? = null,
+    val episodeCountStatus: String? = null,
+    val verifiedAiredCount: Int? = null,
+    val scheduledUpcomingCount: Int? = null,
+    val releaseEligibilityState: String? = null
 )
 
 data class UnifiedSection(

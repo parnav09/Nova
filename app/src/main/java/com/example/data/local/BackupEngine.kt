@@ -258,6 +258,17 @@ object BackupEngine {
                     put("isActive", u.isActive)
                     put("sortOrder", u.sortOrder)
                     put("updatedAt", u.updatedAt)
+                    put("courNumber", u.courNumber ?: JSONObject.NULL)
+                    put("episodeCountStatus", u.episodeCountStatus?.let {
+                        com.example.domain.EpisodeCountStatus.normalizeWire(it)
+                    } ?: JSONObject.NULL)
+                    put("announcedTotalCours", u.announcedTotalCours ?: JSONObject.NULL)
+                    put("plannedReleaseLabel", u.plannedReleaseLabel ?: JSONObject.NULL)
+                    put("verifiedAiredCount", u.verifiedAiredCount ?: JSONObject.NULL)
+                    put("scheduledUpcomingCount", u.scheduledUpcomingCount ?: JSONObject.NULL)
+                    put("releaseEligibilityState", u.releaseEligibilityState?.let {
+                        com.example.domain.ReleaseEligibilityState.normalizeWire(it)
+                    } ?: JSONObject.NULL)
                 })
             }
         })
@@ -720,7 +731,20 @@ object BackupEngine {
                             watchCount = o.optInt("watchCount", 0).coerceAtLeast(0),
                             isActive = o.optBoolean("isActive", false),
                             sortOrder = o.optInt("sortOrder", 0),
-                            updatedAt = o.optLong("updatedAt", now)
+                            updatedAt = o.optLong("updatedAt", now),
+                            courNumber = if (o.has("courNumber") && !o.isNull("courNumber")) o.optInt("courNumber") else null,
+                            episodeCountStatus = if (o.has("episodeCountStatus") && !o.isNull("episodeCountStatus")) {
+                                com.example.domain.EpisodeCountStatus.normalizeWire(o.optString("episodeCountStatus"))
+                            } else null,
+                            announcedTotalCours = if (o.has("announcedTotalCours") && !o.isNull("announcedTotalCours")) o.optInt("announcedTotalCours") else null,
+                            plannedReleaseLabel = if (o.has("plannedReleaseLabel") && !o.isNull("plannedReleaseLabel")) {
+                                NovaTextUtils.sanitizePlainText(o.optString("plannedReleaseLabel")).ifBlank { null }
+                            } else null,
+                            verifiedAiredCount = if (o.has("verifiedAiredCount") && !o.isNull("verifiedAiredCount")) o.optInt("verifiedAiredCount") else null,
+                            scheduledUpcomingCount = if (o.has("scheduledUpcomingCount") && !o.isNull("scheduledUpcomingCount")) o.optInt("scheduledUpcomingCount") else null,
+                            releaseEligibilityState = if (o.has("releaseEligibilityState") && !o.isNull("releaseEligibilityState")) {
+                                com.example.domain.ReleaseEligibilityState.normalizeWire(o.optString("releaseEligibilityState"))
+                            } else null
                         )
                     )
                 }

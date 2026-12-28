@@ -2021,35 +2021,63 @@ class TmdbClient(
 
                         val seasons = mutableListOf<UnifiedSeasonInfo>()
                         if (!isMovie) {
+                            val showMediaType = if (country.equals("KR", true)) "kdrama" else "series"
                             o.optJSONArray("seasons")?.let { arr ->
                                 for (i in 0 until arr.length()) {
                                     val s = arr.optJSONObject(i) ?: continue
                                     val sNum = s.optInt("season_number", 0)
-                                    val epCount = s.optInt("episode_count", 0).takeIf { it > 0 }
+                                    val rawEpCount = s.optInt("episode_count", 0).takeIf { it > 0 }
                                     val airDate = s.optString("air_date", "").takeIf { it != "null" }.orEmpty()
                                     val sName = s.optString("name", "Season $sNum").takeIf { it.isNotBlank() && it != "null" } ?: "Season $sNum"
-                                    val isUpcoming = airDate.isBlank() || (airDate >= NovaTextUtils.formatBackupDate(NovaTextUtils.utcNowMs()).let { d ->
-                                        "${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6, 8)}"
-                                    })
+                                    val sOverview = s.optString("overview", "").takeIf { it != "null" }.orEmpty()
+                                    val releasedByClock = com.example.domain.ReleaseEligibilityResolver.isReleasedUtc(
+                                        airingAtUtcMs = null,
+                                        airDateIso = airDate.ifBlank { null }
+                                    )
+                                    val isUpcomingRaw = releasedByClock != true
+                                    val resolved = com.example.domain.ReleaseEligibilityResolver.resolveFromProvider(
+                                        mediaType = showMediaType,
+                                        seasonNumber = sNum,
+                                        title = sName,
+                                        rawEpisodeCount = rawEpCount,
+                                        rawAiredCount = null,
+                                        airingStatus = if (isUpcomingRaw) "upcoming" else "finished",
+                                        isOngoing = false,
+                                        airDateIso = airDate.ifBlank { null },
+                                        nextAiringAtUtcMs = null,
+                                        synopsis = sOverview
+                                    )
                                     seasons.add(
                                         UnifiedSeasonInfo(
                                             seasonNumber = sNum,
                                             title = sName,
-                                            episodeCount = epCount,
+                                            episodeCount = resolved.safeTotalEpisodes,
                                             providerId = "$providerId-s$sNum",
                                             source = "tmdb",
-                                            airingStatus = if (isUpcoming) "upcoming" else "finished",
+                                            airingStatus = if (resolved.isUpcoming) "upcoming" else "finished",
                                             posterUrl = imageUrl(s.optString("poster_path"), 780),
                                             year = airDate.take(4),
-                                            isUpcoming = isUpcoming,
-                                            isCurrent = sNum == 1
+                                            isUpcoming = resolved.isUpcoming,
+                                            isCurrent = sNum == 1,
+                                            airDate = airDate,
+                                            courNumber = resolved.courNumber,
+                                            announcedTotalCours = resolved.announcedTotalCours,
+                                            plannedReleaseLabel = resolved.plannedReleaseLabel,
+                                            episodeCountStatus = resolved.episodeCountStatus.wireValue,
+                                            verifiedAiredCount = resolved.verifiedAiredCount,
+                                            scheduledUpcomingCount = resolved.scheduledUpcomingCount,
+                                            releaseEligibilityState = resolved.releaseEligibilityState.wireValue
                                         )
                                     )
                                 }
                             }
                         }
                         val rawRegularSeasons = seasons
-                            .filter { it.seasonNumber > 0 }
+                            .filter {
+                                it.seasonNumber > 0 &&
+                                    it.releaseEligibilityState != com.example.domain.ReleaseEligibilityState.SPECIALS_ONLY.wireValue
+                            }
+                            .ifEmpty { seasons.filter { it.seasonNumber > 0 } }
                             .ifEmpty { seasons }
                             .sortedWith(
                                 compareBy<UnifiedSeasonInfo>(
@@ -2060,7 +2088,10 @@ class TmdbClient(
                             )
                         val regularSeasons = com.example.domain.SeasonPartConsolidator.consolidateSeasons(rawRegularSeasons)
                         val specialSeasonsExtras = if (!isMovie) {
-                            seasons.filter { it.seasonNumber == 0 }.map { sp ->
+                            seasons.filter {
+                                it.seasonNumber == 0 ||
+                                    it.releaseEligibilityState == com.example.domain.ReleaseEligibilityState.SPECIALS_ONLY.wireValue
+                            }.map { sp ->
                                 UnifiedRelation(
                                     relationType = "SPECIAL",
                                     summary = UnifiedMediaSummary(

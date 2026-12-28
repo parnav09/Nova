@@ -964,13 +964,37 @@ class NovaRepository(
                 )
                 finalView.withFields(franchiseId = group.groupId, tmdbCollectionId = colId, updatedAt = now)
             } else finalView
-            persistView(viewWithGroup)
-            attachSmartTagsSilently(viewWithGroup)
+            val reconciledUnits = if (authoritativeType != "movie" && !com.example.domain.ReleaseEligibilityResolver.isPrintMedia(authoritativeType)) {
+                val hasAnyNotes = dao.countNotesForItem(viewWithGroup.workId) > 0
+                viewWithGroup.units.map { unit ->
+                    val hasUnitRecaps = dao.countEpisodeRecapPagesForUnit(viewWithGroup.workId, unit.unitId) > 0
+                    if (com.example.domain.ReleaseEligibilityResolver.shouldClearPhantomTotal(unit, hasAnyNotes, hasUnitRecaps, now)) {
+                        unit.copy(
+                            totalEpisodes = null,
+                            episodeCountStatus = com.example.domain.EpisodeCountStatus.TBA_UNKNOWN.wireValue,
+                            releaseEligibilityState = com.example.domain.ReleaseEligibilityState.UPCOMING_UNRELEASED.wireValue,
+                            plannedReleaseLabel = unit.plannedReleaseLabel ?: "Announced · TBA",
+                            updatedAt = now
+                        )
+                    } else unit
+                }
+            } else viewWithGroup.units
+            val reconciledView = if (reconciledUnits !== viewWithGroup.units) {
+                viewWithGroup.copy(units = reconciledUnits)
+            } else viewWithGroup
+            persistView(reconciledView)
+            // Cancel premature queued jobs if an upcoming movie's release date is pushed back on sync.
+            if (authoritativeType.equals("movie", true) &&
+                reconciledView.units.any { com.example.domain.ReleaseEligibilityResolver.isUpcomingMovieUnit(authoritativeType, it, now) }
+            ) {
+                dao.cancelAllActiveRecapJobsForWork(reconciledView.workId, now)
+            }
+            attachSmartTagsSilently(reconciledView)
         }
         return SyncSummaryOutcome(finalView)
     }
 
-    /** Builds or merges [SeasonUnitEntity] rows from provider season lists with split-cour `episodeOffset`. */
+    /** Builds or merges [SeasonUnitEntity] rows from provider season lists with split-cour `episodeOffset` and release-eligibility guards. */
     private fun mergeRemoteSeasonUnits(
         parentWorkId: String,
         existingUnits: List<SeasonUnitEntity>,
@@ -996,22 +1020,62 @@ class NovaRepository(
             val epOffset = if (isCour) runningOffset else 0
             val key = "${s.seasonNumber}:$partNum"
             val prev = existingByKey.remove(key)
-            val epCount = s.episodeCount?.takeIf { it > 0 }
+            val resolved = com.example.domain.ReleaseEligibilityResolver.resolveFromProvider(
+                mediaType = mediaType,
+                seasonNumber = s.seasonNumber,
+                title = s.title,
+                rawEpisodeCount = s.episodeCount,
+                rawAiredCount = s.verifiedAiredCount,
+                airingStatus = if (s.isUpcoming) "upcoming" else s.airingStatus,
+                isOngoing = s.summary?.isOngoing == true,
+                airDateIso = s.airDate.ifBlank { s.summary?.releaseDate }.orEmpty().ifBlank { null },
+                nextAiringAtUtcMs = s.nextAiringAtUtcMs ?: s.summary?.nextAiringAtUtcMs,
+                releaseStatusLabel = s.summary?.releaseStatusLabel,
+                synopsis = s.summary?.synopsis.orEmpty(),
+                nowUtcMs = nowMs
+            )
+            val epCount = resolved.safeTotalEpisodes
             val nextAiringStatus = when {
-                s.isUpcoming -> "upcoming"
+                resolved.isUpcoming -> "upcoming"
+                s.airingStatus != "unknown" -> s.airingStatus
                 prev != null && prev.airingStatus != "unknown" -> prev.airingStatus
                 else -> "unknown"
             }
+            val effectiveCountStatus = com.example.domain.EpisodeCountStatus.normalizeWire(s.episodeCountStatus)
+                ?: resolved.episodeCountStatus.wireValue
+            val effectiveEligState = com.example.domain.ReleaseEligibilityState.normalizeWire(s.releaseEligibilityState)
+                ?: resolved.releaseEligibilityState.wireValue
             val unit = if (prev != null) {
+                val preserveExistingData = prev.watchedCount > 0 || prev.watchCount > 0
+                val safeTotalEp = when {
+                    resolved.isUpcoming && !preserveExistingData -> null // Never write phantom 0/3 on upcoming TBA
+                    else -> epCount ?: prev.totalEpisodes
+                }
+                val nextAired = resolved.verifiedAiredCount ?: prev.verifiedAiredCount
                 prev.copy(
                     unitType = unitType,
                     title = s.title.ifBlank { prev.title },
                     episodeOffset = if (prev.episodeOffset > 0) prev.episodeOffset else epOffset,
-                    totalEpisodes = epCount ?: prev.totalEpisodes,
-                    airedCount = VaultRollupEngine.guardAiredCount(prev.airedCount, epCount ?: prev.totalEpisodes, prev.isOngoing, nextAiringStatus),
+                    totalEpisodes = safeTotalEp,
+                    airedCount = VaultRollupEngine.guardAiredCount(prev.airedCount ?: nextAired, safeTotalEp, prev.isOngoing, nextAiringStatus),
                     airingStatus = nextAiringStatus,
+                    releaseDate = s.airDate.ifBlank { prev.releaseDate },
+                    nextAiringAt = s.nextAiringAtUtcMs ?: prev.nextAiringAt,
                     sortOrder = idx,
-                    updatedAt = nowMs
+                    updatedAt = nowMs,
+                    courNumber = s.courNumber ?: resolved.courNumber ?: prev.courNumber,
+                    episodeCountStatus = if (resolved.isUpcoming && !preserveExistingData) {
+                        com.example.domain.EpisodeCountStatus.TBA_UNKNOWN.wireValue
+                    } else effectiveCountStatus,
+                    announcedTotalCours = s.announcedTotalCours ?: resolved.announcedTotalCours ?: prev.announcedTotalCours,
+                    plannedReleaseLabel = if (resolved.isUpcoming) {
+                        s.plannedReleaseLabel ?: resolved.plannedReleaseLabel ?: prev.plannedReleaseLabel ?: "Announced · TBA"
+                    } else null,
+                    verifiedAiredCount = nextAired,
+                    scheduledUpcomingCount = s.scheduledUpcomingCount ?: resolved.scheduledUpcomingCount,
+                    releaseEligibilityState = if (resolved.isUpcoming && !preserveExistingData) {
+                        com.example.domain.ReleaseEligibilityState.UPCOMING_UNRELEASED.wireValue
+                    } else effectiveEligState
                 )
             } else {
                 SeasonUnitEntity(
@@ -1025,16 +1089,24 @@ class NovaRepository(
                     episodeOffset = epOffset,
                     watchedCount = 0,
                     totalEpisodes = epCount,
-                    airedCount = null,
+                    airedCount = resolved.verifiedAiredCount,
                     runtimeMin = defaultRuntimeMin,
                     airingStatus = nextAiringStatus,
-                    isOngoing = false,
-                    releaseDate = "",
+                    isOngoing = s.summary?.isOngoing == true,
+                    nextAiringAt = s.nextAiringAtUtcMs,
+                    releaseDate = s.airDate,
                     unitStatus = "watchlist",
                     watchCount = 0,
-                    isActive = !hasActive && idx == 0,
+                    isActive = !hasActive && !resolved.isUpcoming && idx == 0,
                     sortOrder = idx,
-                    updatedAt = nowMs
+                    updatedAt = nowMs,
+                    courNumber = s.courNumber ?: resolved.courNumber,
+                    episodeCountStatus = effectiveCountStatus,
+                    announcedTotalCours = s.announcedTotalCours ?: resolved.announcedTotalCours,
+                    plannedReleaseLabel = s.plannedReleaseLabel ?: resolved.plannedReleaseLabel,
+                    verifiedAiredCount = resolved.verifiedAiredCount,
+                    scheduledUpcomingCount = s.scheduledUpcomingCount ?: resolved.scheduledUpcomingCount,
+                    releaseEligibilityState = effectiveEligState
                 )
             }
             out.add(unit)
@@ -1042,7 +1114,14 @@ class NovaRepository(
         }
         // Keep any existing user-tracked unit that wasn't returned in remoteSeasons
         existingByKey.values.forEach { leftover -> out.add(leftover) }
-        return out.sortedWith(compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder }))
+        // Guarantee at least one active unit when non-upcoming units exist
+        val hasAnyActive = out.any { it.isActive }
+        val finalOut = if (!hasAnyActive) {
+            val firstEligibleIdx = out.indexOfFirst { com.example.domain.ReleaseEligibilityResolver.isUnitActiveForSwitcher(it, nowMs) }
+                .takeIf { it >= 0 } ?: 0
+            out.mapIndexed { idx, u -> if (idx == firstEligibleIdx) u.copy(isActive = true) else u }
+        } else out
+        return finalOut.sortedWith(compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder }))
     }
 
     private suspend fun applyAutoPauseIfEnabled(now: Long) {

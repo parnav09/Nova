@@ -33,8 +33,8 @@ data class MediaRehydrationSummary(
     val isRunning: Boolean = false,
     val dismissed: Boolean = false
 ) {
-    val isPaused: Boolean get() = pausedOfflineOrLimit > 0 && queued == 0 && !isRunning
-    val isActive: Boolean get() = (queued > 0 || isRunning) && !dismissed
+    val isPaused: Boolean get() = pausedOfflineOrLimit > 0 && !isRunning
+    val isActive: Boolean get() = isRunning && !dismissed
     val statusText: String
         get() = when {
             isPaused -> buildString {

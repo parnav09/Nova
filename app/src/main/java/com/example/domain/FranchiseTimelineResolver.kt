@@ -437,21 +437,44 @@ object FranchiseTimelineResolver {
                     seasonCount = seasonCount,
                     isMultiSeason = true
                 )
+                val rawAiredForEntry = harmonized.nextAiringEp?.let { (it - 1).coerceAtLeast(0) }
+                val resolvedElig = ReleaseEligibilityResolver.resolveFromProvider(
+                    mediaType = harmonized.mediaType,
+                    seasonNumber = assignedSeason,
+                    title = harmonized.title,
+                    rawEpisodeCount = harmonized.totalEpisodes,
+                    rawAiredCount = rawAiredForEntry,
+                    airingStatus = if (upcoming) "upcoming" else harmonized.airingStatus,
+                    isOngoing = harmonized.isOngoing,
+                    airDateIso = harmonized.releaseDate.ifBlank { null },
+                    nextAiringAtUtcMs = harmonized.nextAiringAtUtcMs,
+                    releaseStatusLabel = harmonized.releaseStatusLabel,
+                    synopsis = harmonized.synopsis
+                )
                 harmonizedByKey[key] = harmonized
                 UnifiedSeasonInfo(
                     seasonNumber = assignedSeason,
                     title = harmonized.title,
-                    episodeCount = harmonized.totalEpisodes,
+                    episodeCount = resolvedElig.safeTotalEpisodes,
                     providerId = harmonized.providerId,
                     source = harmonized.source,
-                    airingStatus = harmonized.airingStatus,
+                    airingStatus = if (resolvedElig.isUpcoming) "upcoming" else harmonized.airingStatus,
                     posterUrl = harmonized.posterUrl,
                     year = harmonized.releaseDate.take(4),
-                    isUpcoming = upcoming,
+                    isUpcoming = resolvedElig.isUpcoming,
                     isCurrent = isCurrent,
                     summary = harmonized,
                     partNumber = finalPart.takeIf { it >= 2 },
-                    label = label
+                    label = label,
+                    airDate = harmonized.releaseDate,
+                    nextAiringAtUtcMs = harmonized.nextAiringAtUtcMs,
+                    courNumber = resolvedElig.courNumber,
+                    announcedTotalCours = resolvedElig.announcedTotalCours,
+                    plannedReleaseLabel = resolvedElig.plannedReleaseLabel,
+                    episodeCountStatus = resolvedElig.episodeCountStatus.wireValue,
+                    verifiedAiredCount = resolvedElig.verifiedAiredCount,
+                    scheduledUpcomingCount = resolvedElig.scheduledUpcomingCount,
+                    releaseEligibilityState = resolvedElig.releaseEligibilityState.wireValue
                 )
             }.let { SeasonPartConsolidator.consolidateSeasons(it) }
         } else {

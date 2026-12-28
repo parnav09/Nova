@@ -115,7 +115,8 @@ data class RecapChunkCommitPayload(
  *   v2 structured JSON output, and graceful legacy v1/plain-text decoding.
  */
 class AiRecapEngine(
-    private val restClient: GeminiRestClient = GeminiRestClient()
+    private val restClient: GeminiRestClient = GeminiRestClient(),
+    private val isOnlineCheck: (() -> Boolean)? = null
 ) {
     /**
      * Generates ONE identity-locked chunk slice `[identity.chunkStart..identity.chunkEnd]`.
@@ -203,6 +204,15 @@ class AiRecapEngine(
         userPrompt: String,
         responseSchema: JSONObject
     ): GeminiGenerationResult {
+        // Pre-flight connectivity gate: fail fast with 1 clean sentence before touching Primary or Fallback.
+        if (isOnlineCheck != null && !isOnlineCheck.invoke()) {
+            throw GeminiApiException(
+                kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
+                httpCode = 0,
+                errorCode = "OFFLINE_PREFLIGHT",
+                message = "No internet connection. Auto-resumes when back online."
+            )
+        }
         val cfg = ApiConfigRegistry.current
         val primary = cfg.geminiPrimaryModel.trim().removePrefix("models/")
         val fallback = cfg.geminiFallbackModel.trim().removePrefix("models/")
@@ -224,9 +234,19 @@ class AiRecapEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GeminiApiException) {
-                // Fail fast on invalid API key or daily quota exhaustion
+                // Fail fast on invalid API key, daily quota exhaustion, or lost connectivity (no duplicate fallback error)
                 if (e.kind == RecapFailureKind.AUTH_INVALID || e.kind == RecapFailureKind.QUOTA_EXHAUSTED) {
                     throw e
+                }
+                if (e.kind == RecapFailureKind.OFFLINE_OR_TIMEOUT) {
+                    throw GeminiApiException(
+                        kind = RecapFailureKind.OFFLINE_OR_TIMEOUT,
+                        httpCode = e.httpCode,
+                        retryAfterMs = e.retryAfterMs,
+                        errorCode = e.errorCode,
+                        message = "No internet connection. Auto-resumes when back online.",
+                        cause = e
+                    )
                 }
                 if (e.kind == RecapFailureKind.MODEL_UNAVAILABLE) {
                     sawModelUnavailable = true

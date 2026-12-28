@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -40,6 +41,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -231,14 +233,27 @@ fun SecretNotesScreen(
         activeStreamJob?.state == RecapJobState.RUNNING ||
         activeStreamJob?.state == RecapJobState.QUEUED
 
-    val computedSubtitle = remember(headerSubtitle, mediaType, currentProgress, mode) {
+    var activeJournalPageLabel by remember { mutableStateOf("") }
+    val hasInboxAlert = activeStreamJob?.state in setOf(
+        RecapJobState.PAUSED_AUTH,
+        RecapJobState.PAUSED_QUOTA,
+        RecapJobState.PAUSED_RATE_LIMIT,
+        RecapJobState.PAUSED_OFFLINE,
+        RecapJobState.PAUSED_FORMAT_ERROR
+    ) || !recapState.errorMessage.isNullOrBlank() || rehydrationSummary.isPaused
+
+    val computedSubtitle = remember(headerSubtitle, mediaType, currentProgress, mode, activeJournalPageLabel) {
         if (headerSubtitle.isNotBlank()) headerSubtitle
         else {
             val modeLabel = if (mode == com.example.ui.components.NotesMode.AI) "AI RECAP" else "NOTES"
-            val unit = if (mediaType.equals("manga", true) || mediaType.equals("manhwa", true)) "CH" else "EP"
-            if (mediaType.equals("movie", true)) "$modeLabel · MOVIE"
-            else if (currentProgress > 0) "$modeLabel · $unit ${currentProgress.toString().padStart(2, '0')}"
-            else modeLabel
+            val unit = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
+            when {
+                mode == com.example.ui.components.NotesMode.AI && activeJournalPageLabel.isNotBlank() ->
+                    "$modeLabel · $activeJournalPageLabel"
+                mediaType.equals("movie", true) -> "$modeLabel · MOVIE"
+                currentProgress > 0 -> "$modeLabel · $unit ${currentProgress.toString().padStart(2, '0')}"
+                else -> modeLabel
+            }
         }
     }
 
@@ -305,6 +320,31 @@ fun SecretNotesScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenSystemHealth)
+                        .testTag("notes_header_inbox_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Inbox,
+                        contentDescription = "Open System Health Inbox",
+                        tint = if (hasInboxAlert) ChampagneGold else TextSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    if (hasInboxAlert) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 10.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(ChampagneGold)
+                        )
+                    }
                 }
                 com.example.ui.components.NotesModeToggle(
                     mode = mode,
@@ -565,6 +605,7 @@ fun SecretNotesScreen(
                     onSaveEpisodeMemory = onSaveEpisodeMemory,
                     onUpgradeLegacyBatch = onUpgradeLegacyBatch,
                     onDismissRehydrationBanner = onDismissRehydrationBanner,
+                    onActivePageLabelChanged = { activeJournalPageLabel = it },
                     modifier = Modifier.weight(1f)
                 )
             }

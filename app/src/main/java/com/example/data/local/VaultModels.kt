@@ -594,10 +594,14 @@ object VaultRollupEngine {
 
         val seasonCountsObj = JSONObject()
         val bySeason = sorted.groupBy { it.seasonNumber.coerceAtLeast(1) }
-        if (!isMov && !isManga) {
+        if (!isMov && !isManga && !com.example.domain.ReleaseEligibilityResolver.isPrintMedia(work.mediaType)) {
             bySeason.forEach { (sNum, list) ->
-                val epSum = list.mapNotNull { it.totalEpisodes?.takeIf { e -> e > 0 } }.takeIf { it.isNotEmpty() }?.sum()
-                val isUp = list.all { it.airingStatus.equals("upcoming", true) }
+                val isUp = list.all {
+                    it.airingStatus.equals("upcoming", true) ||
+                        com.example.domain.ReleaseEligibilityState.normalize(it.releaseEligibilityState) ==
+                        com.example.domain.ReleaseEligibilityState.UPCOMING_UNRELEASED
+                }
+                val epSum = if (isUp) null else list.mapNotNull { it.totalEpisodes?.takeIf { e -> e > 0 } }.takeIf { it.isNotEmpty() }?.sum()
                 val st = list.firstOrNull { it.isOngoing }?.airingStatus
                     ?: list.firstOrNull { it.airingStatus != "unknown" }?.airingStatus
                     ?: "unknown"
@@ -607,6 +611,8 @@ object VaultRollupEngine {
                     put("st", st)
                     val title = list.firstOrNull()?.title.orEmpty()
                     if (title.isNotBlank()) put("t", title)
+                    val planned = list.firstOrNull { !it.plannedReleaseLabel.isNullOrBlank() }?.plannedReleaseLabel
+                    if (!planned.isNullOrBlank()) put("plan", planned)
                 }
                 seasonCountsObj.put(sNum.toString(), obj)
             }
@@ -621,7 +627,9 @@ object VaultRollupEngine {
             rolledProgress = rolledProgress,
             rolledTotal = rolledTotal,
             rolledAiredCount = guardAiredCount(active.airedCount, active.totalEpisodes, active.isOngoing, active.airingStatus),
-            totalSeasons = maxOf(work.totalSeasons ?: 0, distinctSeasons).takeIf { !isMov && !isManga },
+            totalSeasons = maxOf(work.totalSeasons ?: 0, distinctSeasons).takeIf {
+                !isMov && !isManga && !com.example.domain.ReleaseEligibilityResolver.isPrintMedia(work.mediaType)
+            },
             seasonCountsJson = if (seasonCountsObj.length() > 0) seasonCountsObj.toString() else work.seasonCountsJson,
             nextAiringAt = upcomingUnitDrop?.nextAiringAt ?: active.nextAiringAt,
             nextAiringEp = upcomingUnitDrop?.nextAiringEp ?: active.nextAiringEp,
@@ -632,11 +640,16 @@ object VaultRollupEngine {
     }
 
     /** Formats a short chip label for Details' Season / Split-Cour switcher. */
-    fun formatUnitChipLabel(unit: SeasonUnitEntity): String = when (unit.unitType) {
-        SeasonUnitType.CANON_MOVIE -> unit.title.ifBlank { "Movie" }
-        SeasonUnitType.MANGA_MAIN -> "Main"
-        SeasonUnitType.OVA_SPECIAL -> if (unit.title.isNotBlank()) unit.title else "OVA"
-        SeasonUnitType.COUR_PART -> "S${unit.seasonNumber} P${unit.partNumber.coerceAtLeast(2)}"
-        else -> if (unit.partNumber >= 2) "S${unit.seasonNumber} P${unit.partNumber}" else "S${unit.seasonNumber}"
+    fun formatUnitChipLabel(unit: SeasonUnitEntity): String {
+        val courNum = unit.courNumber ?: unit.partNumber.takeIf { it >= 2 }
+        return when (unit.unitType) {
+            SeasonUnitType.CANON_MOVIE -> unit.title.ifBlank { "Movie" }
+            SeasonUnitType.MANGA_MAIN -> "Main"
+            SeasonUnitType.OVA_SPECIAL -> if (unit.title.isNotBlank()) unit.title else "OVA"
+            SeasonUnitType.COUR_PART -> if (unit.announcedTotalCours != null && unit.announcedTotalCours >= 2 && courNum != null) {
+                "S${unit.seasonNumber} · Cour $courNum/${unit.announcedTotalCours}"
+            } else "S${unit.seasonNumber} P${unit.partNumber.coerceAtLeast(2)}"
+            else -> if (unit.partNumber >= 2) "S${unit.seasonNumber} P${unit.partNumber}" else "S${unit.seasonNumber}"
+        }
     }
 }

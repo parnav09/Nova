@@ -35,7 +35,7 @@ import org.json.JSONArray
         MediaAssetRefEntity::class,
         MediaRehydrationJobEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class NovaDatabase : RoomDatabase() {
@@ -680,6 +680,18 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `cour_number` INTEGER")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `episode_count_status` TEXT")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `announced_total_cours` INTEGER")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `planned_release_label` TEXT")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `verified_aired_count` INTEGER")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `scheduled_upcoming_count` INTEGER")
+                db.execSQL("ALTER TABLE `season_units` ADD COLUMN `release_eligibility_state` TEXT")
+            }
+        }
+
         @Volatile
         private var INSTANCE: NovaDatabase? = null
 
@@ -696,7 +708,8 @@ abstract class NovaDatabase : RoomDatabase() {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
-                        MIGRATION_6_7
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
                     )
                     .build()
                     .also { INSTANCE = it }

@@ -476,6 +476,12 @@ interface NovaDao {
     @Query("DELETE FROM episode_recap_pages")
     suspend fun clearAllEpisodeRecapPages()
 
+    @Query("SELECT COUNT(*) FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId")
+    suspend fun countEpisodeRecapPagesForUnit(workId: String, unitId: String): Int
+
+    @Query("SELECT COUNT(*) FROM notes WHERE item_id = :itemId")
+    suspend fun countNotesForItem(itemId: String): Int
+
     // --- Episode Memories (Stream-Shared per SeasonUnit + Episode, Room v7) ---
     @Query("SELECT * FROM episode_memories WHERE work_id = :workId AND unit_id = :unitId ORDER BY page_unit_number ASC")
     fun observeEpisodeMemoriesForUnit(workId: String, unitId: String): Flow<List<EpisodeMemoryEntity>>

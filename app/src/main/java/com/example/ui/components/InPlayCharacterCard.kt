@@ -178,11 +178,13 @@ fun InPlayCharacterStrip(
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.2.sp
         )
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(start = 0.dp, end = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
             itemsIndexed(
                 items = visibleEntities,
                 key = { idx, ent -> "${ent.name}_$idx" }
@@ -277,7 +279,7 @@ fun InPlayCharacterStrip(
                             modifier = Modifier.height(36.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 11.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
@@ -292,13 +294,27 @@ fun InPlayCharacterStrip(
                                     color = ChampagneGold,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
                     }
                 }
             }
+        }
+            // Subtle right-edge fade to frame overflowing chips without clipping the +N badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(18.dp)
+                    .height(44.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Onyx.copy(alpha = 0.72f))
+                        )
+                    )
+            )
         }
     }
 }

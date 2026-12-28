@@ -171,7 +171,14 @@ data class SeasonUnitEntity(
     @ColumnInfo(name = "watch_count") val watchCount: Int = 0,
     @ColumnInfo(name = "is_active") val isActive: Boolean = true,
     @ColumnInfo(name = "sort_order") val sortOrder: Int = 0,
-    @ColumnInfo(name = "updated_at") val updatedAt: Long = 0L
+    @ColumnInfo(name = "updated_at") val updatedAt: Long = 0L,
+    @ColumnInfo(name = "cour_number") val courNumber: Int? = null,
+    @ColumnInfo(name = "episode_count_status") val episodeCountStatus: String? = null,
+    @ColumnInfo(name = "announced_total_cours") val announcedTotalCours: Int? = null,
+    @ColumnInfo(name = "planned_release_label") val plannedReleaseLabel: String? = null,
+    @ColumnInfo(name = "verified_aired_count") val verifiedAiredCount: Int? = null,
+    @ColumnInfo(name = "scheduled_upcoming_count") val scheduledUpcomingCount: Int? = null,
+    @ColumnInfo(name = "release_eligibility_state") val releaseEligibilityState: String? = null
 )
 
 /**

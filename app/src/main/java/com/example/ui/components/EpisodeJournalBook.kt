@@ -251,17 +251,61 @@ private fun decodeEntityChips(json: String): List<RecapEntityChip> = runCatching
 private fun resolveMediaUrl(
     ref: MediaAssetRefEntity?,
     fallbackBackdropUrl: String?,
-    imageTier: EffectiveImageTier
+    imageTier: EffectiveImageTier,
+    allowFallbackBackdrop: Boolean = false
 ): String? {
     val candidate = ref?.localResolvedUrl?.takeIf { it.isNotBlank() }
         ?: ref?.remotePath?.takeIf { it.isNotBlank() }
-        ?: fallbackBackdropUrl?.takeIf { it.isNotBlank() }
+        ?: (if (allowFallbackBackdrop) fallbackBackdropUrl?.takeIf { it.isNotBlank() } else null)
         ?: return null
     val isTmdb = ref?.provider.equals("tmdb", true) || candidate.contains("tmdb.org") || candidate.startsWith("/")
     return if (isTmdb) {
         AdaptiveImagePolicy.buildTmdbImageUrl(candidate, imageTier, isBackdropOrStill = true)
     } else {
         AdaptiveImagePolicy.upgradeAniListUrl(candidate, imageTier)
+    }
+}
+
+@Composable
+private fun ObsidianEditorialNumeralTile(
+    numeralLabel: String,
+    hookTitle: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(Color(0xFF151821), Color(0xFF0E1016), Color(0xFF181512))
+                )
+            )
+            .padding(horizontal = 9.dp, vertical = 7.dp)
+    ) {
+        Column(
+            modifier = Modifier.align(Alignment.CenterStart),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = numeralLabel,
+                color = ChampagneGold.copy(alpha = 0.88f),
+                fontFamily = OutfitFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+            if (hookTitle.isNotBlank()) {
+                Text(
+                    text = hookTitle,
+                    color = TextSecondary.copy(alpha = 0.86f),
+                    fontSize = 8.5.sp,
+                    lineHeight = 10.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
@@ -295,7 +339,8 @@ fun EpisodeJournalBook(
     onRebuild: () -> Unit,
     onDismissRehydrationBanner: () -> Unit,
     onOpenSystemHealth: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onActivePageLabelChanged: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -325,6 +370,29 @@ fun EpisodeJournalBook(
         if (sortedPages.isNotEmpty()) {
             pagerState.scrollToPage((totalPagerCount - 1).coerceAtLeast(0))
         }
+    }
+
+    // Emit active displayed page label upward so the Notes Header tracks the visible page live.
+    val unitTag = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
+    LaunchedEffect(pagerState.currentPage, skipCoverPage, sortedPages, activeUnit?.episodeOffset, isMovie) {
+        val label = when {
+            isMovie -> "MOVIE"
+            !skipCoverPage && pagerState.currentPage == 0 -> "COVER"
+            else -> {
+                val epIdx = if (skipCoverPage) pagerState.currentPage else pagerState.currentPage - 1
+                val epPage = sortedPages.getOrNull(epIdx)
+                val absNum = if (epPage != null) (activeUnit?.episodeOffset ?: 0) + epPage.pageUnitNumber else currentProgress
+                if (absNum > 0) "$unitTag ${absNum.toString().padStart(2, '0')}" else "COVER"
+            }
+        }
+        onActivePageLabelChanged?.invoke(label)
+    }
+
+    val activeSwitcherUnits = remember(units) {
+        units.filter { com.example.domain.ReleaseEligibilityResolver.isUnitActiveForSwitcher(it) }
+    }
+    val upcomingSwitcherUnits = remember(units) {
+        units.filter { com.example.domain.ReleaseEligibilityResolver.isUnitUpcomingForSwitcher(it) }
     }
 
     var showJumpGrid by remember { mutableStateOf(false) }
@@ -381,12 +449,21 @@ fun EpisodeJournalBook(
                             onDismissRequest = { showSeasonMenu = false },
                             containerColor = Onyx
                         ) {
-                            units.forEach { u ->
+                            activeSwitcherUnits.forEach { u ->
                                 val selected = u.unitId == activeUnit.unitId
+                                val progLabel = com.example.domain.ReleaseEligibilityResolver.formatProgressLabel(
+                                    mediaType = mediaType,
+                                    watchedCount = u.watchedCount,
+                                    totalEpisodes = u.totalEpisodes,
+                                    verifiedAiredCount = u.verifiedAiredCount,
+                                    episodeCountStatus = u.episodeCountStatus,
+                                    volumesRead = u.volumesRead,
+                                    totalVolumes = u.totalVolumes
+                                )
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = "${VaultRollupEngine.formatUnitChipLabel(u)} · ${u.watchedCount}/${u.totalEpisodes ?: "?"}",
+                                            text = "${VaultRollupEngine.formatUnitChipLabel(u)} · $progLabel",
                                             color = if (selected) ChampagneGold else TextPrimary,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                             fontSize = 13.sp
@@ -397,6 +474,40 @@ fun EpisodeJournalBook(
                                         onSelectUnit(u.unitId)
                                     }
                                 )
+                            }
+                            if (upcomingSwitcherUnits.isNotEmpty()) {
+                                androidx.compose.material3.HorizontalDivider(
+                                    color = GlassBorder.copy(alpha = 0.6f),
+                                    thickness = 0.75.dp,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                                Text(
+                                    text = "UPCOMING",
+                                    color = TextTertiary,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                                upcomingSwitcherUnits.forEach { u ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = com.example.domain.ReleaseEligibilityResolver.formatUpcomingRowLabel(u),
+                                                color = TextTertiary,
+                                                fontSize = 12.5.sp
+                                            )
+                                        },
+                                        onClick = {
+                                            showSeasonMenu = false
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "Not aired yet — unlocks automatically when Ep 1 releases",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -436,49 +547,7 @@ fun EpisodeJournalBook(
             }
         }
 
-        // Quiet dismissible artwork rehydration banner
-        AnimatedVisibility(
-            visible = rehydrationSummary.isActive || (rehydrationSummary.isPaused && !rehydrationSummary.dismissed),
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
-            modifier = Modifier.padding(horizontal = 16.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = OnyxRaised,
-                border = BorderStroke(
-                    1.dp,
-                    if (rehydrationSummary.isPaused) ChampagneGold.copy(alpha = 0.3f) else GlassBorder
-                ),
-                modifier = Modifier.fillMaxWidth().testTag("journal_rehydration_strip")
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = rehydrationSummary.statusText,
-                        color = if (rehydrationSummary.isPaused) ChampagneGold else TextSecondary,
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .weight(1f)
-                            .then(
-                                if (rehydrationSummary.isPaused) Modifier.clickable(onClick = onOpenSystemHealth)
-                                else Modifier
-                            )
-                    )
-                    IconButton(onClick = onDismissRehydrationBanner) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Dismiss artwork status",
-                            tint = TextTertiary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-            }
-        }
+        // Artwork status is now consolidated into AiRecapPanel's single priority pill.
 
         // Main fluid glass book pager (beyondViewportPageCount = 1 for silky transitions & 4K RAM safety)
         HorizontalPager(
@@ -520,7 +589,7 @@ fun EpisodeJournalBook(
                     val nextPageIndex = if (epIdx + 1 < sortedPages.size) pageIdx + 1 else null
                     val stillRef = epPage.mediaRefId?.let { mediaRefMap[it] }
                     val resolvedUrl = remember(stillRef, heroBackdropUrl, imageTier) {
-                        resolveMediaUrl(stillRef, heroBackdropUrl, imageTier)
+                        resolveMediaUrl(stillRef, heroBackdropUrl, imageTier, allowFallbackBackdrop = false)
                     }
                     val displayLabel = remember(epPage, activeUnit, mediaType) {
                         formatJournalDisplayLabel(epPage, activeUnit, mediaType)
@@ -705,7 +774,7 @@ private fun SeasonCoverJournalPage(
     val total = unit?.totalEpisodes
     val twistCount = remember(pages) { pages.count { it.isMajorTwist } }
     val headerImgUrl = remember(fallbackBackdropUrl, imageTier) {
-        resolveMediaUrl(null, fallbackBackdropUrl, imageTier)
+        resolveMediaUrl(null, fallbackBackdropUrl, imageTier, allowFallbackBackdrop = true)
     }
 
     SpatialGlassSurface(
@@ -774,7 +843,15 @@ private fun SeasonCoverJournalPage(
                 ) {
                     CoverStatPill(
                         label = "PROGRESS",
-                        value = if (total != null && total > 0) "$currentProgress / $total" else "$currentProgress",
+                        value = com.example.domain.ReleaseEligibilityResolver.formatProgressLabel(
+                            mediaType = mediaType,
+                            watchedCount = currentProgress,
+                            totalEpisodes = total,
+                            verifiedAiredCount = unit?.verifiedAiredCount,
+                            episodeCountStatus = unit?.episodeCountStatus,
+                            volumesRead = unit?.volumesRead,
+                            totalVolumes = unit?.totalVolumes
+                        ),
                         accent = FrostCyan,
                         modifier = Modifier.weight(1f)
                     )
@@ -814,10 +891,12 @@ private fun SeasonCoverJournalPage(
                                 key = { _, p -> "${p.unitId}_${p.pageUnitNumber}" }
                             ) { idx, p ->
                                 val ref = p.mediaRefId?.let { mediaRefMap[it] }
-                                val thumbUrl = remember(ref, fallbackBackdropUrl, imageTier) {
-                                    resolveMediaUrl(ref, fallbackBackdropUrl, imageTier)
+                                val thumbUrl = remember(ref, imageTier) {
+                                    resolveMediaUrl(ref, null, imageTier, allowFallbackBackdrop = false)
                                 }
                                 val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
+                                val tilePrefix = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
+                                val tileNumText = "$tilePrefix ${((unit?.episodeOffset ?: 0) + p.pageUnitNumber).toString().padStart(2, '0')}"
                                 Column(
                                     modifier = Modifier
                                         .width(118.dp)
@@ -833,14 +912,21 @@ private fun SeasonCoverJournalPage(
                                             .background(OnyxRaised)
                                             .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
                                     ) {
-                                        AdaptiveSpoilerBannerImage(
-                                            imageUrl = thumbUrl,
-                                            contentDescription = p.displayLabel,
-                                            isSpoilerMasked = shouldMask,
-                                            parallaxOffset = 0f,
-                                            watermarkText = p.pageUnitNumber.toString().padStart(2, '0'),
-                                            compact = true
-                                        )
+                                        if (thumbUrl != null) {
+                                            AdaptiveSpoilerBannerImage(
+                                                imageUrl = thumbUrl,
+                                                contentDescription = p.displayLabel,
+                                                isSpoilerMasked = shouldMask,
+                                                parallaxOffset = 0f,
+                                                watermarkText = p.pageUnitNumber.toString().padStart(2, '0'),
+                                                compact = true
+                                            )
+                                        } else {
+                                            ObsidianEditorialNumeralTile(
+                                                numeralLabel = tileNumText,
+                                                hookTitle = p.hookTitle
+                                            )
+                                        }
                                         if (p.isMajorTwist) {
                                             Box(
                                                 modifier = Modifier
@@ -1870,13 +1956,14 @@ private fun EpisodeJumpGridSheet(
                         items(pages.size, key = { pages[it].pageUnitNumber }) { idx ->
                             val p = pages[idx]
                             val ref = p.mediaRefId?.let { mediaRefMap[it] }
-                            val thumb = remember(ref, fallbackBackdropUrl, imageTier) {
-                                resolveMediaUrl(ref, fallbackBackdropUrl, imageTier)
+                            val thumb = remember(ref, imageTier) {
+                                resolveMediaUrl(ref, null, imageTier, allowFallbackBackdrop = false)
                             }
                             val hasMemory = memoriesByPage[if (mediaType.equals("movie", true)) 0 else p.pageUnitNumber] != null
                             val selected = idx == currentEpIndex
                             val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
                             val numText = ((unit?.episodeOffset ?: 0) + p.pageUnitNumber).toString().padStart(2, '0')
+                            val tilePrefix = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
 
                             Column(
                                 modifier = Modifier
@@ -1897,14 +1984,21 @@ private fun EpisodeJumpGridSheet(
                                         .aspectRatio(16f / 9f)
                                         .clip(RoundedCornerShape(8.dp))
                                 ) {
-                                    AdaptiveSpoilerBannerImage(
-                                        imageUrl = thumb,
-                                        contentDescription = p.displayLabel,
-                                        isSpoilerMasked = shouldMask,
-                                        parallaxOffset = 0f,
-                                        watermarkText = numText,
-                                        compact = true
-                                    )
+                                    if (thumb != null) {
+                                        AdaptiveSpoilerBannerImage(
+                                            imageUrl = thumb,
+                                            contentDescription = p.displayLabel,
+                                            isSpoilerMasked = shouldMask,
+                                            parallaxOffset = 0f,
+                                            watermarkText = numText,
+                                            compact = true
+                                        )
+                                    } else {
+                                        ObsidianEditorialNumeralTile(
+                                            numeralLabel = "$tilePrefix $numText",
+                                            hookTitle = p.hookTitle
+                                        )
+                                    }
                                     Row(
                                         modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(3.dp)

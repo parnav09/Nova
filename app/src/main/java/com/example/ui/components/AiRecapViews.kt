@@ -587,11 +587,12 @@ fun AiRecapPanel(
     onSaveEpisodeMemory: (unitId: String, pageUnitNumber: Int, rating10: Int?, reactionTag: String?, noteText: String) -> Unit = { _, _, _, _, _ -> },
     onOpenFullCast: (() -> Unit)? = null,
     onUpgradeLegacyBatch: () -> Unit = {},
-    onDismissRehydrationBanner: () -> Unit = {}
+    onDismissRehydrationBanner: () -> Unit = {},
+    onActivePageLabelChanged: ((String) -> Unit)? = null
 ) {
     val isMovie = mediaType.equals("movie", ignoreCase = true)
     val unitWord = when {
-        mediaType.equals("manga", ignoreCase = true) || mediaType.equals("manhwa", ignoreCase = true) -> "Ch"
+        com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType) -> "Ch"
         isMovie -> "Act"
         else -> "Ep"
     }
@@ -703,12 +704,16 @@ fun AiRecapPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                val hasHealthAlert = isPausedJob || !inlineError.isNullOrBlank() || rehydrationSummary.isPaused
                 Box {
                     Surface(
                         onClick = { showToneMenu.value = true },
                         shape = CircleShape,
                         color = Color(0xCC121319),
-                        border = BorderStroke(1.dp, GlassBorder),
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasHealthAlert) ChampagneGold.copy(alpha = 0.42f) else GlassBorder
+                        ),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .size(30.dp)
@@ -717,10 +722,20 @@ fun AiRecapPanel(
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Recap tone: ${tone.label}",
-                                tint = TextSecondary,
+                                contentDescription = "Recap settings & tone: ${tone.label}",
+                                tint = if (hasHealthAlert) ChampagneGold else TextSecondary,
                                 modifier = Modifier.size(14.dp)
                             )
+                            if (hasHealthAlert) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(ChampagneGold)
+                                )
+                            }
                         }
                     }
                     DropdownMenu(
@@ -728,6 +743,39 @@ fun AiRecapPanel(
                         onDismissRequest = { showToneMenu.value = false },
                         containerColor = Onyx
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Open System Health Inbox",
+                                        color = if (hasHealthAlert) ChampagneGold else FrostCyan,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                    if (hasHealthAlert) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(ChampagneGold)
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                showToneMenu.value = false
+                                onOpenSystemHealth()
+                            },
+                            modifier = Modifier.testTag("tune_open_inbox_item")
+                        )
+                        androidx.compose.material3.HorizontalDivider(
+                            color = GlassBorder.copy(alpha = 0.6f),
+                            thickness = 0.75.dp,
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
                         RecapTone.entries.forEach { preset ->
                             DropdownMenuItem(
                                 text = {
@@ -756,87 +804,153 @@ fun AiRecapPanel(
             }
         }
 
-        // Sleek ~36.dp editorial loading strip (keeps saved partials visible underneath!)
-        AnimatedVisibility(
-            visible = isCurrentItemGenerating,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-            modifier = Modifier.padding(horizontal = 16.dp)
-        ) {
-            RecapStepLoadingBar(
-                stepText = editorialStepLabel,
-                progressLabel = editorialProgressCounter
+        // Single thin ~32-34.dp dismissible priority pill (Error/Paused > Active Recap > Artwork Restore).
+        // Full diagnostics stay strictly inside System Health Inbox; offline/stalled artwork stays silent.
+        val clampInfo = remember(currentProgress, activeUnit?.verifiedAiredCount, mediaType, isMovie) {
+            if (isMovie) com.example.domain.RecapClampResult(currentProgress, false)
+            else com.example.domain.ReleaseEligibilityResolver.clampRecapTarget(
+                watchedCount = currentProgress,
+                verifiedAiredCount = activeUnit?.verifiedAiredCount,
+                mediaType = mediaType
             )
         }
-
-        // Quiet inline paused / queued / partial / error banner
-        if (!isCurrentItemGenerating && (isPausedJob || !inlineError.isNullOrBlank())) {
-            val isAuthIssue = activeJob?.state == RecapJobState.PAUSED_AUTH ||
-                inlineError?.contains("API key", ignoreCase = true) == true
-            val messageText = when {
-                isPausedJob && activeJob != null -> {
-                    val savedPart = if (activeJob.completedUpToCount > 0) "Saved through $unitWord ${activeJob.completedUpToCount} · " else ""
-                    val pendingPart = "${unitWord} ${activeJob.completedUpToCount + 1}–${activeJob.targetCount} paused"
-                    "$savedPart$pendingPart · ${activeJob.lastErrorHuman ?: "Ready in System Health"}"
-                }
-                else -> inlineError.orEmpty()
+        val pillEventKey = remember(isPausedJob, activeJob?.updatedAtMs, inlineError, isCurrentItemGenerating, rehydrationSummary.isActive, clampInfo.reasonTooltip) {
+            when {
+                isPausedJob && activeJob != null -> "paused_${activeJob.jobId}_${activeJob.updatedAtMs}"
+                !inlineError.isNullOrBlank() -> "err_${inlineError.hashCode()}"
+                isCurrentItemGenerating -> "gen_$editorialProgressCounter"
+                rehydrationSummary.isActive -> "art_${rehydrationSummary.completed}_${rehydrationSummary.total}"
+                clampInfo.wasClamped -> "clamp_${currentProgress}_${activeUnit?.verifiedAiredCount}"
+                else -> null
             }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xE0111219),
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.28f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .testTag("recap_paused_banner")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = messageText,
-                        color = TextSecondary,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.sp,
-                        modifier = Modifier.weight(1f)
+        }
+        var dismissedPillKey by remember { mutableStateOf<String?>(null) }
+        val activePillKind = when {
+            pillEventKey == null || pillEventKey == dismissedPillKey -> 0
+            !isCurrentItemGenerating && (isPausedJob || !inlineError.isNullOrBlank()) -> 1 // Error/Paused
+            isCurrentItemGenerating -> 2 // Active Recap
+            rehydrationSummary.isActive -> 3 // Live online Artwork Restore only
+            clampInfo.wasClamped -> 4 // Calm clamp tooltip
+            else -> 0
+        }
+        AnimatedVisibility(
+            visible = activePillKind != 0,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier.padding(horizontal = 16.dp)
+        ) {
+            when (activePillKind) {
+                1 -> {
+                    val isAuthIssue = activeJob?.state == RecapJobState.PAUSED_AUTH ||
+                        inlineError?.contains("API key", ignoreCase = true) == true
+                    val shortText = when {
+                        isPausedJob && activeJob != null -> {
+                            val pending = "Paused · ${unitWord} ${activeJob.completedUpToCount + 1}–${activeJob.targetCount}"
+                            val reason = activeJob.lastErrorHuman?.takeIf { it.isNotBlank() }?.substringBefore(".")
+                            if (!reason.isNullOrBlank()) "$pending · $reason" else pending
+                        }
+                        else -> inlineError.orEmpty().substringBefore(" | ").ifBlank { "Recap paused" }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xE0111219),
+                        border = BorderStroke(0.85.dp, ChampagneGold.copy(alpha = 0.34f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 32.dp)
+                            .clickable {
+                                if (isAuthIssue) onOpenByokDialog() else onOpenSystemHealth()
+                            }
+                            .testTag("recap_paused_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = shortText,
+                                color = ChampagneGold,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (isAuthIssue) "Key" else "Inbox",
+                                color = FrostCyan,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable { dismissedPillKey = pillEventKey },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss status",
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                2 -> {
+                    RecapStepLoadingBar(
+                        stepText = editorialStepLabel,
+                        progressLabel = editorialProgressCounter
                     )
-                    if (isAuthIssue) {
-                        Text(
-                            text = "Key",
-                            color = ChampagneGold,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(onClick = onOpenByokDialog)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    } else if (activeJob != null) {
-                        Text(
-                            text = "Inbox",
-                            color = FrostCyan,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable(onClick = onOpenSystemHealth)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                        Text(
-                            text = "Continue",
-                            color = ChampagneGold,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { onContinueJob(activeJob.jobId) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                }
+                3, 4 -> {
+                    val text = if (activePillKind == 3) rehydrationSummary.statusText else clampInfo.reasonTooltip.orEmpty()
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xD811131A),
+                        border = BorderStroke(0.75.dp, GlassBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 32.dp)
+                            .testTag("recap_priority_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = text,
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (activePillKind == 3) onDismissRehydrationBanner()
+                                        dismissedPillKey = pillEventKey
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss notice",
+                                    tint = TextTertiary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -867,6 +981,7 @@ fun AiRecapPanel(
                 onRebuild = { onTriggerRecap(true) },
                 onDismissRehydrationBanner = onDismissRehydrationBanner,
                 onOpenSystemHealth = onOpenSystemHealth,
+                onActivePageLabelChanged = onActivePageLabelChanged,
                 modifier = Modifier.weight(1f)
             )
         } else if (aiPages.isEmpty() && episodePages.isEmpty() && !isCurrentItemGenerating) {

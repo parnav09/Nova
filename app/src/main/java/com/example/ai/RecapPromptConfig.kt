@@ -91,11 +91,11 @@ object RecapPromptConfig {
         val bgArgb: Long,
         val priority: Int
     ) {
-        CRITICAL("CRITICAL", "Critical", "#C97882", 0xFFC97882L, 0x26C97882L, 5),
-        TWIST("TWIST", "Twists", "#D9BE82", 0xFFD9BE82L, 0x24D9BE82L, 4),
-        POWER("POWER", "Powers", "#56B6C2", 0xFF56B6C2L, 0x2456B6C2L, 3),
-        CHARACTER("CHARACTER", "Characters", "#9CC7E4", 0xFF9CC7E4L, 0x249CC7E4L, 2),
-        LOCATION("LOCATION", "Locations", "#9AA4B2", 0xFF9AA4B2L, 0x249AA4B2L, 1);
+        CRITICAL("CRITICAL", "Critical", "#D8A4AA", 0xFFD8A4AAL, 0xFF1E1A1CL, 5),
+        TWIST("TWIST", "Twists", "#D9BE82", 0xFFD9BE82L, 0xFF1F1C16L, 4),
+        POWER("POWER", "Powers", "#9DC0C9", 0xFF9DC0C9L, 0xFF171D20L, 3),
+        CHARACTER("CHARACTER", "Characters", "#B7C4D4", 0xFFB7C4D4L, 0xFF191D22L, 2),
+        LOCATION("LOCATION", "Locations", "#A8B0BC", 0xFFA8B0BCL, 0xFF191B1FL, 1);
 
         companion object {
             fun fromKey(raw: String?): HighlightCategory = when (raw?.trim()?.uppercase()) {
