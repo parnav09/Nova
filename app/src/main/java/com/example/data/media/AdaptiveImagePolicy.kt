@@ -69,6 +69,18 @@ enum class EffectiveImageTier {
 }
 
 /**
+ * Semantic image slot determining valid TMDB size tokens.
+ * Critically, TMDB `still_sizes` only support `w92`, `w185`, `w300`, and `original` —
+ * requesting `w500`, `w780`, or `w1280` on episode stills returns HTTP 404.
+ */
+enum class AssetSlotKind {
+    EP_STILL,
+    BACKDROP,
+    POSTER,
+    CAST_PROFILE
+}
+
+/**
  * Device-aware image tier resolver & URL selector.
  * Adapts to RAM (>= 6 GB), system Data Saver, Eco-Vault mode, and user override.
  */
@@ -130,28 +142,37 @@ object AdaptiveImagePolicy {
     }
 
     /**
-     * Resolves a TMDB image path/URL according to the effective quality tier.
-     * Supports `ep_still`, `backdrop`, `poster`, and `cast_profile`.
+     * Resolves a TMDB image path/URL using strictly valid size tokens for the target [AssetSlotKind].
+     * Always routes through [TmdbEndpoints.imageBaseUrl] (proxy-safe).
      */
-    fun buildTmdbImageUrl(
+    fun buildTmdbImageUrlForSlot(
         remotePathOrUrl: String?,
         tier: EffectiveImageTier,
-        isBackdropOrStill: Boolean,
+        slotKind: AssetSlotKind,
         imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
     ): String? {
         val raw = remotePathOrUrl?.trim().orEmpty()
         if (raw.isEmpty() || raw == "null") return null
-        val sizeToken = if (isBackdropOrStill) {
-            when (tier) {
+        val sizeToken = when (slotKind) {
+            AssetSlotKind.EP_STILL -> when (tier) {
+                EffectiveImageTier.HIGH_4K -> "original"
+                EffectiveImageTier.BALANCED_HD -> "w300"
+                EffectiveImageTier.SAVER -> "w300"
+            }
+            AssetSlotKind.BACKDROP -> when (tier) {
                 EffectiveImageTier.HIGH_4K -> "original"
                 EffectiveImageTier.BALANCED_HD -> "w1280"
-                EffectiveImageTier.SAVER -> "w500"
+                EffectiveImageTier.SAVER -> "w780"
             }
-        } else {
-            when (tier) {
-                EffectiveImageTier.HIGH_4K -> "original"
-                EffectiveImageTier.BALANCED_HD -> "w780"
+            AssetSlotKind.POSTER -> when (tier) {
+                EffectiveImageTier.HIGH_4K -> "w780"
+                EffectiveImageTier.BALANCED_HD -> "w500"
                 EffectiveImageTier.SAVER -> "w342"
+            }
+            AssetSlotKind.CAST_PROFILE -> when (tier) {
+                EffectiveImageTier.HIGH_4K -> "w342"
+                EffectiveImageTier.BALANCED_HD -> "w342"
+                EffectiveImageTier.SAVER -> "w185"
             }
         }
         val cleanBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
@@ -164,6 +185,22 @@ object AdaptiveImagePolicy {
             "$cleanBase/$sizeToken$path"
         }
     }
+
+    /**
+     * Legacy convenience wrapper delegating to [buildTmdbImageUrlForSlot].
+     * Prefer [buildTmdbImageUrlForSlot] with explicit [AssetSlotKind.EP_STILL] for episode stills.
+     */
+    fun buildTmdbImageUrl(
+        remotePathOrUrl: String?,
+        tier: EffectiveImageTier,
+        isBackdropOrStill: Boolean,
+        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
+    ): String? = buildTmdbImageUrlForSlot(
+        remotePathOrUrl = remotePathOrUrl,
+        tier = tier,
+        slotKind = if (isBackdropOrStill) AssetSlotKind.BACKDROP else AssetSlotKind.POSTER,
+        imageBaseUrl = imageBaseUrl
+    )
 
     /** Upgrades AniList cover/character URLs according to the effective quality tier. */
     fun upgradeAniListUrl(rawUrl: String?, tier: EffectiveImageTier): String? {

@@ -1,24 +1,22 @@
 package com.example.ui.components
 
 import android.os.Build
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,19 +32,27 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Dangerous
-import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -55,10 +61,10 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -70,10 +76,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,12 +90,21 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.ai.LocalJournalAiHelper
 import com.example.ai.RecapEntityChip
+import com.example.ai.RecapPromptConfig
+import com.example.ai.RecapPromptConfig.RecapLanguage
+import com.example.ai.RecapPromptConfig.SpoilerMode
+import com.example.data.local.InternalJournalNotes
+import com.example.data.local.NovaDatabase
+import com.example.data.media.AdaptiveArtworkTint
 import com.example.data.media.AdaptiveImagePolicy
+import com.example.data.media.AssetSlotKind
 import com.example.data.media.EffectiveImageTier
 import com.example.data.remote.UnifiedCastMember
 import com.example.domain.CastPortraitGate
 import com.example.domain.NovaTextUtils
+import com.example.domain.ReleaseEligibilityResolver
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.ChampagneGoldSoft
 import com.example.ui.theme.DroppedSoftRed
@@ -106,11 +123,17 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val CardPortraitAlignment = BiasAlignment(horizontalBias = 0f, verticalBias = -0.55f)
+private const val DEFAULT_VISIBLE_STRIP_LIMIT = 6
 
 /**
  * Work-scoped safe character/entity match against the fetched roster of the single active work.
+ * Matches BOTH `member.name` and `member.role` so TMDB (Actor in `name`, Character in `role`)
+ * and AniList (Character in `name`, JP VA in `secondaryLabel`) both resolve reliably.
  * NEVER trusts raw numeric IDs from an LLM response.
  */
 fun resolveSafeCastMemberForEntity(
@@ -120,12 +143,86 @@ fun resolveSafeCastMemberForEntity(
     if (castRoster.isEmpty()) return null
     val normTarget = NovaTextUtils.normalizeTitle(entity.name)
     if (normTarget.length < 2) return null
-    castRoster.firstOrNull { NovaTextUtils.normalizeTitle(it.name) == normTarget }?.let { return it }
+
+    // 1. Exact match on name or role (handles TMDB character-in-role cleanly)
+    castRoster.firstOrNull {
+        NovaTextUtils.normalizeTitle(it.name) == normTarget ||
+            NovaTextUtils.normalizeTitle(it.role) == normTarget
+    }?.let { return it }
+
+    // 2. Strip trailing parentheticals like "(voice)" or slash variants in TMDB role strings
+    castRoster.firstOrNull { member ->
+        val roleCandidates = member.role
+            .split('/', ',')
+            .map { seg -> NovaTextUtils.normalizeTitle(seg.replace(Regex("\\([^)]*\\)"), "")) }
+            .filter { it.length >= 2 }
+        roleCandidates.any { it == normTarget }
+    }?.let { return it }
+
+    // 3. Unique token containment match across name or role
     val tokenMatches = castRoster.filter { member ->
-        val mNorm = NovaTextUtils.normalizeTitle(member.name)
-        mNorm.isNotEmpty() && (mNorm.contains(normTarget) || normTarget.contains(mNorm))
+        val nameNorm = NovaTextUtils.normalizeTitle(member.name)
+        val roleNorm = NovaTextUtils.normalizeTitle(member.role)
+        (nameNorm.length >= 2 && (nameNorm.contains(normTarget) || normTarget.contains(nameNorm))) ||
+            (roleNorm.length >= 2 && (roleNorm.contains(normTarget) || normTarget.contains(roleNorm)))
     }
     return if (tokenMatches.size == 1) tokenMatches.first() else null
+}
+
+private fun resolveCastPortraitUrl(
+    member: UnifiedCastMember?,
+    imageTier: EffectiveImageTier
+): String? {
+    val raw = member?.imageUrl?.takeIf { CastPortraitGate.isValidPortraitUrl(it) } ?: return null
+    return if (raw.contains("tmdb.org") || raw.startsWith("/")) {
+        AdaptiveImagePolicy.buildTmdbImageUrlForSlot(raw, imageTier, AssetSlotKind.CAST_PROFILE)
+    } else {
+        AdaptiveImagePolicy.upgradeAniListUrl(raw, imageTier)
+    }
+}
+
+private fun buildMediaAwareCreditLine(
+    entity: RecapEntityChip,
+    member: UnifiedCastMember?,
+    mediaType: String,
+    debutChapterByName: Map<String, Int>
+): String {
+    val normType = mediaType.trim().lowercase()
+    val isPrint = ReleaseEligibilityResolver.isPrintMedia(normType)
+    val isLiveAction = normType == "series" || normType == "tv" || normType == "kdrama" || normType == "movie"
+    val normEntity = NovaTextUtils.normalizeTitle(entity.name)
+    val debutCh = debutChapterByName[normEntity]
+
+    if (isPrint) {
+        val parts = buildList {
+            if (debutCh != null && debutCh > 0) add("Debut Ch. $debutCh")
+            if (entity.archetype.isNotBlank()) add(entity.archetype)
+        }
+        return parts.joinToString(" · ")
+    }
+
+    if (isLiveAction && member != null) {
+        val roleNorm = NovaTextUtils.normalizeTitle(member.role)
+        val nameNorm = NovaTextUtils.normalizeTitle(member.name)
+        val actorCredit = when {
+            roleNorm.isNotEmpty() && (roleNorm == normEntity || roleNorm.contains(normEntity) || normEntity.contains(roleNorm)) ->
+                member.name.takeIf { it.isNotBlank() }?.let { "Played by $it" }.orEmpty()
+            nameNorm.isNotEmpty() && member.role.isNotBlank() && !member.role.equals("CAST", true) ->
+                member.role
+            else -> member.secondaryLabel
+        }
+        return actorCredit.ifBlank { entity.archetype }
+    }
+
+    // Anime: prefer JP VA in secondaryLabel
+    if (member != null) {
+        val va = member.secondaryLabel.takeIf { it.isNotBlank() }
+        if (va != null) return "VA · $va"
+        if (member.role.isNotBlank() && !member.role.equals("MAIN", true) && !member.role.equals("SUPPORTING", true)) {
+            return member.role
+        }
+    }
+    return entity.archetype
 }
 
 private fun entityTypeIcon(entityType: String): ImageVector = when (entityType.trim().uppercase()) {
@@ -150,164 +247,273 @@ private fun roleBadgeColor(roleBadge: String): Color = when (roleBadge.trim().lo
 }
 
 /**
- * Single-line horizontally scrollable "IN PLAY RIGHT NOW" chip strip preserving clean card rhythm.
- * Includes optional "+N Cast" chip for massive ensemble movies (e.g., Avengers: Doomsday).
+ * Strictly episode-scoped "IN PLAY RIGHT NOW" strip.
+ * - Default row surfaces `MAIN` + `KEY` entities active in THIS episode only (up to 6 pills).
+ * - `All` toggle reveals every entity confirmed in THIS episode (`MAIN + KEY + MINOR`), never the full-season roster.
+ * - Legacy v3 pages with empty `entities` show a calm inline notice + explicit `Refresh` chip.
  */
 @Composable
 fun InPlayCharacterStrip(
     entities: List<RecapEntityChip>,
     castRoster: List<UnifiedCastMember>,
-    totalCastCount: Int,
     imageTier: EffectiveImageTier,
     onSelectEntityIndex: (Int) -> Unit,
-    onOpenFullCast: (() -> Unit)?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    displayLabel: String = "This Ep",
+    onRefreshPage: (() -> Unit)? = null
 ) {
-    if (entities.isEmpty() && (totalCastCount <= 0 || onOpenFullCast == null)) return
-    val visibleEntities = remember(entities) { entities.take(8) }
-    val extraCastCount = (totalCastCount - visibleEntities.size).coerceAtLeast(0)
+    val haptics = LocalHapticFeedback.current
+    var showAllEpisodeEntities by remember(displayLabel, entities.size) { mutableStateOf(false) }
+
+    val primaryIndices = remember(entities) {
+        val mainAndKey = entities.indices.filter { idx ->
+            val imp = entities[idx].importance.uppercase()
+            imp == "MAIN" || imp == "KEY"
+        }
+        val pool = if (mainAndKey.isNotEmpty()) mainAndKey else entities.indices.toList()
+        pool.take(DEFAULT_VISIBLE_STRIP_LIMIT)
+    }
+
+    val displayedIndices = if (showAllEpisodeEntities) {
+        entities.indices.toList()
+    } else {
+        primaryIndices
+    }
+    val hasHiddenInEpisode = entities.size > primaryIndices.size
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(
-            text = "IN PLAY RIGHT NOW",
-            color = TextTertiary,
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.2.sp
-        )
-        Box(modifier = Modifier.fillMaxWidth()) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(start = 0.dp, end = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "IN PLAY · ${displayLabel.uppercase()}",
+                color = TextTertiary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp
+            )
+            if (entities.isNotEmpty()) {
+                Text(
+                    text = "${entities.size} tagged",
+                    color = TextTertiary,
+                    fontSize = 10.sp
+                )
+            }
+        }
+
+        if (entities.isEmpty()) {
+            // Calm legacy fallback — never dump raw full-season cast onto an episode card.
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OnyxRaised,
+                border = BorderStroke(0.75.dp, GlassBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-            itemsIndexed(
-                items = visibleEntities,
-                key = { idx, ent -> "${ent.name}_$idx" }
-            ) { idx, entity ->
-                val matched = remember(entity, castRoster) {
-                    resolveSafeCastMemberForEntity(entity, castRoster)
-                }
-                val isHuman = isHumanEntityType(entity.entityType)
-                val upgradedUrl = remember(matched?.imageUrl, imageTier) {
-                    matched?.imageUrl?.takeIf { CastPortraitGate.isValidPortraitUrl(it) }?.let { raw ->
-                        AdaptiveImagePolicy.upgradeAniListUrl(
-                            AdaptiveImagePolicy.buildTmdbImageUrl(raw, imageTier, isBackdropOrStill = false),
-                            imageTier
-                        )
-                    }
-                }
-
-                Box(
+                Row(
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable { onSelectEntityIndex(idx) }
-                        .testTag("in_play_chip_$idx"),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = GlassFillBright,
-                        border = BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 5.dp, end = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    Text(
+                        text = "Episode cast not tagged in this older recap",
+                        color = TextSecondary,
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    if (onRefreshPage != null) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onRefreshPage()
+                                }
+                                .testTag("in_play_refresh_legacy_cast"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            if (isHuman && upgradedUrl != null) {
-                                CastPortraitAvatar(
-                                    name = entity.name,
-                                    imageUrl = upgradedUrl,
-                                    size = 24.dp,
-                                    requestWidthPx = 128,
-                                    contentDescription = entity.name
-                                )
-                            } else if (isHuman) {
-                                MonogramAvatar(name = entity.name, size = 24.dp)
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(roleBadgeColor(entity.roleBadge).copy(alpha = 0.16f))
-                                        .border(0.75.dp, roleBadgeColor(entity.roleBadge).copy(alpha = 0.42f), CircleShape),
-                                    contentAlignment = Alignment.Center
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = ChampagneGoldSoft,
+                                border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.42f)),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = entityTypeIcon(entity.entityType),
+                                        imageVector = Icons.Rounded.Refresh,
                                         contentDescription = null,
-                                        tint = roleBadgeColor(entity.roleBadge),
+                                        tint = ChampagneGold,
                                         modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "Refresh $displayLabel",
+                                        color = ChampagneGold,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
                                     )
                                 }
                             }
-                            Text(
-                                text = entity.name,
-                                color = TextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 126.dp)
-                            )
                         }
                     }
                 }
             }
+            return@Column
+        }
 
-            if (extraCastCount > 0 && onOpenFullCast != null) {
-                item(key = "more_cast_chip") {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(start = 0.dp, end = 22.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                itemsIndexed(
+                    items = displayedIndices,
+                    key = { _, originalIdx -> "${entities[originalIdx].name}_$originalIdx" }
+                ) { _, originalIdx ->
+                    val entity = entities[originalIdx]
+                    val matched = remember(entity, castRoster) {
+                        resolveSafeCastMemberForEntity(entity, castRoster)
+                    }
+                    val isHuman = isHumanEntityType(entity.entityType)
+                    val portraitUrl = remember(matched?.imageUrl, imageTier) {
+                        resolveCastPortraitUrl(matched, imageTier)
+                    }
+
                     Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onOpenFullCast)
-                            .testTag("in_play_more_cast_chip"),
+                            .clickable { onSelectEntityIndex(originalIdx) }
+                            .testTag("in_play_chip_$originalIdx"),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = ChampagneGoldSoft,
-                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.38f)),
+                            color = GlassFillBright,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (entity.isNew) ChampagneGold.copy(alpha = 0.42f) else GlassBorder
+                            ),
                             modifier = Modifier.height(36.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
+                                modifier = Modifier.padding(start = 5.dp, end = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Groups,
-                                    contentDescription = null,
-                                    tint = ChampagneGold,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                Box {
+                                    if (isHuman && portraitUrl != null) {
+                                        CastPortraitAvatar(
+                                            name = entity.name,
+                                            imageUrl = portraitUrl,
+                                            size = 24.dp,
+                                            requestWidthPx = 128,
+                                            contentDescription = entity.name
+                                        )
+                                    } else if (isHuman) {
+                                        MonogramAvatar(name = entity.name, size = 24.dp)
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(roleBadgeColor(entity.roleBadge).copy(alpha = 0.16f))
+                                                .border(0.75.dp, roleBadgeColor(entity.roleBadge).copy(alpha = 0.42f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = entityTypeIcon(entity.entityType),
+                                                contentDescription = null,
+                                                tint = roleBadgeColor(entity.roleBadge),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                    if (entity.isNew) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .align(Alignment.TopEnd)
+                                                .clip(CircleShape)
+                                                .background(ChampagneGold)
+                                                .border(1.dp, VoidBlack, CircleShape)
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = "+$extraCastCount Cast",
-                                    color = ChampagneGold,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = entity.name,
+                                    color = TextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
                                     maxLines = 1,
-                                    softWrap = false
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 126.dp)
                                 )
                             }
                         }
                     }
                 }
+
+                if (hasHiddenInEpisode) {
+                    item(key = "ep_all_toggle_chip") {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showAllEpisodeEntities = !showAllEpisodeEntities
+                                }
+                                .testTag("in_play_ep_all_toggle"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (showAllEpisodeEntities) OnyxRaised else ChampagneGoldSoft,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showAllEpisodeEntities) GlassBorder else ChampagneGold.copy(alpha = 0.42f)
+                                ),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (showAllEpisodeEntities) "Less" else "All (${entities.size})",
+                                        color = if (showAllEpisodeEntities) TextSecondary else ChampagneGold,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
-            // Subtle right-edge fade to frame overflowing chips without clipping the +N badge
+
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .width(18.dp)
+                    .width(20.dp)
                     .height(44.dp)
                     .background(
                         Brush.horizontalGradient(
@@ -320,13 +526,15 @@ fun InPlayCharacterStrip(
 }
 
 /**
- * Spring-expanded side-by-side glassmorphism character/entity detail card popover.
- * - Left (~36%): Vertical 2:3/3:4 portrait with top-biased face alignment + role badge pill
- *   (or curated obsidian vector emblem for non-human abilities/objects/locations).
- * - Right (~64%): Outfit name, actor/VA subtitle, 2-4 strictly episode-scoped bullets, 1-line status.
- * - Swipe left/right or tap < / > to switch entities seamlessly.
- * - API 31+ RenderEffect backdrop polish with layered dark alpha-glass fallback on API 24-30.
+ * Dark-luxury obsidian "In Play Now" character & entity detail sheet.
+ * Scope lock:
+ * - Adaptive muted artwork tint (`ambientWash` + `accentHighlight`) is applied ONLY here and on Last Page.
+ * - Top character pill strip synced bidirectionally with an internal `HorizontalPager`.
+ * - Strictly episode-locked (never dumps full-season cast).
+ * - Reuses `episodeRoleSummary` for "THIS EPISODE" bullets (no duplicate actions array).
+ * - Explicit tap-only `Deep Dive (This Ep)` button stored locally in `InternalJournalNotes`.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InPlayCharacterDetailModal(
     entities: List<RecapEntityChip>,
@@ -334,20 +542,64 @@ fun InPlayCharacterDetailModal(
     castRoster: List<UnifiedCastMember>,
     displayLabel: String,
     imageTier: EffectiveImageTier,
-    onOpenFullCast: (() -> Unit)?,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    mediaType: String = "anime",
+    spoilerMode: SpoilerMode = SpoilerMode.FULL,
+    language: RecapLanguage = RecapLanguage.EN,
+    workId: String = "",
+    workTitle: String = "",
+    unitId: String = "",
+    pageUnitNumber: Int = 1,
+    episodeContext: String = "",
+    debutChapterByName: Map<String, Int> = emptyMap(),
+    artworkTint: AdaptiveArtworkTint = AdaptiveArtworkTint.DefaultObsidianGold,
+    allowDeepDive: Boolean = true
 ) {
     if (entities.isEmpty()) return
-    var currentIndex by remember(initialIndex, entities.size) {
-        mutableIntStateOf(initialIndex.coerceIn(0, entities.lastIndex))
-    }
-    var dragAccum by remember { mutableFloatStateOf(0f) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex.coerceIn(0, entities.lastIndex),
+        pageCount = { entities.size }
+    )
+    val chipListState = rememberLazyListState()
     var appeared by remember { mutableStateOf(false) }
+
+    // Per-entity local Deep Dive state cached in memory for this modal session + persisted in Room notes
+    val deepDiveCache = remember { mutableStateMapOf<String, String>() }
+    val deepDiveLoading = remember { mutableStateMapOf<String, Boolean>() }
+    val deepDiveError = remember { mutableStateMapOf<String, String>() }
+
+    val activeStorageKey = remember(language, spoilerMode) {
+        RecapPromptConfig.storageKeyFor(language, spoilerMode)
+    }
+
     LaunchedEffect(Unit) { appeared = true }
+    LaunchedEffect(pagerState.currentPage) {
+        chipListState.animateScrollToItem(pagerState.currentPage.coerceIn(0, entities.lastIndex))
+    }
+
+    // Load any previously saved Deep Dive for the currently visible character
+    val currentEntity = entities[pagerState.currentPage.coerceIn(0, entities.lastIndex)]
+    val canQueryLocalDb = allowDeepDive && workId.isNotBlank() && unitId.isNotBlank()
+    LaunchedEffect(currentEntity.name, workId, unitId, pageUnitNumber, activeStorageKey) {
+        if (!canQueryLocalDb) return@LaunchedEffect
+        val key = InternalJournalNotes.deepDiveId(workId, unitId, pageUnitNumber, activeStorageKey, currentEntity.name)
+        if (deepDiveCache.containsKey(key)) return@LaunchedEffect
+        val saved = withContext(Dispatchers.IO) {
+            runCatching {
+                NovaDatabase.getInstance(context).novaDao().getNoteById(key)?.text?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+        if (saved != null) {
+            deepDiveCache[key] = saved
+        }
+    }
 
     val cardScale by animateFloatAsState(
-        targetValue = if (appeared) 1f else 0.92f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (appeared) 1f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow),
         label = "char_card_scale"
     )
     val cardAlpha by animateFloatAsState(
@@ -355,6 +607,25 @@ fun InPlayCharacterDetailModal(
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "char_card_alpha"
     )
+
+    val isMovie = mediaType.equals("movie", true)
+    val isPrint = ReleaseEligibilityResolver.isPrintMedia(mediaType)
+    val isSafe = spoilerMode == SpoilerMode.SPOILER_FREE
+    val modeBadgeText = when {
+        isSafe && isMovie -> "SAFE · PART-LOCKED"
+        isSafe -> "SAFE · SPOILER-FREE"
+        isMovie -> "FULL · FILM-LOCKED"
+        else -> "FULL · ${displayLabel.uppercase()} LOCKED"
+    }
+    val bulletsHeading = when {
+        isMovie -> "IN THIS FILM"
+        isPrint -> "THIS CHAPTER"
+        else -> "THIS EPISODE"
+    }
+    val statusHeading = when {
+        isMovie -> "STATUS AFTER FILM"
+        else -> "STATUS AFTER ${displayLabel.uppercase()}"
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -372,51 +643,40 @@ fun InPlayCharacterDetailModal(
                     indication = null,
                     onClick = onDismiss
                 )
-                .padding(horizontal = 18.dp, vertical = 24.dp),
+                .padding(horizontal = 14.dp, vertical = 28.dp),
             contentAlignment = Alignment.Center
         ) {
-            val activeEntity = entities[currentIndex.coerceIn(0, entities.lastIndex)]
-            val matched = remember(activeEntity, castRoster) {
-                resolveSafeCastMemberForEntity(activeEntity, castRoster)
-            }
-            val accentColor = remember(activeEntity.roleBadge) {
-                roleBadgeColor(activeEntity.roleBadge)
-            }
-
-            // Ambient blurred glow halo behind glass card (API 31+ RenderEffect; graceful alpha wash on 24–30)
+            // Subtle muted ambient wash halo (API 31+ blur; calm alpha tint on API 24-30)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 460.dp)
-                    .height(260.dp)
+                    .widthIn(max = 500.dp)
+                    .height(340.dp)
                     .graphicsLayer {
                         scaleX = cardScale
                         scaleY = cardScale
-                        alpha = cardAlpha * 0.28f
+                        alpha = cardAlpha * 0.34f
                     }
                     .then(
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            Modifier.blur(38.dp)
-                        } else {
-                            Modifier
-                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(40.dp) else Modifier
                     )
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(accentColor.copy(alpha = 0.42f), Color.Transparent)
+                            colors = listOf(artworkTint.accentHighlight.copy(alpha = 0.28f), Color.Transparent)
                         ),
-                        shape = RoundedCornerShape(28.dp)
+                        shape = RoundedCornerShape(30.dp)
                     )
             )
 
             Surface(
                 shape = RoundedCornerShape(26.dp),
                 color = GlassFillModalSheet,
-                border = BorderStroke(1.dp, GlassBorder),
+                border = BorderStroke(1.dp, artworkTint.accentHighlight.copy(alpha = 0.22f)),
                 shadowElevation = 24.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 460.dp)
+                    .widthIn(max = 500.dp)
+                    .heightIn(max = 650.dp)
                     .graphicsLayer {
                         scaleX = cardScale
                         scaleY = cardScale
@@ -427,322 +687,648 @@ fun InPlayCharacterDetailModal(
                         indication = null,
                         onClick = {}
                     )
-                    .pointerInput(entities.size) {
-                        if (entities.size <= 1) return@pointerInput
-                        detectHorizontalDragGestures(
-                            onDragStart = { dragAccum = 0f },
-                            onDragEnd = {
-                                if (dragAccum < -70f && currentIndex < entities.lastIndex) {
-                                    currentIndex++
-                                } else if (dragAccum > 70f && currentIndex > 0) {
-                                    currentIndex--
-                                }
-                                dragAccum = 0f
-                            },
-                            onHorizontalDrag = { _, delta -> dragAccum += delta }
-                        )
-                    }
                     .testTag("in_play_character_modal")
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Header row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${displayLabel.uppercase()} · SPOTLIGHT",
-                            color = accentColor,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.3.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.testTag("in_play_modal_close")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close character spotlight",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    // Side-by-side glass body
-                    AnimatedContent(
-                        targetState = currentIndex,
-                        transitionSpec = {
-                            val dir = if (targetState > initialState) 1 else -1
-                            (fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
-                                slideInHorizontally { it / 6 * dir }) togetherWith
-                                (fadeOut(spring(stiffness = Spring.StiffnessMedium)) +
-                                    slideOutHorizontally { -it / 6 * dir })
-                        },
-                        label = "in_play_entity_swap"
-                    ) { idx ->
-                        val ent = entities[idx.coerceIn(0, entities.lastIndex)]
-                        val member = remember(ent, castRoster) {
-                            resolveSafeCastMemberForEntity(ent, castRoster)
-                        }
-                        val roleAccent = remember(ent.roleBadge) { roleBadgeColor(ent.roleBadge) }
-                        val context = LocalContext.current
-                        val portraitUrl = remember(member?.imageUrl, imageTier) {
-                            member?.imageUrl?.takeIf { CastPortraitGate.isValidPortraitUrl(it) }?.let { raw ->
-                                AdaptiveImagePolicy.upgradeAniListUrl(
-                                    AdaptiveImagePolicy.buildTmdbImageUrl(raw, imageTier, isBackdropOrStill = false),
-                                    imageTier
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0f to artworkTint.ambientWash,
+                                    0.38f to VoidBlack.copy(alpha = 0.96f),
+                                    1f to VoidBlack
                                 )
-                            }
-                        }
-                        var imgFailed by remember(portraitUrl) { mutableStateOf(false) }
-                        val isHuman = isHumanEntityType(ent.entityType)
-
+                            )
+                        )
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Top bar: Mode lock pill + Close
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            verticalAlignment = Alignment.Top
+                                .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Left ~36%: Vertical 2:3 / 3:4 portrait or curated obsidian emblem
-                            Box(
-                                modifier = Modifier
-                                    .weight(0.36f)
-                                    .aspectRatio(0.72f)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(
-                                        Brush.verticalGradient(
-                                            listOf(OnyxRaised, Onyx, VoidBlack)
-                                        )
-                                    )
-                                    .border(1.dp, roleAccent.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isSafe) FrostCyan.copy(alpha = 0.12f) else artworkTint.accentHighlight.copy(alpha = 0.12f),
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (isSafe) FrostCyan.copy(alpha = 0.42f) else artworkTint.accentHighlight.copy(alpha = 0.40f)
+                                )
                             ) {
-                                if (isHuman && portraitUrl != null && !imgFailed) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(portraitUrl)
-                                            .crossfade(true)
-                                            .build(),
-                                        contentDescription = ent.name,
-                                        contentScale = ContentScale.Crop,
-                                        alignment = CardPortraitAlignment,
-                                        filterQuality = FilterQuality.High,
-                                        onError = { imgFailed = true },
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .fillMaxHeight(0.36f)
-                                            .align(Alignment.BottomCenter)
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    listOf(Color.Transparent, VoidBlack.copy(alpha = 0.85f))
-                                                )
-                                            )
-                                    )
-                                } else if (isHuman) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        MonogramAvatar(name = ent.name, size = 56.dp)
-                                    }
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(
-                                                Brush.radialGradient(
-                                                    listOf(roleAccent.copy(alpha = 0.22f), VoidBlack)
-                                                )
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (isSafe) {
                                         Icon(
-                                            imageVector = entityTypeIcon(ent.entityType),
-                                            contentDescription = ent.entityType,
-                                            tint = roleAccent,
-                                            modifier = Modifier.size(40.dp)
+                                            imageVector = Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            tint = FrostCyan,
+                                            modifier = Modifier.size(11.dp)
                                         )
                                     }
-                                }
-
-                                // Role badge pinned bottom-start
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = VoidBlack.copy(alpha = 0.78f),
-                                    border = BorderStroke(0.75.dp, roleAccent.copy(alpha = 0.55f)),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .padding(7.dp)
-                                ) {
                                     Text(
-                                        text = ent.roleBadge.ifBlank { if (isHuman) "Support" else ent.entityType }.uppercase(),
-                                        color = roleAccent,
-                                        fontSize = 8.5.sp,
+                                        text = modeBadgeText,
+                                        color = if (isSafe) FrostCyan else artworkTint.accentHighlight,
+                                        fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.7.sp,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                        letterSpacing = 1.1.sp,
+                                        maxLines = 1
                                     )
                                 }
                             }
-
-                            // Right ~64%: Outfit name, actor subtitle, episode-scoped bullets, status
-                            Column(
-                                modifier = Modifier.weight(0.64f),
-                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.testTag("in_play_modal_close")
                             ) {
-                                Text(
-                                    text = ent.name,
-                                    color = PureWhite,
-                                    fontFamily = OutfitFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 18.sp,
-                                    lineHeight = 22.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close character spotlight",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                val subtitle = remember(member) {
-                                    when {
-                                        member == null -> ""
-                                        member.role.isNotBlank() && member.secondaryLabel.isNotBlank() ->
-                                            "${member.role} · ${member.secondaryLabel}"
-                                        member.role.isNotBlank() -> member.role
-                                        else -> member.secondaryLabel
-                                    }
-                                }
-                                if (subtitle.isNotBlank()) {
-                                    Text(
-                                        text = subtitle,
-                                        color = FrostCyan.copy(alpha = 0.85f),
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                            }
+                        }
 
-                                val bullets = remember(ent) {
-                                    if (ent.episodeRoleSummary.isNotEmpty()) {
-                                        ent.episodeRoleSummary.take(4)
-                                    } else {
-                                        ent.statusLine.takeIf { it.isNotBlank() }?.let { listOf(it) }.orEmpty()
+                        // Synced top character pill strip
+                        if (entities.size > 1) {
+                            LazyRow(
+                                state = chipListState,
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                itemsIndexed(
+                                    items = entities,
+                                    key = { idx, ent -> "modal_pill_${ent.name}_$idx" }
+                                ) { idx, ent ->
+                                    val selected = idx == pagerState.currentPage
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                scope.launch { pagerState.animateScrollToPage(idx) }
+                                            }
+                                            .testTag("in_play_modal_pill_$idx"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (selected) artworkTint.accentHighlight.copy(alpha = 0.16f) else OnyxRaised,
+                                            border = BorderStroke(
+                                                width = if (selected) 1.dp else 0.75.dp,
+                                                color = if (selected) artworkTint.accentHighlight.copy(alpha = 0.55f) else GlassBorder
+                                            ),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                if (ent.isNew) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(5.dp)
+                                                            .clip(CircleShape)
+                                                            .background(ChampagneGold)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = ent.name,
+                                                    color = if (selected) PureWhite else TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 118.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    bullets.forEach { line ->
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.Top
-                                        ) {
+                            }
+                        }
+
+                        // HorizontalPager synced with pill strip
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                        ) { idx ->
+                            val ent = entities[idx.coerceIn(0, entities.lastIndex)]
+                            val member = remember(ent, castRoster) {
+                                resolveSafeCastMemberForEntity(ent, castRoster)
+                            }
+                            val roleAccent = remember(ent.roleBadge) { roleBadgeColor(ent.roleBadge) }
+                            val portraitUrl = remember(member?.imageUrl, imageTier) {
+                                resolveCastPortraitUrl(member, imageTier)
+                            }
+                            var imgFailed by remember(portraitUrl) { mutableStateOf(false) }
+                            val isHuman = isHumanEntityType(ent.entityType)
+                            val creditLine = remember(ent, member, mediaType, debutChapterByName) {
+                                buildMediaAwareCreditLine(ent, member, mediaType, debutChapterByName)
+                            }
+                            val ddKey = remember(workId, unitId, pageUnitNumber, activeStorageKey, ent.name) {
+                                InternalJournalNotes.deepDiveId(workId, unitId, pageUnitNumber, activeStorageKey, ent.name)
+                            }
+                            val savedDeepDive = deepDiveCache[ddKey]
+                            val isLoadingDd = deepDiveLoading[ddKey] == true
+                            val errorDd = deepDiveError[ddKey]
+                            val scrollState = rememberScrollState()
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(scrollState)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                // Hero header row: portrait + identity
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(96.dp)
+                                            .aspectRatio(0.72f)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Brush.verticalGradient(listOf(OnyxRaised, Onyx, VoidBlack)))
+                                            .border(1.dp, roleAccent.copy(alpha = 0.30f), RoundedCornerShape(16.dp))
+                                    ) {
+                                        if (isHuman && portraitUrl != null && !imgFailed) {
+                                            AsyncImage(
+                                                model = ImageRequest.Builder(context)
+                                                    .data(portraitUrl)
+                                                    .crossfade(true)
+                                                    .build(),
+                                                contentDescription = ent.name,
+                                                contentScale = ContentScale.Crop,
+                                                alignment = CardPortraitAlignment,
+                                                filterQuality = FilterQuality.High,
+                                                onError = { imgFailed = true },
+                                                modifier = Modifier.fillMaxSize()
+                                            )
                                             Box(
                                                 modifier = Modifier
-                                                    .padding(top = 6.dp)
-                                                    .size(4.dp)
-                                                    .clip(CircleShape)
-                                                    .background(roleAccent.copy(alpha = 0.85f))
+                                                    .fillMaxWidth()
+                                                    .fillMaxHeight(0.36f)
+                                                    .align(Alignment.BottomCenter)
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            listOf(Color.Transparent, VoidBlack.copy(alpha = 0.85f))
+                                                        )
+                                                    )
+                                            )
+                                        } else if (isHuman) {
+                                            Box(
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                MonogramAvatar(name = ent.name, size = 48.dp)
+                                            }
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(
+                                                        Brush.radialGradient(
+                                                            listOf(roleAccent.copy(alpha = 0.22f), VoidBlack)
+                                                        )
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = entityTypeIcon(ent.entityType),
+                                                    contentDescription = ent.entityType,
+                                                    tint = roleAccent,
+                                                    modifier = Modifier.size(34.dp)
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = VoidBlack.copy(alpha = 0.82f),
+                                            border = BorderStroke(0.75.dp, roleAccent.copy(alpha = 0.50f)),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(6.dp)
+                                        ) {
+                                            Text(
+                                                text = ent.roleBadge.ifBlank { if (isHuman) "Support" else ent.entityType }.uppercase(),
+                                                color = roleAccent,
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.6.sp,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = OnyxRaised,
+                                                border = BorderStroke(0.75.dp, GlassBorder)
+                                            ) {
+                                                Text(
+                                                    text = ent.importance.uppercase(),
+                                                    color = if (ent.importance.equals("MAIN", true)) ChampagneGold else TextTertiary,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 0.8.sp,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            if (ent.isNew) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = ChampagneGoldSoft,
+                                                    border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.55f))
+                                                ) {
+                                                    Text(
+                                                        text = "NEW",
+                                                        color = ChampagneGold,
+                                                        fontSize = 8.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 0.8.sp,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = ent.name,
+                                            color = PureWhite,
+                                            fontFamily = OutfitFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 20.sp,
+                                            lineHeight = 24.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (creditLine.isNotBlank()) {
+                                            Text(
+                                                text = creditLine,
+                                                color = FrostCyan.copy(alpha = 0.88f),
+                                                fontSize = 12.sp,
+                                                lineHeight = 16.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (isMovie && ent.actTags.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                ent.actTags.take(3).forEach { act ->
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = OnyxRaised,
+                                                        border = BorderStroke(0.75.dp, artworkTint.accentHighlight.copy(alpha = 0.32f))
+                                                    ) {
+                                                        Text(
+                                                            text = act,
+                                                            color = artworkTint.accentHighlight,
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Status section
+                                val statusBody = ent.statusAfter.ifBlank { ent.statusLine }
+                                if (statusBody.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = OnyxRaised,
+                                        border = BorderStroke(0.75.dp, GlassBorder),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = statusHeading,
+                                                color = artworkTint.accentHighlight,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 1.1.sp
                                             )
                                             Text(
-                                                text = line,
+                                                text = statusBody,
                                                 color = TextPrimary,
-                                                fontSize = 12.sp,
-                                                lineHeight = 16.5.sp,
-                                                modifier = Modifier.weight(1f)
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 18.sp
                                             )
                                         }
                                     }
                                 }
 
-                                if (ent.statusLine.isNotBlank() && ent.episodeRoleSummary.isNotEmpty()) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = OnyxRaised,
-                                        border = BorderStroke(0.75.dp, GlassBorder),
-                                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
-                                    ) {
+                                // THIS EPISODE bullets — strictly reusing episodeRoleSummary
+                                if (ent.episodeRoleSummary.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
-                                            text = ent.statusLine,
-                                            color = TextSecondary,
-                                            fontSize = 11.sp,
-                                            lineHeight = 15.sp,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                            text = bulletsHeading,
+                                            color = TextTertiary,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.1.sp
                                         )
+                                        ent.episodeRoleSummary.take(4).forEach { line ->
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.Top
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .padding(top = 6.dp)
+                                                        .size(4.5.dp)
+                                                        .clip(CircleShape)
+                                                        .background(roleAccent.copy(alpha = 0.85f))
+                                                )
+                                                Text(
+                                                    text = line,
+                                                    color = TextPrimary,
+                                                    fontSize = 12.5.sp,
+                                                    lineHeight = 18.sp,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Standout moment
+                                if (ent.standout.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = ChampagneGold.copy(alpha = 0.06f),
+                                        border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.24f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = "STANDOUT MOMENT",
+                                                color = ChampagneGold,
+                                                fontSize = 8.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 1.1.sp
+                                            )
+                                            Text(
+                                                text = ent.standout,
+                                                color = TextPrimary,
+                                                fontSize = 12.sp,
+                                                fontStyle = FontStyle.Italic,
+                                                lineHeight = 17.sp
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Key connections
+                                if (ent.connections.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "KEY CONNECTIONS",
+                                            color = TextTertiary,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.1.sp
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            ent.connections.take(6).forEach { conn ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = OnyxRaised,
+                                                    border = BorderStroke(0.75.dp, GlassBorder)
+                                                ) {
+                                                    Text(
+                                                        text = conn,
+                                                        color = TextSecondary,
+                                                        fontSize = 11.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Explicit tap-only local Deep Dive (This Ep)
+                                if (allowDeepDive && workId.isNotBlank() && unitId.isNotBlank()) {
+                                    HorizontalDivider(color = GlassBorder.copy(alpha = 0.6f), thickness = 0.75.dp)
+                                    AnimatedVisibility(
+                                        visible = !savedDeepDive.isNullOrBlank(),
+                                        enter = fadeIn(),
+                                        exit = fadeOut()
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = Onyx,
+                                            border = BorderStroke(0.75.dp, artworkTint.accentHighlight.copy(alpha = 0.28f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Text(
+                                                    text = "DEEP DIVE · ${if (isSafe) "SAFE" else displayLabel.uppercase()} · PRIVATE LOCAL",
+                                                    color = artworkTint.accentHighlight,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.sp
+                                                )
+                                                Text(
+                                                    text = savedDeepDive.orEmpty(),
+                                                    color = TextPrimary,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 18.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (!errorDd.isNullOrBlank()) {
+                                        Text(
+                                            text = errorDd,
+                                            color = DroppedSoftRed,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    if (savedDeepDive.isNullOrBlank()) {
+                                        Surface(
+                                            onClick = {
+                                                if (isLoadingDd) return@Surface
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                deepDiveLoading[ddKey] = true
+                                                deepDiveError.remove(ddKey)
+                                                scope.launch {
+                                                    val res = LocalJournalAiHelper.generateCharacterDeepDive(
+                                                        workTitle = workTitle.ifBlank { displayLabel },
+                                                        displayLabel = displayLabel,
+                                                        episodeNumber = pageUnitNumber,
+                                                        entity = ent,
+                                                        episodeContext = episodeContext,
+                                                        language = language,
+                                                        spoilerMode = spoilerMode
+                                                    )
+                                                    res.onSuccess { text ->
+                                                        deepDiveCache[ddKey] = text
+                                                        withContext(Dispatchers.IO) {
+                                                            runCatching {
+                                                                val note = InternalJournalNotes.buildDeepDiveEntity(
+                                                                    workId = workId,
+                                                                    unitId = unitId,
+                                                                    pageUnitNumber = pageUnitNumber,
+                                                                    storageKey = activeStorageKey,
+                                                                    entityName = ent.name,
+                                                                    analysisText = text
+                                                                )
+                                                                NovaDatabase.getInstance(context).novaDao().upsertNotePage(note)
+                                                            }
+                                                        }
+                                                    }.onFailure { err ->
+                                                        deepDiveError[ddKey] = err.message
+                                                            ?.take(90)
+                                                            ?.ifBlank { "Unable to generate deep dive right now." }
+                                                            ?: "Unable to generate deep dive right now."
+                                                    }
+                                                    deepDiveLoading[ddKey] = false
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = OnyxRaised,
+                                            border = BorderStroke(1.dp, artworkTint.accentHighlight.copy(alpha = 0.36f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("in_play_deep_dive_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                if (isLoadingDd) {
+                                                    CircularProgressIndicator(
+                                                        color = artworkTint.accentHighlight,
+                                                        strokeWidth = 2.dp,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(
+                                                        text = "Analyzing ${ent.name}…",
+                                                        color = TextSecondary,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Psychology,
+                                                        contentDescription = null,
+                                                        tint = artworkTint.accentHighlight,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.width(7.dp))
+                                                    Text(
+                                                        text = "Deep Dive (${if (isSafe) "Safe" else "This Ep"})",
+                                                        color = artworkTint.accentHighlight,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Bottom navigation & full cast link
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 10.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { if (currentIndex > 0) currentIndex-- },
-                                enabled = currentIndex > 0,
-                                modifier = Modifier.testTag("in_play_prev_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                                    contentDescription = "Previous character",
-                                    tint = if (currentIndex > 0) TextPrimary else TextTertiary
-                                )
-                            }
-                            Text(
-                                text = "${currentIndex + 1} / ${entities.size}",
-                                color = TextSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            IconButton(
-                                onClick = { if (currentIndex < entities.lastIndex) currentIndex++ },
-                                enabled = currentIndex < entities.lastIndex,
-                                modifier = Modifier.testTag("in_play_next_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                    contentDescription = "Next character",
-                                    tint = if (currentIndex < entities.lastIndex) TextPrimary else TextTertiary
-                                )
-                            }
-                        }
-
-                        if (onOpenFullCast != null && castRoster.isNotEmpty()) {
-                            Box(
+                        // Strictly episode-locked bottom pager navigation (no full-season cast dump)
+                        if (entities.size > 1) {
+                            Row(
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable {
-                                        onDismiss()
-                                        onOpenFullCast()
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("in_play_open_full_cast"),
-                                contentAlignment = Alignment.Center
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
+                                IconButton(
+                                    onClick = {
+                                        if (pagerState.currentPage > 0) {
+                                            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
+                                        }
+                                    },
+                                    enabled = pagerState.currentPage > 0,
+                                    modifier = Modifier.testTag("in_play_prev_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                        contentDescription = "Previous character",
+                                        tint = if (pagerState.currentPage > 0) TextPrimary else TextTertiary
+                                    )
+                                }
                                 Text(
-                                    text = "Full Cast",
-                                    color = ChampagneGold,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    text = "${pagerState.currentPage + 1} / ${entities.size} · ${displayLabel.uppercase()}",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.6.sp
                                 )
+                                IconButton(
+                                    onClick = {
+                                        if (pagerState.currentPage < entities.lastIndex) {
+                                            scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
+                                        }
+                                    },
+                                    enabled = pagerState.currentPage < entities.lastIndex,
+                                    modifier = Modifier.testTag("in_play_next_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                        contentDescription = "Next character",
+                                        tint = if (pagerState.currentPage < entities.lastIndex) TextPrimary else TextTertiary
+                                    )
+                                }
                             }
+                        } else {
+                            Spacer(Modifier.height(8.dp))
                         }
                     }
                 }

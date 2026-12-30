@@ -40,7 +40,8 @@ data class GeminiGenerationResult(
     val usage: GeminiUsageStats = GeminiUsageStats(),
     val thinkingConfigState: String = "na",
     val httpDurationMs: Long = 0L,
-    val finishReason: String = "UNKNOWN"
+    val finishReason: String = "UNKNOWN",
+    val schemaState: String = "applied"
 )
 
 /**
@@ -83,6 +84,10 @@ class GeminiRestClient(
         val isThinkingCachedRejected = thinkingRejectedAt != null && (nowWall - thinkingRejectedAt) < MODEL_CACHE_TTL_MS
         var tryThinkingConfig = isGemini3 && !isThinkingCachedRejected
         var wasThinkingStripped = isGemini3 && isThinkingCachedRejected
+        val schemaRejectedAt = schemaRejectedModels[modelKey]
+        val isSchemaCachedRejected = schemaRejectedAt != null && (nowWall - schemaRejectedAt) < MODEL_CACHE_TTL_MS
+        var tryResponseSchema = !isSchemaCachedRejected
+        var wasSchemaStripped = isSchemaCachedRejected
 
         val callClient = sharedHttpClient.newBuilder()
             .readTimeout(readTimeoutMs.coerceIn(15_000L, 120_000L), TimeUnit.MILLISECONDS)
@@ -118,7 +123,9 @@ class GeminiRestClient(
                         }
                         put("maxOutputTokens", maxOutputTokens)
                         put("responseMimeType", "application/json")
-                        put("responseSchema", responseSchemaJson)
+                        if (tryResponseSchema) {
+                            put("responseSchema", responseSchemaJson)
+                        }
                     }
                 )
             }
@@ -155,7 +162,7 @@ class GeminiRestClient(
                 )
             }
 
-            val retryWithoutThinking = response.use { res ->
+            val shouldRetry = response.use { res ->
                 val rawBody = res.body?.string().orEmpty()
                 val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
                 if (!res.isSuccessful) {
@@ -163,6 +170,12 @@ class GeminiRestClient(
                         thinkingRejectedModels[modelKey] = System.currentTimeMillis()
                         tryThinkingConfig = false
                         wasThinkingStripped = true
+                        return@use true
+                    }
+                    if (tryResponseSchema && res.code == 400 && isResponseSchemaRejection(rawBody)) {
+                        schemaRejectedModels[modelKey] = System.currentTimeMillis()
+                        tryResponseSchema = false
+                        wasSchemaStripped = true
                         return@use true
                     }
                     throw classifyHttpError(res.code, rawBody, retryAfterMs)
@@ -181,6 +194,11 @@ class GeminiRestClient(
                     wasThinkingStripped -> "stripped"
                     else -> "na"
                 }
+                val schemaState = when {
+                    tryResponseSchema -> "applied"
+                    wasSchemaStripped -> "stripped"
+                    else -> "na"
+                }
                 val elapsedMs = (android.os.SystemClock.elapsedRealtime() - httpStartMs).coerceAtLeast(0L)
                 return@withContext GeminiGenerationResult(
                     rawJson = text,
@@ -188,10 +206,11 @@ class GeminiRestClient(
                     usage = usage,
                     thinkingConfigState = thinkingState,
                     httpDurationMs = elapsedMs,
-                    finishReason = finishReason
+                    finishReason = finishReason,
+                    schemaState = schemaState
                 )
             }
-            if (!retryWithoutThinking) break
+            if (!shouldRetry) break
         }
         throw GeminiApiException(
             kind = RecapFailureKind.CONTENT_OR_PARSE_ERROR,
@@ -320,6 +339,7 @@ class GeminiRestClient(
         private val GEMINI_VERSION_REGEX = Regex("^gemini-(\\d+)(?:\\.(\\d+))?")
         private val cachedModelsByKey = java.util.concurrent.ConcurrentHashMap<String, CachedModelList>()
         private val thinkingRejectedModels = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val schemaRejectedModels = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val cooldownLock = Any()
         private val modelCooldowns = java.util.concurrent.ConcurrentHashMap<String, ModelCooldownEntry>()
         @Volatile
@@ -440,6 +460,13 @@ class GeminiRestClient(
                 lower.contains("thinkingbudget") ||
                 lower.contains("thinking_budget") ||
                 (lower.contains("unknown name") && lower.contains("thinking"))
+        }
+
+        internal fun isResponseSchemaRejection(rawBody: String): Boolean {
+            val lower = rawBody.lowercase()
+            return lower.contains("responseschema") ||
+                lower.contains("response_schema") ||
+                lower.contains("schema") && (lower.contains("invalid") || lower.contains("unknown") || lower.contains("unsupported") || lower.contains("enum"))
         }
 
         /**

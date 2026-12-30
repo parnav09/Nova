@@ -1418,6 +1418,9 @@ private fun PlusSheetHost(
     val plusSearchLoading by viewModel.plusSearchLoading.collectAsStateWithLifecycle()
     val plusSearchCompletedQuery by viewModel.plusSearchCompletedQuery.collectAsStateWithLifecycle()
     val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
+    val bulkScanState by viewModel.bulkScanState.collectAsStateWithLifecycle()
+    val bulkAvailableDraft by viewModel.bulkAvailableDraft.collectAsStateWithLifecycle()
+    val bulkCommitBanner by viewModel.bulkCommitBanner.collectAsStateWithLifecycle()
     val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
 
     PlusBottomSheet(
@@ -1445,6 +1448,32 @@ private fun PlusSheetHost(
         completedSearchQuery = plusSearchCompletedQuery,
         onClearSuggestions = viewModel::clearPlusSuggestions,
         onHydrateCrossTabCandidates = viewModel::hydratePlusCrossTabCandidates,
+        onEditExisting = { existingId -> viewModel.openPlusSheet(editingItemId = existingId) },
+        bulkScanState = bulkScanState,
+        bulkAvailableDraft = bulkAvailableDraft,
+        onBulkInputTextChange = viewModel::updateBulkInputText,
+        onBulkAddVoiceChips = viewModel::addBulkVoiceChips,
+        onBulkUpdateVoiceChip = viewModel::updateBulkVoiceChip,
+        onBulkSplitVoiceChip = viewModel::splitBulkVoiceChip,
+        onBulkRemoveVoiceChip = viewModel::removeBulkVoiceChip,
+        onBulkClearAll = viewModel::clearBulkImportAll,
+        onBulkStartScan = viewModel::startBulkScan,
+        onBulkPauseScan = viewModel::pauseBulkScan,
+        onBulkResumeScan = viewModel::resumeBulkScan,
+        onBulkStopScan = viewModel::stopBulkScan,
+        onBulkResumeDraft = viewModel::resumeBulkDraft,
+        onBulkDiscardDraft = viewModel::discardBulkDraft,
+        bulkCommitBanner = bulkCommitBanner,
+        onBulkToggleSelect = viewModel::toggleBulkSelect,
+        onBulkSelectAllInTab = viewModel::selectAllBulkInTab,
+        onBulkSelectVerifiedOnly = viewModel::selectVerifiedBulkOnly,
+        onBulkApplyBatchStatus = viewModel::applyBulkBatchStatus,
+        onBulkCommitSelected = viewModel::commitBulkSelected,
+        onBulkSwitchCandidate = viewModel::switchBulkCandidate,
+        onBulkUpdateItemDraft = viewModel::updateBulkItemDraft,
+        onBulkUndoCommit = viewModel::undoLastBulkCommit,
+        onBulkRedoCommit = viewModel::redoLastBulkCommit,
+        onBulkDismissBanner = viewModel::dismissBulkCommitBanner,
         sheetModifier = sheetModifier
     )
 }

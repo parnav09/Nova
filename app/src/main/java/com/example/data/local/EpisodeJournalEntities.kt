@@ -37,8 +37,12 @@ object MediaAssetRefKey {
     const val NO_EPISODE: Int = -1
     const val NO_ENTITY: String = ""
 
-    fun normalizeProvider(raw: String?): String =
-        if (raw.equals("tmdb", ignoreCase = true)) "tmdb" else "anilist"
+    fun normalizeProvider(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "tmdb" -> "tmdb"
+        "tvmaze" -> "tvmaze"
+        "mangadex" -> "mangadex"
+        else -> "anilist"
+    }
 
     fun normalizeEntityId(raw: String?): String =
         raw?.trim().orEmpty()

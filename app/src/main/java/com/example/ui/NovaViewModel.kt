@@ -3597,6 +3597,365 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        // Check for uncommitted Bulk Import draft on disk only when scanner is idle and empty
+        val currentBulk = bulkImportScanner.state.value
+        if (!currentBulk.isActiveOrPaused &&
+            currentBulk.rawPastedText.isBlank() &&
+            currentBulk.voiceChips.isEmpty() &&
+            currentBulk.items.isEmpty() &&
+            _bulkAvailableDraft.value == null
+        ) {
+            viewModelScope.launch {
+                val saved = com.example.data.local.BulkImportDraftStore.load(getApplication())
+                if (saved != null && saved.hasMeaningfulContent) {
+                    _bulkAvailableDraft.value = saved
+                }
+            }
+        }
+    }
+
+    // --- Bulk Import Scanner (hosted in viewModelScope — survives sheet close!) ---
+    private var bulkDraftSaveJob: kotlinx.coroutines.Job? = null
+    private val _bulkAvailableDraft = MutableStateFlow<com.example.data.local.BulkImportDraftStore.BulkDraftPayload?>(null)
+    val bulkAvailableDraft: StateFlow<com.example.data.local.BulkImportDraftStore.BulkDraftPayload?> =
+        _bulkAvailableDraft.asStateFlow()
+
+    private val bulkImportScanner: com.example.domain.BulkImportScanner by lazy {
+        com.example.domain.BulkImportScanner(
+            scope = viewModelScope,
+            aniList = repo.aniList,
+            tmdb = repo.tmdb,
+            posterWidthProvider = { tierConfig.value.posterCardWidth },
+            onDraftDirty = { payload ->
+                scheduleBulkDraftSave(payload)
+            },
+            onQueueEmptied = {
+                bulkDraftSaveJob?.cancel()
+                _bulkAvailableDraft.value = null
+                viewModelScope.launch {
+                    com.example.data.local.BulkImportDraftStore.clear(getApplication())
+                }
+            }
+        )
+    }
+    val bulkScanState: StateFlow<com.example.domain.BulkScanUiState>
+        get() = bulkImportScanner.state
+
+    private val _bulkCommitBanner = MutableStateFlow<com.example.domain.BulkCommitBanner?>(null)
+    val bulkCommitBanner: StateFlow<com.example.domain.BulkCommitBanner?> = _bulkCommitBanner.asStateFlow()
+
+    private fun scheduleBulkDraftSave(payload: com.example.data.local.BulkImportDraftStore.BulkDraftPayload) {
+        bulkDraftSaveJob?.cancel()
+        bulkDraftSaveJob = viewModelScope.launch {
+            delay(1_500L)
+            com.example.data.local.BulkImportDraftStore.save(getApplication(), payload)
+        }
+    }
+
+    fun updateBulkInputText(text: String) = bulkImportScanner.updateInputText(text)
+    fun addBulkVoiceChips(phrases: List<String>) = bulkImportScanner.addVoiceChips(phrases)
+    fun updateBulkVoiceChip(index: Int, text: String) = bulkImportScanner.updateVoiceChip(index, text)
+    fun splitBulkVoiceChip(index: Int) = bulkImportScanner.splitVoiceChip(index)
+    fun removeBulkVoiceChip(index: Int) = bulkImportScanner.removeVoiceChip(index)
+
+    fun clearBulkImportAll() {
+        bulkDraftSaveJob?.cancel()
+        bulkImportScanner.clearAllInput()
+        _bulkAvailableDraft.value = null
+        _bulkCommitBanner.value = null
+        viewModelScope.launch {
+            com.example.data.local.BulkImportDraftStore.clear(getApplication())
+        }
+    }
+
+    fun startBulkScan() {
+        bulkImportScanner.startScan(
+            activeItems = activeItems.value,
+            localCachePool = _plusCandidatePool.value
+        )
+    }
+
+    fun pauseBulkScan() = bulkImportScanner.pauseScan()
+
+    fun resumeBulkScan() {
+        bulkImportScanner.resumeScan(
+            activeItems = activeItems.value,
+            localCachePool = _plusCandidatePool.value
+        )
+    }
+
+    fun stopBulkScan() = bulkImportScanner.stopScan()
+
+    fun resumeBulkDraft() {
+        val draft = _bulkAvailableDraft.value ?: return
+        bulkImportScanner.restoreDraftPayload(draft, activeItems.value)
+        _bulkAvailableDraft.value = null
+    }
+
+    fun discardBulkDraft() {
+        bulkDraftSaveJob?.cancel()
+        _bulkAvailableDraft.value = null
+        viewModelScope.launch {
+            com.example.data.local.BulkImportDraftStore.clear(getApplication())
+        }
+    }
+
+    fun toggleBulkSelect(itemId: String) = bulkImportScanner.toggleItemSelected(itemId)
+    fun selectAllBulkInTab(tab: com.example.domain.BulkReviewTab) = bulkImportScanner.selectAllInTab(tab)
+    fun selectVerifiedBulkOnly(tab: com.example.domain.BulkReviewTab) = bulkImportScanner.selectVerifiedOnly(tab)
+    fun applyBulkBatchStatus(requestedStatus: String) = bulkImportScanner.applyBatchStatusToSelected(requestedStatus)
+    fun switchBulkCandidate(itemId: String, candidate: com.example.domain.BulkCandidate) =
+        bulkImportScanner.switchCandidate(itemId, candidate, activeItems.value)
+    fun updateBulkItemDraft(
+        itemId: String,
+        nextKind: com.example.ui.components.SmartDraftMediaKind,
+        nextStatus: String,
+        nextProgress: Int,
+        nextVolume: Int,
+        nextSeasons: List<Int>
+    ) = bulkImportScanner.updateItemDraft(itemId, nextKind, nextStatus, nextProgress, nextVolume, nextSeasons)
+
+    fun dismissBulkCommitBanner() {
+        _bulkCommitBanner.value = null
+    }
+
+    /**
+     * Guarded Bulk Commit on Dispatchers.IO:
+     * - Calls `repo.addItem(...)` directly => ZERO Gemini / Auto-Recap calls (`suppressAutoRecap = true`).
+     * - Handles partial multi-season duplicates cleanly & records EVERY created ID for batch Undo.
+     * - Fires ONE coalesced ReleaseDropAlertScheduler.syncUpcomingAlerts pass after the batch loop.
+     * - Keeps uncommitted items in the queue (`Keep Remaining`).
+     */
+    fun commitBulkSelected(onlyVerified: Boolean = false) {
+        val snapshot = bulkImportScanner.state.value.items
+        val targets = if (onlyVerified) {
+            snapshot.filter { it.bucket == com.example.domain.BulkMatchBucket.AUTO_MATCHED && it.selectedCandidate != null }
+        } else {
+            snapshot.filter { it.selected && it.isSelectable }
+        }
+        if (targets.isEmpty()) return
+
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val now = NovaTextUtils.utcNowMs()
+            val createdIds = mutableListOf<String>()
+            val committedDraftIds = mutableSetOf<String>()
+            val addedByKind = linkedMapOf<String, Int>()
+            var skippedDuplicates = 0
+            val addedViews = mutableListOf<VaultWorkView>()
+
+            for (item in targets) {
+                val cand = item.selectedCandidate ?: continue
+                val summary = cand.summary
+                val mediaKind = item.mediaKind
+                val coreType = mediaKind.coreMediaType
+                val draftState = com.example.ui.components.SmartDraftReducer.applyManualStatus(
+                    item.toSmartDraftState(),
+                    item.status
+                ).state
+                val finalStatus = draftState.status
+                val safeProgress = if (draftState.isUnreleased) 0 else item.progress.coerceAtLeast(0).let { p ->
+                    val cap = draftState.maxAvailable
+                    if (cap != null && cap >= 0) p.coerceAtMost(cap) else p
+                }
+
+                // Distinguish AniList separate-work seasons vs TMDB single-show seasons
+                val isAniListMulti = summary.source.equals("anilist", ignoreCase = true) &&
+                    !mediaKind.isReading &&
+                    mediaKind != com.example.ui.components.SmartDraftMediaKind.MOVIE &&
+                    item.selectedSeasons.size > 1
+
+                val seasonList = if (isAniListMulti) item.selectedSeasons.sorted() else listOf(item.selectedSeasons.firstOrNull() ?: 1)
+                var itemCreatedAny = false
+                var itemHadDuplicate = false
+
+                for ((sIdx, seasonNum) in seasonList.withIndex()) {
+                    val matchedSeasonCand = if (isAniListMulti) {
+                        item.candidates.firstOrNull {
+                            it.summary.source.equals("anilist", ignoreCase = true) &&
+                                it.summary.seasonNumber == seasonNum
+                        }
+                    } else null
+                    val sSummary = matchedSeasonCand?.summary ?: summary
+                    val seasonTitle = when {
+                        matchedSeasonCand != null -> matchedSeasonCand.summary.title
+                        isAniListMulti && seasonNum > 1 -> "${sSummary.title} Season $seasonNum"
+                        else -> sSummary.title
+                    }
+                    val origin = when {
+                        mediaKind == com.example.ui.components.SmartDraftMediaKind.KDRAMA ||
+                            mediaKind == com.example.ui.components.SmartDraftMediaKind.MANHWA -> "KR"
+                        else -> sSummary.originCountry.orEmpty()
+                    }
+                    val resolved = ContentClassifierAndRuntimeResolver.resolve(
+                        mediaType = coreType,
+                        providerFormat = sSummary.providerFormat,
+                        originCountry = origin.ifBlank { null },
+                        genres = sSummary.genres,
+                        totalEpisodes = if (coreType == "movie") 1 else sSummary.totalEpisodes,
+                        providerRuntimeMin = sSummary.runtimeMin,
+                        userOverrideMin = null,
+                        source = sSummary.source
+                    )
+                    val safeOngoing = if (coreType == "movie") false else sSummary.isOngoing
+                    val effectivePid = if (isAniListMulti && matchedSeasonCand == null && sIdx > 0 && sSummary.providerId.isNotBlank()) {
+                        "${sSummary.providerId}_s$seasonNum"
+                    } else {
+                        sSummary.providerId
+                    }
+                    val isMovie = coreType == "movie"
+                    val isReading = mediaKind.isReading
+                    val safeMovieMin = if (isMovie && !draftState.isUnreleased) {
+                        if (finalStatus == "completed") resolved.runtimeMin else safeProgress.coerceAtMost(resolved.runtimeMin)
+                    } else 0
+                    val safeEp = when {
+                        draftState.isUnreleased -> 0
+                        isMovie -> safeMovieMin
+                        !isReading -> safeProgress
+                        else -> 0
+                    }
+                    val safeCh = if (isReading && !draftState.isUnreleased) safeProgress else 0
+                    val (accA, accB) = if (!sSummary.accentHex.isNullOrBlank()) {
+                        val base = ChameleonColor.parseHexOrNull(sSummary.accentHex)
+                        if (base != null) {
+                            ChameleonColor.toHex(ChameleonColor.calmAurora(base)) to
+                                ChameleonColor.toHex(ChameleonColor.deterministicPair(seasonTitle).second)
+                        } else {
+                            val p = ChameleonColor.deterministicPair(seasonTitle)
+                            ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
+                        }
+                    } else {
+                        val p = ChameleonColor.deterministicPair(seasonTitle)
+                        ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
+                    }
+
+                    val work = VaultWorkView.create(
+                        id = UUID.randomUUID().toString(),
+                        source = sSummary.source,
+                        providerId = effectivePid,
+                        mediaType = coreType,
+                        title = NovaTextUtils.sanitizePlainText(seasonTitle),
+                        titleNorm = NovaTextUtils.normalizeTitle(seasonTitle),
+                        status = if (draftState.isUnreleased) "watchlist" else finalStatus,
+                        isOngoing = safeOngoing,
+                        airingStatus = sSummary.airingStatus,
+                        airedCount = if (draftState.isUnreleased || isMovie) null else sSummary.nextAiringEp?.takeIf { it > 1 }?.minus(1),
+                        season = seasonNum,
+                        episode = safeEp,
+                        totalEpisodes = when (coreType) {
+                            "movie" -> 1
+                            "anime", "series" -> sSummary.totalEpisodes
+                            else -> null
+                        },
+                        chapter = safeCh,
+                        volume = if (isReading) item.volume else 0,
+                        totalChapters = if (isReading) sSummary.totalChapters else null,
+                        watchCount = if (isMovie && finalStatus == "completed") 1 else 0,
+                        runtimeMin = resolved.runtimeMin,
+                        runtimeSource = resolved.runtimeSource,
+                        runtimeUserOverride = null,
+                        subtype = resolved.subtype,
+                        originCountry = origin,
+                        genresJson = if (sSummary.genres.isNotEmpty()) org.json.JSONArray(sSummary.genres).toString() else "[]",
+                        studio = sSummary.studio,
+                        releaseDate = sSummary.releaseDate,
+                        hook = NovaTextUtils.buildHook(sSummary.synopsis),
+                        synopsis = sSummary.synopsis,
+                        publicRating = sSummary.publicRating,
+                        posterUrl = sSummary.posterUrl,
+                        backdropUrl = sSummary.backdropUrl?.takeIf { it.isNotBlank() && it != sSummary.posterUrl },
+                        posterKind = if (sSummary.posterUrl.isNullOrBlank()) "generated" else "provider",
+                        accentA = accA,
+                        accentB = accB,
+                        createdAt = now,
+                        updatedAt = now,
+                        lastProgressAt = now,
+                        totalSeasons = sSummary.seasonCount
+                    )
+                    when (val outcome = repo.addItem(work)) {
+                        is com.example.data.AddItemOutcome.Added -> {
+                            createdIds += outcome.item.id
+                            addedViews += outcome.item
+                            itemCreatedAny = true
+                            addedByKind[mediaKind.label] = (addedByKind[mediaKind.label] ?: 0) + 1
+                        }
+                        is com.example.data.AddItemOutcome.Duplicate,
+                        is com.example.data.AddItemOutcome.InTrash -> {
+                            skippedDuplicates++
+                            itemHadDuplicate = true
+                        }
+                    }
+                }
+                if (itemCreatedAny || itemHadDuplicate) {
+                    committedDraftIds += item.id
+                }
+            }
+
+            // ONE coalesced release-alert sync after the entire batch finishes (never per item!)
+            if (addedViews.isNotEmpty()) {
+                runCatching {
+                    com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                        context = getApplication(),
+                        items = activeItems.value + addedViews,
+                        masterEnabled = _notifOn.value,
+                        mutedItemIds = _mutedReleaseItemIds.value
+                    )
+                }
+            }
+
+            // Keep Remaining in queue (deletes bulk_import_draft.json automatically when emptied!)
+            bulkImportScanner.removeCommittedItems(committedDraftIds)
+
+            val breakdown = addedByKind.entries.joinToString(", ") { (k, v) -> "$v $k" }
+            val summaryMsg = buildString {
+                if (createdIds.isNotEmpty()) {
+                    append("Added ${createdIds.size} ")
+                    append(if (createdIds.size == 1) "title" else "titles")
+                    if (breakdown.isNotBlank()) append(" ($breakdown)")
+                } else {
+                    append("No new titles added")
+                }
+                if (skippedDuplicates > 0) append(" · $skippedDuplicates skipped")
+            }
+            if (createdIds.isNotEmpty()) {
+                _bulkCommitBanner.value = com.example.domain.BulkCommitBanner(
+                    message = summaryMsg,
+                    createdIds = createdIds,
+                    isUndone = false
+                )
+            } else {
+                showToast(summaryMsg, accent = WatchlistGold)
+            }
+        }
+    }
+
+    /** Soft-delete every ID created by the last bulk commit (zero Auto-Recap calls). */
+    fun undoLastBulkCommit() {
+        val banner = _bulkCommitBanner.value ?: return
+        if (banner.isUndone || banner.createdIds.isEmpty()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            banner.createdIds.forEach { id ->
+                runCatching { repo.softDelete(id) }
+            }
+            _bulkCommitBanner.value = banner.copy(
+                message = "Undid ${banner.createdIds.size} added items",
+                isUndone = true
+            )
+        }
+    }
+
+    /** Restore soft-deleted items from the undone bulk batch (zero Auto-Recap calls). */
+    fun redoLastBulkCommit() {
+        val banner = _bulkCommitBanner.value ?: return
+        if (!banner.isUndone || banner.createdIds.isEmpty()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            banner.createdIds.forEach { id ->
+                runCatching { repo.restoreFromTrash(id) }
+            }
+            _bulkCommitBanner.value = banner.copy(
+                message = "Restored ${banner.createdIds.size} items",
+                isUndone = false
+            )
+        }
     }
 
     fun closePlusSheet() {
@@ -3744,7 +4103,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             if (editingItemId != null) {
                 val existing = activeItems.value.firstOrNull { it.id == editingItemId }
                 if (existing != null) {
-                    val effectiveOrigin = originCountry.ifBlank { existing.originCountry }
+                    val effectiveOrigin = if (source.equals("custom", ignoreCase = true)) {
+                        originCountry
+                    } else {
+                        originCountry.ifBlank { existing.originCountry }
+                    }
                     val effectiveGenres = genres.ifEmpty {
                         runCatching {
                             val arr = org.json.JSONArray(existing.genresJson)
@@ -3889,7 +4252,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         updatedAt = now,
                         lastProgressAt = now
                     )
-                    repo.updateItemAndTags(updated, parsedTags)
+                    repo.updateItemAndTags(updated, parsedTags.ifEmpty { null })
                     syncLinkedSystemsForItem(updated)
                     when {
                         triedTrackUnreleased -> showToast(
@@ -4673,7 +5036,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         rawJson = raw,
                         itemCount = p.vaultWorks.count { it.deletedAt == null },
                         tagCount = p.tags.size,
-                        noteCount = p.notes.size,
+                        noteCount = com.example.data.local.InternalJournalNotes.filterUserVisibleNotes(p.notes).size,
                         logCount = p.progressLogs.size,
                         franchiseCount = p.franchiseGroups.size,
                         exportTimeUtc = p.exportTimeUtc,

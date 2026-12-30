@@ -664,7 +664,7 @@ class AniListClient(
               Media(id: ${'$'}id, type: ${'$'}type) {
                 title { english romaji }
                 description(asHtml: false)
-                streamingEpisodes { title }
+                streamingEpisodes { title thumbnail }
               }
             }
         """.trimIndent()
@@ -677,7 +677,6 @@ class AniListClient(
                 ?: ""
             val rawDesc = media.optString("description", "").takeIf { !it.equals("null", true) }.orEmpty()
             val cleanSynopsis = NovaTextUtils.sanitizePlainText(rawDesc).take(900)
-            val epRegex = Regex("""^\s*(?:Episode|Ep\.?)\s*(\d+)\s*[-–:.]?\s*(.*)$""", RegexOption.IGNORE_CASE)
             val parsedEps = mutableListOf<VerifiedEpisodeInfo>()
             val arr = media.optJSONArray("streamingEpisodes")
             if (arr != null && type != "MANGA") {
@@ -685,17 +684,20 @@ class AniListClient(
                     val item = arr.optJSONObject(i) ?: continue
                     val rawTitle = item.optString("title", "").trim()
                     if (rawTitle.isBlank()) continue
-                    val m = epRegex.find(rawTitle)
-                    val epNum = m?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    if (epNum != null) {
-                        if (epNum in 1..safeMax) {
-                            parsedEps.add(
-                                VerifiedEpisodeInfo(
-                                    number = epNum,
-                                    title = m.groupValues.getOrNull(2)?.trim().orEmpty().ifBlank { rawTitle }
-                                )
+                    val parsed = parseStreamingEpisodeTitle(rawTitle) ?: continue
+                    val (epNum, cleanTitle) = parsed
+                    if (epNum in 1..safeMax) {
+                        val thumb = item.optString("thumbnail", "")
+                            .trim()
+                            .takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                            ?.replaceFirst("http://", "https://")
+                        parsedEps.add(
+                            VerifiedEpisodeInfo(
+                                number = epNum,
+                                title = cleanTitle.ifBlank { rawTitle },
+                                stillPath = thumb
                             )
-                        }
+                        )
                     }
                 }
             }
@@ -1103,6 +1105,42 @@ class AniListClient(
             .writeTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        private val EXPLICIT_EP_LABEL_REGEX = Regex(
+            """\b(?:episode|ep\.?)\s*(?<!\d)(\d+)(?!\d)(?:\s*[-–:.]\s*(.*))?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val FALLBACK_LEADING_EP_REGEX = Regex(
+            """^\s*(?<!\d)(\d{1,4})(?!\d)\s*[-–:.]\s*(.+)$"""
+        )
+
+        /**
+         * Strictly parses AniList `streamingEpisodes` titles without digit backtracking:
+         * - `"Episode 1"` -> `(1, "")`
+         * - `"Episode 10"` -> `(10, "")` (never `0` or `1`)
+         * - `"Episode 12 - The Turn"` -> `(12, "The Turn")`
+         * - `"Ep. 03 - Title"` -> `(3, "Title")`
+         */
+        internal fun parseStreamingEpisodeTitle(rawTitle: String): Pair<Int, String>? {
+            val trimmed = rawTitle.trim()
+            if (trimmed.isEmpty()) return null
+            EXPLICIT_EP_LABEL_REGEX.find(trimmed)?.let { m ->
+                val num = m.groupValues.getOrNull(1)?.toIntOrNull()
+                if (num != null && num in 1..9999) {
+                    val rest = m.groupValues.getOrNull(2)?.trim().orEmpty()
+                    return num to rest
+                }
+            }
+            // Conservative fallback ONLY for leading "03 - Title" patterns (skips years like 2024 in prose)
+            FALLBACK_LEADING_EP_REGEX.find(trimmed)?.let { m ->
+                val num = m.groupValues.getOrNull(1)?.toIntOrNull()
+                if (num != null && num in 1..1900) {
+                    val rest = m.groupValues.getOrNull(2)?.trim().orEmpty()
+                    return num to rest
+                }
+            }
+            return null
+        }
 
         /**
          * Groups anime/series summaries by canonical franchise key to expose accurate

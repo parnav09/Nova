@@ -58,8 +58,121 @@ data class RecapEntityChip(
     val statusLine: String,
     val entityType: String = "CHARACTER",
     val roleBadge: String = "Support",
-    val episodeRoleSummary: List<String> = emptyList()
+    val episodeRoleSummary: List<String> = emptyList(),
+    // Additive v3-compatible fields (reusing episodeRoleSummary for "THIS EPISODE" bullets)
+    val importance: String = "KEY",
+    val isNew: Boolean = false,
+    val archetype: String = "",
+    val connections: List<String> = emptyList(),
+    val statusAfter: String = "",
+    val standout: String = "",
+    val actTags: List<String> = emptyList()
 )
+
+/** Structured Movie Act item packed inside the single `page_unit_number = 1` row (beatsJson + shared `acts[]`). */
+data class MovieActItem(
+    val actNumber: Int,
+    val label: String,
+    val title: String,
+    val content: String,
+    val semanticPill: String = "Setup",
+    val isMajorTwist: Boolean = false,
+    val highlights: List<RecapHighlight> = emptyList()
+)
+
+/** Backward-compatible JSON array codec + in-memory LruCache for episode character chips. */
+object RecapEntityCache {
+    private val cache = android.util.LruCache<String, List<RecapEntityChip>>(96)
+
+    fun decodeJsonObject(obj: JSONObject): RecapEntityChip? {
+        val name = obj.optString("name", "").trim()
+        if (name.isEmpty()) return null
+        val summaryPts = readStringArray(obj, "episodeRoleSummary", maxItems = 4)
+        val connections = readStringArray(obj, "connections", maxItems = 6)
+        val actTags = readStringArray(obj, "actTags", maxItems = 4)
+        val rawImp = obj.optString("importance", "").trim().uppercase()
+        val importance = when (rawImp) {
+            "MAIN", "KEY", "MINOR" -> rawImp
+            else -> if (obj.optString("roleBadge", "").contains("lead", true) ||
+                obj.optString("roleBadge", "").contains("main", true)
+            ) "MAIN" else "KEY"
+        }
+        return RecapEntityChip(
+            name = name,
+            statusLine = obj.optString("statusLine", "").trim(),
+            entityType = obj.optString("entityType", "CHARACTER").trim().ifBlank { "CHARACTER" },
+            roleBadge = obj.optString("roleBadge", "Support").trim().ifBlank { "Support" },
+            episodeRoleSummary = summaryPts,
+            importance = importance,
+            isNew = obj.optBoolean("isNew", false),
+            archetype = obj.optString("archetype", "").trim(),
+            connections = connections,
+            statusAfter = obj.optString("statusAfter", "").trim(),
+            standout = obj.optString("standout", "").trim(),
+            actTags = actTags
+        )
+    }
+
+    fun encodeJsonObject(chip: RecapEntityChip): JSONObject = JSONObject().apply {
+        put("name", chip.name)
+        put("statusLine", chip.statusLine)
+        put("entityType", chip.entityType)
+        put("roleBadge", chip.roleBadge)
+        put("episodeRoleSummary", JSONArray().apply { chip.episodeRoleSummary.forEach { put(it) } })
+        put("importance", chip.importance.ifBlank { "KEY" })
+        if (chip.isNew) put("isNew", true)
+        if (chip.archetype.isNotBlank()) put("archetype", chip.archetype)
+        if (chip.connections.isNotEmpty()) {
+            put("connections", JSONArray().apply { chip.connections.forEach { put(it) } })
+        }
+        if (chip.statusAfter.isNotBlank()) put("statusAfter", chip.statusAfter)
+        if (chip.standout.isNotBlank()) put("standout", chip.standout)
+        if (chip.actTags.isNotEmpty()) {
+            put("actTags", JSONArray().apply { chip.actTags.forEach { put(it) } })
+        }
+    }
+
+    fun encodeArray(chips: List<RecapEntityChip>): String = JSONArray().apply {
+        chips.forEach { put(encodeJsonObject(it)) }
+    }.toString()
+
+    fun decodeArray(json: String?): List<RecapEntityChip> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    decodeJsonObject(obj)?.let { add(it) }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun getOrDecode(cacheKey: String, json: String?): List<RecapEntityChip> {
+        if (cacheKey.isBlank()) return decodeArray(json)
+        val versionedKey = "$cacheKey|${json.hashCode()}"
+        cache.get(versionedKey)?.let { return it }
+        val parsed = decodeArray(json)
+        cache.put(versionedKey, parsed)
+        return parsed
+    }
+
+    fun clear() {
+        cache.evictAll()
+    }
+
+    private fun readStringArray(obj: JSONObject, key: String, maxItems: Int): List<String> {
+        val arr = obj.optJSONArray(key) ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty()) add(s)
+                if (size >= maxItems) break
+            }
+        }
+    }
+}
 
 data class ParsedEpisodePage(
     val unitNumber: Int,
@@ -102,7 +215,10 @@ data class RecapGenerationTelemetry(
     val primaryStatus: String = "unknown",
     val primaryMs: Long = 0L,
     val fallbackMs: Long = 0L,
-    val finishReason: String = "UNKNOWN"
+    val finishReason: String = "UNKNOWN",
+    val schemaState: String = "applied",
+    val epCharsCount: Int = 0,
+    val movieActsCount: Int = 0
 )
 
 data class RecapChunkCommitPayload(
@@ -163,7 +279,10 @@ class AiRecapEngine(
         previousDigestJson: String?,
         previouslyIntroducedNames: Set<String>,
         isRetrySmaller: Boolean = false,
-        onPhase: ((String) -> Unit)? = null
+        onPhase: ((String) -> Unit)? = null,
+        releaseYear: Int? = null,
+        verifiedCastNames: List<String> = emptyList(),
+        exactSeasonOrPartLabel: String? = null
     ): RecapChunkCommitPayload {
         val baseExtra = if (isRetrySmaller) {
             "STRICT JSON RETRY: Keep output compact, escape all quotes safely, and return valid JSON matching the exact schema."
@@ -184,7 +303,10 @@ class AiRecapEngine(
             verifiedEpisodes = verifiedEpisodes,
             previousDigestJson = previousDigestJson,
             previouslyIntroducedNames = previouslyIntroducedNames,
-            extraOverride = baseExtra
+            extraOverride = baseExtra,
+            releaseYear = releaseYear,
+            verifiedCastNames = verifiedCastNames,
+            exactSeasonOrPartLabel = exactSeasonOrPartLabel
         )
 
         val isMovie = mediaType.equals("movie", ignoreCase = true)
@@ -229,7 +351,10 @@ class AiRecapEngine(
                 verifiedEpisodes = verifiedEpisodes,
                 previousDigestJson = previousDigestJson,
                 previouslyIntroducedNames = previouslyIntroducedNames,
-                extraOverride = RecapPromptConfig.buildStrictHinglishOverride()
+                extraOverride = RecapPromptConfig.buildStrictHinglishOverride(),
+                releaseYear = releaseYear,
+                verifiedCastNames = verifiedCastNames,
+                exactSeasonOrPartLabel = exactSeasonOrPartLabel
             )
             val rewriteOutcome = callWithPrimaryAndFallback(
                 userPrompt = rewritePrompt,
@@ -252,6 +377,10 @@ class AiRecapEngine(
         }
 
         val effRes = effectiveOutcome.result
+        val epCharsCount = parsed.episodePages.sumOf { it.entities.size }
+        val movieActsCount = if (isMovie) {
+            parsed.episodePages.sumOf { it.beats.size }.coerceAtLeast(parsed.episodePages.size)
+        } else 0
         val telemetry = RecapGenerationTelemetry(
             didFallback = rawOutcome.didFallback || effectiveOutcome.didFallback,
             didHingRewrite = didHingRewrite,
@@ -263,7 +392,10 @@ class AiRecapEngine(
             primaryStatus = effRes.let { effectiveOutcome.primaryStatus },
             primaryMs = rawOutcome.primaryMs + if (didHingRewrite) effectiveOutcome.primaryMs else 0L,
             fallbackMs = rawOutcome.fallbackMs + if (didHingRewrite) effectiveOutcome.fallbackMs else 0L,
-            finishReason = effRes.finishReason
+            finishReason = effRes.finishReason,
+            schemaState = effRes.schemaState,
+            epCharsCount = epCharsCount,
+            movieActsCount = movieActsCount
         )
         return encodeChunkPayload(
             identity = identity,
@@ -588,22 +720,10 @@ class AiRecapEngine(
             root.optJSONArray("entities")?.let { entArr ->
                 for (i in 0 until entArr.length()) {
                     val e = entArr.optJSONObject(i) ?: continue
-                    val n = e.optString("name", "").trim()
-                    val s = e.optString("statusLine", "").trim()
-                    val eType = e.optString("entityType", "CHARACTER").trim().ifBlank { "CHARACTER" }
-                    val rBadge = e.optString("roleBadge", "Support").trim().ifBlank { "Support" }
-                    val rolePoints = buildList {
-                        e.optJSONArray("episodeRoleSummary")?.let { summaryArr ->
-                            for (k in 0 until summaryArr.length()) {
-                                val pt = summaryArr.optString(k, "").trim()
-                                if (pt.isNotEmpty()) add(pt)
-                            }
-                        }
-                    }.take(4)
-                    if (n.isNotEmpty()) add(RecapEntityChip(n, s, eType, rBadge, rolePoints))
+                    RecapEntityCache.decodeJsonObject(e)?.let { add(it) }
                 }
             }
-        }.take(6)
+        }.take(8)
 
         // Primary v3 source: `episodePages[]` (1 Episode = 1 Page); synthesize cleanly from legacy `beats[]` if omitted
         val rawPagesArr = root.optJSONArray("episodePages")
@@ -669,28 +789,10 @@ class AiRecapEngine(
                         p.optJSONArray("entities")?.let { eArr ->
                             for (j in 0 until eArr.length()) {
                                 val eObj = eArr.optJSONObject(j) ?: continue
-                                val name = eObj.optString("name", "").trim()
-                                if (name.isEmpty()) continue
-                                val pts = buildList {
-                                    eObj.optJSONArray("episodeRoleSummary")?.let { sArr ->
-                                        for (sIdx in 0 until sArr.length()) {
-                                            val line = sArr.optString(sIdx, "").trim()
-                                            if (line.isNotEmpty()) add(line)
-                                        }
-                                    }
-                                }.take(4)
-                                add(
-                                    RecapEntityChip(
-                                        name = name,
-                                        statusLine = eObj.optString("statusLine", "").trim(),
-                                        entityType = eObj.optString("entityType", "CHARACTER").trim().ifBlank { "CHARACTER" },
-                                        roleBadge = eObj.optString("roleBadge", "Support").trim().ifBlank { "Support" },
-                                        episodeRoleSummary = pts
-                                    )
-                                )
+                                RecapEntityCache.decodeJsonObject(eObj)?.let { add(it) }
                             }
                         }
-                    }.take(6)
+                    }.take(10)
                     val pTwist = if (identity.spoilerMode == SpoilerMode.SPOILER_FREE) false
                         else (p.optBoolean("isMajorTwist", false) || pBeats.any { it.isMajorTwist })
                     if (pBeats.isNotEmpty()) {
@@ -854,9 +956,7 @@ class AiRecapEngine(
         }
 
         val entitiesJsonArr = JSONArray().apply {
-            meta.entities.forEach {
-                put(JSONObject().put("name", it.name).put("statusLine", it.statusLine))
-            }
+            meta.entities.forEach { put(RecapEntityCache.encodeJsonObject(it)) }
         }
         val tldrJsonArr = JSONArray().apply {
             meta.tldrLines.forEach { put(it) }

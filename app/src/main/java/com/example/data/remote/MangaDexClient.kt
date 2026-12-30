@@ -75,6 +75,26 @@ class MangaDexClient(
         )
     }
 
+    /**
+     * Fetches the highest spoiler-safe MangaDex volume cover (`.512.jpg`) strictly where
+     * `volume <= maxVolume`. Never leaks future volume covers.
+     */
+    suspend fun fetchVolumeCoverUrl(
+        title: String,
+        maxVolume: Int,
+        altTitles: List<String> = emptyList(),
+        existingMangaDexId: String? = null
+    ): String? = withContext(Dispatchers.IO) {
+        if (maxVolume <= 0 || isCoolingDown()) return@withContext null
+        val mangaId = existingMangaDexId?.trim()?.takeIf { it.isNotBlank() }
+            ?: findBestMangaMatch(title.trim(), altTitles)?.id
+            ?: return@withContext null
+        val encodedId = URLEncoder.encode(mangaId, "UTF-8")
+        val json = executeGet("$BASE_URL/cover?manga%5B%5D=$encodedId&limit=100&order%5Bvolume%5D=desc")
+            ?: return@withContext null
+        parseSafeVolumeCoverUrl(json, mangaId, maxVolume)
+    }
+
     internal data class MangaCandidate(
         val id: String,
         val title: String,
@@ -239,5 +259,34 @@ class MangaDexClient(
             val floored = floor(value).toInt()
             return floored.takeIf { it in 1..4999 }
         }
+
+        /**
+         * Pure parser for MangaDex `/cover` JSON.
+         * Strictly picks the highest numeric volume strictly `<= maxVolume` (never future volumes).
+         */
+        internal fun parseSafeVolumeCoverUrl(
+            rawJson: String,
+            mangaId: String,
+            maxVolume: Int
+        ): String? = runCatching {
+            if (maxVolume <= 0 || mangaId.isBlank()) return@runCatching null
+            val data = JSONObject(rawJson).optJSONArray("data") ?: return@runCatching null
+            var bestVol = -1
+            var bestFile: String? = null
+            for (i in 0 until data.length()) {
+                val obj = data.optJSONObject(i) ?: continue
+                val attrs = obj.optJSONObject("attributes") ?: continue
+                val volRaw = attrs.optString("volume", "").trim()
+                val volNum = volRaw.toDoubleOrNull()?.let { floor(it).toInt() } ?: continue
+                if (volNum !in 1..maxVolume) continue
+                val fileName = attrs.optString("fileName", "").trim().takeIf { it.isNotBlank() && it != "null" }
+                    ?: continue
+                if (volNum > bestVol) {
+                    bestVol = volNum
+                    bestFile = fileName
+                }
+            }
+            bestFile?.let { "https://uploads.mangadex.org/covers/$mangaId/$it.512.jpg" }
+        }.getOrNull()
     }
 }

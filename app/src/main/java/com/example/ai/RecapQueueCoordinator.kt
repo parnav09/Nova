@@ -845,7 +845,8 @@ object RecapQueueCoordinator {
                     work = work,
                     fromCount = runningJob.completedUpToCount + 1,
                     targetCount = runningJob.targetCount,
-                    isRetrySmaller = runningJob.attemptCount >= 1
+                    isRetrySmaller = runningJob.attemptCount >= 1,
+                    isHinglish = runningJob.storageKey.startsWith("hing", ignoreCase = true)
                 )
 
                 val regenKey = "${runningJob.jobId}:${runningJob.generationId}"
@@ -1094,6 +1095,31 @@ object RecapQueueCoordinator {
                     }.getOrDefault(emptyList())
                 } else emptyList()
 
+                val releaseYear = work.releaseDate.take(4).toIntOrNull()
+                val verifiedCastNames = runCatching {
+                    val isTmdb = work.source.equals("tmdb", ignoreCase = true)
+                    repo.getCachedCast(work.source, work.providerId)
+                        .take(10)
+                        .mapNotNull { member ->
+                            val rawName = if (isTmdb) {
+                                member.role.takeIf { it.isNotBlank() && !it.equals("MAIN", true) && !it.equals("SUPPORTING", true) }
+                                    ?: member.name
+                            } else {
+                                member.name
+                            }
+                            rawName.trim().takeIf { it.isNotEmpty() }
+                        }
+                        .distinct()
+                }.getOrDefault(emptyList())
+
+                val exactSeasonOrPartLabel = when {
+                    work.isMovie -> null
+                    identity.partNumber >= 2 -> "Season ${identity.seasonNumber} · Part ${identity.partNumber}"
+                    identity.seasonNumber >= 1 -> "Season ${identity.seasonNumber}"
+                    identity.seasonNumber == 0 -> "Specials (Season 0)"
+                    else -> null
+                }
+
                 try {
                     val payload = activeEngine.generateIdentityLockedChunk(
                         identity = identity,
@@ -1113,13 +1139,72 @@ object RecapQueueCoordinator {
                         isRetrySmaller = effectiveSlice.isRetrySmaller,
                         onPhase = { phaseLabel ->
                             publishPhase(work.workId, runningJob.storageKey, phaseLabel)
-                        }
+                        },
+                        releaseYear = releaseYear,
+                        verifiedCastNames = verifiedCastNames,
+                        exactSeasonOrPartLabel = exactSeasonOrPartLabel
                     )
                     val commitNowMs = NovaTextUtils.utcNowMs()
                     val epByNum = verifiedEpisodes.associateBy { it.number }
+                    // Refinement 4: For watched Movies, pack ALL 2–3 Act pages into the SINGLE
+                    // page_unit_number = 1 row (progress-gating <= 1 never hides Act II/III!).
+                    val pagesToCommit: List<ParsedEpisodePage> = if (work.isMovie && isMovieWatched && payload.episodePages.size >= 2) {
+                        val consolidatedBeats = payload.episodePages.flatMapIndexed { actIdx, actPage ->
+                            val defaultActLabel = when (actIdx) {
+                                0 -> "Act I"
+                                1 -> "Act II"
+                                2 -> "Act III"
+                                else -> "Ending"
+                            }
+                            actPage.beats.map { b ->
+                                b.copy(
+                                    epRef = if (b.epRef.startsWith("act", true) || b.epRef.equals("ending", true)) b.epRef else defaultActLabel,
+                                    title = b.title.ifBlank { actPage.hookTitle }
+                                )
+                            }
+                        }
+                        val mergedEntities = LinkedHashMap<String, RecapEntityChip>()
+                        payload.episodePages.forEachIndexed { actIdx, actPage ->
+                            val actTag = when (actIdx) {
+                                0 -> "ACT I"
+                                1 -> "ACT II"
+                                2 -> "ACT III"
+                                else -> "ENDING"
+                            }
+                            actPage.entities.forEach { e ->
+                                val k = e.name.lowercase()
+                                val prev = mergedEntities[k]
+                                val mergedTags = ((prev?.actTags.orEmpty()) + e.actTags + actTag).distinct()
+                                mergedEntities[k] = (prev ?: e).copy(
+                                    statusLine = e.statusLine.ifBlank { prev?.statusLine.orEmpty() },
+                                    episodeRoleSummary = (prev?.episodeRoleSummary.orEmpty() + e.episodeRoleSummary).distinct().take(4),
+                                    connections = (prev?.connections.orEmpty() + e.connections).distinct().take(6),
+                                    statusAfter = e.statusAfter.ifBlank { prev?.statusAfter.orEmpty() },
+                                    standout = e.standout.ifBlank { prev?.standout.orEmpty() },
+                                    actTags = mergedTags
+                                )
+                            }
+                        }
+                        listOf(
+                            ParsedEpisodePage(
+                                unitNumber = 1,
+                                displayLabel = "FILM BREAKDOWN",
+                                hookTitle = payload.hookTitle.ifBlank { payload.episodePages.first().hookTitle },
+                                prevBridge = payload.episodePages.first().prevBridge,
+                                pulseLines = payload.episodePages.first().pulseLines.take(2),
+                                beats = consolidatedBeats,
+                                entities = mergedEntities.values.toList().take(12),
+                                nextUpHook = payload.episodePages.last().nextUpHook,
+                                isMajorTwist = payload.episodePages.any { it.isMajorTwist }
+                            )
+                        )
+                    } else {
+                        payload.episodePages
+                    }
+
                     // Build dedicated 1 Episode = 1 Personal Page rows (text NEVER waits on image downloads!)
-                    val soloEntities = if (payload.episodePages.isNotEmpty()) {
-                        payload.episodePages.map { page ->
+                    val soloEntities = if (pagesToCommit.isNotEmpty()) {
+                        pagesToCommit.map { page ->
                             val rawStillPath = epByNum[page.unitNumber]?.stillPath
                             val refId = if (appContext != null &&
                                 work.source in setOf("tmdb", "anilist") &&
@@ -1162,21 +1247,7 @@ object RecapQueueCoordinator {
                                     )
                                 }
                             }.toString()
-                            val entJson = JSONArray().apply {
-                                page.entities.forEach { e ->
-                                    put(
-                                        JSONObject().apply {
-                                            put("name", e.name)
-                                            put("statusLine", e.statusLine)
-                                            put("entityType", e.entityType)
-                                            put("roleBadge", e.roleBadge)
-                                            put("episodeRoleSummary", JSONArray().apply {
-                                                e.episodeRoleSummary.forEach { put(it) }
-                                            })
-                                        }
-                                    )
-                                }
-                            }.toString()
+                            val entJson = RecapEntityCache.encodeArray(page.entities)
 
                             com.example.data.local.EpisodeRecapPageEntity(
                                 workId = identity.workId,
@@ -1193,7 +1264,7 @@ object RecapQueueCoordinator {
                                 mediaRefId = refId,
                                 isMajorTwist = page.isMajorTwist,
                                 generationId = identity.generationId,
-                                recapFormatVersion = payload.recapFormatVersion,
+                                recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V3,
                                 updatedAt = commitNowMs
                             )
                         }
@@ -1256,10 +1327,12 @@ object RecapQueueCoordinator {
                     recordPerfLine(
                         "RecapPerf: work=${identity.workId} stream=${identity.storageKey} range=${identity.chunkStart}-${identity.chunkEnd} " +
                             "model=${payload.modelUsed} fallback=${t.didFallback} hingRewrite=${t.didHingRewrite} " +
-                            "thinkingCfg=${t.thinkingConfigState} primaryStatus=${t.primaryStatus} primaryMs=${t.primaryMs} fallbackMs=${t.fallbackMs} " +
-                            "finishReason=${t.finishReason} enqueueToStartMs=$enqueueToStartMs providerFetchMs=$providerFetchMs " +
-                            "geminiHttpMs=${t.geminiHttpMs} dbCommitMs=$dbCommitMs postLocalMs=$postLocalMs totalChunkMs=$totalChunkMs " +
-                            "promptTok=${t.promptTokens} thoughtsTok=${t.thoughtsTokens} outputTok=${t.outputTokens} " +
+                            "thinkingCfg=${t.thinkingConfigState} schemaCfg=${t.schemaState} primaryStatus=${t.primaryStatus} " +
+                            "primaryMs=${t.primaryMs} fallbackMs=${t.fallbackMs} finishReason=${t.finishReason} " +
+                            "epChars=${t.epCharsCount} movieActs=${t.movieActsCount} enqueueToStartMs=$enqueueToStartMs " +
+                            "providerFetchMs=$providerFetchMs geminiHttpMs=${t.geminiHttpMs} dbCommitMs=$dbCommitMs " +
+                            "postLocalMs=$postLocalMs totalChunkMs=$totalChunkMs promptTok=${t.promptTokens} " +
+                            "thoughtsTok=${t.thoughtsTokens} outputTok=${t.outputTokens} " +
                             "sharedCacheHit=false sharedGapGen=$sharedGapGen peerWaitMs=$peerWaitMs"
                     )
 

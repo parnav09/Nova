@@ -7,11 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -20,7 +15,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -44,15 +38,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
@@ -62,7 +53,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -80,36 +70,52 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.local.BulkImportDraftStore
 import com.example.data.local.VaultWorkView
+import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.BulkCandidate
+import com.example.domain.BulkCommitBanner
+import com.example.domain.BulkReviewTab
+import com.example.domain.BulkScanUiState
+import com.example.domain.BulkScannedItem
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.MediaTerminology
+import com.example.domain.NovaTextUtils
+import com.example.domain.PlusCrossTabResolver
+import com.example.domain.SeasonMetadataCodec
+import com.example.domain.TodayWatchTimeEngine
 import com.example.domain.TrackingEngine
 import com.example.ui.PlusSheetState
-import com.example.ui.design.HapticPickerWheel
-import com.example.ui.design.MagneticStatusTrack
-import com.example.ui.design.NovaPosterImage
+import com.example.ui.components.SmartCompactStepper
+import com.example.ui.components.SmartDraftMediaKind
+import com.example.ui.components.SmartDraftReducer
+import com.example.ui.components.SmartDraftState
+import com.example.ui.components.SmartMovieRuntimeControl
+import com.example.ui.components.SmartThreePillStatusBar
+import com.example.ui.components.resolveSmartDraftMediaKind
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.design.tactilePressScale
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.ChampagneGoldSoft
 import com.example.ui.theme.CompletedMint
-import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
+import com.example.ui.theme.Onyx
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
+import com.example.ui.theme.PerformanceTier
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.ScrimModal
 import com.example.ui.theme.TextPrimary
@@ -117,14 +123,17 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
 import com.example.ui.theme.WatchlistGold
-import com.example.data.remote.UnifiedMediaDetails
-import com.example.domain.CanonicalMediaMatcher
-import com.example.domain.NovaTextUtils
-import com.example.domain.PlusCrossTabResolver
-import com.example.domain.SeasonMetadataCodec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
+
+private enum class PlusSearchPhase {
+    IDLE,
+    SEARCHING,
+    RESULTS,
+    EMPTY
+}
 
 @Composable
 fun PlusBottomSheet(
@@ -185,7 +194,33 @@ fun PlusBottomSheet(
     isSearching: Boolean = false,
     completedSearchQuery: String = "",
     onClearSuggestions: () -> Unit = {},
-    onHydrateCrossTabCandidates: (String) -> Unit = {}
+    onHydrateCrossTabCandidates: (String) -> Unit = {},
+    onEditExisting: ((String) -> Unit)? = null,
+    bulkScanState: BulkScanUiState = BulkScanUiState(),
+    bulkAvailableDraft: BulkImportDraftStore.BulkDraftPayload? = null,
+    onBulkInputTextChange: (String) -> Unit = {},
+    onBulkAddVoiceChips: (List<String>) -> Unit = {},
+    onBulkUpdateVoiceChip: (Int, String) -> Unit = { _, _ -> },
+    onBulkSplitVoiceChip: (Int) -> Unit = {},
+    onBulkRemoveVoiceChip: (Int) -> Unit = {},
+    onBulkClearAll: () -> Unit = {},
+    onBulkStartScan: () -> Unit = {},
+    onBulkPauseScan: () -> Unit = {},
+    onBulkResumeScan: () -> Unit = {},
+    onBulkStopScan: () -> Unit = {},
+    onBulkResumeDraft: () -> Unit = {},
+    onBulkDiscardDraft: () -> Unit = {},
+    bulkCommitBanner: BulkCommitBanner? = null,
+    onBulkToggleSelect: (String) -> Unit = {},
+    onBulkSelectAllInTab: (BulkReviewTab) -> Unit = {},
+    onBulkSelectVerifiedOnly: (BulkReviewTab) -> Unit = {},
+    onBulkApplyBatchStatus: (String) -> Unit = {},
+    onBulkCommitSelected: (Boolean) -> Unit = {},
+    onBulkSwitchCandidate: (String, BulkCandidate) -> Unit = { _, _ -> },
+    onBulkUpdateItemDraft: (String, SmartDraftMediaKind, String, Int, Int, List<Int>) -> Unit = { _, _, _, _, _, _ -> },
+    onBulkUndoCommit: () -> Unit = {},
+    onBulkRedoCommit: () -> Unit = {},
+    onBulkDismissBanner: () -> Unit = {}
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -198,13 +233,24 @@ fun PlusBottomSheet(
         ?: if (existingItem?.subtype == "anime_movie") "MOVIE" else null
     val initialProviderRuntime = prefill?.runtimeMin
         ?: existingItem?.runtimeMin?.takeIf { existingItem.runtimeSource == "provider" }
+    val initialOriginCountry = existingItem?.originCountry ?: prefill?.originCountry ?: ""
+    val initialGenres = remember(state, existingItem) {
+        prefill?.genres?.takeIf { it.isNotEmpty() } ?: existingItem?.genresJson?.let { json ->
+            runCatching {
+                val arr = JSONArray(json)
+                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+            }.getOrDefault(emptyList())
+        } ?: emptyList()
+    }
     val initialMediaType = remember(state, existingItem) {
         when {
             existingItem != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
                 source = existingItem.source,
                 rawType = existingItem.mediaType,
                 rawFormat = initialFormat,
-                durationMin = initialProviderRuntime?.takeIf { existingItem.subtype == "anime_movie" || existingItem.mediaType == "movie" },
+                durationMin = initialProviderRuntime?.takeIf {
+                    existingItem.subtype == "anime_movie" || existingItem.mediaType == "movie"
+                },
                 fallbackMediaType = existingItem.mediaType
             )
             prefill != null -> ContentClassifierAndRuntimeResolver.resolveMediaType(
@@ -217,21 +263,29 @@ fun PlusBottomSheet(
             else -> "anime"
         }
     }
+    val initialMediaKind = remember(state, existingItem) {
+        resolveSmartDraftMediaKind(
+            mediaType = initialMediaType,
+            originCountry = initialOriginCountry,
+            genres = initialGenres,
+            providerFormat = initialFormat
+        )
+    }
 
+    var selectedHubTab by remember(state, existingItem) { mutableStateOf(AddHubTab.SINGLE) }
+    var bulkSwitchSheetItemId by remember(state) { mutableStateOf<String?>(null) }
+    var bulkDraftSheetItemId by remember(state) { mutableStateOf<String?>(null) }
     var source by remember(state, existingItem) { mutableStateOf(initialSource) }
     var providerId by remember(state, existingItem) { mutableStateOf(existingItem?.providerId ?: prefill?.providerId ?: "") }
     var providerFormat by remember(state, existingItem) { mutableStateOf(initialFormat) }
-    var originCountry by remember(state, existingItem) { mutableStateOf(existingItem?.originCountry ?: prefill?.originCountry ?: "") }
-    var genres by remember(state, existingItem) {
+    var originCountry by remember(state, existingItem) { mutableStateOf(initialOriginCountry) }
+    var providerOriginCountry by remember(state, existingItem) {
         mutableStateOf(
-            prefill?.genres?.takeIf { it.isNotEmpty() } ?: existingItem?.genresJson?.let { json ->
-                runCatching {
-                    val arr = org.json.JSONArray(json)
-                    List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
-                }.getOrDefault(emptyList())
-            } ?: emptyList()
+            if (initialSource.equals("custom", ignoreCase = true)) "" else initialOriginCountry
         )
     }
+    var genres by remember(state, existingItem) { mutableStateOf(initialGenres) }
+    var mediaKind by remember(state, existingItem) { mutableStateOf(initialMediaKind) }
     var mediaType by remember(state, existingItem) { mutableStateOf(initialMediaType) }
     var title by remember(state, existingItem) { mutableStateOf(existingItem?.title ?: prefill?.title ?: "") }
     var status by remember(state, existingItem) { mutableStateOf(existingItem?.status ?: "watchlist") }
@@ -272,7 +326,12 @@ fun PlusBottomSheet(
     var studio by remember(state, existingItem) { mutableStateOf(existingItem?.studio ?: prefill?.studio ?: "") }
     var releaseDate by remember(state, existingItem) { mutableStateOf(existingItem?.releaseDate ?: prefill?.releaseDate ?: "") }
     var tagsRaw by remember(state, existingItem) { mutableStateOf("") }
-    var advancedExpanded by remember(state) { mutableStateOf(existingItem != null || prefill != null) }
+    var isSearchExpanded by remember(state, existingItem) { mutableStateOf(existingItem == null && prefill == null) }
+    var moreOptionsExpanded by remember(state, existingItem) {
+        mutableStateOf(
+            existingItem != null || existingItem?.status?.lowercase() in setOf("onhold", "dropped")
+        )
+    }
     var saveAndAddAnother by remember { mutableStateOf(false) }
     var savedLock by remember { mutableStateOf(false) }
     var savedKeysInSession by remember(state) { mutableStateOf(emptySet<String>()) }
@@ -287,7 +346,10 @@ fun PlusBottomSheet(
         )
     }
     var totalInputText by remember(state, existingItem) {
-        mutableStateOf((existingItem?.totalEpisodes ?: prefill?.totalEpisodes ?: existingItem?.totalChapters ?: prefill?.totalChapters)?.toString().orEmpty())
+        mutableStateOf(
+            (existingItem?.totalEpisodes ?: prefill?.totalEpisodes ?: existingItem?.totalChapters ?: prefill?.totalChapters)
+                ?.toString().orEmpty()
+        )
     }
 
     // Keep per-tab candidates enriched as multi-provider results arrive for the anchored title
@@ -301,7 +363,6 @@ fun PlusBottomSheet(
             )
             if (resolved.isNotEmpty()) {
                 val merged = resolved.toMutableMap()
-                // Never clobber an explicit user-picked candidate already pinned for a tab
                 tabCandidates.forEach { (tab, pinned) ->
                     val candidate = merged[tab]
                     if (candidate == null ||
@@ -317,63 +378,80 @@ fun PlusBottomSheet(
         }
     }
 
-    val applySummaryToForm: (UnifiedMediaSummary, String) -> Unit = { summary, resolvedType ->
-        source = summary.source
-        providerId = summary.providerId
-        providerFormat = summary.providerFormat
-        originCountry = summary.originCountry.orEmpty()
-        genres = summary.genres
-        mediaType = resolvedType
-        title = summary.title
-        val nextOngoing = if (resolvedType == "movie") false else summary.isOngoing
-        isOngoing = nextOngoing
-        airingStatus = summary.airingStatus
-        val nextTotal = if (resolvedType == "manga") summary.totalChapters else summary.totalEpisodes
-        val nextUnreleased = TrackingEngine.isUnreleased(
-            airingStatus = summary.airingStatus,
-            isOngoing = nextOngoing,
-            airedCount = null,
-            total = nextTotal,
+    val applySummaryToForm: (UnifiedMediaSummary, String, SmartDraftMediaKind?) -> Unit =
+        { summary, resolvedType, forcedKind ->
+            source = summary.source
+            providerId = summary.providerId
+            providerFormat = summary.providerFormat
+            val resolvedKind = forcedKind ?: resolveSmartDraftMediaKind(
+                mediaType = resolvedType,
+                originCountry = summary.originCountry,
+                genres = summary.genres,
+                providerFormat = summary.providerFormat
+            )
+            mediaKind = resolvedKind
+            mediaType = resolvedKind.coreMediaType
+            providerOriginCountry = summary.originCountry.orEmpty()
+            originCountry = when {
+                resolvedKind == SmartDraftMediaKind.KDRAMA || resolvedKind == SmartDraftMediaKind.MANHWA -> "KR"
+                (resolvedKind == SmartDraftMediaKind.SERIES || resolvedKind == SmartDraftMediaKind.MANGA) &&
+                    summary.originCountry.equals("KR", ignoreCase = true) -> summary.originCountry.orEmpty()
+                else -> summary.originCountry.orEmpty()
+            }
+            genres = summary.genres
+            title = summary.title
+            val nextOngoing = if (resolvedType == "movie") false else summary.isOngoing
+            isOngoing = nextOngoing
+            airingStatus = summary.airingStatus
+            val nextTotal = if (resolvedType == "manga") summary.totalChapters else summary.totalEpisodes
+            val nextUnreleased = TrackingEngine.isUnreleased(
+                airingStatus = summary.airingStatus,
+                isOngoing = nextOngoing,
+                airedCount = null,
+                total = nextTotal,
+                releaseDate = summary.releaseDate
+            )
+            airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
+                TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
+            } else null
+            totalEpisodes = if (resolvedType == "movie") 1 else summary.totalEpisodes
+            totalChapters = if (resolvedType == "manga") summary.totalChapters else null
+            totalInputText = if (resolvedType == "movie") "" else (summary.totalEpisodes ?: summary.totalChapters)?.toString().orEmpty()
+            providerRuntime = summary.runtimeMin
+            runtimeOverride = null
+            allowMovieRuntimeEdit = false
+            watchedMinutes = 0
+            episode = 0
+            chapter = 0
+            volume = 0
+            watchCount = 0
+            status = "watchlist"
+            statusExplicitOverride = false
+            posterUrl = summary.posterUrl
+            backdropUrl = summary.backdropUrl?.takeIf { it.isNotBlank() && it != summary.posterUrl }
+            accentHex = summary.accentHex
+            publicRating = summary.publicRating
+            synopsis = summary.synopsis
+            studio = summary.studio
             releaseDate = summary.releaseDate
-        )
-        airedCount = if (!nextUnreleased && resolvedType in setOf("anime", "series")) {
-            TrackingEngine.effectiveAiredCount(null, summary.nextAiringEp, summary.isOngoing)
-        } else null
-        totalEpisodes = if (resolvedType == "movie") 1 else summary.totalEpisodes
-        totalChapters = if (resolvedType == "manga") summary.totalChapters else null
-        totalInputText = if (resolvedType == "movie") "" else (summary.totalEpisodes ?: summary.totalChapters)?.toString().orEmpty()
-        providerRuntime = summary.runtimeMin
-        runtimeOverride = null
-        allowMovieRuntimeEdit = false
-        watchedMinutes = 0
-        episode = 0
-        chapter = 0
-        volume = 0
-        watchCount = 0
-        status = "watchlist"
-        statusExplicitOverride = false
-        posterUrl = summary.posterUrl
-        backdropUrl = summary.backdropUrl?.takeIf { it.isNotBlank() && it != summary.posterUrl }
-        accentHex = summary.accentHex
-        publicRating = summary.publicRating
-        synopsis = summary.synopsis
-        studio = summary.studio
-        releaseDate = summary.releaseDate
-        savedLock = false
-    }
+            savedLock = false
+            isSearchExpanded = false
+        }
 
-    val clearFormForUnmatchedTab: (String) -> Unit = { targetTab ->
-        mediaType = targetTab
+    val clearFormForUnmatchedKind: (SmartDraftMediaKind) -> Unit = { targetKind ->
+        mediaKind = targetKind
+        mediaType = targetKind.coreMediaType
         source = "custom"
         providerId = ""
         providerFormat = null
-        originCountry = ""
+        providerOriginCountry = ""
+        originCountry = if (targetKind == SmartDraftMediaKind.KDRAMA || targetKind == SmartDraftMediaKind.MANHWA) "KR" else ""
         genres = emptyList()
         title = anchorTitle
         isOngoing = false
         airingStatus = "unknown"
         airedCount = null
-        totalEpisodes = if (targetTab == "movie") 1 else null
+        totalEpisodes = if (targetKind == SmartDraftMediaKind.MOVIE) 1 else null
         totalChapters = null
         totalInputText = ""
         providerRuntime = null
@@ -413,7 +491,6 @@ fun PlusBottomSheet(
         title.isNotBlank() &&
         (activeExactVaultMatch != null || activeSessionKey in savedKeysInSession)
 
-    // Zero-permission Android Photo Picker (Blueprint 4.8 & Play Policy!)
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             scope.launch {
@@ -467,7 +544,6 @@ fun PlusBottomSheet(
         } else null
     }
 
-    // Track manual season switching so switching to S2 immediately loads S2's own data
     val switchSeason: (Int) -> Unit = { targetSeason ->
         val boundedMax = seasonBounds?.seasonCount ?: 1
         val nextS = targetSeason.coerceIn(1, boundedMax)
@@ -492,6 +568,7 @@ fun PlusBottomSheet(
                 isOngoing = false
                 status = "watchlist"
                 episode = 0
+                statusExplicitOverride = false
             } else {
                 airingStatus = nextBounds.selectedSeasonAiringStatus.takeIf { it != "unknown" } ?: "finished"
                 val restoredEp = if (nextS == initialSeason) initialEpisode else 0
@@ -515,7 +592,7 @@ fun PlusBottomSheet(
         "upcoming"
     } else airingStatus
 
-    val effectiveReleaseDate = existingItem?.releaseDate?.takeIf { it.isNotBlank() } ?: prefill?.releaseDate
+    val effectiveReleaseDate = releaseDate.ifBlank { existingItem?.releaseDate ?: prefill?.releaseDate.orEmpty() }
     val isUnreleased = TrackingEngine.isUnreleased(
         airingStatus = effectiveAiringStatus,
         isOngoing = if (mediaType == "movie") false else isOngoing,
@@ -532,6 +609,64 @@ fun PlusBottomSheet(
         airingStatus = effectiveAiringStatus,
         releaseDate = effectiveReleaseDate
     )
+    val effectiveMovieRuntime = (runtimeOverride ?: providerRuntime ?: TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN).coerceAtLeast(1)
+    val hasValidProviderMovieRuntime = providerRuntime != null && providerRuntime!! > 0
+
+    // Unified immutable draft state feeding the shared SmartDraftReducer
+    val currentDraft = remember(
+        mediaKind, status, episode, chapter, watchedMinutes,
+        effectiveAiredCap, effectiveSeasonEpisodes, totalChapters, effectiveMovieRuntime,
+        volume, isOngoing, effectiveAiringStatus, isUnreleased, effectiveReleaseDate, watchCount
+    ) {
+        val isHiatus = effectiveAiringStatus.contains("hiatus", ignoreCase = true)
+        val maxCap = when {
+            mediaKind == SmartDraftMediaKind.MOVIE -> effectiveMovieRuntime
+            mediaKind.isReading -> effectiveAiredCap ?: totalChapters
+            else -> effectiveAiredCap ?: effectiveSeasonEpisodes
+        }
+        val knownTot = when {
+            mediaKind == SmartDraftMediaKind.MOVIE -> effectiveMovieRuntime
+            isOngoing || isHiatus -> null
+            mediaKind.isReading -> totalChapters
+            else -> effectiveSeasonEpisodes
+        }
+        SmartDraftState(
+            mediaKind = mediaKind,
+            status = if (isUnreleased) "watchlist" else status,
+            progress = when {
+                isUnreleased -> 0
+                mediaKind == SmartDraftMediaKind.MOVIE -> watchedMinutes.coerceIn(0, effectiveMovieRuntime)
+                mediaKind.isReading -> chapter
+                else -> episode
+            },
+            maxAvailable = if (isUnreleased) 0 else maxCap,
+            knownTotal = knownTot,
+            volume = volume,
+            isOngoing = if (mediaKind == SmartDraftMediaKind.MOVIE) false else isOngoing,
+            isHiatus = isHiatus,
+            isUnreleased = isUnreleased,
+            releaseDate = effectiveReleaseDate,
+            watchCount = if (isUnreleased) 0 else watchCount
+        )
+    }
+
+    val applyDraftResult: (com.example.ui.components.DraftTransitionResult, Boolean) -> Unit =
+        { result, isManualPill ->
+            val next = result.state
+            status = next.status
+            statusExplicitOverride = isManualPill && next.status.lowercase() in setOf("completed", "onhold", "dropped")
+            when {
+                next.isMovie -> {
+                    watchedMinutes = next.progress
+                    watchCount = next.watchCount
+                }
+                next.isReading -> chapter = next.progress
+                else -> episode = next.progress
+            }
+            if (!result.notice.isNullOrBlank()) {
+                onShowToast(result.notice)
+            }
+        }
 
     // Keep local season clamped strictly within real existing seasons
     LaunchedEffect(seasonBounds?.seasonCount) {
@@ -541,8 +676,6 @@ fun PlusBottomSheet(
     }
 
     var lastAutoFilledSeason by remember(state, existingItem) { mutableIntStateOf(initialSeason) }
-
-    // Align totalEpisodes display with the active season's real episode count only when switching seasons or unset
     LaunchedEffect(seasonBounds?.selectedSeasonEpisodes, mediaType, season) {
         val sEp = seasonBounds?.selectedSeasonEpisodes
         if (mediaType == "series" && sEp != null && seasonBounds.hasMultipleSeasons) {
@@ -570,7 +703,7 @@ fun PlusBottomSheet(
         }
     }
 
-    // Debounced draft autosave (Blueprint 3.5, C-23)
+    // Debounced draft autosave
     LaunchedEffect(title, mediaType, status, posterUrl) {
         if (existingItem == null && title.isNotBlank()) {
             delay(400L)
@@ -579,14 +712,84 @@ fun PlusBottomSheet(
     }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = FrostCyan,
+        focusedBorderColor = ChampagneGold,
         unfocusedBorderColor = GlassBorder,
         focusedTextColor = TextPrimary,
         unfocusedTextColor = TextPrimary,
-        cursorColor = FrostCyan,
+        cursorColor = ChampagneGold,
         focusedContainerColor = OnyxRaised,
         unfocusedContainerColor = OnyxRaised
     )
+
+    val hasSelectedMetadata = existingItem != null || providerId.isNotBlank() || prefill != null
+    val previewYear = effectiveReleaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+    val previewMetaSummary = when {
+        mediaKind == SmartDraftMediaKind.MOVIE && effectiveMovieRuntime > 0 -> "$effectiveMovieRuntime min"
+        mediaKind.isReading && totalChapters != null && totalChapters!! > 0 -> "$totalChapters ch"
+        mediaKind.isReading && effectiveAiredCap != null && effectiveAiredCap > 0 -> "$effectiveAiredCap released"
+        effectiveSeasonEpisodes != null && effectiveSeasonEpisodes > 0 -> "$effectiveSeasonEpisodes ep"
+        effectiveAiredCap != null && effectiveAiredCap > 0 -> "$effectiveAiredCap aired"
+        else -> ""
+    }
+
+    val selectMediaKind: (SmartDraftMediaKind) -> Unit = { targetKind ->
+        val coreType = targetKind.coreMediaType
+        val isSwitchingCore = mediaType != coreType
+        if (existingItem != null) {
+            mediaKind = targetKind
+            mediaType = coreType
+            if (targetKind == SmartDraftMediaKind.KDRAMA || targetKind == SmartDraftMediaKind.MANHWA) {
+                if (originCountry.isBlank() || originCountry.equals("JP", ignoreCase = true)) {
+                    originCountry = "KR"
+                }
+            } else if ((targetKind == SmartDraftMediaKind.SERIES || targetKind == SmartDraftMediaKind.MANGA) &&
+                originCountry.equals("KR", ignoreCase = true) &&
+                !providerOriginCountry.equals("KR", ignoreCase = true)
+            ) {
+                originCountry = ""
+            }
+            if (targetKind == SmartDraftMediaKind.MOVIE) {
+                isOngoing = false
+                allowMovieRuntimeEdit = false
+                if (status !in listOf("watchlist", "watching", "completed")) {
+                    status = "watchlist"
+                }
+                watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
+                    watchedMinutes,
+                    effectiveMovieRuntime
+                )
+            }
+        } else if (isSwitchingCore && anchorTitle.isNotBlank()) {
+            val tabMatch = tabCandidates[coreType]
+            if (tabMatch != null) {
+                applySummaryToForm(tabMatch, coreType, targetKind)
+            } else {
+                clearFormForUnmatchedKind(targetKind)
+            }
+        } else {
+            mediaKind = targetKind
+            mediaType = coreType
+            if (targetKind == SmartDraftMediaKind.KDRAMA || targetKind == SmartDraftMediaKind.MANHWA) {
+                if (originCountry.isBlank() || originCountry.equals("JP", ignoreCase = true)) {
+                    originCountry = "KR"
+                }
+            } else if ((targetKind == SmartDraftMediaKind.SERIES || targetKind == SmartDraftMediaKind.MANGA) &&
+                originCountry.equals("KR", ignoreCase = true) &&
+                !providerOriginCountry.equals("KR", ignoreCase = true)
+            ) {
+                originCountry = ""
+            }
+            if (targetKind == SmartDraftMediaKind.MOVIE) {
+                isOngoing = false
+                allowMovieRuntimeEdit = false
+                if (status !in listOf("watchlist", "watching", "completed")) {
+                    status = "watchlist"
+                }
+            }
+        }
+    }
+
+    val isEcoMode = tier.activeTier == PerformanceTier.ECO_VAULT
 
     Box(
         modifier = Modifier
@@ -603,7 +806,7 @@ fun PlusBottomSheet(
         SpatialGlassSurface(
             modifier = sheetModifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .fillMaxHeight(0.88f)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -615,7 +818,7 @@ fun PlusBottomSheet(
             isSheetLayer = true
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Sheet Handle & Title
+                // Sheet Handle
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -624,17 +827,18 @@ fun PlusBottomSheet(
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(40.dp)
+                            .width(38.dp)
                             .height(4.dp)
                             .clip(CircleShape)
-                            .background(Color(0x44FFFFFF))
+                            .background(Color(0x38FFFFFF))
                     )
                 }
 
+                // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -642,7 +846,7 @@ fun PlusBottomSheet(
                         text = if (existingItem != null) "Edit Title" else "Add to Vault",
                         fontFamily = OutfitFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 22.sp,
+                        fontSize = 21.sp,
                         color = PureWhite
                     )
                     IconButton(
@@ -652,8 +856,101 @@ fun PlusBottomSheet(
                         },
                         modifier = Modifier.testTag("plus_close_button")
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_close), tint = TextSecondary)
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.cd_close),
+                            tint = TextSecondary
+                        )
                     }
+                }
+
+                // Single Add vs Bulk Import mode switcher (New Add only)
+                if (existingItem == null) {
+                    AddModeSwitcherBar(
+                        selectedTab = selectedHubTab,
+                        onSelectTab = { selectedHubTab = it },
+                        modifier = Modifier
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 12.dp)
+                    )
+                }
+
+                if (existingItem == null && selectedHubTab == AddHubTab.BULK) {
+                    var showBulkInput by remember(state) { mutableStateOf(bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused) }
+
+                    val showInputView = showBulkInput && !bulkScanState.isActiveOrPaused
+                    if (showInputView || (bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (bulkScanState.items.isNotEmpty()) {
+                                Surface(
+                                    onClick = { showBulkInput = false },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = ChampagneGoldSoft,
+                                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.5f)),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Box(modifier = Modifier.padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            "Back to Review (${bulkScanState.items.size})",
+                                            color = ChampagneGold,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                            BulkImportInputPanel(
+                                scanState = bulkScanState,
+                                availableDraft = bulkAvailableDraft,
+                                onInputTextChange = onBulkInputTextChange,
+                                onAddVoiceChips = onBulkAddVoiceChips,
+                                onUpdateVoiceChip = onBulkUpdateVoiceChip,
+                                onSplitVoiceChip = onBulkSplitVoiceChip,
+                                onRemoveVoiceChip = onBulkRemoveVoiceChip,
+                                onClearAll = onBulkClearAll,
+                                onStartScan = {
+                                    showBulkInput = false
+                                    onBulkStartScan()
+                                },
+                                onPauseScan = onBulkPauseScan,
+                                onResumeScan = onBulkResumeScan,
+                                onStopScan = onBulkStopScan,
+                                onResumeDraft = {
+                                    showBulkInput = false
+                                    onBulkResumeDraft()
+                                },
+                                onDiscardDraft = onBulkDiscardDraft
+                            )
+                            Spacer(Modifier.height(16.dp))
+                        }
+                    } else {
+                        BulkReviewPanel(
+                            scanState = bulkScanState,
+                            commitBanner = bulkCommitBanner,
+                            onPauseScan = onBulkPauseScan,
+                            onResumeScan = onBulkResumeScan,
+                            onStopScan = onBulkStopScan,
+                            onAddMoreInput = { showBulkInput = true },
+                            onToggleSelect = onBulkToggleSelect,
+                            onSelectAllInTab = onBulkSelectAllInTab,
+                            onSelectVerifiedOnly = onBulkSelectVerifiedOnly,
+                            onApplyBatchStatus = onBulkApplyBatchStatus,
+                            onCommitSelected = onBulkCommitSelected,
+                            onOpenSwitchMatch = { bulkSwitchSheetItemId = it.id },
+                            onOpenItemDraft = { bulkDraftSheetItemId = it.id },
+                            onUndoCommit = onBulkUndoCommit,
+                            onRedoCommit = onBulkRedoCommit,
+                            onDismissBanner = onBulkDismissBanner,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    return@Column
                 }
 
                 Column(
@@ -663,176 +960,136 @@ fun PlusBottomSheet(
                         .padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // Draft recovery pill (Blueprint 3.5)
+                    // Draft recovery banner
                     state.restoredDraft?.let { draft ->
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = FrostCyan.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.4f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.draft_found_message),
-                                    color = FrostCyan,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Surface(
-                                        onClick = {
-                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            runCatching {
-                                                val o = JSONObject(draft.fieldsJson)
-                                                title = o.optString("title", title)
-                                                mediaType = ContentClassifierAndRuntimeResolver.resolveMediaType(
-                                                    source = source,
-                                                    rawType = o.optString("mediaType", mediaType),
-                                                    rawFormat = providerFormat,
-                                                    fallbackMediaType = mediaType
-                                                )
-                                                status = o.optString("status", status)
-                                                posterUrl = draft.imagePath ?: posterUrl
-                                            }
-                                            onDiscardDraft()
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = FrostCyan,
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                            Text(stringResource(R.string.action_continue_draft), color = VoidBlack, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    Surface(
-                                        onClick = {
-                                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                                            onDiscardDraft()
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = GlassFillBright,
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                            Text(stringResource(R.string.action_start_fresh), color = TextSecondary, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // QUICK ZONE: Preview + Title/Search field + Gallery Picker
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(72.dp)
-                                .clickable {
-                                    photoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        SingleAddDraftRecoveryCard(
+                            onContinue = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                runCatching {
+                                    val o = JSONObject(draft.fieldsJson)
+                                    val nextTitle = o.optString("title", title)
+                                    val nextType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                                        source = source,
+                                        rawType = o.optString("mediaType", mediaType),
+                                        rawFormat = providerFormat,
+                                        fallbackMediaType = mediaType
                                     )
+                                    title = nextTitle
+                                    mediaType = nextType
+                                    mediaKind = resolveSmartDraftMediaKind(nextType, originCountry, genres, providerFormat)
+                                    status = o.optString("status", status)
+                                    posterUrl = draft.imagePath ?: posterUrl
                                 }
-                        ) {
-                            NovaPosterImage(
-                                title = title.ifBlank { "NOVA" },
-                                posterUrlOrPath = posterUrl,
-                                accentHexA = accentHex,
-                                accentHexB = null,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Surface(
-                                shape = CircleShape,
-                                color = Color(0xCC0A0A10),
+                                onDiscardDraft()
+                            },
+                            onDiscard = {
+                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                onDiscardDraft()
+                            }
+                        )
+                    }
+
+                    // Search bar (hidden cleanly once a match is picked unless Change is tapped or Editing)
+                    AnimatedVisibility(
+                        visible = existingItem != null || isSearchExpanded || !hasSelectedMetadata,
+                        enter = expandVertically(tween(180)) + fadeIn(tween(180)),
+                        exit = shrinkVertically(tween(150)) + fadeOut(tween(120))
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = title,
+                                onValueChange = { next ->
+                                    title = next
+                                    if (existingItem == null) {
+                                        isSearchExpanded = true
+                                        if (next.isBlank()) {
+                                            anchorTitle = ""
+                                            anchorAltTitles = emptyList()
+                                            anchorFranchiseKey = null
+                                            tabCandidates = emptyMap()
+                                            source = "custom"
+                                            providerId = ""
+                                        }
+                                        onSearchQuery(next)
+                                    }
+                                },
+                                label = {
+                                    Text(if (existingItem != null) "Title" else "Search anime, series, K-drama, manga…")
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary)
+                                },
+                                trailingIcon = {
+                                    if (title.isNotBlank() && existingItem == null) {
+                                        IconButton(onClick = {
+                                            title = ""
+                                            anchorTitle = ""
+                                            anchorAltTitles = emptyList()
+                                            anchorFranchiseKey = null
+                                            tabCandidates = emptyMap()
+                                            source = "custom"
+                                            providerId = ""
+                                            onClearSuggestions()
+                                            isSearchExpanded = true
+                                        }) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "Clear search",
+                                                tint = TextTertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(4.dp)
-                                    .size(26.dp)
+                                    .fillMaxWidth()
+                                    .testTag("plus_title_input")
+                            )
+
+                            AnimatedVisibility(
+                                visible = existingItem == null && isSearching && title.trim().length >= 2,
+                                enter = expandVertically(tween(180)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(tween(160)) + fadeOut(tween(160))
                             ) {
-                                Icon(
-                                    Icons.Rounded.Image,
-                                    contentDescription = "Choose poster from gallery",
-                                    tint = FrostCyan,
-                                    modifier = Modifier.padding(5.dp)
+                                SingleAddSearchHairlineBar(
+                                    isEcoMode = isEcoMode,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp)
+                                        .testTag("plus_search_progress_bar")
                                 )
                             }
                         }
-
-                        OutlinedTextField(
-                            value = title,
-                            onValueChange = {
-                                title = it
-                                if (existingItem == null) {
-                                    if (it.isBlank()) {
-                                        anchorTitle = ""
-                                        anchorAltTitles = emptyList()
-                                        anchorFranchiseKey = null
-                                        tabCandidates = emptyMap()
-                                        source = "custom"
-                                        providerId = ""
-                                    }
-                                    onSearchQuery(it)
-                                }
-                            },
-                            label = { Text("Title or search…") },
-                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary) },
-                            singleLine = true,
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("plus_title_input")
-                        )
                     }
 
-                    // Subtle dark-luxury sliding hairline bar directly beneath search input
-                    AnimatedVisibility(
-                        visible = existingItem == null && isSearching && title.trim().length >= 2,
-                        enter = expandVertically(tween(180)) + fadeIn(tween(180)),
-                        exit = shrinkVertically(tween(160)) + fadeOut(tween(160))
+                    // Fuzzy search results (collapses automatically after selection!)
+                    val plusSearchPhase = remember(
+                        existingItem, isSearchExpanded, isSearching, searchResults, title, completedSearchQuery
                     ) {
-                        PlusSearchHairlineBar(
-                            isEcoMode = tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp)
-                                .testTag("plus_search_progress_bar")
-                        )
-                    }
-
-                    // Smooth Idle -> Searching -> Results / Empty State transitions
-                    val plusSearchPhase = remember(existingItem, isSearching, searchResults, title, completedSearchQuery) {
                         val trimmed = title.trim()
                         when {
-                            existingItem != null || trimmed.length < 2 -> PlusSearchPhase.IDLE
+                            existingItem != null || !isSearchExpanded || trimmed.length < 2 -> PlusSearchPhase.IDLE
                             isSearching -> PlusSearchPhase.SEARCHING
                             searchResults.isNotEmpty() -> PlusSearchPhase.RESULTS
-                            completedSearchQuery.isNotBlank() && trimmed.equals(completedSearchQuery, ignoreCase = true) -> PlusSearchPhase.EMPTY
+                            completedSearchQuery.isNotBlank() && trimmed.equals(completedSearchQuery, ignoreCase = true) ->
+                                PlusSearchPhase.EMPTY
                             else -> PlusSearchPhase.IDLE
                         }
                     }
 
                     AnimatedContent(
                         targetState = plusSearchPhase,
-                        transitionSpec = {
-                            fadeIn(tween(200)) togetherWith fadeOut(tween(150))
-                        },
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(130)) },
                         label = "plus_search_phase"
                     ) { phase ->
                         when (phase) {
                             PlusSearchPhase.IDLE -> Spacer(modifier = Modifier.fillMaxWidth().height(0.dp))
                             PlusSearchPhase.SEARCHING -> {
-                                PlusSearchSkeletonList(
-                                    isEcoMode = tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT,
+                                SingleAddSearchSkeletonList(
+                                    isEcoMode = isEcoMode,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("plus_search_skeleton")
@@ -876,144 +1133,278 @@ fun PlusBottomSheet(
                             }
                             PlusSearchPhase.RESULTS -> {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Suggestions", color = TextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                    searchResults.take(4).forEach { result ->
-                                val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
-                                    source = result.source,
-                                    rawType = result.mediaType,
-                                    rawFormat = result.providerFormat,
-                                    durationMin = result.runtimeMin,
-                                    fallbackMediaType = result.mediaType
-                                )
-                                val badgeLabel = buildString {
-                                    append(
-                                        ContentClassifierAndRuntimeResolver.formatMediaTypeBadge(
-                                            mediaType = resolvedType,
-                                            providerFormat = result.providerFormat,
-                                            source = result.source,
-                                            originCountry = result.originCountry,
-                                            genres = result.genres
-                                        )
+                                    Text(
+                                        text = "Matches",
+                                        color = TextTertiary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.4.sp
                                     )
-                                    if (resolvedType == "movie" && result.runtimeMin != null && result.runtimeMin > 0) {
-                                        append(" · ${result.runtimeMin} min")
-                                    }
-                                }
-                                Surface(
-                                    onClick = {
-                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        anchorTitle = result.title
-                                        anchorAltTitles = result.altTitles
-                                        anchorFranchiseKey = result.franchiseKey
-                                        tabCandidates = PlusCrossTabResolver.buildCandidatesFromSeed(
-                                            seed = result,
-                                            pool = candidatePool + searchResults
+                                    searchResults.take(5).forEach { result ->
+                                        val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                                            source = result.source,
+                                            rawType = result.mediaType,
+                                            rawFormat = result.providerFormat,
+                                            durationMin = result.runtimeMin,
+                                            fallbackMediaType = result.mediaType
                                         )
-                                        applySummaryToForm(result, resolvedType)
-                                        onClearSuggestions()
-                                        onHydrateCrossTabCandidates(result.title)
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = OnyxRaised,
-                                    border = BorderStroke(1.dp, GlassBorder),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            result.title,
-                                            color = TextPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            badgeLabel,
-                                            color = FrostCyan,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
+                                        val inVault = remember(activeItems, result, resolvedType) {
+                                            CanonicalMediaMatcher.findExactTypeMatch(
+                                                activeItems = activeItems,
+                                                mediaType = resolvedType,
+                                                source = result.source,
+                                                providerId = result.providerId,
+                                                title = result.title
+                                            ) != null
+                                        }
+                                        SingleAddSearchResultRow(
+                                            result = result,
+                                            inVault = inVault,
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                anchorTitle = result.title
+                                                anchorAltTitles = result.altTitles
+                                                anchorFranchiseKey = result.franchiseKey
+                                                tabCandidates = PlusCrossTabResolver.buildCandidatesFromSeed(
+                                                    seed = result,
+                                                    pool = candidatePool + searchResults
+                                                )
+                                                applySummaryToForm(result, resolvedType, null)
+                                                onClearSuggestions()
+                                                onHydrateCrossTabCandidates(result.title)
+                                            }
                                         )
                                     }
-                                }
-                            }
                                 }
                             }
                         }
                     }
 
-                    // Media Type Pills
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    // Selected preview card (collapsed search gives generous one-handed focus)
+                    if (title.isNotBlank() && (hasSelectedMetadata || !isSearchExpanded)) {
+                        SingleAddPreviewCard(
+                            title = title,
+                            posterUrl = posterUrl,
+                            accentHex = accentHex,
+                            mediaKind = mediaKind,
+                            year = previewYear,
+                            metaSummary = previewMetaSummary,
+                            airingStatus = effectiveAiringStatus,
+                            isOngoing = currentDraft.isOngoing,
+                            isUnreleased = isUnreleased,
+                            existingMatch = activeExactVaultMatch,
+                            showChangeButton = existingItem == null,
+                            onPickPoster = {
+                                photoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onChangeTitle = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                isSearchExpanded = true
+                                if (title.trim().length >= 2) {
+                                    onSearchQuery(title)
+                                }
+                            },
+                            onEditExisting = onEditExisting
+                        )
+                    }
+
+                    // 6-type media category selector strip (always visible)
+                    SingleAddMediaKindStrip(
+                        selectedKind = mediaKind,
+                        onSelectKind = selectMediaKind
+                    )
+
+                    // PRIMARY QUICK ZONE: 3-pill Status Bar + media-tailored Progress Controls ALWAYS visible!
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Onyx,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        listOf("anime" to "Anime", "manga" to "Manga", "series" to "Series", "movie" to "Movie").forEach { (k, label) ->
-                            val selected = mediaType == k
-                            Surface(
-                                onClick = {
-                                    if (mediaType != k) {
-                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        if (existingItem != null) {
-                                            mediaType = k
-                                            if (k == "movie") {
-                                                isOngoing = false
-                                                allowMovieRuntimeEdit = false
-                                                if (status !in listOf("watchlist", "watching", "completed")) {
-                                                    status = "watchlist"
-                                                }
-                                                val cap = runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
-                                                watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, cap)
-                                            }
-                                        } else if (anchorTitle.isNotBlank()) {
-                                            val tabMatch = tabCandidates[k]
-                                            if (tabMatch != null) {
-                                                applySummaryToForm(tabMatch, k)
-                                            } else {
-                                                clearFormForUnmatchedTab(k)
-                                            }
-                                        } else {
-                                            mediaType = k
-                                            if (k == "movie") {
-                                                isOngoing = false
-                                                allowMovieRuntimeEdit = false
-                                                if (status !in listOf("watchlist", "watching", "completed")) {
-                                                    status = "watchlist"
-                                                }
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            SmartThreePillStatusBar(
+                                draft = currentDraft,
+                                onSelectStatus = { requested ->
+                                    val result = SmartDraftReducer.applyManualStatus(currentDraft, requested)
+                                    applyDraftResult(result, true)
+                                }
+                            )
+
+                            // Media-tailored primary progress controls
+                            when (mediaKind) {
+                                SmartDraftMediaKind.MOVIE -> {
+                                    SmartMovieRuntimeControl(
+                                        watchedMinutes = watchedMinutes,
+                                        runtimeMin = effectiveMovieRuntime,
+                                        isUnreleased = isUnreleased,
+                                        releaseDate = effectiveReleaseDate,
+                                        onMinutesChange = { nextMin ->
+                                            val result = SmartDraftReducer.applyProgress(currentDraft, nextMin)
+                                            applyDraftResult(result, false)
+                                        }
+                                    )
+                                    if (!isUnreleased && (status == "completed" || watchCount > 0)) {
+                                        SmartCompactStepper(
+                                            label = "Times watched",
+                                            value = watchCount.coerceAtLeast(1),
+                                            maxValue = 999,
+                                            unitSuffix = "x",
+                                            onChange = { nextCount ->
+                                                watchCount = nextCount.coerceAtLeast(1)
+                                                status = "completed"
+                                                watchedMinutes = effectiveMovieRuntime
+                                            },
+                                            testTagPrefix = "movie_rewatch_stepper"
+                                        )
+                                    }
+                                }
+                                SmartDraftMediaKind.MANGA, SmartDraftMediaKind.MANHWA -> {
+                                    // Chapter strictly drives 3-pill auto-switch
+                                    SmartCompactStepper(
+                                        label = "Chapter",
+                                        value = currentDraft.progress,
+                                        maxValue = currentDraft.maxAvailable,
+                                        unitSuffix = "ch",
+                                        subtitle = when {
+                                            isUnreleased -> "Upcoming · locked at 0"
+                                            currentDraft.isCaughtUp -> "Caught up with latest release"
+                                            effectiveAiredCap != null -> if (isOngoing) "$effectiveAiredCap released" else "$effectiveAiredCap total"
+                                            else -> "Drives Plan / Reading / Completed"
+                                        },
+                                        enabled = !isUnreleased,
+                                        onChange = { nextCh ->
+                                            val result = SmartDraftReducer.applyProgress(currentDraft, nextCh)
+                                            applyDraftResult(result, false)
+                                        },
+                                        onBlockedMax = {
+                                            onShowToast(
+                                                if (isUnreleased) MediaTerminology.toastNotReleased("manga")
+                                                else TrackingEngine.toastCaughtUpFor("manga")
+                                            )
+                                        },
+                                        testTagPrefix = "manga_chapter_stepper"
+                                    )
+                                    // Volume NEVER alters status or triggers Completed
+                                    SmartCompactStepper(
+                                        label = if (mediaKind == SmartDraftMediaKind.MANHWA) "Volume (optional)" else "Volume",
+                                        value = volume,
+                                        maxValue = null,
+                                        unitSuffix = "vol",
+                                        subtitle = if (mediaKind == SmartDraftMediaKind.MANHWA) "Optional · never changes status" else "Does not auto-complete",
+                                        enabled = true,
+                                        onChange = { nextVol ->
+                                            volume = SmartDraftReducer.applyVolume(currentDraft, nextVol).volume
+                                        },
+                                        testTagPrefix = "manga_volume_stepper"
+                                    )
+                                }
+                                SmartDraftMediaKind.ANIME,
+                                SmartDraftMediaKind.SERIES,
+                                SmartDraftMediaKind.KDRAMA -> {
+                                    if (isUnreleased) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = OnyxRaised,
+                                            border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.36f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Lock,
+                                                    contentDescription = null,
+                                                    tint = WatchlistGold,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = "Not released yet · progress locked at 0",
+                                                    color = WatchlistGold,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
                                             }
                                         }
+                                    } else {
+                                        if (seasonBounds != null && seasonBounds.hasMultipleSeasons) {
+                                            SingleAddSeasonPillRow(
+                                                seasonBounds = seasonBounds,
+                                                selectedSeason = season,
+                                                onSelectSeason = switchSeason
+                                            )
+                                        }
+                                        if (!isOngoing && effectiveSeasonEpisodes == 0) {
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = OnyxRaised,
+                                                border = BorderStroke(1.dp, GlassBorder),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = "TBA — Episode count not announced yet",
+                                                    color = TextSecondary,
+                                                    fontSize = 12.5.sp,
+                                                    modifier = Modifier.padding(14.dp)
+                                                )
+                                            }
+                                        } else {
+                                            SmartCompactStepper(
+                                                label = "Episode",
+                                                value = currentDraft.progress,
+                                                maxValue = currentDraft.maxAvailable,
+                                                unitSuffix = "ep",
+                                                subtitle = when {
+                                                    currentDraft.isCaughtUp -> "Caught up with latest aired episode"
+                                                    effectiveAiredCap != null && seasonBounds?.hasMultipleSeasons == true && !isOngoing ->
+                                                        "Season $season · $effectiveAiredCap episodes"
+                                                    effectiveAiredCap != null -> "$effectiveAiredCap aired so far"
+                                                    seasonBounds?.seasonCount == 1 -> "Season 1"
+                                                    else -> null
+                                                },
+                                                enabled = !isUnreleased,
+                                                onChange = { nextEp ->
+                                                    val result = SmartDraftReducer.applyProgress(currentDraft, nextEp)
+                                                    applyDraftResult(result, false)
+                                                },
+                                                onBlockedMax = {
+                                                    onShowToast(
+                                                        effectiveAiredCap?.let { TrackingEngine.toastAiredLimit(it) }
+                                                            ?: TrackingEngine.toastCaughtUpFor(mediaType)
+                                                    )
+                                                },
+                                                testTagPrefix = "video_episode_stepper"
+                                            )
+                                        }
                                     }
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (selected) FrostCyan.copy(alpha = 0.2f) else OnyxRaised,
-                                border = BorderStroke(1.dp, if (selected) FrostCyan else GlassBorder),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("plus_type_$k")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        label,
-                                        color = if (selected) FrostCyan else TextSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        maxLines = 1
-                                    )
                                 }
+                            }
+
+                            // Keep On Hold / Dropped quietly surfaced if already active
+                            if (status.lowercase() in setOf("onhold", "dropped") && !moreOptionsExpanded) {
+                                SingleAddSecondaryStatusRow(
+                                    selectedStatus = status,
+                                    isUnreleased = isUnreleased,
+                                    onSelectStatus = { requested ->
+                                        val result = SmartDraftReducer.applyManualStatus(currentDraft, requested)
+                                        applyDraftResult(result, true)
+                                    }
+                                )
                             }
                         }
                     }
 
-                    // Advanced Options Expander (collapsed by default for quick add)
+                    // Collapsible secondary controls ("More Options")
                     Surface(
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            advancedExpanded = !advancedExpanded
+                            moreOptionsExpanded = !moreOptionsExpanded
                         },
                         shape = RoundedCornerShape(14.dp),
                         color = GlassFillBright,
@@ -1028,95 +1419,54 @@ fun PlusBottomSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Advanced Options", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "More Options",
+                                color = TextPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Icon(
-                                if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
+                                imageVector = if (moreOptionsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (moreOptionsExpanded) "Collapse more options" else "Expand more options",
                                 tint = TextSecondary
                             )
                         }
                     }
 
                     AnimatedVisibility(
-                        visible = advancedExpanded,
+                        visible = moreOptionsExpanded,
                         enter = expandVertically(animationSpec = tier.sheetSpringSpec()) + fadeIn(tween(tier.morphDurationMs)),
                         exit = shrinkVertically(animationSpec = tier.sheetSpringSpec()) + fadeOut(tween(130))
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            // Magnetic Liquid-Morph Status Track (Blueprint 3.5)
-                            val effectiveMovieRuntime = (runtimeOverride ?: providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN).coerceAtLeast(1)
-                            val hasValidProviderMovieRuntime = providerRuntime != null && providerRuntime!! > 0
-                            val statusOptions = if (mediaType == "movie") {
-                                listOf("watchlist", "watching", "completed")
-                            } else {
-                                listOf("watching", "watchlist", "completed", "onhold", "dropped")
-                            }
-                            val isSeasonForm = remember(mediaType, season, providerFormat, title) {
-                                mediaType != "movie" && !MediaTerminology.isReading(mediaType) &&
-                                    (season > 1 || providerFormat.equals("TV", ignoreCase = true) ||
-                                        Regex("""(?i)\b(season\s*\d+|part\s*\d+|cour\s*\d+|kouhen|k[oō]hen|2nd|3rd|4th|s\d+)\b|後編""").containsMatchIn(title))
-                            }
-                            MagneticStatusTrack(
-                                options = statusOptions,
-                                selectedStatus = if (isUnreleased) "watchlist" else if (status in statusOptions) status else statusOptions.first(),
-                                isManga = mediaType == "manga",
-                                disabledOptions = when {
-                                    isUnreleased -> statusOptions.filterNot { it == "watchlist" }.toSet()
-                                    isOngoing && mediaType != "movie" -> setOf("completed")
-                                    else -> emptySet()
-                                },
-                                onDisabledSelect = {
-                                    if (isUnreleased) {
-                                        onShowToast(MediaTerminology.toastNotReleased(mediaType, isSeason = isSeasonForm))
-                                    } else {
-                                        onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                            // On Hold / Dropped for Edit Existing & power users
+                            if (mediaKind != SmartDraftMediaKind.MOVIE) {
+                                SingleAddSecondaryStatusRow(
+                                    selectedStatus = status,
+                                    isUnreleased = isUnreleased,
+                                    onSelectStatus = { requested ->
+                                        val result = SmartDraftReducer.applyManualStatus(currentDraft, requested)
+                                        applyDraftResult(result, true)
                                     }
-                                },
-                                onSelect = { nextStatus ->
-                                    status = nextStatus
-                                    statusExplicitOverride = nextStatus.lowercase() in setOf("completed", "onhold", "dropped")
-                                    when {
-                                        mediaType == "movie" -> when (nextStatus) {
-                                            "completed" -> {
-                                                watchedMinutes = effectiveMovieRuntime
-                                                watchCount = watchCount.coerceAtLeast(1)
-                                            }
-                                            "watchlist" -> {
-                                                watchedMinutes = 0
-                                                watchCount = 0
-                                            }
-                                            "watching" -> {
-                                                if (watchedMinutes >= effectiveMovieRuntime) {
-                                                    watchedMinutes = (effectiveMovieRuntime - 1).coerceAtLeast(0)
-                                                }
-                                            }
-                                        }
-                                        nextStatus == "completed" && !isOngoing -> {
-                                            if (mediaType == "manga") {
-                                                chapter = TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveAiredCap)
-                                            } else {
-                                                episode = TrackingEngine.completedProgressFor(episode, effectiveSeasonEpisodes, effectiveAiredCap)
-                                            }
-                                        }
-                                    }
-                                }
-                            )
+                                )
+                            }
 
-                            if (mediaType != "movie") {
+                            // Ongoing toggle
+                            if (mediaKind != SmartDraftMediaKind.MOVIE) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                         Text(
                                             text = MediaTerminology.ongoingToggleLabel(mediaType),
                                             color = TextPrimary,
-                                            fontSize = 14.sp,
+                                            fontSize = 13.5.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                         Text(
-                                            text = "Allows tracking past known total (+1 unlock)",
+                                            text = "Stays in ${currentDraft.activeLabel} with Caught Up badge",
                                             color = TextTertiary,
                                             fontSize = 11.sp
                                         )
@@ -1128,449 +1478,34 @@ fun PlusBottomSheet(
                                                 haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                                 isOngoing = turnedOn
                                                 status = "watchlist"
-                                                onShowToast(MediaTerminology.toastNotReleased(mediaType, isSeason = isSeasonForm))
+                                                onShowToast(MediaTerminology.toastNotReleased(mediaType))
                                             } else if (turnedOn && status == "completed") {
                                                 haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                                 isOngoing = true
                                                 status = "watching"
-                                                onShowToast(MediaTerminology.toastOngoingCannotComplete(mediaType))
+                                                onShowToast("Ongoing — moved to ${currentDraft.activeLabel}")
                                             } else {
                                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                                 isOngoing = turnedOn
-                                                if (!turnedOn && status == "completed") {
-                                                    if (mediaType == "manga") {
-                                                        chapter = TrackingEngine.completedProgressFor(chapter, totalChapters, effectiveAiredCap)
-                                                    } else {
-                                                        episode = TrackingEngine.completedProgressFor(episode, totalEpisodes, effectiveAiredCap)
-                                                    }
-                                                }
                                             }
                                         },
-                                        colors = SwitchDefaults.colors(checkedThumbColor = VoidBlack, checkedTrackColor = FrostCyan)
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = VoidBlack,
+                                            checkedTrackColor = ChampagneGold
+                                        )
                                     )
                                 }
                             }
 
-                            // Type-morphing Progress Inputs (zero keyboard for numbers!)
-                            when (mediaType) {
-                                "movie" -> {
-                                    val movieProgressFrac = (watchedMinutes.toFloat() / effectiveMovieRuntime.toFloat()).coerceIn(0f, 1f)
-                                    val updateMovieWatched: (Int) -> Unit = { raw ->
-                                        if (isUnreleased) {
-                                            watchedMinutes = 0
-                                            status = "watchlist"
-                                            watchCount = 0
-                                            onShowToast(MediaTerminology.toastNotReleased("movie"))
-                                        } else {
-                                            val clamped = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(raw, effectiveMovieRuntime)
-                                            val justCompleted = clamped >= effectiveMovieRuntime && watchedMinutes < effectiveMovieRuntime
-                                            watchedMinutes = clamped
-                                            when {
-                                                clamped >= effectiveMovieRuntime -> {
-                                                    status = "completed"
-                                                    watchCount = watchCount.coerceAtLeast(1)
-                                                    if (justCompleted) {
-                                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                                                    }
-                                                }
-                                                clamped > 0 -> {
-                                                    if (status == "watchlist" || status == "completed") status = "watching"
-                                                }
-                                                else -> {
-                                                    if (status == "watching" || status == "completed") status = "watchlist"
-                                                    watchCount = 0
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        if (isUnreleased) {
-                                            Surface(
-                                                shape = RoundedCornerShape(16.dp),
-                                                color = OnyxRaised,
-                                                border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(14.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
-                                                    Text(
-                                                        text = MediaTerminology.toastNotReleased("movie"),
-                                                        color = WatchlistGold,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    )
-                                                }
-                                            }
-                                        } else {
-                                            HapticPickerWheel(
-                                                label = "Time Watched (min)",
-                                                value = watchedMinutes.coerceIn(0, effectiveMovieRuntime),
-                                                minValue = 0,
-                                                maxValue = effectiveMovieRuntime,
-                                                onValueChange = updateMovieWatched
-                                            )
-                                        }
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "$watchedMinutes / $effectiveMovieRuntime min",
-                                                color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else TextSecondary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Surface(
-                                                    onClick = {
-                                                        if (isUnreleased) haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                                                        else haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                                        updateMovieWatched(watchedMinutes + 15)
-                                                    },
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = OnyxRaised,
-                                                    border = BorderStroke(1.dp, GlassBorder),
-                                                    modifier = Modifier.heightIn(min = 48.dp)
-                                                ) {
-                                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                                        Text("+15m", color = if (isUnreleased) TextTertiary else FrostCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                                    }
-                                                }
-                                                Surface(
-                                                    onClick = {
-                                                        updateMovieWatched(effectiveMovieRuntime)
-                                                    },
-                                                    shape = RoundedCornerShape(999.dp),
-                                                    color = if (!isUnreleased && watchedMinutes >= effectiveMovieRuntime) CompletedMint.copy(alpha = 0.2f) else GlassFillBright,
-                                                    border = BorderStroke(
-                                                        1.dp,
-                                                        if (!isUnreleased && watchedMinutes >= effectiveMovieRuntime) CompletedMint else GlassBorder
-                                                    ),
-                                                    modifier = Modifier.heightIn(min = 48.dp)
-                                                ) {
-                                                    Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                                        Text(
-                                                            text = if (watchedMinutes >= effectiveMovieRuntime) "Completed" else "Mark Done",
-                                                            color = if (watchedMinutes >= effectiveMovieRuntime) CompletedMint else TextPrimary,
-                                                            fontSize = 12.sp,
-                                                            fontWeight = FontWeight.SemiBold
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        LinearProgressIndicator(
-                                            progress = { movieProgressFrac },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(4.dp)
-                                                .clip(RoundedCornerShape(999.dp)),
-                                            color = if (movieProgressFrac >= 1f) CompletedMint else FrostCyan,
-                                            trackColor = Color(0x26FFFFFF)
-                                        )
-                                    }
-                                    if (status == "completed" || watchCount > 0) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text("Times watched", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                            StepperPill(
-                                                value = watchCount.coerceAtLeast(1),
-                                                onDec = { watchCount = (watchCount - 1).coerceAtLeast(1) },
-                                                onInc = { watchCount++; status = "completed"; watchedMinutes = effectiveMovieRuntime }
-                                            )
-                                        }
-                                    }
-                                }
-                                "manga" -> {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column {
-                                            Text("Chapter", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                            when {
-                                                isUnreleased -> Text(
-                                                    text = "Upcoming · Locked at 0",
-                                                    color = WatchlistGold,
-                                                    fontSize = 11.sp
-                                                )
-                                                effectiveAiredCap != null -> Text(
-                                                    text = if (isOngoing) "$effectiveAiredCap released" else "$effectiveAiredCap total",
-                                                    color = WatchlistGold,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                        StepperPill(
-                                            value = if (isUnreleased) 0 else chapter,
-                                            maxValue = if (isUnreleased) 0 else effectiveAiredCap,
-                                            onDec = {
-                                                val prev = chapter
-                                                val next = (chapter - 1).coerceAtLeast(0)
-                                                chapter = next
-                                                status = SeasonMetadataCodec.statusAfterManualProgressChange(
-                                                    currentStatus = status,
-                                                    previousProgress = prev,
-                                                    newProgress = next,
-                                                    seasonOrEntryTotal = effectiveAiredCap ?: totalChapters,
-                                                    isMovie = false,
-                                                    isUnreleased = isUnreleased,
-                                                    respectExplicitCompleted = statusExplicitOverride
-                                                )
-                                            },
-                                            onInc = {
-                                                val prev = chapter
-                                                val next = chapter + 1
-                                                chapter = next
-                                                val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
-                                                    currentStatus = status,
-                                                    previousProgress = prev,
-                                                    newProgress = next,
-                                                    seasonOrEntryTotal = effectiveAiredCap ?: totalChapters,
-                                                    isMovie = false,
-                                                    isUnreleased = isUnreleased,
-                                                    respectExplicitCompleted = statusExplicitOverride
-                                                )
-                                                if (nextStatus != status) {
-                                                    status = nextStatus
-                                                }
-                                            },
-                                            onBlockedInc = {
-                                                if (isUnreleased) {
-                                                    onShowToast(MediaTerminology.toastNotReleased("manga"))
-                                                } else if (effectiveAiredCap != null) {
-                                                    onShowToast(
-                                                        TrackingEngine.toastCaughtUpFor("manga")
-                                                    )
-                                                }
-                                            }
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text("Volume", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                        StepperPill(
-                                            value = volume,
-                                            onDec = { volume = (volume - 1).coerceAtLeast(0) },
-                                            onInc = { volume++ }
-                                        )
-                                    }
-                                }
-                                "series" -> {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        if (isUnreleased) {
-                                            Surface(
-                                                shape = RoundedCornerShape(16.dp),
-                                                color = OnyxRaised,
-                                                border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable {
-                                                        haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                                                        onShowToast(MediaTerminology.toastNotReleased("series", isSeason = isSeasonForm))
-                                                    }
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(14.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
-                                                    Text(
-                                                        text = "${MediaTerminology.toastNotReleased("series", isSeason = isSeasonForm)} Progress locked at 0.",
-                                                        color = WatchlistGold,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    )
-                                                }
-                                            }
-                                        } else {
-                                            val maxSeasonAllowed = (seasonBounds?.seasonCount ?: 1).coerceAtLeast(1)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceEvenly
-                                            ) {
-                                                HapticPickerWheel(
-                                                    label = "Season",
-                                                    value = season.coerceIn(1, maxSeasonAllowed),
-                                                    minValue = 1,
-                                                    maxValue = maxSeasonAllowed,
-                                                    onValueChange = { nextS -> switchSeason(nextS) }
-                                                )
-                                                HapticPickerWheel(
-                                                    label = "Episode",
-                                                    value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
-                                                    minValue = 0,
-                                                    maxValue = when {
-                                                        effectiveAiredCap != null -> effectiveAiredCap
-                                                        isOngoing -> (effectiveSeasonEpisodes ?: 9999) + 1
-                                                        else -> effectiveSeasonEpisodes ?: 9999
-                                                    },
-                                                    isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && effectiveSeasonEpisodes != null && episode > effectiveSeasonEpisodes,
-                                                    onValueChange = { picked ->
-                                                        val prevEp = episode
-                                                        val safePicked = if (effectiveAiredCap != null && picked > effectiveAiredCap) {
-                                                            onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
-                                                            effectiveAiredCap
-                                                        } else picked
-                                                        episode = safePicked
-                                                        val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
-                                                            currentStatus = status,
-                                                            previousProgress = prevEp,
-                                                            newProgress = safePicked,
-                                                            seasonOrEntryTotal = effectiveAiredCap ?: effectiveSeasonEpisodes,
-                                                            isMovie = false,
-                                                            isUnreleased = isUnreleased,
-                                                            respectExplicitCompleted = statusExplicitOverride
-                                                        )
-                                                        if (nextStatus != status) {
-                                                            status = nextStatus
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                            val contextBadge = seasonBounds?.totalContextLabel
-                                            if (contextBadge != null) {
-                                                Text(
-                                                    text = "Season $season: ${effectiveSeasonEpisodes ?: "TBA"} ep · $contextBadge",
-                                                    color = FrostCyan,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            } else if (maxSeasonAllowed == 1) {
-                                                Text(
-                                                    text = "Only 1 season released so far",
-                                                    color = TextTertiary,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                            if (effectiveAiredCap != null) {
-                                                Text(
-                                                    text = if (seasonBounds?.hasMultipleSeasons == true && !isOngoing) {
-                                                        "Season $season has $effectiveAiredCap episodes"
-                                                    } else {
-                                                        TrackingEngine.toastAiredLimit(effectiveAiredCap)
-                                                    },
-                                                    color = TextTertiary,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                else -> {
-                                    // Anime: Locked banner when upcoming, TBA pill when known total is 0, else Episode Wheel
-                                    if (isUnreleased) {
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = OnyxRaised,
-                                            border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.4f)),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                                                    onShowToast(MediaTerminology.toastNotReleased("anime", isSeason = isSeasonForm))
-                                                }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(14.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(16.dp))
-                                                Text(
-                                                    text = "${MediaTerminology.toastNotReleased("anime", isSeason = isSeasonForm)} Progress locked at 0.",
-                                                    color = WatchlistGold,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            }
-                                        }
-                                    } else if (!isOngoing && totalEpisodes == 0) {
-                                        Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = OnyxRaised,
-                                            border = BorderStroke(1.dp, GlassBorder),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text(
-                                                "TBA — Episode count not announced yet",
-                                                color = TextSecondary,
-                                                fontSize = 13.sp,
-                                                modifier = Modifier.padding(16.dp)
-                                            )
-                                        }
-                                    } else {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            HapticPickerWheel(
-                                                label = "Episode",
-                                                value = if (effectiveAiredCap != null) episode.coerceIn(0, effectiveAiredCap) else episode,
-                                                minValue = 0,
-                                                maxValue = when {
-                                                    effectiveAiredCap != null -> effectiveAiredCap
-                                                    isOngoing -> (totalEpisodes ?: 9999) + 1
-                                                    else -> totalEpisodes ?: 9999
-                                                },
-                                                isOngoingUnlockActive = effectiveAiredCap == null && isOngoing && totalEpisodes != null && episode > totalEpisodes!!,
-                                                onValueChange = { picked ->
-                                                    val prevEp = episode
-                                                    val safePicked = if (effectiveAiredCap != null && picked > effectiveAiredCap) {
-                                                        onShowToast(TrackingEngine.toastAiredLimit(effectiveAiredCap))
-                                                        effectiveAiredCap
-                                                    } else picked
-                                                    episode = safePicked
-                                                    val nextStatus = SeasonMetadataCodec.statusAfterManualProgressChange(
-                                                        currentStatus = status,
-                                                        previousProgress = prevEp,
-                                                        newProgress = safePicked,
-                                                        seasonOrEntryTotal = effectiveAiredCap ?: totalEpisodes,
-                                                        isMovie = false,
-                                                        isUnreleased = isUnreleased,
-                                                        respectExplicitCompleted = statusExplicitOverride
-                                                    )
-                                                    if (nextStatus != status) {
-                                                        status = nextStatus
-                                                    }
-                                                }
-                                            )
-                                            if (effectiveAiredCap != null) {
-                                                Text(
-                                                    text = TrackingEngine.toastAiredLimit(effectiveAiredCap),
-                                                    color = TextTertiary,
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            // Compact read-only franchise timeline defaults summary
+                            SingleAddFranchiseDefaultsRow(mediaKind = mediaKind)
 
-                            // Total Runtime / Length override: locked read-only by default for Movies with a valid API runtime
-                            if (mediaType == "movie" && hasValidProviderMovieRuntime && !allowMovieRuntimeEdit && runtimeOverride == null) {
+                            // Movie runtime lock / edit / restore (preserved exactly)
+                            if (mediaKind == SmartDraftMediaKind.MOVIE &&
+                                hasValidProviderMovieRuntime &&
+                                !allowMovieRuntimeEdit &&
+                                runtimeOverride == null
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1587,7 +1522,7 @@ fun PlusBottomSheet(
                                                 tint = TextTertiary,
                                                 modifier = Modifier.size(14.dp)
                                             )
-                                            Text("Total runtime", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                            Text("Total runtime", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                         }
                                         Text(
                                             text = "Fixed from provider metadata",
@@ -1595,10 +1530,7 @@ fun PlusBottomSheet(
                                             fontSize = 11.sp
                                         )
                                     }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = OnyxRaised,
@@ -1607,9 +1539,9 @@ fun PlusBottomSheet(
                                             Text(
                                                 text = "$effectiveMovieRuntime min",
                                                 color = PureWhite,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 14.sp,
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                             )
                                         }
                                         IconButton(
@@ -1629,93 +1561,77 @@ fun PlusBottomSheet(
                                     }
                                 }
                             } else {
+                                val shownLen = runtimeOverride ?: providerRuntime ?: when {
+                                    mediaKind.isReading -> TodayWatchTimeEngine.DEFAULT_MANGA_RUNTIME_MIN
+                                    mediaKind == SmartDraftMediaKind.MOVIE -> TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
+                                    mediaType == "series" -> TodayWatchTimeEngine.DEFAULT_SERIES_RUNTIME_MIN
+                                    else -> TodayWatchTimeEngine.DEFAULT_ANIME_RUNTIME_MIN
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    val shownLen = runtimeOverride ?: providerRuntime ?: when (mediaType) {
-                                        "manga" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_MANGA_RUNTIME_MIN
-                                        "movie" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
-                                        "series" -> com.example.domain.TodayWatchTimeEngine.DEFAULT_SERIES_RUNTIME_MIN
-                                        else -> com.example.domain.TodayWatchTimeEngine.DEFAULT_ANIME_RUNTIME_MIN
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = when (mediaType) {
-                                                "movie" -> "Total runtime (min)"
-                                                "manga" -> "Reading pace (min / ch)"
-                                                else -> "Episode length (min / ep)"
-                                            },
-                                            color = TextPrimary,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = when {
-                                                isUnreleased && runtimeOverride == null -> "Not yet announced — hidden until verified"
-                                                mediaType == "movie" && runtimeOverride != null -> "Custom total runtime"
-                                                mediaType == "movie" && !hasValidProviderMovieRuntime -> "Missing from API — hidden until verified"
-                                                mediaType == "manga" && runtimeOverride != null -> "~$shownLen min per chapter · custom override"
-                                                mediaType == "manga" -> "~$shownLen min per chapter · auto-resolved"
-                                                runtimeOverride != null -> "~$shownLen min per episode · custom override"
-                                                else -> "~$shownLen min per episode · auto-resolved"
-                                            },
-                                            color = TextTertiary,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        if (mediaType == "movie" && hasValidProviderMovieRuntime) {
-                                            IconButton(
-                                                onClick = {
-                                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                    runtimeOverride = null
-                                                    allowMovieRuntimeEdit = false
-                                                    val resetCap = providerRuntime ?: com.example.domain.TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
-                                                    watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, resetCap)
-                                                },
-                                                modifier = Modifier.testTag("movie_runtime_reset_button")
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.Restore,
-                                                    contentDescription = "Restore fixed runtime",
-                                                    tint = FrostCyan,
-                                                    modifier = Modifier.size(18.dp)
+                                    SmartCompactStepper(
+                                        label = when {
+                                            mediaKind == SmartDraftMediaKind.MOVIE -> "Total runtime"
+                                            mediaKind.isReading -> "Reading pace"
+                                            else -> "Episode length"
+                                        },
+                                        value = shownLen,
+                                        maxValue = 360,
+                                        unitSuffix = "min",
+                                        subtitle = if (runtimeOverride != null) "Custom override" else "Auto-resolved",
+                                        onChange = { nextLen ->
+                                            val clamped = nextLen.coerceIn(1, 360)
+                                            runtimeOverride = clamped
+                                            if (mediaKind == SmartDraftMediaKind.MOVIE) {
+                                                watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
+                                                    watchedMinutes,
+                                                    clamped
                                                 )
                                             }
-                                        }
-                                        StepperPill(
-                                            value = shownLen,
-                                            onDec = {
-                                                val nextLen = (shownLen - 1).coerceAtLeast(1)
-                                                runtimeOverride = nextLen
-                                                if (mediaType == "movie") {
-                                                    watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(watchedMinutes, nextLen)
-                                                }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        testTagPrefix = "runtime_override_stepper"
+                                    )
+                                    if (mediaKind == SmartDraftMediaKind.MOVIE && hasValidProviderMovieRuntime) {
+                                        IconButton(
+                                            onClick = {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                runtimeOverride = null
+                                                allowMovieRuntimeEdit = false
+                                                val resetCap = providerRuntime ?: TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
+                                                watchedMinutes = ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
+                                                    watchedMinutes,
+                                                    resetCap
+                                                )
                                             },
-                                            onInc = {
-                                                val nextLen = (shownLen + 1).coerceAtMost(360)
-                                                runtimeOverride = nextLen
-                                            }
-                                        )
+                                            modifier = Modifier.testTag("movie_runtime_reset_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Restore,
+                                                contentDescription = "Restore fixed runtime",
+                                                tint = ChampagneGold,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
 
-                            if (!isOngoing && mediaType != "movie") {
+                            if (!isOngoing && mediaKind != SmartDraftMediaKind.MOVIE) {
                                 OutlinedTextField(
                                     value = totalInputText,
                                     onValueChange = { txt ->
                                         val digits = txt.filter { it.isDigit() }.take(4)
                                         totalInputText = digits
                                         val parsed = digits.toIntOrNull()
-                                        if (mediaType == "manga") totalChapters = parsed else totalEpisodes = parsed
+                                        if (mediaKind.isReading) totalChapters = parsed else totalEpisodes = parsed
                                     },
-                                    label = { Text(if (mediaType == "manga") "Total chapters (optional)" else "Total episodes (optional)") },
+                                    label = {
+                                        Text(if (mediaKind.isReading) "Total chapters (optional)" else "Total episodes (optional)")
+                                    },
                                     singleLine = true,
                                     colors = fieldColors,
                                     shape = RoundedCornerShape(16.dp),
@@ -1726,7 +1642,7 @@ fun PlusBottomSheet(
                             OutlinedTextField(
                                 value = tagsRaw,
                                 onValueChange = { tagsRaw = it },
-                                label = { Text("Tags (comma separated, e.g. Marvel, Sci-Fi)") },
+                                label = { Text("Tags (comma separated)") },
                                 singleLine = true,
                                 colors = fieldColors,
                                 shape = RoundedCornerShape(16.dp),
@@ -1738,6 +1654,7 @@ fun PlusBottomSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .clickable {
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                             saveAndAddAnother = !saveAndAddAnother
@@ -1749,18 +1666,25 @@ fun PlusBottomSheet(
                                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                                             saveAndAddAnother = it
                                         },
-                                        colors = CheckboxDefaults.colors(checkedColor = FrostCyan, checkmarkColor = VoidBlack)
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = ChampagneGold,
+                                            checkmarkColor = VoidBlack
+                                        )
                                     )
-                                    Text(stringResource(R.string.action_save_and_add_another), color = TextSecondary, fontSize = 13.sp)
+                                    Text(
+                                        stringResource(R.string.action_save_and_add_another),
+                                        color = TextSecondary,
+                                        fontSize = 13.sp
+                                    )
                                 }
                             }
                         }
                     }
 
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                 }
 
-                // Bottom Save CTA
+                // Dynamic sticky bottom CTA
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1769,7 +1693,10 @@ fun PlusBottomSheet(
                     val saveInteraction = remember { MutableInteractionSource() }
                     val savePressed by saveInteraction.collectIsPressedAsState()
                     val saveBg by animateColorAsState(
-                        targetValue = if (savedLock || isActiveTabSaved) CompletedMint else FrostCyan,
+                        targetValue = when {
+                            savedLock || isActiveTabSaved -> CompletedMint
+                            else -> ChampagneGold
+                        },
                         animationSpec = tier.motionSpec(),
                         label = "plus_save_bg"
                     )
@@ -1777,8 +1704,12 @@ fun PlusBottomSheet(
                         onClick = {
                             if (title.isBlank() || savedLock) return@Button
                             if (isActiveTabSaved) {
-                                val tabLabel = mediaType.replaceFirstChar { it.uppercase() }
-                                onShowToast("Already saved in your Vault as $tabLabel")
+                                val matchId = activeExactVaultMatch?.id
+                                if (matchId != null && onEditExisting != null) {
+                                    onEditExisting(matchId)
+                                } else {
+                                    onShowToast("Already saved in your Vault as ${mediaKind.label}")
+                                }
                                 return@Button
                             }
                             val safeEp = when {
@@ -1800,8 +1731,8 @@ fun PlusBottomSheet(
                             val safeSaveStatus = if (isUnreleased) "watchlist" else status
                             val safeSaveWatchedMin = if (isUnreleased) 0 else watchedMinutes
                             val safeSaveWatchCount = if (isUnreleased) 0 else watchCount
-                            val proposedPrimary = if (mediaType == "manga") safeCh else safeEp
-                            val currentPrimary = if (mediaType == "manga") (existingItem?.chapter ?: 0) else (existingItem?.episode ?: 0)
+                            val proposedPrimary = if (mediaKind.isReading) safeCh else safeEp
+                            val currentPrimary = if (mediaKind.isReading) (existingItem?.chapter ?: 0) else (existingItem?.episode ?: 0)
                             val executeSave: () -> Unit = {
                                 if (existingItem == null) {
                                     savedKeysInSession = savedKeysInSession + activeSessionKey
@@ -1858,6 +1789,7 @@ fun PlusBottomSheet(
                                     airingStatus = "unknown"
                                     episode = 0
                                     chapter = 0
+                                    volume = 0
                                     watchedMinutes = 0
                                     allowMovieRuntimeEdit = false
                                     runtimeOverride = null
@@ -1869,9 +1801,14 @@ fun PlusBottomSheet(
                                     status = "watchlist"
                                     statusExplicitOverride = false
                                     savedLock = false
+                                    isSearchExpanded = true
+                                    onClearSuggestions()
                                 }
                             }
-                            if (!isUnreleased && mediaType != "movie" && TrackingEngine.requiresExtremeJumpConfirm(proposedPrimary, currentPrimary, effectiveAiredCap)) {
+                            if (!isUnreleased &&
+                                mediaKind != SmartDraftMediaKind.MOVIE &&
+                                TrackingEngine.requiresExtremeJumpConfirm(proposedPrimary, currentPrimary, effectiveAiredCap)
+                            ) {
                                 onRequestExtremeJumpConfirm(title, mediaType, currentPrimary, proposedPrimary, executeSave)
                             } else {
                                 executeSave()
@@ -1889,16 +1826,24 @@ fun PlusBottomSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
-                            .tactilePressScale(savePressed, pressedScale = 0.96f)
+                            .tactilePressScale(savePressed, pressedScale = 0.97f)
                             .testTag("plus_save_button")
                     ) {
                         if (savedLock || isActiveTabSaved) {
                             Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_saved), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                text = if (activeExactVaultMatch != null && onEditExisting != null) {
+                                    "Already in Library · Edit"
+                                } else {
+                                    stringResource(R.string.action_saved)
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
                         } else {
                             Text(
-                                text = if (existingItem != null) "Save Changes" else stringResource(R.string.action_add_to_vault),
+                                text = SmartDraftReducer.ctaLabel(currentDraft, existingItem != null),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
@@ -1907,212 +1852,30 @@ fun PlusBottomSheet(
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun StepperPill(
-    value: Int,
-    onDec: () -> Unit,
-    onInc: () -> Unit,
-    maxValue: Int? = null,
-    onBlockedInc: (() -> Unit)? = null
-) {
-    val tier = LocalNovaTier.current
-    val view = LocalView.current
-    val haptics = rememberNovaHaptics()
-    val atMax = maxValue != null && value >= maxValue
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(OnyxRaised)
-            .border(1.dp, GlassBorder, RoundedCornerShape(999.dp))
-    ) {
-        IconButton(onClick = {
-            haptics.decrementTick(view, tier.hapticsEnabled, tier.activeTier)
-            onDec()
-        }) {
-            Icon(Icons.Rounded.Remove, contentDescription = "Decrease", tint = TextPrimary, modifier = Modifier.size(18.dp))
+        // Full-screen Bulk modal overlays rendered cleanly above SpatialGlassSurface
+        val activeSwitchItem = bulkSwitchSheetItemId?.let { id ->
+            bulkScanState.items.firstOrNull { it.id == id }
         }
-        Text(
-            text = value.toString(),
-            color = PureWhite,
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp,
-            modifier = Modifier.padding(horizontal = 8.dp)
-        )
-        IconButton(onClick = {
-            if (atMax) {
-                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                onBlockedInc?.invoke()
-            } else {
-                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                onInc()
-            }
-        }) {
-            Icon(
-                Icons.Rounded.Add,
-                contentDescription = if (atMax) "At released limit" else "Increase",
-                tint = if (atMax) TextTertiary else FrostCyan,
-                modifier = Modifier.size(18.dp)
+        if (activeSwitchItem != null) {
+            BulkSwitchMatchSheet(
+                item = activeSwitchItem,
+                onSelectCandidate = { cand -> onBulkSwitchCandidate(activeSwitchItem.id, cand) },
+                onDismiss = { bulkSwitchSheetItemId = null }
             )
         }
-    }
-}
 
-private enum class PlusSearchPhase {
-    IDLE,
-    SEARCHING,
-    RESULTS,
-    EMPTY
-}
-
-@Composable
-private fun PlusSearchHairlineBar(
-    isEcoMode: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val trackShape = RoundedCornerShape(999.dp)
-    if (isEcoMode) {
-        Box(
-            modifier = modifier
-                .height(2.dp)
-                .clip(trackShape)
-                .background(FrostCyan.copy(alpha = 0.38f))
-        )
-        return
-    }
-    val transition = rememberInfiniteTransition(label = "plus_hairline_rail")
-    val phase by transition.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.35f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "plus_hairline_phase"
-    )
-    Box(
-        modifier = modifier
-            .height(2.dp)
-            .clip(trackShape)
-            .background(Color.White.copy(alpha = 0.06f))
-    ) {
-        val beamStart = ((phase - 0.24f) * 900f)
-        val beamEnd = ((phase + 0.24f) * 900f)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    brush = Brush.linearGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.42f to FrostCyan.copy(alpha = 0.28f),
-                            0.5f to FrostCyan.copy(alpha = 0.85f),
-                            0.58f to FrostCyan.copy(alpha = 0.28f),
-                            1.0f to Color.Transparent
-                        ),
-                        start = Offset(beamStart, 0f),
-                        end = Offset(beamEnd, 0f)
-                    )
-                )
-        )
-    }
-}
-
-@Composable
-private fun PlusSearchSkeletonList(
-    isEcoMode: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val transition = if (!isEcoMode) rememberInfiniteTransition(label = "plus_skeleton_shimmer") else null
-    val shimmerX = if (transition != null) {
-        transition.animateFloat(
-            initialValue = -260f,
-            targetValue = 980f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1350, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "plus_skeleton_x"
-        ).value
-    } else 0f
-    val dotAlpha = if (transition != null) {
-        transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 0.92f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 720, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "plus_search_dot"
-        ).value
-    } else 0.7f
-
-    val shimmerBrush = if (isEcoMode) {
-        Brush.linearGradient(
-            listOf(Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.06f))
-        )
-    } else {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.04f),
-                Color.White.copy(alpha = 0.11f),
-                Color.White.copy(alpha = 0.04f)
-            ),
-            start = Offset(shimmerX, 0f),
-            end = Offset(shimmerX + 260f, 64f)
-        )
-    }
-
-    val titleWidths = listOf(0.58f, 0.44f, 0.52f)
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(FrostCyan.copy(alpha = dotAlpha))
-            )
-            Text(
-                text = "Searching",
-                color = TextTertiary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+        val activeDraftItem = bulkDraftSheetItemId?.let { id ->
+            bulkScanState.items.firstOrNull { it.id == id }
         }
-        titleWidths.forEach { widthFrac ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = OnyxRaised,
-                border = BorderStroke(1.dp, GlassBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(widthFrac)
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(shimmerBrush)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(46.dp)
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(shimmerBrush)
-                    )
-                }
-            }
+        if (activeDraftItem != null) {
+            BulkItemDraftSheet(
+                item = activeDraftItem,
+                onApply = { kind, st, prog, vol, seasons ->
+                    onBulkUpdateItemDraft(activeDraftItem.id, kind, st, prog, vol, seasons)
+                },
+                onDismiss = { bulkDraftSheetItemId = null }
+            )
         }
     }
 }

@@ -572,7 +572,8 @@ object PosterUrlUpgrader {
         targetWidthPx: Int,
         isBackdrop: Boolean = false,
         imageBaseUrl: String = TmdbEndpoints.imageBaseUrl,
-        preferExtraLarge: Boolean = false
+        preferExtraLarge: Boolean = false,
+        isStill: Boolean = false
     ): String? {
         if (url.isNullOrBlank()) return url
 
@@ -589,6 +590,16 @@ object PosterUrlUpgrader {
         val existingBase = match.groupValues.getOrNull(1) ?: return url
         val existing = match.groupValues.getOrNull(2) ?: return url
         val targetBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
+
+        if (isStill) {
+            // TMDB still_sizes ONLY support w92, w185, w300, original — never rewrite to w500/w780/w1280
+            val stillSize = when {
+                existing == "original" || targetWidthPx >= 900 -> "original"
+                else -> "w300"
+            }
+            if (existingBase == targetBase && stillSize == existing) return url
+            return url.replaceFirst(match.value, "$targetBase/$stillSize/")
+        }
 
         val desired = if (isBackdrop) {
             when {

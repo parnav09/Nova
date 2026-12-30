@@ -186,14 +186,27 @@ data class RecapChunkSlice(
 
 object RecapChunkPlanner {
 
-    fun chunkSizeFor(mediaType: String, subtype: String, isRetrySmaller: Boolean = false): Int {
+    fun chunkSizeFor(
+        mediaType: String,
+        subtype: String,
+        isRetrySmaller: Boolean = false,
+        isHinglish: Boolean = false
+    ): Int {
         val mt = mediaType.trim().lowercase()
         val sub = subtype.trim().lowercase()
         return when {
             mt == "movie" -> 1
-            mt == "manga" || sub in setOf("manga", "manhwa", "manhua") -> if (isRetrySmaller) 8 else 10
-            sub == "kdrama" || sub.contains("korean") -> if (isRetrySmaller) 2 else 3
-            else -> if (isRetrySmaller) 4 else 5
+            mt == "manga" || sub in setOf("manga", "manhwa", "manhua") -> when {
+                isRetrySmaller -> 5
+                isHinglish -> 6
+                else -> 8
+            }
+            sub == "kdrama" || sub.contains("korean") -> if (isRetrySmaller || isHinglish) 2 else 3
+            else -> when {
+                isRetrySmaller -> 2
+                isHinglish -> 3
+                else -> 4
+            }
         }
     }
 
@@ -205,7 +218,8 @@ object RecapChunkPlanner {
         work: VaultWorkView,
         fromCount: Int,
         targetCount: Int,
-        isRetrySmaller: Boolean = false
+        isRetrySmaller: Boolean = false,
+        isHinglish: Boolean = false
     ): RecapChunkSlice {
         val activeUnit = work.activeUnit
         if (work.isMovie) {
@@ -222,7 +236,7 @@ object RecapChunkPlanner {
         }
         val safeStart = fromCount.coerceAtLeast(1)
         val safeTarget = targetCount.coerceAtLeast(safeStart)
-        val maxChunk = chunkSizeFor(work.mediaType, work.subtype, isRetrySmaller)
+        val maxChunk = chunkSizeFor(work.mediaType, work.subtype, isRetrySmaller, isHinglish)
         val sortedUnits = work.units.sortedWith(
             compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder })
         )

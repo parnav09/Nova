@@ -1,0 +1,424 @@
+package com.example
+
+import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.BulkBatchLogic
+import com.example.domain.BulkCandidate
+import com.example.domain.BulkMatchBucket
+import com.example.domain.BulkScannedItem
+import com.example.domain.BulkTitleParser
+import com.example.ui.components.DraftChangeOrigin
+import com.example.ui.components.SmartDraftMediaKind
+import com.example.ui.components.SmartDraftReducer
+import com.example.ui.components.SmartDraftState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pure-JVM unit tests verifying the Single Add + Bulk Import state machines,
+ * title parsing hygiene, and batch commit invariants.
+ */
+class AddHubUpgradeTest {
+
+    // -------------------------------------------------------------------------
+    // SmartDraftReducer (Single Add + Bulk Drawer + Batch Status Override)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun finishedSeries_autoSwitchesAcrossPlanWatchingCompleted() {
+        val initial = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.ANIME,
+            status = "watchlist",
+            progress = 0,
+            maxAvailable = 12,
+            knownTotal = 12,
+            isOngoing = false
+        )
+
+        val mid = SmartDraftReducer.applyProgress(initial, 5).state
+        assertEquals("watching", mid.status)
+        assertEquals(5, mid.progress)
+        assertEquals(DraftChangeOrigin.AUTO_FROM_PROGRESS, mid.changeOrigin)
+
+        val max = SmartDraftReducer.applyProgress(mid, 12).state
+        assertEquals("completed", max.status)
+        assertEquals(12, max.progress)
+        assertFalse(max.isCaughtUp)
+
+        val backToZero = SmartDraftReducer.applyProgress(max, 0).state
+        assertEquals("watchlist", backToZero.status)
+        assertEquals(0, backToZero.progress)
+    }
+
+    @Test
+    fun ongoingSeries_staysWatchingWithCaughtUpAtLatestRelease() {
+        val ongoing = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.ANIME,
+            status = "watchlist",
+            progress = 0,
+            maxAvailable = 8,
+            knownTotal = null,
+            isOngoing = true
+        )
+
+        val hitLatest = SmartDraftReducer.applyProgress(ongoing, 8).state
+        assertEquals("watching", hitLatest.status)
+        assertEquals(8, hitLatest.progress)
+        assertTrue(hitLatest.isCaughtUp)
+
+        val clampedAbove = SmartDraftReducer.applyProgress(ongoing, 15)
+        assertEquals("watching", clampedAbove.state.status)
+        assertEquals(8, clampedAbove.state.progress)
+        assertTrue(clampedAbove.state.isCaughtUp)
+        assertNotNull(clampedAbove.notice)
+
+        val manualDone = SmartDraftReducer.applyManualStatus(ongoing, "completed")
+        assertEquals("watching", manualDone.state.status)
+        assertEquals(8, manualDone.state.progress)
+        assertTrue(manualDone.state.isCaughtUp)
+        assertEquals(DraftChangeOrigin.MANUAL_PILL, manualDone.state.changeOrigin)
+        assertNotNull(manualDone.notice)
+    }
+
+    @Test
+    fun unreleasedWork_remainsLockedToPlan() {
+        val upcoming = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.SERIES,
+            status = "watchlist",
+            progress = 0,
+            maxAvailable = 0,
+            knownTotal = null,
+            isUnreleased = true,
+            releaseDate = "2028-04-01"
+        )
+
+        val progAttempt = SmartDraftReducer.applyProgress(upcoming, 3)
+        assertEquals("watchlist", progAttempt.state.status)
+        assertEquals(0, progAttempt.state.progress)
+        assertNotNull(progAttempt.notice)
+
+        val statusAttempt = SmartDraftReducer.applyManualStatus(upcoming, "completed")
+        assertEquals("watchlist", statusAttempt.state.status)
+        assertEquals(0, statusAttempt.state.progress)
+        assertNotNull(statusAttempt.notice)
+    }
+
+    @Test
+    fun manualPills_applyPlanWatchingAndCompletedPrecedence() {
+        val base = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.KDRAMA,
+            status = "watchlist",
+            progress = 0,
+            maxAvailable = 16,
+            knownTotal = 16,
+            isOngoing = false
+        )
+
+        val toWatching = SmartDraftReducer.applyManualStatus(base, "watching").state
+        assertEquals("watching", toWatching.status)
+        assertEquals(1, toWatching.progress)
+        assertEquals(DraftChangeOrigin.MANUAL_PILL, toWatching.changeOrigin)
+
+        val toCompleted = SmartDraftReducer.applyManualStatus(toWatching, "completed").state
+        assertEquals("completed", toCompleted.status)
+        assertEquals(16, toCompleted.progress)
+
+        val backToWatching = SmartDraftReducer.applyManualStatus(toCompleted, "watching").state
+        assertEquals("watching", backToWatching.status)
+        assertEquals(15, backToWatching.progress)
+
+        val backToPlan = SmartDraftReducer.applyManualStatus(backToWatching, "watchlist").state
+        assertEquals("watchlist", backToPlan.status)
+        assertEquals(0, backToPlan.progress)
+    }
+
+    @Test
+    fun mangaVolume_neverChangesStatus_whileChapterDrivesStatus() {
+        val manga = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.MANHWA,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            maxAvailable = 120,
+            knownTotal = 120,
+            isOngoing = false
+        )
+
+        val withVol = SmartDraftReducer.applyVolume(manga, 12)
+        assertEquals("watchlist", withVol.status)
+        assertEquals(0, withVol.progress)
+        assertEquals(12, withVol.volume)
+
+        val chMid = SmartDraftReducer.applyProgress(withVol, 45).state
+        assertEquals("watching", chMid.status)
+        assertEquals(45, chMid.progress)
+        assertEquals(12, chMid.volume)
+
+        val chDone = SmartDraftReducer.applyProgress(chMid, 120).state
+        assertEquals("completed", chDone.status)
+        assertEquals(120, chDone.progress)
+        assertEquals(12, chDone.volume)
+    }
+
+    @Test
+    fun movieRuntime_updatesStatusAndWatchCount() {
+        val movie = SmartDraftState(
+            mediaKind = SmartDraftMediaKind.MOVIE,
+            status = "watchlist",
+            progress = 0,
+            maxAvailable = 110,
+            knownTotal = 110,
+            isOngoing = false,
+            watchCount = 0
+        )
+
+        val partial = SmartDraftReducer.applyProgress(movie, 55).state
+        assertEquals("watching", partial.status)
+        assertEquals(55, partial.progress)
+        assertEquals(0, partial.watchCount)
+
+        val done = SmartDraftReducer.applyProgress(partial, 110).state
+        assertEquals("completed", done.status)
+        assertEquals(110, done.progress)
+        assertEquals(1, done.watchCount)
+
+        val reopened = SmartDraftReducer.applyProgress(done, 40).state
+        assertEquals("watching", reopened.status)
+        assertEquals(0, reopened.watchCount)
+    }
+
+    // -------------------------------------------------------------------------
+    // BulkTitleParser
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun multilinePaste_preservesCommasInSubtitles() {
+        val raw = """
+            Re:Zero, Starting Life in Another World
+            Title Alpha, Part Two ep 6
+            Title Beta s1-s2 done
+        """.trimIndent()
+
+        val result = BulkTitleParser.parse(raw)
+        assertEquals(3, result.entries.size)
+        assertEquals("Re:Zero, Starting Life in Another World", result.entries[0].cleanTitle)
+        assertEquals("Title Alpha, Part Two", result.entries[1].cleanTitle)
+        assertEquals(6, result.entries[1].hintEpisode)
+        assertEquals("Title Beta", result.entries[2].cleanTitle)
+        assertEquals(1, result.entries[2].hintSeasonStart)
+        assertEquals(2, result.entries[2].hintSeasonEnd)
+        assertEquals("completed", result.entries[2].hintStatus)
+    }
+
+    @Test
+    fun singleLinePaste_ignoresCommasInsideParenthesesAndBrackets() {
+        val raw = "First Title (Season, Director Cut), Second Title [A, B], Third Title"
+        val result = BulkTitleParser.parse(raw)
+        assertEquals(3, result.entries.size)
+        assertEquals("First Title (Season, Director Cut)", result.entries[0].cleanTitle)
+        assertEquals("Second Title [A, B]", result.entries[1].cleanTitle)
+        assertEquals("Third Title", result.entries[2].cleanTitle)
+    }
+
+    @Test
+    fun preservesNumbersAndStatusWordsInsideTitles() {
+        val raw = """
+            Mob Psycho 100
+            86
+            Abandoned
+            Episode of Sabo
+        """.trimIndent()
+
+        val result = BulkTitleParser.parse(raw)
+        assertEquals(4, result.entries.size)
+        assertEquals("Mob Psycho 100", result.entries[0].cleanTitle)
+        assertEquals("86", result.entries[1].cleanTitle)
+        assertEquals("Abandoned", result.entries[2].cleanTitle)
+        assertEquals("Episode of Sabo", result.entries[3].cleanTitle)
+    }
+
+    @Test
+    fun parentheticalYearAndFormat_preservedInDisplayAndStrippedFromSearchQuery() {
+        val result = BulkTitleParser.parse("Alpha Show (2019) (TV) ep 12")
+        assertEquals(1, result.entries.size)
+        val entry = result.entries.single()
+        assertEquals("Alpha Show (2019) (TV)", entry.cleanTitle)
+        assertEquals("Alpha Show", entry.searchQuery)
+        assertEquals("2019", entry.hintYear)
+        assertEquals(12, entry.hintEpisode)
+    }
+
+    @Test
+    fun dedupesCaseInsensitive_andKeepsRicherHint() {
+        val raw = """
+            sample title
+            SAMPLE TITLE ep 9 done
+            Sample Title
+        """.trimIndent()
+
+        val result = BulkTitleParser.parse(raw)
+        assertEquals(1, result.entries.size)
+        assertEquals(2, result.dedupedCount)
+        assertEquals(9, result.entries[0].hintEpisode)
+        assertEquals("completed", result.entries[0].hintStatus)
+    }
+
+    @Test
+    fun softCap_capsAt400Entries() {
+        val hugePaste = (1..430).joinToString("\n") { "Unique Show $it" }
+        val result = BulkTitleParser.parse(hugePaste)
+        assertEquals(BulkTitleParser.DEFAULT_SOFT_CAP, result.entries.size)
+        assertEquals(30, result.cappedOutCount)
+    }
+
+    @Test
+    fun splitVoicePhrase_splitsMergedSpokenTitles() {
+        val parts = BulkTitleParser.splitVoicePhrase("1. First Show, Second Show and Third Show")
+        assertEquals(listOf("First Show", "Second Show", "Third Show"), parts)
+    }
+
+    // -------------------------------------------------------------------------
+    // BulkBatchLogic & Commit Invariants
+    // -------------------------------------------------------------------------
+
+    private fun makeCandidate(
+        source: String,
+        id: String,
+        title: String,
+        mediaKind: SmartDraftMediaKind,
+        airingStatus: String = "finished",
+        isOngoing: Boolean = false,
+        totalEpisodes: Int? = 12,
+        nextAiringEp: Int? = null,
+        releaseDate: String = "2022-01-01"
+    ): BulkCandidate = BulkCandidate(
+        summary = UnifiedMediaSummary(
+            source = source,
+            providerId = id,
+            mediaType = mediaKind.coreMediaType,
+            title = title,
+            airingStatus = airingStatus,
+            isOngoing = isOngoing,
+            totalEpisodes = totalEpisodes,
+            nextAiringEp = nextAiringEp,
+            releaseDate = releaseDate
+        ),
+        mediaKind = mediaKind,
+        confidence = 0.92f,
+        year = releaseDate.take(4)
+    )
+
+    @Test
+    fun batchDoneOverride_mapsOngoingToCaughtUpAndKeepsUpcomingOnPlan() {
+        val finishedItem = BulkScannedItem(
+            id = "fin",
+            rawLine = "Finished Show",
+            cleanTitle = "Finished Show",
+            bucket = BulkMatchBucket.AUTO_MATCHED,
+            selectedCandidate = makeCandidate("anilist", "10", "Finished Show", SmartDraftMediaKind.ANIME, airingStatus = "finished", isOngoing = false, totalEpisodes = 24),
+            candidates = emptyList(),
+            mediaKind = SmartDraftMediaKind.ANIME,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = null,
+            selected = true
+        )
+        val ongoingItem = BulkScannedItem(
+            id = "ong",
+            rawLine = "Ongoing Show",
+            cleanTitle = "Ongoing Show",
+            bucket = BulkMatchBucket.AUTO_MATCHED,
+            selectedCandidate = makeCandidate("anilist", "20", "Ongoing Show", SmartDraftMediaKind.ANIME, airingStatus = "airing", isOngoing = true, totalEpisodes = null, nextAiringEp = 7),
+            candidates = emptyList(),
+            mediaKind = SmartDraftMediaKind.ANIME,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = null,
+            selected = true
+        )
+        val upcomingItem = BulkScannedItem(
+            id = "upc",
+            rawLine = "Upcoming Show",
+            cleanTitle = "Upcoming Show",
+            bucket = BulkMatchBucket.AUTO_MATCHED,
+            selectedCandidate = makeCandidate("tmdb", "30", "Upcoming Show", SmartDraftMediaKind.SERIES, airingStatus = "upcoming", isOngoing = false, totalEpisodes = null, releaseDate = "2029-05-01"),
+            candidates = emptyList(),
+            mediaKind = SmartDraftMediaKind.SERIES,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = null,
+            selected = true
+        )
+        val alreadyAddedItem = finishedItem.copy(
+            id = "dup",
+            bucket = BulkMatchBucket.ALREADY_ADDED,
+            alreadyInVaultItemId = "vault_1"
+        )
+
+        val updated = BulkBatchLogic.applyBatchStatusOverride(
+            items = listOf(finishedItem, ongoingItem, upcomingItem, alreadyAddedItem),
+            targetIds = setOf("fin", "ong", "upc", "dup"),
+            requestedStatus = "completed"
+        )
+
+        val byId = updated.associateBy { it.id }
+        assertEquals("completed", byId.getValue("fin").status)
+        assertEquals(24, byId.getValue("fin").progress)
+
+        assertEquals("watching", byId.getValue("ong").status)
+        assertEquals(6, byId.getValue("ong").progress)
+        assertTrue(byId.getValue("ong").toSmartDraftState().isCaughtUp)
+
+        assertEquals("watchlist", byId.getValue("upc").status)
+        assertEquals(0, byId.getValue("upc").progress)
+
+        // Already-added item is non-selectable and must remain untouched
+        assertEquals("watchlist", byId.getValue("dup").status)
+        assertEquals(0, byId.getValue("dup").progress)
+    }
+
+    @Test
+    fun keepRemaining_removesOnlyCommittedDraftIds() {
+        val a = BulkScannedItem("a", "A", "A", BulkMatchBucket.AUTO_MATCHED, null, emptyList(), SmartDraftMediaKind.ANIME, "watchlist", 0, 0, listOf(1), null)
+        val b = a.copy(id = "b", cleanTitle = "B")
+        val c = a.copy(id = "c", cleanTitle = "C")
+
+        val remaining = BulkBatchLogic.removeCommitted(listOf(a, b, c), setOf("a", "c"))
+        assertEquals(listOf("b"), remaining.map { it.id })
+    }
+
+    @Test
+    fun toSmartDraftState_distinguishesAniListOngoingVsUnfinishedHint() {
+        val item = BulkScannedItem(
+            id = "s1",
+            rawLine = "Series S1",
+            cleanTitle = "Series S1",
+            bucket = BulkMatchBucket.AUTO_MATCHED,
+            selectedCandidate = makeCandidate("tmdb", "99", "Series S1", SmartDraftMediaKind.SERIES, airingStatus = "finished", isOngoing = false, totalEpisodes = 10),
+            candidates = emptyList(),
+            mediaKind = SmartDraftMediaKind.SERIES,
+            status = "watching",
+            progress = 4,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = "Ep 4"
+        )
+
+        val state = item.toSmartDraftState()
+        assertEquals(10, state.maxAvailable)
+        assertEquals(10, state.knownTotal)
+        assertEquals(4, state.progress)
+        assertFalse(state.isOngoing)
+        assertFalse(state.isUnreleased)
+        assertNull(SmartDraftReducer.applyProgress(state, 5).notice)
+    }
+}

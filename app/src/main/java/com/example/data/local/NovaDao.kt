@@ -192,7 +192,7 @@ interface NovaDao {
     suspend fun deleteLinksForItem(itemId: String)
 
     // --- Notes (anchored to workId via item_id) ---
-    @Query("SELECT * FROM notes WHERE item_id = :itemId ORDER BY page_index ASC")
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND (language IS NULL OR language NOT LIKE '__nova_%') ORDER BY page_index ASC")
     fun observeNotesForItem(itemId: String): Flow<List<NotePageEntity>>
 
     @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 0 ORDER BY page_index ASC")
@@ -207,8 +207,14 @@ interface NovaDao {
     @Query("SELECT * FROM notes")
     suspend fun getAllNotes(): List<NotePageEntity>
 
-    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1")
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND (language IS NULL OR language NOT LIKE '__nova_%')")
     suspend fun getAllAiNotesForItem(itemId: String): List<NotePageEntity>
+
+    @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteById(id: String): NotePageEntity?
+
+    @Query("SELECT * FROM notes WHERE item_id = :itemId AND language LIKE '__nova_%'")
+    fun observeInternalNotesForItem(itemId: String): Flow<List<NotePageEntity>>
 
     @Query("UPDATE notes SET is_partial = :isPartial WHERE id = :id AND is_auto_generated = 1")
     suspend fun updateAiNotePartialFlag(id: String, isPartial: Boolean)
@@ -479,7 +485,7 @@ interface NovaDao {
     @Query("SELECT COUNT(*) FROM episode_recap_pages WHERE work_id = :workId AND unit_id = :unitId")
     suspend fun countEpisodeRecapPagesForUnit(workId: String, unitId: String): Int
 
-    @Query("SELECT COUNT(*) FROM notes WHERE item_id = :itemId")
+    @Query("SELECT COUNT(*) FROM notes WHERE item_id = :itemId AND (language IS NULL OR language NOT LIKE '__nova_%')")
     suspend fun countNotesForItem(itemId: String): Int
 
     // --- Episode Memories (Stream-Shared per SeasonUnit + Episode, Room v7) ---

@@ -35,26 +35,26 @@ object RecapPromptConfig {
     const val RECAP_FORMAT_VERSION_V2 = 2
     const val RECAP_FORMAT_VERSION_V3 = 3
 
-    /** Dynamic output token cap sized to actual chunk width (no blanket 8192 ceiling). */
+    /** Dynamic output token cap sized to actual chunk width (raised for Movies + rich character fields). */
     fun maxOutputTokensForChunk(episodeCount: Int, isMovie: Boolean): Int = when {
-        isMovie -> 2_800
-        episodeCount <= 1 -> 2_048
-        episodeCount <= 5 -> 4_096
+        isMovie -> 4_800
+        episodeCount <= 1 -> 2_400
+        episodeCount <= 4 -> 4_608
         else -> 5_600
     }
 
     /** Chunk-scaled HTTP read timeout with safe headroom (avoids old unwired 120s stalls). */
     fun readTimeoutMsForChunk(episodeCount: Int, isFallback: Boolean): Long {
         val base = if (isFallback) FALLBACK_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
-        return if (episodeCount >= 8) base + 10_000L else base
+        return if (episodeCount >= 6) base + 10_000L else base
     }
 
     /** Quota-safe chunk sizing per media type while outputting 1 Episode = 1 Page inside episodePages[]. */
-    fun chunkSizeForMediaToken(mediaToken: String): Int = when (mediaToken.uppercase()) {
-        "KDRAMA" -> 3
-        "MANGA", "MANHWA", "MANHUA" -> 10
+    fun chunkSizeForMediaToken(mediaToken: String, isHinglish: Boolean = false): Int = when (mediaToken.uppercase()) {
+        "KDRAMA" -> if (isHinglish) 2 else 3
+        "MANGA", "MANHWA", "MANHUA" -> if (isHinglish) 6 else 8
         "MOVIE" -> 1
-        else -> 5 // ANIME / SERIES
+        else -> if (isHinglish) 3 else 4 // ANIME / SERIES
     }
 
     enum class RecapLanguage(val code: String, val badge: String, val displayName: String) {
@@ -133,8 +133,8 @@ object RecapPromptConfig {
         3. Grounding: Base beats strictly on supplied `verifiedEpisodesChunk`. Do not invent unverified twists.
         4. Single-Source `episodePages[]` (1 Episode/Chapter/Act = 1 Page):
            - Emit ONLY top-level echo fields + `scopeLabel` + `episodePages[]` (do NOT duplicate top-level beats, entities, or tldr).
-           - For each unit in `[coveredFrom..coveredTo]`, emit one page object with: `unitNumber`, `displayLabel` (e.g. "EPISODE 06", "CHAPTER 12", "ACT 1"), `hookTitle`, `prevBridge` (short 1-line bridge), `pulseLines` (2 crisp lines), `beats` (1 crisp beat, 15-30 words, `epRef` like "Ep 6"/"Ch 12"/"Act 1"), `entities` (3-6 in-play items with concise `name`, `statusLine`, `entityType`, `roleBadge`, and 1-2 short `episodeRoleSummary` bullets), `nextUpHook` (1 sharp hook line), and `isMajorTwist`.
-           - Movies (1/1 watched): emit Act 1, Act 2, Act 3, Ending pages (never "Ep 1").
+           - For each unit in `[coveredFrom..coveredTo]`, emit one page object with: `unitNumber`, `displayLabel` (e.g. "EPISODE 06", "CHAPTER 12", "ACT I"), `hookTitle`, `prevBridge` (short 1-line bridge), `pulseLines` (2 crisp lines), `beats` (1 crisp beat, 15-30 words, `epRef` like "Ep 6"/"Ch 12"/"Act 1"), `entities` (3-6 in-play items STRICTLY present or directly consequential in this episode only — never absent/future characters! Include `name`, `statusLine`, `entityType`, `roleBadge`, `importance` (`MAIN`|`KEY`|`MINOR`), `isNew`, `archetype`, 1-2 short `episodeRoleSummary` bullets for what they do in this episode, concise `connections`, `statusAfter`, `standout`, and optional `actTags` for Movies), `nextUpHook` (1 sharp hook line), and `isMajorTwist`.
+           - Movies (1/1 watched): emit 2-3 breathable Act beats (`Act I`, `Act II`, `Act III`) inside `episodePages[]` (with `actTags` on each character), never "Ep 1".
         5. Spoiler Modes:
            - `full`: Include watched twists/deaths/reveals strictly <= `overallCutoff`; mark biggest twist with `isMajorTwist: true`.
            - `spoiler_free`: ZERO deaths, betrayals, villain reveals, or surprise endings even for watched units; focus on premise, tone, motivations, worldbuilding. Always `isMajorTwist: false`.
@@ -201,8 +201,21 @@ object RecapPromptConfig {
                     .put("statusLine", JSONObject().put("type", "STRING"))
                     .put("entityType", JSONObject().put("type", "STRING"))
                     .put("roleBadge", JSONObject().put("type", "STRING"))
+                    .put("importance", JSONObject().put("type", "STRING").put("enum", JSONArray(listOf("MAIN", "KEY", "MINOR"))))
+                    .put("isNew", JSONObject().put("type", "BOOLEAN"))
+                    .put("archetype", JSONObject().put("type", "STRING"))
                     .put(
                         "episodeRoleSummary",
+                        JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING"))
+                    )
+                    .put(
+                        "connections",
+                        JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING"))
+                    )
+                    .put("statusAfter", JSONObject().put("type", "STRING"))
+                    .put("standout", JSONObject().put("type", "STRING"))
+                    .put(
+                        "actTags",
                         JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING"))
                     )
             )
@@ -264,7 +277,7 @@ object RecapPromptConfig {
     }
 
     fun buildStrictHinglishOverride(): String =
-        "STRICT HINGLISH OVERRIDE: Rewrite EVERY text field inside episodePages[] (hookTitle, prevBridge, pulseLines, beats.content, entities.statusLine, episodeRoleSummary, nextUpHook) in natural Romanized Hinglish (Latin script only, zero Devanagari). Keep highlights[] substrings exact verbatim matches to rewritten content."
+        "STRICT HINGLISH OVERRIDE: Rewrite EVERY text field inside episodePages[] (hookTitle, prevBridge, pulseLines, beats.content, entities.statusLine, episodeRoleSummary, statusAfter, standout, nextUpHook) in natural Romanized Hinglish (Latin script only, zero Devanagari). Keep highlights[] substrings exact verbatim matches to rewritten content."
 
     fun spoilerModeDirective(spoilerMode: SpoilerMode, unitWord: String, toEpisode: Int): String = when (spoilerMode) {
         SpoilerMode.FULL -> "SPOILER_MODE: full (cutoff=$unitWord $toEpisode)"
@@ -338,7 +351,10 @@ object RecapPromptConfig {
         verifiedEpisodes: List<VerifiedEpisodeInfo>,
         previousDigestJson: String?,
         previouslyIntroducedNames: Set<String>,
-        extraOverride: String? = null
+        extraOverride: String? = null,
+        releaseYear: Int? = null,
+        verifiedCastNames: List<String> = emptyList(),
+        exactSeasonOrPartLabel: String? = null
     ): String {
         val mediaToken = normalizeMediaTypeToken(mediaType, subtype, originCountry)
         val sourceToken = normalizeSourceToken(identity.primarySource)
@@ -359,12 +375,25 @@ object RecapPromptConfig {
                 }
         }
         val introList = previouslyIntroducedNames.take(30).joinToString(", ")
+        val castAnchor = verifiedCastNames
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(10)
+            .joinToString(", ")
+        val cleanSeasonPart = exactSeasonOrPartLabel?.trim().orEmpty()
 
         return buildString {
             appendLine("GENERATE_RECAP_CHUNK (recapFormatVersion: $RECAP_FORMAT_VERSION_V3)")
             appendLine("IDENTITY_ECHO (copy verbatim):")
             appendLine("- workId: \"${identity.workId}\"")
             appendLine("- canonicalTitle: \"${identity.canonicalTitle}\"")
+            if (cleanSeasonPart.isNotEmpty()) {
+                appendLine("- seasonOrPart: \"$cleanSeasonPart\"")
+            }
+            if (releaseYear != null && releaseYear in 1900..2100) {
+                appendLine("- releaseYear: $releaseYear")
+            }
             appendLine("- source: \"$sourceToken\"")
             appendLine("- providerId: \"${identity.primaryProviderId}\"")
             appendLine("- mediaType: \"$mediaToken\"")
@@ -386,6 +415,9 @@ object RecapPromptConfig {
                     crossesSeasonBoundary = crossesSeasonBoundary
                 )
             )
+            if (castAnchor.isNotBlank()) {
+                appendLine("VERIFIED_CAST_SPELLING_REF (use ONLY those actually appearing in chunk; never leak future characters): $castAnchor")
+            }
             if (seriesSynopsis.isNotBlank()) {
                 appendLine("SERIES_SYNOPSIS (context only — never spoil beyond coveredTo): ${seriesSynopsis.take(550)}")
             }

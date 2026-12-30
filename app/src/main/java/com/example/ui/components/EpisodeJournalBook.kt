@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +41,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -86,6 +88,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -128,10 +131,14 @@ import com.example.data.local.MediaAssetRefEntity
 import com.example.data.local.ProgressLogEntity
 import com.example.data.local.SeasonUnitEntity
 import com.example.data.local.VaultRollupEngine
+import com.example.data.media.AdaptiveArtworkTint
 import com.example.data.media.AdaptiveImagePolicy
+import com.example.data.media.ArtworkPaletteExtractor
+import com.example.data.media.AssetSlotKind
 import com.example.data.media.EffectiveImageTier
 import com.example.data.media.MediaRehydrationSummary
 import com.example.data.remote.UnifiedCastMember
+import com.example.domain.NovaTextUtils
 import com.example.ui.design.NovaImagePipeline
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.theme.ChampagneGold
@@ -234,49 +241,44 @@ private fun decodeBeats(json: String): List<RecapBullet> = runCatching {
     }
 }.getOrDefault(emptyList())
 
-private fun decodeEntityChips(json: String): List<RecapEntityChip> = runCatching {
-    val arr = JSONArray(json)
-    buildList {
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val name = obj.optString("name").trim()
-            if (name.isEmpty()) continue
-            val roleArr = obj.optJSONArray("episodeRoleSummary") ?: JSONArray()
-            val bullets = buildList {
-                for (j in 0 until roleArr.length()) {
-                    val line = roleArr.optString(j).trim()
-                    if (line.isNotEmpty()) add(line)
-                }
-            }
-            add(
-                RecapEntityChip(
-                    name = name,
-                    statusLine = obj.optString("statusLine").trim(),
-                    entityType = obj.optString("entityType", "CHARACTER").trim(),
-                    roleBadge = obj.optString("roleBadge", "Support").trim(),
-                    episodeRoleSummary = bullets
-                )
-            )
-        }
-    }
-}.getOrDefault(emptyList())
+private fun decodeEntityChips(json: String, cacheKey: String = ""): List<RecapEntityChip> =
+    com.example.ai.RecapEntityCache.getOrDecode(cacheKey, json)
 
 private fun resolveMediaUrl(
     ref: MediaAssetRefEntity?,
     fallbackBackdropUrl: String?,
     imageTier: EffectiveImageTier,
-    allowFallbackBackdrop: Boolean = false
+    allowFallbackBackdrop: Boolean = true,
+    isSafeMode: Boolean = false
 ): String? {
-    val candidate = ref?.localResolvedUrl?.takeIf { it.isNotBlank() }
-        ?: ref?.remotePath?.takeIf { it.isNotBlank() }
-        ?: (if (allowFallbackBackdrop) fallbackBackdropUrl?.takeIf { it.isNotBlank() } else null)
-        ?: return null
-    val isTmdb = ref?.provider.equals("tmdb", true) || candidate.contains("tmdb.org") || candidate.startsWith("/")
-    return if (isTmdb) {
-        AdaptiveImagePolicy.buildTmdbImageUrl(candidate, imageTier, isBackdropOrStill = true)
-    } else {
-        AdaptiveImagePolicy.upgradeAniListUrl(candidate, imageTier)
+    // Locked decision: Safe mode (en_sf / hing_sf) ALWAYS shows safe series banner or backdrop.
+    if (isSafeMode) {
+        val safeUrl = fallbackBackdropUrl?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val isSafeTmdb = safeUrl.contains("tmdb.org") || safeUrl.startsWith("/")
+        return if (isSafeTmdb) {
+            AdaptiveImagePolicy.buildTmdbImageUrlForSlot(safeUrl, imageTier, AssetSlotKind.BACKDROP)
+        } else {
+            AdaptiveImagePolicy.upgradeAniListUrl(safeUrl, imageTier)
+        }
     }
+    val refCandidate = ref?.localResolvedUrl?.takeIf { it.isNotBlank() && it != "null" }
+        ?: ref?.remotePath?.takeIf { it.isNotBlank() && it != "null" }
+    val usingFallback = refCandidate == null
+    val candidate = refCandidate
+        ?: (if (allowFallbackBackdrop) fallbackBackdropUrl?.takeIf { it.isNotBlank() && it != "null" } else null)
+        ?: return null
+    val isTmdb = (ref?.provider.equals("tmdb", true) && !usingFallback) ||
+        candidate.contains("tmdb.org") ||
+        candidate.startsWith("/")
+    if (!isTmdb) {
+        return AdaptiveImagePolicy.upgradeAniListUrl(candidate, imageTier)
+    }
+    val slotKind = when {
+        usingFallback -> AssetSlotKind.BACKDROP
+        ref?.kind == com.example.data.local.MediaAssetKind.EP_STILL -> AssetSlotKind.EP_STILL
+        else -> AssetSlotKind.BACKDROP
+    }
+    return AdaptiveImagePolicy.buildTmdbImageUrlForSlot(candidate, imageTier, slotKind)
 }
 
 @Composable
@@ -328,6 +330,148 @@ private fun ObsidianEditorialNumeralTile(
  * real spoiler masking across API 24–37+, stream-shared `My Ep Memory`,
  * interactive `IN PLAY RIGHT NOW` character spotlights, and Jump Grid navigation.
  */
+private data class InPlayModalPayload(
+    val entities: List<RecapEntityChip>,
+    val initialIndex: Int,
+    val displayLabel: String,
+    val workId: String,
+    val unitId: String,
+    val pageUnitNumber: Int,
+    val episodeContext: String,
+    val allowDeepDive: Boolean = true
+)
+
+@Composable
+private fun MovieActJumpBar(
+    actCount: Int,
+    hasCast: Boolean,
+    onJumpToAct: (Int) -> Unit,
+    onJumpToCast: () -> Unit,
+    onJumpToFinale: () -> Unit
+) {
+    val haptics = LocalHapticFeedback.current
+    val actLabels = remember(actCount) {
+        buildList {
+            if (actCount >= 1) add("Act I")
+            if (actCount >= 2) add("Act II")
+            if (actCount >= 3) add("Act III")
+        }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(VoidBlack.copy(alpha = 0.86f))
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            itemsIndexed(actLabels) { idx, label ->
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onJumpToAct(idx)
+                        }
+                        .testTag("movie_jump_act_$idx"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(0.75.dp, ChampagneGold.copy(alpha = 0.30f)),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = ChampagneGold,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+            if (hasCast) {
+                item(key = "movie_jump_cast") {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onJumpToCast()
+                            }
+                            .testTag("movie_jump_cast"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(0.75.dp, GlassBorder),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Cast",
+                                    color = TextSecondary,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            item(key = "movie_jump_finale") {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onJumpToFinale()
+                        }
+                        .testTag("movie_jump_finale"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(0.75.dp, GlassBorder),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Finale",
+                                color = TextSecondary,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(color = GlassBorder.copy(alpha = 0.45f), thickness = 0.75.dp)
+    }
+}
+
 @Composable
 fun EpisodeJournalBook(
     workTitle: String,
@@ -365,17 +509,28 @@ fun EpisodeJournalBook(
     val sortedPages = remember(pages) { pages.sortedBy { it.pageUnitNumber } }
     val memoryByPage = remember(memories) { memories.associateBy { it.pageUnitNumber } }
     val skipCoverPage = isMovie && units.size <= 1 && currentProgress <= 0
-
-    // Total pages: optional Page 0 Season Cover + 1 page per episode
-    val totalPagerCount = if (skipCoverPage) {
-        sortedPages.size.coerceAtLeast(1)
-    } else {
-        (1 + sortedPages.size).coerceAtLeast(1)
+    val showLastPage = remember(mediaType, activeUnit, sortedPages, currentProgress) {
+        shouldShowJournalLastPage(mediaType, activeUnit, sortedPages, currentProgress)
+    }
+    val sequelUnit = remember(units, activeUnit) {
+        if (activeUnit == null) null
+        else {
+            val ordered = units
+                .filter { com.example.domain.ReleaseEligibilityResolver.isUnitActiveForSwitcher(it) }
+                .sortedWith(compareBy({ it.sortOrder }, { it.seasonNumber }, { it.partNumber }))
+            val curIdx = ordered.indexOfFirst { it.unitId == activeUnit.unitId }
+            if (curIdx >= 0) ordered.getOrNull(curIdx + 1) else null
+        }
     }
 
-    // Default landing page: LATEST watched episode page (swipe left to Page 0 Cover)
-    val initialLandingIndex = remember(activeUnit?.unitId, totalPagerCount, skipCoverPage) {
-        if (sortedPages.isEmpty()) 0 else (totalPagerCount - 1).coerceAtLeast(0)
+    // Total pages: optional Page 0 Season Cover + 1 page per episode + optional Last Page Finale spread
+    val coverSlot = if (skipCoverPage) 0 else 1
+    val lastPagePagerIndex = if (showLastPage) coverSlot + sortedPages.size else -1
+    val totalPagerCount = (coverSlot + sortedPages.size + if (showLastPage) 1 else 0).coerceAtLeast(1)
+
+    // Default landing page: LATEST watched episode page (swipe left for Cover, right for Finale)
+    val initialLandingIndex = remember(activeUnit?.unitId, sortedPages.size, skipCoverPage) {
+        if (sortedPages.isEmpty()) 0 else (coverSlot + sortedPages.lastIndex).coerceAtLeast(0)
     }
     val pagerState = rememberPagerState(
         initialPage = initialLandingIndex,
@@ -385,14 +540,15 @@ fun EpisodeJournalBook(
     // Keep landing anchored cleanly on latest episode when switching seasons
     LaunchedEffect(activeUnit?.unitId) {
         if (sortedPages.isNotEmpty()) {
-            pagerState.scrollToPage((totalPagerCount - 1).coerceAtLeast(0))
+            pagerState.scrollToPage((coverSlot + sortedPages.lastIndex).coerceAtLeast(0))
         }
     }
 
     // Emit active displayed page label upward so the Notes Header tracks the visible page live.
     val unitTag = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
-    LaunchedEffect(pagerState.currentPage, skipCoverPage, sortedPages, activeUnit?.episodeOffset, isMovie) {
+    LaunchedEffect(pagerState.currentPage, skipCoverPage, showLastPage, lastPagePagerIndex, sortedPages, activeUnit?.episodeOffset, isMovie) {
         val label = when {
+            showLastPage && pagerState.currentPage == lastPagePagerIndex -> "FINALE"
             isMovie -> "MOVIE"
             !skipCoverPage && pagerState.currentPage == 0 -> "COVER"
             else -> {
@@ -415,7 +571,49 @@ fun EpisodeJournalBook(
     var showJumpGrid by remember { mutableStateOf(false) }
     var showCastSheet by remember { mutableStateOf(false) }
     var showSeasonMenu by remember { mutableStateOf(false) }
-    var activeCharacterModal by remember { mutableStateOf<Triple<List<RecapEntityChip>, Int, String>?>(null) }
+    var activeCharacterModal by remember { mutableStateOf<InPlayModalPayload?>(null) }
+
+    // Pure-Kotlin 64x36 adaptive tint extracted strictly from cached safe artwork.
+    // Scope lock: passed ONLY to InPlayCharacterDetailModal and JournalLastPageSpread.
+    val activeWorkId = activeUnit?.parentWorkId ?: sortedPages.firstOrNull()?.workId.orEmpty()
+    val safePaletteUrl = remember(heroBackdropUrl, imageTier) {
+        val raw = heroBackdropUrl?.takeIf { it.isNotBlank() && it != "null" } ?: return@remember null
+        if (raw.contains("tmdb.org") || raw.startsWith("/")) {
+            AdaptiveImagePolicy.buildTmdbImageUrlForSlot(raw, imageTier, AssetSlotKind.BACKDROP)
+        } else {
+            AdaptiveImagePolicy.upgradeAniListUrl(raw, imageTier)
+        }
+    }
+    val artworkTint by produceState(
+        initialValue = ArtworkPaletteExtractor.getCached(activeWorkId) ?: AdaptiveArtworkTint.DefaultObsidianGold,
+        key1 = activeWorkId,
+        key2 = safePaletteUrl
+    ) {
+        value = ArtworkPaletteExtractor.extractOrCached(context, activeWorkId, safePaletteUrl)
+    }
+
+    // Strict progress-gated debut chapter map for Manga / Manhwa character sheets
+    val debutChapterByName: Map<String, Int> = remember(sortedPages, currentProgress) {
+        buildMap<String, Int> {
+            sortedPages
+                .filter { it.pageUnitNumber in 1..currentProgress.coerceAtLeast(1) }
+                .forEach { pg ->
+                    val chips = decodeEntityChips(
+                        json = pg.entitiesJson,
+                        cacheKey = "${pg.storageKey}|${pg.workId}|${pg.unitId}|${pg.pageUnitNumber}|${pg.updatedAt}"
+                    )
+                    chips.forEach { chip ->
+                        val norm = NovaTextUtils.normalizeTitle(chip.name)
+                        if (norm.isNotEmpty()) {
+                            val existing = this[norm]
+                            if (existing == null || pg.pageUnitNumber < existing) {
+                                this[norm] = pg.pageUnitNumber
+                            }
+                        }
+                    }
+                }
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxSize(),
@@ -592,6 +790,73 @@ fun EpisodeJournalBook(
                         scope.launch { pagerState.animateScrollToPage(epPageIdx + 1) }
                     }
                 )
+            } else if (showLastPage && pageIdx == lastPagePagerIndex) {
+                val movieActBeats = remember(sortedPages, isMovie) {
+                    if (!isMovie) emptyList()
+                    else sortedPages.firstOrNull()?.let { decodeBeats(it.beatsJson) }.orEmpty()
+                }
+                JournalLastPageSpread(
+                    workId = activeWorkId,
+                    workTitle = workTitle,
+                    mediaType = mediaType,
+                    unit = activeUnit,
+                    sortedPages = sortedPages,
+                    memoryByPage = memoryByPage,
+                    castRoster = castRoster,
+                    currentProgress = currentProgress,
+                    language = language,
+                    spoilerMode = spoilerMode,
+                    imageTier = imageTier,
+                    artworkTint = artworkTint,
+                    sequelUnit = sequelUnit,
+                    movieActBeats = movieActBeats,
+                    onJumpToEpisodePage = { epIdx ->
+                        val target = (coverSlot + epIdx).coerceIn(0, (totalPagerCount - 1).coerceAtLeast(0))
+                        scope.launch { pagerState.animateScrollToPage(target) }
+                    },
+                    onOpenSeenCharacter = { entity, latestUnitNum, latestLabel ->
+                        activeCharacterModal = InPlayModalPayload(
+                            entities = listOf(entity),
+                            initialIndex = 0,
+                            displayLabel = latestLabel,
+                            workId = activeWorkId,
+                            unitId = activeUnit?.unitId.orEmpty(),
+                            pageUnitNumber = latestUnitNum,
+                            episodeContext = "",
+                            allowDeepDive = false
+                        )
+                    },
+                    onSelectSequelUnit = { nextUnitId -> onSelectUnit(nextUnitId) },
+                    onShareFinale = { isMasked ->
+                        scope.launch {
+                            val avg = memoryByPage.values.mapNotNull { it.rating10?.takeIf { r -> r in 1..10 } }
+                                .takeIf { it.isNotEmpty() }?.average()?.toInt()
+                            val topMood = memoryByPage.values
+                                .mapNotNull { it.reactionTag?.takeIf { t -> t.isNotBlank() } }
+                                .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+                            val file = EpisodeShareCardExporter.exportCard(
+                                context = context,
+                                payload = EpisodeShareCardPayload(
+                                    workTitle = workTitle,
+                                    displayLabel = if (isMovie) "FINALE" else "SEASON FINALE",
+                                    hookTitle = sortedPages.lastOrNull()?.hookTitle.orEmpty().ifBlank { workTitle },
+                                    pulseLines = listOf(
+                                        "${sortedPages.size} ${if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "chapters" else "episodes"} archived"
+                                    ),
+                                    rating10 = avg,
+                                    reactionTag = topMood,
+                                    isSpoilerMasked = isMasked,
+                                    stillUrl = safePaletteUrl
+                                )
+                            )
+                            EpisodeShareCardExporter.launchShareSheet(
+                                context = context,
+                                cardFile = file,
+                                title = "$workTitle · Finale"
+                            )
+                        }
+                    }
+                )
             } else {
                 val epIdx = if (skipCoverPage) pageIdx else pageIdx - 1
                 val epPage = sortedPages.getOrNull(epIdx)
@@ -603,10 +868,21 @@ fun EpisodeJournalBook(
                     val loggedAtMs = remember(progressLogs, epPage.pageUnitNumber) {
                         progressLogs.sortedByDescending { it.atUtc }.firstOrNull()?.atUtc
                     }
-                    val nextPageIndex = if (epIdx + 1 < sortedPages.size) pageIdx + 1 else null
+                    val nextPageIndex = when {
+                        epIdx + 1 < sortedPages.size -> pageIdx + 1
+                        showLastPage -> lastPagePagerIndex
+                        else -> null
+                    }
                     val stillRef = epPage.mediaRefId?.let { mediaRefMap[it] }
-                    val resolvedUrl = remember(stillRef, heroBackdropUrl, imageTier) {
-                        resolveMediaUrl(stillRef, heroBackdropUrl, imageTier, allowFallbackBackdrop = false)
+                    val isSafeStream = spoilerMode == SpoilerMode.SPOILER_FREE
+                    val resolvedUrl = remember(stillRef, heroBackdropUrl, imageTier, isSafeStream) {
+                        resolveMediaUrl(
+                            ref = stillRef,
+                            fallbackBackdropUrl = heroBackdropUrl,
+                            imageTier = imageTier,
+                            allowFallbackBackdrop = true,
+                            isSafeMode = isSafeStream
+                        )
                     }
                     val displayLabel = remember(epPage, activeUnit, mediaType) {
                         formatJournalDisplayLabel(epPage, activeUnit, mediaType)
@@ -656,13 +932,19 @@ fun EpisodeJournalBook(
                             )
                         },
                         onSelectEntity = { entList, idx ->
-                            activeCharacterModal = Triple(entList, idx, displayLabel)
+                            activeCharacterModal = InPlayModalPayload(
+                                entities = entList,
+                                initialIndex = idx,
+                                displayLabel = displayLabel,
+                                workId = epPage.workId,
+                                unitId = epPage.unitId,
+                                pageUnitNumber = epPage.pageUnitNumber,
+                                episodeContext = epPage.hookTitle + if (epPage.prevBridge.isNotBlank()) " — ${epPage.prevBridge}" else ""
+                            )
                         },
-                        onOpenFullCast = if (castRoster.isNotEmpty()) {
-                            {
-                                onOpenFullCast?.invoke() ?: run { showCastSheet = true }
-                            }
-                        } else null,
+                        onJumpToFinale = {
+                            scope.launch { pagerState.animateScrollToPage((totalPagerCount - 1).coerceAtLeast(0)) }
+                        },
                         onShareCard = { isMasked ->
                             scope.launch {
                                 val file = EpisodeShareCardExporter.exportCard(
@@ -706,12 +988,14 @@ fun EpisodeJournalBook(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val activeLabel = remember(pagerState.currentPage, sortedPages, skipCoverPage, activeUnit, mediaType) {
-                if (!skipCoverPage && pagerState.currentPage == 0) {
-                    "Cover"
-                } else {
-                    val epIdx = if (skipCoverPage) pagerState.currentPage else pagerState.currentPage - 1
-                    sortedPages.getOrNull(epIdx)?.let { formatJournalDisplayLabel(it, activeUnit, mediaType) } ?: "Page"
+            val activeLabel = remember(pagerState.currentPage, sortedPages, skipCoverPage, showLastPage, lastPagePagerIndex, activeUnit, mediaType) {
+                when {
+                    showLastPage && pagerState.currentPage == lastPagePagerIndex -> "Finale"
+                    !skipCoverPage && pagerState.currentPage == 0 -> "Cover"
+                    else -> {
+                        val epIdx = if (skipCoverPage) pagerState.currentPage else pagerState.currentPage - 1
+                        sortedPages.getOrNull(epIdx)?.let { formatJournalDisplayLabel(it, activeUnit, mediaType) } ?: "Page"
+                    }
                 }
             }
             Surface(
@@ -744,19 +1028,25 @@ fun EpisodeJournalBook(
         }
     }
 
-    // Spring-expanded IN PLAY character detail modal
-    activeCharacterModal?.let { (entities, idx, label) ->
+    // Spring-expanded IN PLAY character detail modal (strictly Ep-locked + adaptive muted tint)
+    activeCharacterModal?.let { payload ->
         InPlayCharacterDetailModal(
-            entities = entities,
-            initialIndex = idx,
+            entities = payload.entities,
+            initialIndex = payload.initialIndex,
             castRoster = castRoster,
-            displayLabel = label,
+            displayLabel = payload.displayLabel,
             imageTier = imageTier,
-            onOpenFullCast = if (castRoster.isNotEmpty()) {
-                {
-                    onOpenFullCast?.invoke() ?: run { showCastSheet = true }
-                }
-            } else null,
+            mediaType = mediaType,
+            spoilerMode = spoilerMode,
+            language = language,
+            workId = payload.workId,
+            workTitle = workTitle,
+            unitId = payload.unitId,
+            pageUnitNumber = payload.pageUnitNumber,
+            episodeContext = payload.episodeContext,
+            debutChapterByName = debutChapterByName,
+            artworkTint = artworkTint,
+            allowDeepDive = payload.allowDeepDive,
             onDismiss = { activeCharacterModal = null }
         )
     }
@@ -928,10 +1218,11 @@ private fun SeasonCoverJournalPage(
                                 key = { _, p -> "${p.unitId}_${p.pageUnitNumber}" }
                             ) { idx, p ->
                                 val ref = p.mediaRefId?.let { mediaRefMap[it] }
-                                val thumbUrl = remember(ref, imageTier) {
-                                    resolveMediaUrl(ref, null, imageTier, allowFallbackBackdrop = false)
+                                val isSafeThumb = spoilerMode == SpoilerMode.SPOILER_FREE
+                                val thumbUrl = remember(ref, fallbackBackdropUrl, imageTier, isSafeThumb) {
+                                    resolveMediaUrl(ref, fallbackBackdropUrl, imageTier, allowFallbackBackdrop = true, isSafeMode = isSafeThumb)
                                 }
-                                val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
+                                val shouldMask = !isSafeThumb && p.isMajorTwist
                                 val tilePrefix = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
                                 val tileNumText = "$tilePrefix ${((unit?.episodeOffset ?: 0) + p.pageUnitNumber).toString().padStart(2, '0')}"
                                 Column(
@@ -1051,7 +1342,7 @@ private fun EpisodeSingleJournalCard(
     onNextHookClick: () -> Unit,
     onSaveMemory: (rating10: Int?, reactionTag: String?, noteText: String) -> Unit,
     onSelectEntity: (List<RecapEntityChip>, Int) -> Unit,
-    onOpenFullCast: (() -> Unit)?,
+    onJumpToFinale: () -> Unit,
     onShareCard: (isSpoilerMasked: Boolean) -> Unit,
     onRegeneratePage: () -> Unit,
     onRebuild: () -> Unit,
@@ -1060,7 +1351,12 @@ private fun EpisodeSingleJournalCard(
 ) {
     val pulseLines = remember(page.pulseLinesJson) { decodePulseLines(page.pulseLinesJson) }
     val beats = remember(page.beatsJson) { decodeBeats(page.beatsJson) }
-    val entities = remember(page.entitiesJson) { decodeEntityChips(page.entitiesJson) }
+    val entities = remember(page.entitiesJson, page.storageKey, page.workId, page.unitId, page.pageUnitNumber, page.updatedAt) {
+        decodeEntityChips(
+            json = page.entitiesJson,
+            cacheKey = "${page.storageKey}|${page.workId}|${page.unitId}|${page.pageUnitNumber}|${page.updatedAt}"
+        )
+    }
     val isSafeMode = spoilerMode == SpoilerMode.SPOILER_FREE
     var twistBannerRevealed by remember(page.unitId, page.pageUnitNumber, spoilerMode) {
         mutableStateOf(!(page.isMajorTwist && spoilerMode == SpoilerMode.FULL))
@@ -1071,18 +1367,47 @@ private fun EpisodeSingleJournalCard(
         if (displayed > 0) displayed.toString().padStart(2, '0') else ""
     }
 
+    val isMovie = mediaType.equals("movie", true)
+    val listState = rememberLazyListState()
+    val localScope = rememberCoroutineScope()
+    val hasMovieJumpBar = isMovie && beats.size >= 2
+    val pulseOffset = if (pulseLines.isNotEmpty()) 1 else 0
+    val beatsStartIndex = 2 + pulseOffset
+    val castItemIndex = beatsStartIndex + beats.size
+    val memoryItemIndex = castItemIndex + 1 + (if (page.nextUpHook.isNotBlank()) 1 else 0)
+
     SpatialGlassSurface(
         modifier = Modifier.fillMaxSize(),
         shape = RoundedCornerShape(24.dp)
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // 1. Adaptive 16:9 parallax banner + EPISODE 06 header badge
-                item(key = "ep_banner") {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Sleek Movie Act Jump Bar pinned above the watched Movie breakdown scroll area
+            if (hasMovieJumpBar) {
+                MovieActJumpBar(
+                    actCount = beats.size.coerceAtMost(3),
+                    hasCast = entities.isNotEmpty(),
+                    onJumpToAct = { actIdx ->
+                        val target = (beatsStartIndex + actIdx).coerceAtLeast(0)
+                        localScope.launch { listState.animateScrollToItem(target) }
+                    },
+                    onJumpToCast = {
+                        localScope.launch { listState.animateScrollToItem(castItemIndex) }
+                    },
+                    onJumpToFinale = {
+                        if (hasNextWatchedPage) onJumpToFinale()
+                        else localScope.launch { listState.animateScrollToItem(memoryItemIndex) }
+                    }
+                )
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 32.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 1. Adaptive 16:9 parallax banner + EPISODE 06 header badge
+                    item(key = "ep_banner") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1100,9 +1425,11 @@ private fun EpisodeSingleJournalCard(
                         AdaptiveSpoilerBannerImage(
                             imageUrl = stillUrl,
                             contentDescription = "$workTitle $displayLabel",
-                            isSpoilerMasked = bannerMasked,
+                            // Safe mode already shows the safe work banner/backdrop (never blur-gated).
+                            isSpoilerMasked = !isSafeMode && !twistBannerRevealed,
                             parallaxOffset = parallaxOffset,
-                            watermarkText = numeralWatermark
+                            watermarkText = numeralWatermark,
+                            applyFilmGrainScrim = !isSafeMode && stillUrl != null
                         )
 
                         // Seamless bottom fade into VoidBlack
@@ -1299,19 +1626,17 @@ private fun EpisodeSingleJournalCard(
                     }
                 }
 
-                // 5. Interactive IN PLAY RIGHT NOW character/entity strip + "+N Cast"
-                if (entities.isNotEmpty() || castRoster.isNotEmpty()) {
-                    item(key = "ep_in_play") {
-                        InPlayCharacterStrip(
-                            entities = entities,
-                            castRoster = castRoster,
-                            totalCastCount = castRoster.size,
-                            imageTier = imageTier,
-                            onSelectEntityIndex = { idx -> onSelectEntity(entities, idx) },
-                            onOpenFullCast = onOpenFullCast,
-                            modifier = Modifier.padding(horizontal = 18.dp)
-                        )
-                    }
+                // 5. Strictly episode-scoped IN PLAY strip (with legacy Refresh chip when untagged)
+                item(key = "ep_in_play") {
+                    InPlayCharacterStrip(
+                        entities = entities,
+                        castRoster = castRoster,
+                        imageTier = imageTier,
+                        displayLabel = displayLabel,
+                        onSelectEntityIndex = { idx -> onSelectEntity(entities, idx) },
+                        onRefreshPage = if (entities.isEmpty()) onRegeneratePage else null,
+                        modifier = Modifier.padding(horizontal = 18.dp)
+                    )
                 }
 
                 // 6. Clickable NEXT-UP HOOK
@@ -1406,13 +1731,14 @@ private fun EpisodeSingleJournalCard(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(22.dp)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, VoidBlack.copy(alpha = 0.85f))))
-            )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(22.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, VoidBlack.copy(alpha = 0.85f))))
+                )
+            }
         }
     }
 }
@@ -1429,7 +1755,8 @@ private fun AdaptiveSpoilerBannerImage(
     isSpoilerMasked: Boolean,
     parallaxOffset: Float,
     watermarkText: String,
-    compact: Boolean = false
+    compact: Boolean = false,
+    applyFilmGrainScrim: Boolean = false
 ) {
     val context = LocalContext.current
     var failed by remember(imageUrl) { mutableStateOf(false) }
@@ -1453,25 +1780,33 @@ private fun AdaptiveSpoilerBannerImage(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(OnyxRaised)) {
-        // Watermark numeral / ambient obsidian gradient always underneath
+        // Tier-Final branded obsidian artwork card underneath (deep vignette + titanium hairline + numeral monogram)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
-                    Brush.linearGradient(
-                        listOf(OnyxRaised, Onyx, VoidBlack)
+                    Brush.radialGradient(
+                        colors = listOf(OnyxRaised, Onyx, VoidBlack)
                     )
                 ),
             contentAlignment = Alignment.CenterEnd
         ) {
+            if (!compact) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(10.dp)
+                        .border(0.5.dp, GlassBorder.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                )
+            }
             if (watermarkText.isNotBlank()) {
                 Text(
                     text = watermarkText,
-                    color = TextTertiary.copy(alpha = if (compact) 0.16f else 0.12f),
+                    color = ChampagneGold.copy(alpha = if (compact) 0.18f else 0.13f),
                     fontFamily = OutfitFontFamily,
                     fontWeight = FontWeight.Black,
                     fontSize = if (compact) 28.sp else 92.sp,
-                    modifier = Modifier.padding(end = if (compact) 8.dp else 18.dp)
+                    modifier = Modifier.padding(end = if (compact) 8.dp else 22.dp)
                 )
             }
         }
@@ -1533,6 +1868,23 @@ private fun AdaptiveSpoilerBannerImage(
                             }
                         )
                 )
+                // Subtle cinematic dark scrim + procedural film grain so w300 stills feel intentional & refined
+                if (applyFilmGrainScrim && !compact && !isSpoilerMasked) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        VoidBlack.copy(alpha = 0.16f),
+                                        VoidBlack.copy(alpha = 0.08f),
+                                        VoidBlack.copy(alpha = 0.34f)
+                                    )
+                                )
+                            )
+                    )
+                    SubtleFilmGrainOverlay(modifier = Modifier.fillMaxSize())
+                }
                 if (isSpoilerMasked) {
                     Box(
                         modifier = Modifier
@@ -1541,6 +1893,36 @@ private fun AdaptiveSpoilerBannerImage(
                     )
                 }
             }
+        } else if (!compact) {
+            SubtleFilmGrainOverlay(modifier = Modifier.fillMaxSize())
+        }
+    }
+}
+
+/** Lightweight deterministic procedural grain (zero bitmap allocation) softening w300 stills & fallback cards. */
+@Composable
+private fun SubtleFilmGrainOverlay(modifier: Modifier = Modifier) {
+    val points = remember {
+        var seed = 0x5F3759DF
+        List(160) {
+            seed = seed * 1664525 + 1013904223
+            val x = ((seed ushr 16) and 0xFFFF) / 65535f
+            seed = seed * 1664525 + 1013904223
+            val y = ((seed ushr 16) and 0xFFFF) / 65535f
+            seed = seed * 1664525 + 1013904223
+            val alpha = 0.025f + (((seed ushr 16) and 0xFF) / 255f) * 0.035f
+            Triple(x, y, alpha)
+        }
+    }
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        points.forEach { (fx, fy, a) ->
+            drawCircle(
+                color = PureWhite.copy(alpha = a),
+                radius = 1.2f,
+                center = Offset(fx * w, fy * h)
+            )
         }
     }
 }
@@ -2600,12 +2982,13 @@ private fun EpisodeJumpGridSheet(
                         items(pages.size, key = { pages[it].pageUnitNumber }) { idx ->
                             val p = pages[idx]
                             val ref = p.mediaRefId?.let { mediaRefMap[it] }
-                            val thumb = remember(ref, imageTier) {
-                                resolveMediaUrl(ref, null, imageTier, allowFallbackBackdrop = false)
+                            val isSafeThumb = spoilerMode == SpoilerMode.SPOILER_FREE
+                            val thumb = remember(ref, imageTier, isSafeThumb) {
+                                resolveMediaUrl(ref, null, imageTier, allowFallbackBackdrop = false, isSafeMode = isSafeThumb)
                             }
                             val hasMemory = memoriesByPage[if (mediaType.equals("movie", true)) 0 else p.pageUnitNumber] != null
                             val selected = idx == currentEpIndex
-                            val shouldMask = spoilerMode == SpoilerMode.SPOILER_FREE || p.isMajorTwist
+                            val shouldMask = !isSafeThumb && p.isMajorTwist
                             val numText = ((unit?.episodeOffset ?: 0) + p.pageUnitNumber).toString().padStart(2, '0')
                             val tilePrefix = if (com.example.domain.ReleaseEligibilityResolver.isPrintMedia(mediaType)) "CH" else "EP"
 

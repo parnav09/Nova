@@ -375,15 +375,32 @@ object SharedRecapClient {
 
     /** Extracts strictly public recap content (excludes local media refs, memories, manual notes). */
     fun entityToPublicJson(entity: EpisodeRecapPageEntity): JSONObject = JSONObject().apply {
+        val beatsArr = runCatching { JSONArray(entity.beatsJson) }.getOrDefault(JSONArray())
+        val entitiesArr = runCatching { JSONArray(entity.entitiesJson) }.getOrDefault(JSONArray())
         put("display_label", entity.displayLabel)
         put("hook_title", entity.hookTitle)
         put("prev_bridge", entity.prevBridge)
         put("pulse_lines", runCatching { JSONArray(entity.pulseLinesJson) }.getOrDefault(JSONArray()))
-        put("beats", runCatching { JSONArray(entity.beatsJson) }.getOrDefault(JSONArray()))
-        put("entities", runCatching { JSONArray(entity.entitiesJson) }.getOrDefault(JSONArray()))
+        put("beats", beatsArr)
+        put("entities", entitiesArr)
+        // Additive Movie Act spread inside the single page_unit_number = 1 row (zero SQL/version bump)
+        if (entity.pageUnitNumber == 1 && beatsArr.length() >= 2 && isMovieActBeats(beatsArr)) {
+            put("acts", beatsArr)
+        }
         put("next_up_hook", entity.nextUpHook)
         put("is_major_twist", entity.isMajorTwist)
-        put("recap_format_version", entity.recapFormatVersion)
+        put("recap_format_version", RecapPromptConfig.RECAP_FORMAT_VERSION_V3)
+    }
+
+    private fun isMovieActBeats(beatsArr: JSONArray): Boolean {
+        var actHits = 0
+        for (i in 0 until beatsArr.length()) {
+            val epRef = beatsArr.optJSONObject(i)?.optString("epRef", "").orEmpty().trim()
+            if (epRef.startsWith("act", ignoreCase = true) || epRef.equals("ending", ignoreCase = true)) {
+                actHits++
+            }
+        }
+        return actHits >= 2
     }
 
     fun publicJsonToEntity(
@@ -395,6 +412,13 @@ object SharedRecapClient {
         dto: SharedRecapPageDto
     ): EpisodeRecapPageEntity {
         val j = dto.pageJson
+        val rawBeats = j.optJSONArray("beats")
+        val rawActs = j.optJSONArray("acts")
+        val effectiveBeatsJson = when {
+            rawBeats != null && rawBeats.length() > 0 -> rawBeats.toString()
+            rawActs != null && rawActs.length() > 0 -> rawActs.toString()
+            else -> "[]"
+        }
         return EpisodeRecapPageEntity(
             workId = workId,
             unitId = unitId,
@@ -404,13 +428,13 @@ object SharedRecapClient {
             hookTitle = j.optString("hook_title", ""),
             prevBridge = j.optString("prev_bridge", ""),
             pulseLinesJson = j.optJSONArray("pulse_lines")?.toString() ?: "[]",
-            beatsJson = j.optJSONArray("beats")?.toString() ?: "[]",
+            beatsJson = effectiveBeatsJson,
             entitiesJson = j.optJSONArray("entities")?.toString() ?: "[]",
             nextUpHook = j.optString("next_up_hook", ""),
             mediaRefId = null,
             isMajorTwist = j.optBoolean("is_major_twist", false),
             generationId = generationId,
-            recapFormatVersion = dto.recapFormatVersion,
+            recapFormatVersion = RecapPromptConfig.RECAP_FORMAT_VERSION_V3,
             updatedAt = nowMs
         )
     }

@@ -165,17 +165,27 @@ object MediaRehydrationCoordinator {
         context: Context,
         tmdbClient: TmdbClient = TmdbClient(),
         aniListClient: AniListClient = AniListClient(),
+        tvMazeClient: com.example.data.remote.TvMazeClient = com.example.data.remote.TvMazeClient(),
+        mangaDexClient: com.example.data.remote.MangaDexClient = com.example.data.remote.MangaDexClient(),
         maxBatch: Int = 20
     ): Int = withContext(Dispatchers.IO) {
         if (!mutex.tryLock()) return@withContext 0
         var processed = 0
+        var busyRetries = 0
         try {
             val dao = NovaDatabase.getInstance(context).novaDao()
             refreshSummary(context)
             while (processed < maxBatch) {
                 if (com.example.ai.RecapQueueCoordinator.isActivePrimaryRequestInFlight) {
-                    break
+                    if (busyRetries >= MAX_BUSY_RETRIES) {
+                        Log.d("NOVA_MEDIA", "Primary recap request still active after $busyRetries checks; yielding cleanly")
+                        break
+                    }
+                    busyRetries++
+                    delay(BUSY_RETRY_DELAY_MS)
+                    continue
                 }
+                busyRetries = 0
                 val now = System.currentTimeMillis()
                 val batch = dao.getNextRunnableMediaRehydrationJobs(now, limit = 1)
                 val job = batch.firstOrNull() ?: break
@@ -185,7 +195,17 @@ object MediaRehydrationCoordinator {
                     continue
                 }
 
-                val outcome = resolveSingleRef(context, ref, tmdbClient, aniListClient)
+                val workRow = dao.getWorkById(job.workId)
+                val outcome = resolveSingleRef(
+                    context = context,
+                    ref = ref,
+                    tmdbClient = tmdbClient,
+                    aniListClient = aniListClient,
+                    tvMazeClient = tvMazeClient,
+                    mangaDexClient = mangaDexClient,
+                    fallbackWorkTitle = workRow?.title,
+                    fallbackReleaseYear = workRow?.releaseDate?.take(4)?.toIntOrNull()
+                )
                 when (outcome) {
                     is RefOutcome.Resolved -> {
                         dao.upsertMediaAssetRef(
@@ -200,10 +220,34 @@ object MediaRehydrationCoordinator {
                         )
                     }
                     RefOutcome.Unavailable404 -> {
-                        // Silently fall back to obsidian gradient/monogram — never spam Health cards per 404
+                        // Silently fall back to safe work banner / obsidian card — never spam Health cards per 404
                         dao.upsertMediaRehydrationJob(
                             job.copy(state = MediaRehydrationState.FAILED_404, lastError = "Unavailable (404)", updatedAtMs = now)
                         )
+                    }
+                    is RefOutcome.TransientRetry -> {
+                        val nextAttempt = job.attemptCount + 1
+                        if (nextAttempt <= MAX_TRANSIENT_RETRIES) {
+                            val backoffMs = if (nextAttempt == 1) 2_000L else 6_000L
+                            dao.upsertMediaRehydrationJob(
+                                job.copy(
+                                    state = MediaRehydrationState.QUEUED,
+                                    attemptCount = nextAttempt,
+                                    nextRunAtMs = now + backoffMs,
+                                    lastError = outcome.reason,
+                                    updatedAtMs = now
+                                )
+                            )
+                        } else {
+                            dao.upsertMediaRehydrationJob(
+                                job.copy(
+                                    state = MediaRehydrationState.FAILED_404,
+                                    attemptCount = nextAttempt,
+                                    lastError = outcome.reason,
+                                    updatedAtMs = now
+                                )
+                            )
+                        }
                     }
                     is RefOutcome.RateLimited -> {
                         dao.upsertMediaRehydrationJob(
@@ -247,32 +291,45 @@ object MediaRehydrationCoordinator {
     private sealed class RefOutcome {
         data class Resolved(val url: String, val remotePath: String? = null) : RefOutcome()
         data object Unavailable404 : RefOutcome()
+        data class TransientRetry(val reason: String) : RefOutcome()
         data class RateLimited(val reason: String, val retryAfterMs: Long = 20_000L) : RefOutcome()
         data class Offline(val reason: String) : RefOutcome()
+    }
+
+    private fun slotKindFor(kind: String): AssetSlotKind = when (kind) {
+        MediaAssetKind.EP_STILL -> AssetSlotKind.EP_STILL
+        MediaAssetKind.BACKDROP -> AssetSlotKind.BACKDROP
+        MediaAssetKind.CAST_PROFILE -> AssetSlotKind.CAST_PROFILE
+        else -> AssetSlotKind.POSTER
     }
 
     private suspend fun resolveSingleRef(
         context: Context,
         ref: MediaAssetRefEntity,
         tmdbClient: TmdbClient,
-        aniListClient: AniListClient
+        aniListClient: AniListClient,
+        tvMazeClient: com.example.data.remote.TvMazeClient,
+        mangaDexClient: com.example.data.remote.MangaDexClient,
+        fallbackWorkTitle: String? = null,
+        fallbackReleaseYear: Int? = null
     ): RefOutcome {
         val tier = AdaptiveImagePolicy.resolveTier(context, ImageQualityMode.AUTO_ADAPTIVE, isEcoVault = false)
-        // Fast path: already have a usable remote path/URL for TMDB/AniList
+        val slotKind = slotKindFor(ref.kind)
+        // Fast path: already have a usable remote path/URL for TMDB / AniList / TVmaze / MangaDex
         val existingPath = ref.remotePath?.takeIf { it.isNotBlank() && it != "null" }
-        if (existingPath != null && ref.provider == "anilist") {
-            val upgraded = AdaptiveImagePolicy.upgradeAniListUrl(existingPath, tier)
+        if (existingPath != null && (ref.provider == "anilist" || ref.provider == "tvmaze" || ref.provider == "mangadex")) {
+            val upgraded = if (ref.provider == "anilist") {
+                AdaptiveImagePolicy.upgradeAniListUrl(existingPath, tier)
+            } else {
+                existingPath
+            }
             if (!upgraded.isNullOrBlank()) return RefOutcome.Resolved(upgraded, existingPath)
         }
 
         return when (ref.provider) {
             "tmdb" -> {
                 if (existingPath != null && (existingPath.startsWith("/") || existingPath.startsWith("http"))) {
-                    val url = AdaptiveImagePolicy.buildTmdbImageUrl(
-                        existingPath,
-                        tier,
-                        isBackdropOrStill = ref.kind == MediaAssetKind.EP_STILL || ref.kind == MediaAssetKind.BACKDROP
-                    )
+                    val url = AdaptiveImagePolicy.buildTmdbImageUrlForSlot(existingPath, tier, slotKind)
                     if (!url.isNullOrBlank()) return RefOutcome.Resolved(url, existingPath)
                 }
                 // Self-healing lookup for missing/churned TMDB episode still or movie backdrop
@@ -281,10 +338,26 @@ object MediaRehydrationCoordinator {
                         if (ref.seasonNumber < 0 || ref.episodeNumber <= 0) return RefOutcome.Unavailable404
                         when (val res = tmdbClient.fetchEpisodeStillPath(ref.providerWorkId, ref.seasonNumber, ref.episodeNumber)) {
                             is ProviderResult.Success -> {
-                                val fp = res.data ?: return RefOutcome.Unavailable404
-                                val url = AdaptiveImagePolicy.buildTmdbImageUrl(fp, tier, isBackdropOrStill = true)
-                                    ?: return RefOutcome.Unavailable404
-                                RefOutcome.Resolved(url, fp)
+                                val fp = res.data
+                                if (!fp.isNullOrBlank()) {
+                                    val url = AdaptiveImagePolicy.buildTmdbImageUrlForSlot(fp, tier, AssetSlotKind.EP_STILL)
+                                        ?: return RefOutcome.Unavailable404
+                                    return RefOutcome.Resolved(url, fp)
+                                }
+                                // Tier 2 secondary fallback: verified TVmaze episodebynumber (never neighbor episode)
+                                val tvMazeUrl = fallbackWorkTitle?.takeIf { it.isNotBlank() }?.let { title ->
+                                    tvMazeClient.fetchEpisodeStillUrl(
+                                        title = title,
+                                        seasonNumber = ref.seasonNumber.coerceAtLeast(1),
+                                        episodeNumber = ref.episodeNumber,
+                                        releaseYear = fallbackReleaseYear
+                                    )
+                                }
+                                if (!tvMazeUrl.isNullOrBlank()) {
+                                    RefOutcome.Resolved(tvMazeUrl, tvMazeUrl)
+                                } else {
+                                    RefOutcome.Unavailable404
+                                }
                             }
                             is ProviderResult.Error -> mapProviderError(res)
                         }
@@ -294,7 +367,7 @@ object MediaRehydrationCoordinator {
                             is ProviderResult.Success -> {
                                 val idx = (ref.episodeNumber.coerceAtLeast(1) - 1).coerceIn(0, (res.data.size - 1).coerceAtLeast(0))
                                 val fp = res.data.getOrNull(idx) ?: return RefOutcome.Unavailable404
-                                val url = AdaptiveImagePolicy.buildTmdbImageUrl(fp, tier, isBackdropOrStill = true)
+                                val url = AdaptiveImagePolicy.buildTmdbImageUrlForSlot(fp, tier, AssetSlotKind.BACKDROP)
                                     ?: return RefOutcome.Unavailable404
                                 RefOutcome.Resolved(url, fp)
                             }
@@ -306,20 +379,98 @@ object MediaRehydrationCoordinator {
             }
             "anilist" -> {
                 val idInt = ref.providerWorkId.toIntOrNull() ?: return RefOutcome.Unavailable404
-                if (ref.kind == MediaAssetKind.POSTER || ref.kind == MediaAssetKind.VOLUME_COVER || ref.kind == MediaAssetKind.BACKDROP) {
-                    when (val res = aniListClient.fetchDetails(idInt.toString())) {
-                        is ProviderResult.Success -> {
-                            val candidate = if (ref.kind == MediaAssetKind.BACKDROP) {
-                                res.data.summary.backdropUrl ?: res.data.summary.posterUrl
-                            } else {
-                                res.data.summary.posterUrl
+                when (ref.kind) {
+                    MediaAssetKind.EP_STILL -> {
+                        if (ref.episodeNumber <= 0) return RefOutcome.Unavailable404
+                        // Tier 1: AniList streamingEpisodes thumbnail matching exact episodeNumber
+                        when (val res = aniListClient.fetchVerifiedEpisodesUpTo(idInt.toString(), "anime", ref.episodeNumber)) {
+                            is ProviderResult.Success -> {
+                                val exactEp = res.data.episodes.firstOrNull { it.number == ref.episodeNumber }
+                                val thumb = exactEp?.stillPath?.takeIf { it.startsWith("http") }
+                                if (!thumb.isNullOrBlank()) {
+                                    return RefOutcome.Resolved(thumb, thumb)
+                                }
+                                // Tier 2: verified TVmaze episodebynumber fallback (strict title + year)
+                                val title = fallbackWorkTitle?.takeIf { it.isNotBlank() } ?: res.data.providerTitle
+                                val tvMazeUrl = title.takeIf { it.isNotBlank() }?.let { t ->
+                                    tvMazeClient.fetchEpisodeStillUrl(
+                                        title = t,
+                                        seasonNumber = ref.seasonNumber.coerceAtLeast(1),
+                                        episodeNumber = ref.episodeNumber,
+                                        releaseYear = fallbackReleaseYear
+                                    )
+                                }
+                                if (!tvMazeUrl.isNullOrBlank()) {
+                                    RefOutcome.Resolved(tvMazeUrl, tvMazeUrl)
+                                } else {
+                                    RefOutcome.Unavailable404
+                                }
                             }
-                            val upgraded = AdaptiveImagePolicy.upgradeAniListUrl(candidate, tier)
-                                ?: return RefOutcome.Unavailable404
-                            RefOutcome.Resolved(upgraded, candidate)
+                            is ProviderResult.Error -> mapProviderError(res)
                         }
-                        is ProviderResult.Error -> mapProviderError(res)
                     }
+                    MediaAssetKind.VOLUME_COVER -> {
+                        // Spoiler-safe MangaDex volume cover strictly <= ref.seasonNumber (currentVolume)
+                        val maxVol = ref.seasonNumber.takeIf { it > 0 } ?: 0
+                        val coverUrl = if (maxVol > 0 && !fallbackWorkTitle.isNullOrBlank()) {
+                            mangaDexClient.fetchVolumeCoverUrl(title = fallbackWorkTitle, maxVolume = maxVol)
+                        } else null
+                        if (!coverUrl.isNullOrBlank()) {
+                            return RefOutcome.Resolved(coverUrl, coverUrl)
+                        }
+                        when (val res = aniListClient.fetchDetails(idInt.toString())) {
+                            is ProviderResult.Success -> {
+                                val candidate = res.data.summary.posterUrl
+                                val upgraded = AdaptiveImagePolicy.upgradeAniListUrl(candidate, tier)
+                                    ?: return RefOutcome.Unavailable404
+                                RefOutcome.Resolved(upgraded, candidate)
+                            }
+                            is ProviderResult.Error -> mapProviderError(res)
+                        }
+                    }
+                    MediaAssetKind.POSTER, MediaAssetKind.BACKDROP -> {
+                        when (val res = aniListClient.fetchDetails(idInt.toString())) {
+                            is ProviderResult.Success -> {
+                                val candidate = if (ref.kind == MediaAssetKind.BACKDROP) {
+                                    res.data.summary.backdropUrl ?: res.data.summary.posterUrl
+                                } else {
+                                    res.data.summary.posterUrl
+                                }
+                                val upgraded = AdaptiveImagePolicy.upgradeAniListUrl(candidate, tier)
+                                    ?: return RefOutcome.Unavailable404
+                                RefOutcome.Resolved(upgraded, candidate)
+                            }
+                            is ProviderResult.Error -> mapProviderError(res)
+                        }
+                    }
+                    else -> RefOutcome.Unavailable404
+                }
+            }
+            "tvmaze" -> {
+                if (existingPath != null && existingPath.startsWith("http")) {
+                    RefOutcome.Resolved(existingPath, existingPath)
+                } else if (!fallbackWorkTitle.isNullOrBlank() && ref.episodeNumber > 0) {
+                    val fetched = tvMazeClient.fetchEpisodeStillUrl(
+                        title = fallbackWorkTitle,
+                        seasonNumber = ref.seasonNumber.coerceAtLeast(1),
+                        episodeNumber = ref.episodeNumber,
+                        releaseYear = fallbackReleaseYear
+                    )
+                    if (!fetched.isNullOrBlank()) RefOutcome.Resolved(fetched, fetched) else RefOutcome.Unavailable404
+                } else {
+                    RefOutcome.Unavailable404
+                }
+            }
+            "mangadex" -> {
+                if (existingPath != null && existingPath.startsWith("http")) {
+                    RefOutcome.Resolved(existingPath, existingPath)
+                } else if (!fallbackWorkTitle.isNullOrBlank() && ref.seasonNumber > 0) {
+                    val fetched = mangaDexClient.fetchVolumeCoverUrl(
+                        title = fallbackWorkTitle,
+                        maxVolume = ref.seasonNumber,
+                        existingMangaDexId = ref.providerWorkId
+                    )
+                    if (!fetched.isNullOrBlank()) RefOutcome.Resolved(fetched, fetched) else RefOutcome.Unavailable404
                 } else {
                     RefOutcome.Unavailable404
                 }
@@ -332,6 +483,7 @@ object MediaRehydrationCoordinator {
         err.code == 429 || err.category == "api_limit" -> RefOutcome.RateLimited(err.message, 25_000L)
         err.code == 404 || err.category == "not_found" -> RefOutcome.Unavailable404
         err.category == "network" -> RefOutcome.Offline(err.message)
+        (err.code ?: 0) in 500..599 -> RefOutcome.TransientRetry("HTTP ${err.code}")
         else -> RefOutcome.Unavailable404
     }
 
@@ -393,10 +545,10 @@ object MediaRehydrationCoordinator {
         val existing = dao.getMediaAssetRef(refId)
         val cleanPath = remotePath?.takeIf { it.isNotBlank() && it != "null" }
         val resolvedUrl = cleanPath?.let {
-            if (normProvider == "tmdb") {
-                AdaptiveImagePolicy.buildTmdbImageUrl(it, EffectiveImageTier.HIGH_4K, isBackdropOrStill = true)
-            } else {
-                AdaptiveImagePolicy.upgradeAniListUrl(it, EffectiveImageTier.HIGH_4K)
+            when (normProvider) {
+                "tmdb" -> AdaptiveImagePolicy.buildTmdbImageUrlForSlot(it, EffectiveImageTier.HIGH_4K, AssetSlotKind.EP_STILL)
+                "anilist" -> AdaptiveImagePolicy.upgradeAniListUrl(it, EffectiveImageTier.HIGH_4K)
+                else -> it
             }
         } ?: existing?.localResolvedUrl
 
@@ -421,4 +573,8 @@ object MediaRehydrationCoordinator {
         }
         return refId
     }
+
+    private const val MAX_BUSY_RETRIES = 4
+    private const val BUSY_RETRY_DELAY_MS = 1_500L
+    private const val MAX_TRANSIENT_RETRIES = 2
 }
