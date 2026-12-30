@@ -71,10 +71,10 @@ object FranchiseTimelineResolver {
         allowStandaloneOna: Boolean = false,
         isRecap: Boolean = false
     ): Boolean {
-        if (summary.mediaType.equals("manga", ignoreCase = true)) return false
         if (isRecap) return true
         val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
-        if (format == "MUSIC") return false
+        if (format == "MUSIC") return true
+        if (summary.mediaType.equals("manga", ignoreCase = true)) return true
         if (format in EXTRA_FORMATS || summary.mediaType.equals("movie", ignoreCase = true)) return true
         if (format == "ONA" && !allowStandaloneOna) return true
         return false
@@ -96,19 +96,49 @@ object FranchiseTimelineResolver {
             OAD_REGEX.containsMatchIn(summary.title) ||
             summary.altTitles.any { OAD_REGEX.containsMatchIn(it) }
         return when {
+            format == "MUSIC" || relUpper == "MUSIC" -> "Music"
+            format == "NOVEL" || relUpper == "LIGHT_NOVEL" || relUpper == "NOVEL" -> "Light Novel"
             relUpper == "MOVIE" || format == "MOVIE" || summary.mediaType.equals("movie", ignoreCase = true) -> "Movie"
             isOad -> "OAD"
             relUpper == "OVA" || format == "OVA" -> "OVA"
             relUpper == "ONA" || format == "ONA" -> "ONA"
             relUpper == "SPECIAL" || format == "SPECIAL" || format == "TV_SHORT" -> "Special"
-            relUpper == "MANGA" || format == "MANGA" || format == "NOVEL" || summary.mediaType.equals("manga", ignoreCase = true) -> "Manga"
-            relUpper == "ADAPTATION" -> "Source"
+            relUpper == "SIDE_STORY" -> "Side Story"
             relUpper == "SPIN_OFF" -> "Spin-off"
+            relUpper == "MANGA" || format == "MANGA" || format == "ONE_SHOT" || summary.mediaType.equals("manga", ignoreCase = true) -> "Manga"
+            relUpper == "ADAPTATION" -> "Source"
             relUpper == "PARENT" -> "Parent"
             relUpper.startsWith("SEASON") -> relUpper
             else -> "Extra"
         }
     }
+
+    /** Maps any extra relation into one of the 7 clean DetailsScreen EXTRAS groups. */
+    fun extraCategoryGroup(summary: UnifiedMediaSummary, relationType: String = ""): String {
+        val relUpper = relationType.uppercase().trim()
+        val format = summary.providerFormat?.uppercase()?.trim().orEmpty()
+        return when {
+            relUpper == "RECAP" || relUpper == "SUMMARY" || isRecapEntry(summary) -> "Recaps"
+            format == "MUSIC" || relUpper == "MUSIC" -> "Music"
+            format == "NOVEL" || relUpper == "LIGHT_NOVEL" || relUpper == "NOVEL" -> "Light Novel"
+            format == "MANGA" || format == "ONE_SHOT" || relUpper == "MANGA" ||
+                (relUpper == "ADAPTATION" && summary.mediaType.equals("manga", ignoreCase = true)) -> "Manga"
+            format == "OVA" || format == "OAD" || format == "ONA" ||
+                relUpper == "OVA" || relUpper == "OAD" || relUpper == "ONA" -> "OVA / ONA"
+            relUpper == "SIDE_STORY" || relUpper == "SPIN_OFF" || relUpper == "ALTERNATIVE" -> "Side Stories / Spin-offs"
+            else -> "Specials / BTS"
+        }
+    }
+
+    val EXTRA_GROUP_ORDER = listOf(
+        "Manga",
+        "Light Novel",
+        "OVA / ONA",
+        "Specials / BTS",
+        "Side Stories / Spin-offs",
+        "Recaps",
+        "Music"
+    )
 
     private fun sortableDate(raw: String): String {
         val cleaned = raw.trim()

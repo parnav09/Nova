@@ -46,11 +46,17 @@ object SeasonPartConsolidator {
             val siblingCount = countsBySeason[season.seasonNumber] ?: 1
             if (siblingCount <= 1) {
                 // Standalone season — never show a stray "P1" / "Part 1" badge
-                var cleanLabel = "S${season.seasonNumber}"
+                val explicitCour = season.courNumber?.takeIf { it >= 1 }
+                    ?: Regex("(?i)\\bcour\\s*(\\d{1,2})\\b").find(season.title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                var cleanLabel = if (explicitCour != null && explicitCour >= 2) {
+                    "Season ${season.seasonNumber} · Cour $explicitCour"
+                } else {
+                    "Season ${season.seasonNumber}"
+                }
                 if (cleanLabel in usedLabels) {
                     var dup = 2
-                    while ("S${season.seasonNumber} P$dup" in usedLabels) dup++
-                    cleanLabel = "S${season.seasonNumber} P$dup"
+                    while ("Season ${season.seasonNumber} · Part $dup" in usedLabels) dup++
+                    cleanLabel = "Season ${season.seasonNumber} · Part $dup"
                 }
                 usedLabels.add(cleanLabel)
                 val cleanedTitle = if (!season.isUpcoming && !season.airingStatus.equals("airing", ignoreCase = true)) {
@@ -65,18 +71,27 @@ object SeasonPartConsolidator {
                 )
             } else {
                 // Genuine split-cour with 2+ siblings in the same parent season:
-                // First cour stays cleanly "S{N}" (no noisy P1), continuations are "S{N} P2", "S{N} P3", ...
-                var part = season.partNumber?.takeIf { it >= 2 }
-                    ?: FranchiseSeasonEngine.extractPartNumber(season.title)?.takeIf { it >= 2 }
+                val explicitCour = season.courNumber?.takeIf { it >= 1 }
+                    ?: Regex("(?i)\\bcour\\s*(\\d{1,2})\\b").find(season.title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                var part = season.partNumber?.takeIf { it >= 1 }
+                    ?: FranchiseSeasonEngine.extractPartNumber(season.title)?.takeIf { it >= 1 }
                     ?: 1
-                var label = if (part >= 2) "S${season.seasonNumber} P$part" else "S${season.seasonNumber}"
+                var label = if (explicitCour != null) {
+                    "Season ${season.seasonNumber} · Cour $explicitCour"
+                } else {
+                    "Season ${season.seasonNumber} · Part $part"
+                }
                 while (label in usedLabels) {
                     part += 1
-                    label = "S${season.seasonNumber} P$part"
+                    label = if (explicitCour != null) {
+                        "Season ${season.seasonNumber} · Cour $part"
+                    } else {
+                        "Season ${season.seasonNumber} · Part $part"
+                    }
                 }
                 usedLabels.add(label)
                 season.copy(
-                    partNumber = part.takeIf { it >= 2 },
+                    partNumber = part,
                     label = label
                 )
             }
@@ -120,20 +135,36 @@ object SeasonPartConsolidator {
     }
 
     /**
-     * Builds a concise season meta label for UI season selector chips.
-     * Avoids misleading "Part 1" on completed standalone seasons.
+     * Builds a concise, explicit season meta label showing count + release state + optional Volume group.
+     * Examples: "12 ep · Finished", "13 ep · Airing", "Vol. 1–2 · 9 ep · Finished", "Upcoming · 2027".
      */
     fun formatSeasonChipMeta(
         season: UnifiedSeasonInfo,
         allSeasons: List<UnifiedSeasonInfo>
     ): String {
-        val hasSiblings = allSeasons.count { it.seasonNumber == season.seasonNumber } > 1
-        return when {
-            season.isUpcoming -> "Upcoming"
-            season.episodeCount != null && season.episodeCount > 0 -> "${season.episodeCount} ep"
-            season.year.isNotBlank() -> season.year
-            hasSiblings && season.partNumber != null -> "Part ${season.partNumber}"
-            else -> "Season ${season.seasonNumber}"
+        val statusLabel = when {
+            season.isUpcoming || season.airingStatus.equals("upcoming", ignoreCase = true) -> "Upcoming"
+            season.airingStatus.equals("airing", ignoreCase = true) -> "Airing"
+            season.airingStatus.equals("hiatus", ignoreCase = true) -> "Hiatus"
+            season.airingStatus.equals("finished", ignoreCase = true) -> "Finished"
+            else -> ""
+        }
+        val parts = mutableListOf<String>()
+        season.partGroupLabel?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        if (season.episodeCount != null && season.episodeCount > 0 && !season.isUpcoming) {
+            parts.add("${season.episodeCount} ep")
+        }
+        if (statusLabel.isNotBlank()) {
+            parts.add(statusLabel)
+        } else if (season.year.isNotBlank() && parts.isEmpty()) {
+            parts.add(season.year)
+        }
+        if (season.isUpcoming && season.year.isNotBlank()) {
+            parts.add(season.year)
+        }
+        return parts.joinToString(" · ").ifBlank {
+            val hasSiblings = allSeasons.count { it.seasonNumber == season.seasonNumber } > 1
+            if (hasSiblings && season.partNumber != null) "Part ${season.partNumber}" else "Season ${season.seasonNumber}"
         }
     }
 }

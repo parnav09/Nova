@@ -41,7 +41,9 @@ object BulkImportDraftStore {
         val runtimeMin: Int?,
         val releaseDate: String,
         val seasonCount: Int?,
-        val confidence: Float
+        val confidence: Float,
+        val relationKeys: List<String> = emptyList(),
+        val collectionName: String? = null
     )
 
     data class SlimDraftItemSnapshot(
@@ -57,7 +59,8 @@ object BulkImportDraftStore {
         val selectedSeasons: List<Int>,
         val hintBadge: String?,
         val candidates: List<SlimCandidateSnapshot>,
-        val alreadyInVaultItemId: String? = null
+        val alreadyInVaultItemId: String? = null,
+        val contentRuleTag: String? = null
     )
 
     data class BulkDraftPayload(
@@ -65,7 +68,8 @@ object BulkImportDraftStore {
         val updatedAtMs: Long,
         val rawPastedText: String,
         val voiceChips: List<String>,
-        val items: List<SlimDraftItemSnapshot>
+        val items: List<SlimDraftItemSnapshot>,
+        val ruleOverrides: Map<String, Boolean> = emptyMap()
     ) {
         val hasMeaningfulContent: Boolean
             get() = rawPastedText.isNotBlank() || voiceChips.isNotEmpty() || items.isNotEmpty()
@@ -173,6 +177,11 @@ object BulkImportDraftStore {
         root.put("updatedAtMs", payload.updatedAtMs)
         root.put("rawPastedText", payload.rawPastedText)
         root.put("voiceChips", JSONArray().apply { payload.voiceChips.forEach { put(it) } })
+        if (payload.ruleOverrides.isNotEmpty()) {
+            root.put("ruleOverrides", JSONObject().apply {
+                payload.ruleOverrides.forEach { (k, v) -> put(k, v) }
+            })
+        }
         root.put("items", JSONArray().apply {
             payload.items.forEach { item ->
                 put(JSONObject().apply {
@@ -188,6 +197,9 @@ object BulkImportDraftStore {
                     put("selectedSeasons", JSONArray().apply { item.selectedSeasons.forEach { put(it) } })
                     put("hintBadge", item.hintBadge ?: JSONObject.NULL)
                     put("alreadyInVaultItemId", item.alreadyInVaultItemId ?: JSONObject.NULL)
+                    if (!item.contentRuleTag.isNullOrBlank()) {
+                        put("contentRuleTag", item.contentRuleTag)
+                    }
                     put("candidates", JSONArray().apply {
                         item.candidates.take(MAX_CANDIDATES_PER_ITEM).forEach { c ->
                             put(JSONObject().apply {
@@ -207,6 +219,12 @@ object BulkImportDraftStore {
                                 put("releaseDate", c.releaseDate)
                                 put("seasonCount", c.seasonCount ?: JSONObject.NULL)
                                 put("confidence", c.confidence.toDouble())
+                                if (c.relationKeys.isNotEmpty()) {
+                                    put("relationKeys", JSONArray().apply { c.relationKeys.forEach { put(it) } })
+                                }
+                                if (!c.collectionName.isNullOrBlank()) {
+                                    put("collectionName", c.collectionName)
+                                }
                             })
                         }
                     })
@@ -249,7 +267,11 @@ object BulkImportDraftStore {
                         runtimeMin = c.optInt("runtimeMin", -1).takeIf { it > 0 && !c.isNull("runtimeMin") },
                         releaseDate = c.optString("releaseDate", ""),
                         seasonCount = c.optInt("seasonCount", -1).takeIf { it > 0 && !c.isNull("seasonCount") },
-                        confidence = c.optDouble("confidence", 0.0).toFloat()
+                        confidence = c.optDouble("confidence", 0.0).toFloat(),
+                        relationKeys = c.optJSONArray("relationKeys")?.let { arr ->
+                            List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
+                        }.orEmpty(),
+                        collectionName = c.optString("collectionName").takeIf { it.isNotBlank() && it != "null" }
                     )
                 }
                 items += SlimDraftItemSnapshot(
@@ -265,15 +287,26 @@ object BulkImportDraftStore {
                     selectedSeasons = seasons.ifEmpty { listOf(1) },
                     hintBadge = obj.optString("hintBadge").takeIf { it.isNotBlank() && it != "null" },
                     candidates = cands,
-                    alreadyInVaultItemId = obj.optString("alreadyInVaultItemId").takeIf { it.isNotBlank() && it != "null" }
+                    alreadyInVaultItemId = obj.optString("alreadyInVaultItemId").takeIf { it.isNotBlank() && it != "null" },
+                    contentRuleTag = obj.optString("contentRuleTag").takeIf { it.isNotBlank() && it != "null" }
                 )
+            }
+            val ruleOverrides = buildMap<String, Boolean> {
+                root.optJSONObject("ruleOverrides")?.let { ro ->
+                    val keys = ro.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        put(k, ro.optBoolean(k, false))
+                    }
+                }
             }
             BulkDraftPayload(
                 schemaVersion = version,
                 updatedAtMs = root.optLong("updatedAtMs", 0L),
                 rawPastedText = root.optString("rawPastedText", ""),
                 voiceChips = chips,
-                items = items
+                items = items,
+                ruleOverrides = ruleOverrides
             )
         }.getOrNull()
     }

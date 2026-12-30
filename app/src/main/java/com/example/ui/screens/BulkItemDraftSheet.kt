@@ -78,24 +78,12 @@ import com.example.ui.components.SmartDraftStatusChip
 import com.example.ui.components.SmartMovieRuntimeControl
 import com.example.ui.components.SmartThreePillStatusBar
 import com.example.ui.components.releaseChipTone
+import com.example.ui.design.BulkObsidianTokens
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
-import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.ChampagneGoldSoft
-import com.example.ui.theme.CompletedMint
-import com.example.ui.theme.GlassBorder
-import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
-import com.example.ui.theme.Onyx
-import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
-import com.example.ui.theme.PureWhite
-import com.example.ui.theme.ScrimModal
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VoidBlack
-import com.example.ui.theme.WatchlistGold
 
 /**
  * Bulk draft drawer with:
@@ -208,7 +196,7 @@ fun BulkItemDraftSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ScrimModal)
+            .background(BulkObsidianTokens.Scrim)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -290,7 +278,7 @@ fun BulkItemDraftSheet(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp,
                                 lineHeight = 20.sp,
-                                color = PureWhite,
+                                color = BulkObsidianTokens.TextPrimary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -298,18 +286,18 @@ fun BulkItemDraftSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                SmartDraftStatusChip(label = effectiveKind.label, tone = ChampagneGold)
+                                SmartDraftStatusChip(label = effectiveKind.label, tone = BulkObsidianTokens.AccentIvory)
                                 if (chipLabel.isNotBlank()) {
-                                    SmartDraftStatusChip(label = chipLabel, tone = chipTone)
+                                    SmartDraftStatusChip(label = chipLabel, tone = BulkObsidianTokens.StatusSlate.takeIf { currentDraft.effectiveIsUnreleased } ?: BulkObsidianTokens.StatusSage.takeIf { chipLabel.equals("Finished", true) || chipLabel.equals("Completed", true) } ?: BulkObsidianTokens.StatusLinen)
                                 }
                                 if (activeAlreadyInVaultId != null) {
-                                    SmartDraftStatusChip(label = "In Vault", tone = CompletedMint)
+                                    SmartDraftStatusChip(label = "In Vault", tone = BulkObsidianTokens.StatusSage)
                                 }
                             }
                         }
                     }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = TextSecondary)
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = BulkObsidianTokens.TextSecondary)
                     }
                 }
 
@@ -329,10 +317,10 @@ fun BulkItemDraftSheet(
                                 selectedFilterKind = null
                             },
                             shape = RoundedCornerShape(999.dp),
-                            color = if (allSelected) ChampagneGoldSoft else OnyxRaised,
+                            color = if (allSelected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
                             border = BorderStroke(
                                 1.dp,
-                                if (allSelected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
+                                if (allSelected) BulkObsidianTokens.BorderActive else BulkObsidianTokens.BorderHairline
                             ),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -344,7 +332,7 @@ fun BulkItemDraftSheet(
                             ) {
                                 Text(
                                     text = "All",
-                                    color = if (allSelected) ChampagneGold else TextSecondary,
+                                    color = if (allSelected) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextSecondary,
                                     fontSize = 12.sp,
                                     fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1
@@ -371,10 +359,10 @@ fun BulkItemDraftSheet(
                                     }
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (isSelected) ChampagneGoldSoft else OnyxRaised,
+                                color = if (isSelected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (isSelected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
+                                    if (isSelected) BulkObsidianTokens.BorderActive else BulkObsidianTokens.BorderHairline
                                 ),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
@@ -391,12 +379,12 @@ fun BulkItemDraftSheet(
                                             modifier = Modifier
                                                 .size(5.dp)
                                                 .clip(CircleShape)
-                                                .background(if (isSelected) ChampagneGold else CompletedMint)
+                                                .background(if (isSelected) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.StatusSage)
                                         )
                                     }
                                     Text(
                                         text = if (availCount > 1) "${kind.label} · $availCount" else kind.label,
-                                        color = if (isSelected) ChampagneGold else TextSecondary,
+                                        color = if (isSelected) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextSecondary,
                                         fontSize = 12.sp,
                                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1
@@ -414,12 +402,12 @@ fun BulkItemDraftSheet(
                         ) {
                             CircularProgressIndicator(
                                 strokeWidth = 1.5.dp,
-                                color = ChampagneGold,
+                                color = BulkObsidianTokens.AccentIvory,
                                 modifier = Modifier.size(12.dp)
                             )
                             Text(
                                 text = "Checking other formats for $baseFranchiseTitle…",
-                                color = TextTertiary,
+                                color = BulkObsidianTokens.TextMuted,
                                 fontSize = 11.sp
                             )
                         }
@@ -443,8 +431,8 @@ fun BulkItemDraftSheet(
                 if (viewingEmpty) {
                     Surface(
                         shape = RoundedCornerShape(18.dp),
-                        color = Onyx,
-                        border = BorderStroke(1.dp, GlassBorder),
+                        color = BulkObsidianTokens.SurfaceElevated,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("bulk_empty_format_card")
@@ -456,13 +444,13 @@ fun BulkItemDraftSheet(
                         ) {
                             Text(
                                 text = "No ${selectedFilterKind?.label.orEmpty()} found for $baseFranchiseTitle",
-                                color = PureWhite,
+                                color = BulkObsidianTokens.TextPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
                                 text = "Switch back to an available format dot to keep editing this match.",
-                                color = TextTertiary,
+                                color = BulkObsidianTokens.TextMuted,
                                 fontSize = 12.sp
                             )
                         }
@@ -471,8 +459,8 @@ fun BulkItemDraftSheet(
                     // Shared 3-pill status bar + decoupled media-specific progress controls
                     Surface(
                         shape = RoundedCornerShape(18.dp),
-                        color = Onyx,
-                        border = BorderStroke(1.dp, GlassBorder),
+                        color = BulkObsidianTokens.SurfaceElevated,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -558,7 +546,7 @@ fun BulkItemDraftSheet(
                             if (!noticeText.isNullOrBlank()) {
                                 Text(
                                     text = noticeText!!,
-                                    color = ChampagneGold,
+                                    color = BulkObsidianTokens.AccentIvory,
                                     fontSize = 11.5.sp
                                 )
                             }
@@ -580,7 +568,7 @@ fun BulkItemDraftSheet(
                         ) {
                             Text(
                                 text = "Season",
-                                color = TextSecondary,
+                                color = BulkObsidianTokens.TextSecondary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
@@ -598,7 +586,7 @@ fun BulkItemDraftSheet(
                                             append("Upcoming")
                                         }
                                     },
-                                    color = if (opt.isUnreleased) WatchlistGold else TextTertiary,
+                                    color = if (opt.isUnreleased) BulkObsidianTokens.StatusSlate else BulkObsidianTokens.TextMuted,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -632,16 +620,16 @@ fun BulkItemDraftSheet(
                                     },
                                     shape = RoundedCornerShape(999.dp),
                                     color = when {
-                                        isActive && isLocked -> WatchlistGold.copy(alpha = 0.14f)
-                                        isActive -> ChampagneGoldSoft
-                                        else -> OnyxRaised
+                                        isActive && isLocked -> BulkObsidianTokens.StatusSlateSoft
+                                        isActive -> BulkObsidianTokens.AccentIvorySoft
+                                        else -> BulkObsidianTokens.SurfaceSubtle
                                     },
                                     border = BorderStroke(
                                         1.dp,
                                         when {
-                                            isActive && isLocked -> WatchlistGold.copy(alpha = 0.65f)
-                                            isActive -> ChampagneGold.copy(alpha = 0.65f)
-                                            else -> GlassBorder
+                                            isActive && isLocked -> BulkObsidianTokens.StatusSlate.copy(alpha = 0.65f)
+                                            isActive -> BulkObsidianTokens.BorderActive
+                                            else -> BulkObsidianTokens.BorderHairline
                                         }
                                     ),
                                     modifier = Modifier
@@ -658,17 +646,17 @@ fun BulkItemDraftSheet(
                                             Icon(
                                                 imageVector = Icons.Rounded.Lock,
                                                 contentDescription = "Upcoming locked",
-                                                tint = WatchlistGold,
+                                                tint = BulkObsidianTokens.StatusSlate,
                                                 modifier = Modifier.size(12.dp)
                                             )
                                         }
                                         Text(
                                             text = if (isLocked) "${opt.label} · Upcoming" else opt.label,
                                             color = when {
-                                                isLocked -> WatchlistGold
-                                                isActive -> ChampagneGold
-                                                isAlready -> CompletedMint
-                                                else -> TextSecondary
+                                                isLocked -> BulkObsidianTokens.StatusSlate
+                                                isActive -> BulkObsidianTokens.AccentIvory
+                                                isAlready -> BulkObsidianTokens.StatusSage
+                                                else -> BulkObsidianTokens.TextSecondary
                                             },
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -689,8 +677,8 @@ fun BulkItemDraftSheet(
                                     onAddSiblingSeason(otherSeason)
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                color = GlassFillBright,
-                                border = BorderStroke(1.dp, GlassBorder),
+                                color = BulkObsidianTokens.SurfaceSubtle,
+                                border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("bulk_add_another_season_button")
@@ -703,12 +691,12 @@ fun BulkItemDraftSheet(
                                     Icon(
                                         imageVector = Icons.Rounded.Add,
                                         contentDescription = null,
-                                        tint = ChampagneGold,
+                                        tint = BulkObsidianTokens.AccentIvory,
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
                                         text = "Add ${otherSeason.label} as separate card",
-                                        color = PureWhite,
+                                        color = BulkObsidianTokens.TextPrimary,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -739,20 +727,19 @@ fun BulkItemDraftSheet(
                     enabled = canSave,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ChampagneGold,
-                        contentColor = VoidBlack,
-                        disabledContainerColor = GlassFillBright,
-                        disabledContentColor = TextTertiary
+                        containerColor = BulkObsidianTokens.AccentIvory,
+                        contentColor = BulkObsidianTokens.OnAccentInk,
+                        disabledContainerColor = BulkObsidianTokens.SurfaceSubtle,
+                        disabledContentColor = BulkObsidianTokens.TextMuted
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 52.dp)
                         .testTag("bulk_drawer_apply_button")
                 ) {
-                    // Explicit color overrides NovaTypography.labelLarge's hardcoded TextPrimary!
                     Text(
                         text = if (isViewingEmptyFormat) "No Match Selected" else "Save Draft Changes",
-                        color = if (canSave) VoidBlack else TextTertiary,
+                        color = if (canSave) BulkObsidianTokens.OnAccentInk else BulkObsidianTokens.TextMuted,
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )

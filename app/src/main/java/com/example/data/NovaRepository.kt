@@ -3829,11 +3829,15 @@ class NovaRepository(
         width: Int,
         seasonNumber: Int? = null
     ): ProviderResult<UnifiedMediaDetails> {
-        val seasonSuffix = if (source == "tmdb" && seasonNumber != null && seasonNumber > 0) ":s$seasonNumber" else ""
-        val cacheKey = "details:$source:$providerId$seasonSuffix"
+        val baseId = if (source == "tmdb" && mediaType != "movie") providerId.substringBefore("-s") else providerId
+        val parsedSeason = seasonNumber ?: if (source == "tmdb" && mediaType != "movie" && providerId.contains("-s")) {
+            providerId.substringAfter("-s", "").toIntOrNull()
+        } else null
+        val seasonSuffix = if (source == "tmdb" && parsedSeason != null && parsedSeason > 0) ":s$parsedSeason" else ""
+        val cacheKey = "details:$source:$baseId$seasonSuffix"
         return singleFlight.run(cacheKey) {
             val rawResult = when (source) {
-                "tmdb" -> tmdb.fetchDetails(providerId, mediaType, width, seasonNumber = seasonNumber)
+                "tmdb" -> tmdb.fetchDetails(baseId, mediaType, width, seasonNumber = parsedSeason)
                 else -> aniList.fetchDetails(providerId)
             }
             if (rawResult is ProviderResult.Success) {

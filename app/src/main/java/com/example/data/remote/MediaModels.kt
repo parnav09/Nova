@@ -37,8 +37,24 @@ data class UnifiedMediaSummary(
     val popularity: Double? = null,
     val voteCount: Int? = null,
     val belongsToCollectionId: String? = null,
+    val collectionName: String? = null,
     val productionCompanyIds: Set<Int> = emptySet(),
-    val releaseStatusLabel: String? = null // e.g., "SCHEDULED", "IN PRODUCTION", "POST PRODUCTION", "ANNOUNCED", "RUMORED"
+    val releaseStatusLabel: String? = null, // e.g., "SCHEDULED", "IN PRODUCTION", "POST PRODUCTION", "ANNOUNCED", "RUMORED"
+    val relationHints: List<UnifiedRelationHint> = emptyList()
+)
+
+/**
+ * Lightweight franchise link captured directly inside Stage 1 search responses
+ * (zero extra API calls; used by isolated Bulk Import stacking).
+ */
+data class UnifiedRelationHint(
+    val relationType: String,
+    val targetSource: String,
+    val targetProviderId: String,
+    val targetFormat: String? = null,
+    val targetMediaType: String = "",
+    val targetTitle: String = "",
+    val targetStatus: String = "unknown"
 )
 
 data class UnifiedSeasonInfo(
@@ -63,7 +79,8 @@ data class UnifiedSeasonInfo(
     val episodeCountStatus: String? = null,
     val verifiedAiredCount: Int? = null,
     val scheduledUpcomingCount: Int? = null,
-    val releaseEligibilityState: String? = null
+    val releaseEligibilityState: String? = null,
+    val partGroupLabel: String? = null // e.g., "Vol. 1 / Vol. 2" from lazy Stage 2 TMDB episode_groups
 )
 
 data class UnifiedSection(

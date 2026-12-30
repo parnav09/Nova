@@ -1427,6 +1427,7 @@ private fun PlusSheetHost(
     val plusSearchCompletedQuery by viewModel.plusSearchCompletedQuery.collectAsStateWithLifecycle()
     val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
     val bulkScanState by viewModel.bulkScanState.collectAsStateWithLifecycle()
+    val bulkBlueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
     val bulkAvailableDraft by viewModel.bulkAvailableDraft.collectAsStateWithLifecycle()
     val bulkCommitBanner by viewModel.bulkCommitBanner.collectAsStateWithLifecycle()
     val editingEntity = plusSheet.editingItemId?.let { id -> activeItems.firstOrNull { it.id == id } }
@@ -1487,6 +1488,13 @@ private fun PlusSheetHost(
         onBulkUndoCommit = viewModel::undoLastBulkCommit,
         onBulkRedoCommit = viewModel::redoLastBulkCommit,
         onBulkDismissBanner = viewModel::dismissBulkCommitBanner,
+        bulkBlueprintCatalog = bulkBlueprintCatalog,
+        onBulkToggleStackSelected = viewModel::toggleBulkStackSelected,
+        onBulkToggleContentRule = viewModel::toggleBulkContentRule,
+        onBulkResetContentRules = viewModel::resetBulkContentRules,
+        onBulkSelectAllInShows = viewModel::selectAllBulkInShows,
+        onBulkSelectVerifiedInShows = viewModel::selectVerifiedBulkInShows,
+        onBulkDismissDeltaToast = viewModel::dismissBulkDeltaToast,
         sheetModifier = sheetModifier
     )
 }

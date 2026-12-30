@@ -306,6 +306,18 @@ class AniListClient(
                   startDate { year month day }
                   nextAiringEpisode { airingAt episode }
                   studios(isMain: true) { nodes { name } }
+                  relations {
+                    edges {
+                      relationType
+                      node {
+                        id
+                        type
+                        format
+                        status
+                        title { romaji english }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1065,6 +1077,39 @@ class AniListClient(
             FranchiseSeasonEngine.franchiseKey(displayTitle)
         } else null
 
+        val relationHints = buildList {
+            m.optJSONObject("relations")?.optJSONArray("edges")?.let { edges ->
+                for (i in 0 until edges.length().coerceAtMost(24)) {
+                    val edge = edges.optJSONObject(i) ?: continue
+                    val relType = edge.optString("relationType", "").trim().uppercase()
+                    val node = edge.optJSONObject("node") ?: continue
+                    val targetId = node.optInt("id", 0).takeIf { it > 0 }?.toString() ?: continue
+                    val nodeTitleObj = node.optJSONObject("title")
+                    val nodeTitle = nodeTitleObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
+                        ?: nodeTitleObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
+                        ?: ""
+                    val nodeStatus = when (node.optString("status", "").uppercase()) {
+                        "RELEASING" -> "airing"
+                        "FINISHED" -> "finished"
+                        "NOT_YET_RELEASED" -> "upcoming"
+                        "HIATUS" -> "hiatus"
+                        else -> "unknown"
+                    }
+                    add(
+                        UnifiedRelationHint(
+                            relationType = relType,
+                            targetSource = "anilist",
+                            targetProviderId = targetId,
+                            targetFormat = node.optString("format", "").takeIf { it.isNotBlank() && it != "null" }?.uppercase(),
+                            targetMediaType = node.optString("type", "").lowercase(),
+                            targetTitle = NovaTextUtils.sanitizePlainText(nodeTitle),
+                            targetStatus = nodeStatus
+                        )
+                    )
+                }
+            }
+        }
+
         return UnifiedMediaSummary(
             source = "anilist",
             providerId = m.optInt("id").toString(),
@@ -1095,7 +1140,8 @@ class AniListClient(
             englishTitle = english?.let(NovaTextUtils::sanitizePlainText),
             romajiTitle = romaji?.let(NovaTextUtils::sanitizePlainText),
             popularity = if (m.isNull("popularity")) null else m.optDouble("popularity", 0.0).takeIf { it > 0.0 },
-            voteCount = if (m.isNull("favourites")) null else m.optInt("favourites", 0).takeIf { it >= 0 }
+            voteCount = if (m.isNull("favourites")) null else m.optInt("favourites", 0).takeIf { it >= 0 },
+            relationHints = relationHints
         )
     }
 
@@ -1954,6 +2000,10 @@ class TmdbClient(
                 return@withContext ProviderResult.Error("api_limit", "TMDB resting (${cooldownRemainingSeconds()}s)", 429)
             }
             val pathType = if (mediaType == "movie") "movie" else "tv"
+            val baseProviderId = if (!pathType.equals("movie")) providerId.substringBefore("-s") else providerId
+            val effectiveSeasonNumber = seasonNumber ?: if (!pathType.equals("movie") && providerId.contains("-s")) {
+                providerId.substringAfter("-s", "").toIntOrNull()
+            } else null
             val backoff = longArrayOf(0L, 650L, 1600L)
             var lastError: ProviderResult.Error? = null
 
@@ -1961,8 +2011,8 @@ class TmdbClient(
                 if (backoff[attempt] > 0) delay(backoff[attempt])
                 rateLimiter.awaitSlot()
                 try {
-                    val appendParam = if (pathType == "movie") "credits,alternative_titles" else "credits,aggregate_credits,alternative_titles"
-                    val request = buildRequest("/$pathType/$providerId?language=en-US&append_to_response=$appendParam")
+                    val appendParam = if (pathType == "movie") "credits,alternative_titles" else "credits,aggregate_credits,alternative_titles,episode_groups"
+                    val request = buildRequest("/$pathType/$baseProviderId?language=en-US&append_to_response=$appendParam")
                     httpClient.newCall(request).awaitResponse().use { res ->
                         if (res.code == 401 || res.code == 403) {
                             return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
@@ -2050,11 +2100,11 @@ class TmdbClient(
                             }
                         }
                         val verifiedCast = run {
-                            val resolvedCast = if (!isMovie && seasonNumber != null && seasonNumber > 0) {
+                            val resolvedCast = if (!isMovie && effectiveSeasonNumber != null && effectiveSeasonNumber > 0) {
                                 val epLabelsById = cast
                                     .filter { it.id.isNotBlank() && it.secondaryLabel.isNotBlank() }
                                     .associate { it.id to it.secondaryLabel }
-                                val seasonCast = fetchSeasonCreditsOrEmpty(providerId, seasonNumber, epLabelsById)
+                                val seasonCast = fetchSeasonCreditsOrEmpty(baseProviderId, effectiveSeasonNumber, epLabelsById)
                                 if (seasonCast.isNotEmpty()) seasonCast else cast
                             } else {
                                 cast
@@ -2088,9 +2138,31 @@ class TmdbClient(
                         val isShowReturning = rawStatusForSeasons.contains("returning") || nextEpObj != null
                         val todayUtcIso = com.example.domain.ReleaseEligibilityResolver.formatUtcIsoDate()
 
-                        val seasons = mutableListOf<UnifiedSeasonInfo>()
+                        val volumeHintBySeason = mutableMapOf<Int, String>()
                         if (!isMovie) {
-                            val showMediaType = if (country.equals("KR", true)) "kdrama" else "series"
+                            o.optJSONObject("episode_groups")?.optJSONArray("results")?.let { groups ->
+                                for (gi in 0 until groups.length()) {
+                                    val grp = groups.optJSONObject(gi) ?: continue
+                                    val grpName = grp.optString("name", "").trim()
+                                    val grpCount = grp.optInt("group_count", 0)
+                                    val volMatch = Regex("(?i)\\bseason\\s*(\\d{1,2})\\b").find(grpName)
+                                    if (volMatch != null && grpCount >= 2 &&
+                                        (grpName.contains("vol", ignoreCase = true) || grpName.contains("part", ignoreCase = true))
+                                    ) {
+                                        val targetSn = volMatch.groupValues[1].toIntOrNull()
+                                        if (targetSn != null) {
+                                            volumeHintBySeason.putIfAbsent(targetSn, "Vol. 1–$grpCount")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val seasons = mutableListOf<UnifiedSeasonInfo>()
+                        val seasonOverviewByNum = mutableMapOf<Int, String>()
+                        val seasonAiredByNum = mutableMapOf<Int, Int>()
+                        val showMediaType = if (country.equals("KR", true)) "kdrama" else "series"
+                        if (!isMovie) {
                             val rawArr = o.optJSONArray("seasons")
                             val lastRegularSeasonNum = buildList {
                                 rawArr?.let { arr ->
@@ -2113,14 +2185,14 @@ class TmdbClient(
                                         airingAtUtcMs = null,
                                         airDateIso = airDate.ifBlank { null }
                                     )
-                                    // Verify exact episode-level aired count for active/latest/ongoing seasons (max ~2 lightweight calls)
                                     val shouldVerifySeason = sNum > 0 && releasedByClock != false && (
                                         (isShowReturning && sNum == lastRegularSeasonNum) ||
                                             sNum == nextEpSeason ||
-                                            sNum == lastEpSeason
+                                            sNum == lastEpSeason ||
+                                            sNum == effectiveSeasonNumber
                                         )
                                     val verifiedStats = if (shouldVerifySeason) {
-                                        fetchSeasonAiredStats(providerId, sNum, todayUtcIso)
+                                        fetchSeasonAiredStats(baseProviderId, sNum, todayUtcIso)
                                     } else null
                                     val effectiveAnnouncedTotal = verifiedStats?.second?.takeIf { it > 0 } ?: rawEpCount
                                     val verifiedAiredForSeason = when {
@@ -2129,6 +2201,8 @@ class TmdbClient(
                                         releasedByClock == false -> 0
                                         else -> null
                                     }
+                                    if (sOverview.isNotBlank()) seasonOverviewByNum[sNum] = NovaTextUtils.sanitizePlainText(sOverview)
+                                    if (verifiedAiredForSeason != null) seasonAiredByNum[sNum] = verifiedAiredForSeason
                                     val seasonIsOngoing = when {
                                         verifiedAiredForSeason == 0 -> false
                                         sNum == nextEpSeason -> true
@@ -2161,23 +2235,60 @@ class TmdbClient(
                                         nextAiringAtUtcMs = null,
                                         synopsis = sOverview
                                     )
+                                    val finalSeasonStatus = when {
+                                        resolved.isUpcoming -> "upcoming"
+                                        seasonIsOngoing -> "airing"
+                                        rawSeasonStatus == "hiatus" -> "hiatus"
+                                        else -> "finished"
+                                    }
+                                    val seasonPosterUrl = imageUrl(s.optString("poster_path"), 780)
+                                    val seasonScopedId = "$baseProviderId-s$sNum"
+                                    val seasonSummary = if (sNum > 0) {
+                                        UnifiedMediaSummary(
+                                            source = "tmdb",
+                                            providerId = seasonScopedId,
+                                            mediaType = showMediaType,
+                                            title = if (sName.equals("Season $sNum", ignoreCase = true)) {
+                                                "${NovaTextUtils.sanitizePlainText(title)} · Season $sNum"
+                                            } else {
+                                                "${NovaTextUtils.sanitizePlainText(title)} · $sName"
+                                            },
+                                            posterUrl = seasonPosterUrl ?: imageUrl(o.optString("poster_path"), posterWidth),
+                                            backdropUrl = imageUrl(o.optString("backdrop_path"), 1280, isBackdrop = true),
+                                            totalEpisodes = resolved.safeTotalEpisodes,
+                                            runtimeMin = runtime,
+                                            providerFormat = "TV",
+                                            originCountry = country,
+                                            genres = genres,
+                                            airingStatus = finalSeasonStatus,
+                                            isOngoing = seasonIsOngoing,
+                                            releaseDate = airDate,
+                                            synopsis = NovaTextUtils.sanitizePlainText(sOverview),
+                                            seasonNumber = sNum,
+                                            seasonCount = lastRegularSeasonNum.takeIf { it > 1 },
+                                            isMultiSeason = lastRegularSeasonNum > 1,
+                                            englishTitle = NovaTextUtils.sanitizePlainText(title).takeIf { it.isNotBlank() }
+                                        )
+                                    } else null
                                     seasons.add(
                                         UnifiedSeasonInfo(
                                             seasonNumber = sNum,
                                             title = sName,
                                             episodeCount = resolved.safeTotalEpisodes,
-                                            providerId = "$providerId-s$sNum",
+                                            providerId = seasonScopedId,
                                             source = "tmdb",
-                                            airingStatus = when {
-                                                resolved.isUpcoming -> "upcoming"
-                                                seasonIsOngoing -> "airing"
-                                                rawSeasonStatus == "hiatus" -> "hiatus"
-                                                else -> "finished"
-                                            },
-                                            posterUrl = imageUrl(s.optString("poster_path"), 780),
+                                            airingStatus = finalSeasonStatus,
+                                            posterUrl = seasonPosterUrl,
                                             year = airDate.take(4),
                                             isUpcoming = resolved.isUpcoming,
-                                            isCurrent = if (lastEpSeason != null) sNum == lastEpSeason else sNum == 1,
+                                            isCurrent = if (effectiveSeasonNumber != null) {
+                                                sNum == effectiveSeasonNumber
+                                            } else if (lastEpSeason != null) {
+                                                sNum == lastEpSeason
+                                            } else {
+                                                sNum == 1
+                                            },
+                                            summary = seasonSummary,
                                             airDate = airDate,
                                             courNumber = resolved.courNumber,
                                             announcedTotalCours = resolved.announcedTotalCours,
@@ -2185,7 +2296,8 @@ class TmdbClient(
                                             episodeCountStatus = resolved.episodeCountStatus.wireValue,
                                             verifiedAiredCount = resolved.verifiedAiredCount,
                                             scheduledUpcomingCount = resolved.scheduledUpcomingCount,
-                                            releaseEligibilityState = resolved.releaseEligibilityState.wireValue
+                                            releaseEligibilityState = resolved.releaseEligibilityState.wireValue,
+                                            partGroupLabel = volumeHintBySeason[sNum]
                                         )
                                     )
                                 }
@@ -2216,7 +2328,7 @@ class TmdbClient(
                                     summary = UnifiedMediaSummary(
                                         source = "tmdb",
                                         providerId = sp.providerId,
-                                        mediaType = "series",
+                                        mediaType = showMediaType,
                                         title = sp.title,
                                         posterUrl = sp.posterUrl,
                                         totalEpisodes = sp.episodeCount,
@@ -2240,51 +2352,74 @@ class TmdbClient(
                             rawStatus = rawStatusStr,
                             releaseDate = rawReleaseDate
                         )
-                        val belongsToCollectionId = if (isMovie) {
-                            o.optJSONObject("belongs_to_collection")
-                                ?.optInt("id", 0)
-                                ?.takeIf { it > 0 }
-                                ?.toString()
-                        } else null
+                        val collectionObj = if (isMovie) o.optJSONObject("belongs_to_collection") else null
+                        val belongsToCollectionId = collectionObj
+                            ?.optInt("id", 0)
+                            ?.takeIf { it > 0 }
+                            ?.toString()
+                        val collectionName = collectionObj
+                            ?.optString("name", "")
+                            ?.takeIf { it.isNotBlank() && it != "null" }
                         val totalSeasons = if (isMovie) null else o.optInt("number_of_seasons", 0).takeIf { it > 0 } ?: regularSeasons.size.takeIf { it > 0 }
+                        val activeSeasonInfo = if (!isMovie && effectiveSeasonNumber != null && effectiveSeasonNumber > 0) {
+                            regularSeasons.firstOrNull { it.seasonNumber == effectiveSeasonNumber }
+                        } else null
+                        val activeSeasonOverview = activeSeasonInfo?.let { seasonOverviewByNum[it.seasonNumber] }?.takeIf { it.isNotBlank() }
+                        val effectiveSynopsis = activeSeasonOverview ?: fullSynopsis
+                        val effectiveTitle = if (activeSeasonInfo != null && activeSeasonInfo.title.isNotBlank()) {
+                            if (activeSeasonInfo.title.equals("Season ${activeSeasonInfo.seasonNumber}", ignoreCase = true)) {
+                                "${NovaTextUtils.sanitizePlainText(title)} · ${activeSeasonInfo.label}"
+                            } else {
+                                "${NovaTextUtils.sanitizePlainText(title)} · ${activeSeasonInfo.title}"
+                            }
+                        } else {
+                            NovaTextUtils.sanitizePlainText(title)
+                        }
                         val summary = UnifiedMediaSummary(
                             source = "tmdb",
-                            providerId = providerId,
+                            providerId = if (activeSeasonInfo != null) "$baseProviderId-s${activeSeasonInfo.seasonNumber}" else baseProviderId,
                             mediaType = resolvedMediaType,
-                            title = NovaTextUtils.sanitizePlainText(title),
+                            title = effectiveTitle,
                             altTitles = distinctAltTitles,
-                            posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 1200)),
+                            posterUrl = activeSeasonInfo?.posterUrl ?: imageUrl(o.optString("poster_path"), maxOf(posterWidth, 1200)),
                             backdropUrl = imageUrl(o.optString("backdrop_path"), 1400, isBackdrop = true),
                             publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
-                            totalEpisodes = if (resolvedMediaType == "movie") 1 else o.optInt("number_of_episodes", 0).takeIf { it > 0 },
+                            totalEpisodes = when {
+                                resolvedMediaType == "movie" -> 1
+                                activeSeasonInfo != null -> activeSeasonInfo.episodeCount
+                                else -> o.optInt("number_of_episodes", 0).takeIf { it > 0 }
+                            },
                             runtimeMin = runtime,
                             providerFormat = if (resolvedMediaType == "movie") "MOVIE" else "TV",
                             originCountry = country,
                             genres = genres,
-                            airingStatus = normStatus,
-                            isOngoing = normStatus == "airing",
-                            releaseDate = rawReleaseDate.takeIf { !it.equals("null", true) }.orEmpty(),
-                            synopsis = fullSynopsis,
+                            airingStatus = activeSeasonInfo?.airingStatus ?: normStatus,
+                            isOngoing = if (activeSeasonInfo != null) activeSeasonInfo.airingStatus == "airing" else normStatus == "airing",
+                            releaseDate = activeSeasonInfo?.airDate?.ifBlank { rawReleaseDate }.orEmpty().ifBlank { rawReleaseDate }.takeIf { !it.equals("null", true) }.orEmpty(),
+                            synopsis = effectiveSynopsis,
+                            seasonNumber = activeSeasonInfo?.seasonNumber,
                             seasonCount = totalSeasons,
                             isMultiSeason = (totalSeasons ?: 1) > 1,
                             englishTitle = NovaTextUtils.sanitizePlainText(title).takeIf { it.isNotBlank() },
                             belongsToCollectionId = belongsToCollectionId,
+                            collectionName = collectionName,
                             productionCompanyIds = productionCompanyIds,
-                            releaseStatusLabel = normStatusLabel
+                            releaseStatusLabel = if (activeSeasonInfo?.isUpcoming == true) "UPCOMING" else normStatusLabel
                         )
                         return@withContext ProviderResult.Success(
                             UnifiedMediaDetails(
                                 summary = summary,
-                                hook = NovaTextUtils.buildHook(fullSynopsis),
-                                fullSynopsis = fullSynopsis,
+                                hook = NovaTextUtils.buildHook(effectiveSynopsis),
+                                fullSynopsis = effectiveSynopsis,
                                 network = network,
                                 totalSeasons = totalSeasons,
+                                airedCount = activeSeasonInfo?.let { seasonAiredByNum[it.seasonNumber] ?: it.verifiedAiredCount },
                                 cast = verifiedCast,
-                                seasons = regularSeasons,
+                                seasons = if (isMovie) emptyList() else regularSeasons,
                                 extras = specialSeasonsExtras,
                                 belongsToCollectionId = belongsToCollectionId,
                                 productionCompanyIds = productionCompanyIds,
-                                releaseStatusLabel = normStatusLabel,
+                                releaseStatusLabel = summary.releaseStatusLabel,
                                 castFetchedComplete = castComplete
                             )
                         )

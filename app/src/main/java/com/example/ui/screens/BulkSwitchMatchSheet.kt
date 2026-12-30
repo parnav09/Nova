@@ -59,25 +59,12 @@ import com.example.domain.TrackingEngine
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftStatusChip
 import com.example.ui.components.releaseChipTone
+import com.example.ui.design.BulkObsidianTokens
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
-import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.ChampagneGoldSoft
-import com.example.ui.theme.CompletedMint
-import com.example.ui.theme.GlassBorder
-import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
-import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
-import com.example.ui.theme.PureWhite
-import com.example.ui.theme.ScrimModal
-import com.example.ui.theme.TextMeta
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VoidBlack
-import com.example.ui.theme.WatchlistGold
 
 private fun BulkCandidate.switchSelectionKey(): String = "${providerKey}:${mediaKind.name}"
 
@@ -134,7 +121,7 @@ fun BulkSwitchMatchSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ScrimModal)
+            .background(BulkObsidianTokens.Scrim)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -183,11 +170,11 @@ fun BulkSwitchMatchSheet(
                             fontFamily = OutfitFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 18.sp,
-                            color = PureWhite
+                            color = BulkObsidianTokens.TextPrimary
                         )
                         Text(
                             text = "Tap poster/title to preview · check one or more",
-                            color = TextTertiary,
+                            color = BulkObsidianTokens.TextMuted,
                             fontSize = 11.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -196,21 +183,21 @@ fun BulkSwitchMatchSheet(
                     if (item.candidates.isNotEmpty()) {
                         Text(
                             text = "${item.candidates.size} found",
-                            color = TextMeta,
+                            color = BulkObsidianTokens.TextMuted,
                             fontSize = 11.sp,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                             modifier = Modifier.padding(end = 4.dp)
                         )
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.testTag("bulk_switch_close")) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = TextSecondary)
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = BulkObsidianTokens.TextSecondary)
                     }
                 }
 
                 if (item.candidates.isEmpty()) {
                     Text(
                         text = "No alternate matches available for this line.",
-                        color = TextSecondary,
+                        color = BulkObsidianTokens.TextSecondary,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(vertical = 18.dp)
                     )
@@ -257,15 +244,15 @@ fun BulkSwitchMatchSheet(
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = when {
-                                    isChecked -> ChampagneGoldSoft
-                                    else -> OnyxRaised
+                                    isChecked -> BulkObsidianTokens.AccentIvorySoft
+                                    else -> BulkObsidianTokens.SurfaceSubtle
                                 },
                                 border = BorderStroke(
                                     1.dp,
                                     when {
-                                        isChecked -> ChampagneGold.copy(alpha = 0.65f)
-                                        isInVault -> CompletedMint.copy(alpha = 0.28f)
-                                        else -> GlassBorder
+                                        isChecked -> BulkObsidianTokens.BorderActive
+                                        isInVault -> BulkObsidianTokens.StatusSage.copy(alpha = 0.28f)
+                                        else -> BulkObsidianTokens.BorderHairline
                                     }
                                 ),
                                 modifier = Modifier
@@ -316,7 +303,7 @@ fun BulkSwitchMatchSheet(
                                         ) {
                                             Text(
                                                 text = cand.summary.title,
-                                                color = if (isChecked) PureWhite else TextPrimary,
+                                                color = if (isChecked) BulkObsidianTokens.TextPrimary else BulkObsidianTokens.TextPrimary.copy(alpha = 0.9f),
                                                 fontSize = 13.5.sp,
                                                 lineHeight = 17.sp,
                                                 fontWeight = FontWeight.SemiBold,
@@ -325,7 +312,7 @@ fun BulkSwitchMatchSheet(
                                             )
                                             Text(
                                                 text = meta,
-                                                color = TextMeta,
+                                                color = BulkObsidianTokens.TextMuted,
                                                 fontSize = 11.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
@@ -338,12 +325,12 @@ fun BulkSwitchMatchSheet(
                                                     Icon(
                                                         imageVector = Icons.Rounded.Lock,
                                                         contentDescription = "Locked to Plan",
-                                                        tint = WatchlistGold,
+                                                        tint = BulkObsidianTokens.StatusSlate,
                                                         modifier = Modifier.size(11.dp)
                                                     )
                                                     Text(
                                                         text = "Plan",
-                                                        color = WatchlistGold,
+                                                        color = BulkObsidianTokens.StatusSlate,
                                                         fontSize = 10.5.sp,
                                                         fontWeight = FontWeight.Medium
                                                     )
@@ -374,13 +361,13 @@ fun BulkSwitchMatchSheet(
                                                 .minimumInteractiveComponentSize()
                                                 .size(24.dp)
                                                 .clip(CircleShape)
-                                                .background(if (isChecked) ChampagneGold else Color.Transparent)
+                                                .background(if (isChecked) BulkObsidianTokens.AccentIvory else Color.Transparent)
                                                 .border(
                                                     1.5.dp,
                                                     when {
-                                                        isInVault -> CompletedMint.copy(alpha = 0.55f)
-                                                        isChecked -> ChampagneGold
-                                                        else -> TextSecondary.copy(alpha = 0.65f)
+                                                        isInVault -> BulkObsidianTokens.StatusSage.copy(alpha = 0.55f)
+                                                        isChecked -> BulkObsidianTokens.AccentIvory
+                                                        else -> BulkObsidianTokens.TextSecondary.copy(alpha = 0.65f)
                                                     },
                                                     CircleShape
                                                 ),
@@ -390,21 +377,26 @@ fun BulkSwitchMatchSheet(
                                                 isInVault -> Icon(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = "In Vault",
-                                                    tint = CompletedMint,
+                                                    tint = BulkObsidianTokens.StatusSage,
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                                 isChecked -> Icon(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = "Selected match",
-                                                    tint = VoidBlack,
+                                                    tint = BulkObsidianTokens.OnAccentInk,
                                                     modifier = Modifier.size(14.dp)
                                                 )
                                             }
                                         }
+                                        val mutedChipTone = when {
+                                            isUpcoming -> BulkObsidianTokens.StatusSlate
+                                            chipLabel.equals("Finished", true) || chipLabel.equals("Completed", true) -> BulkObsidianTokens.StatusSage
+                                            else -> BulkObsidianTokens.StatusLinen
+                                        }
                                         if (isInVault) {
-                                            SmartDraftStatusChip(label = "In Vault", tone = CompletedMint)
+                                            SmartDraftStatusChip(label = "In Vault", tone = BulkObsidianTokens.StatusSage)
                                         } else if (chipLabel.isNotBlank()) {
-                                            SmartDraftStatusChip(label = chipLabel, tone = chipTone)
+                                            SmartDraftStatusChip(label = chipLabel, tone = mutedChipTone)
                                         }
                                     }
                                 }
@@ -412,7 +404,7 @@ fun BulkSwitchMatchSheet(
                         }
                     }
 
-                    HorizontalDivider(color = GlassBorder, thickness = 0.75.dp)
+                    HorizontalDivider(color = BulkObsidianTokens.BorderHairline, thickness = 0.75.dp)
 
                     val selCount = selectedCandidates.size
                     val canAct = selCount > 0
@@ -436,7 +428,7 @@ fun BulkSwitchMatchSheet(
                             shape = RoundedCornerShape(999.dp),
                             border = BorderStroke(
                                 1.dp,
-                                if (canAct) ChampagneGold.copy(alpha = 0.52f) else GlassBorder
+                                if (canAct) BulkObsidianTokens.BorderActive else BulkObsidianTokens.BorderHairline
                             ),
                             modifier = Modifier
                                 .weight(0.44f)
@@ -446,12 +438,12 @@ fun BulkSwitchMatchSheet(
                             Icon(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = null,
-                                tint = if (canAct) ChampagneGold else TextTertiary,
+                                tint = if (canAct) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = if (canAct) "Add Now ($selCount)" else "Add Now",
-                                color = if (canAct) ChampagneGold else TextTertiary,
+                                color = if (canAct) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -474,10 +466,10 @@ fun BulkSwitchMatchSheet(
                             enabled = canAct,
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ChampagneGold,
-                                contentColor = VoidBlack,
-                                disabledContainerColor = GlassFillBright,
-                                disabledContentColor = TextTertiary
+                                containerColor = BulkObsidianTokens.AccentIvory,
+                                contentColor = BulkObsidianTokens.OnAccentInk,
+                                disabledContainerColor = BulkObsidianTokens.SurfaceSubtle,
+                                disabledContentColor = BulkObsidianTokens.TextMuted
                             ),
                             modifier = Modifier
                                 .weight(0.56f)
@@ -486,7 +478,7 @@ fun BulkSwitchMatchSheet(
                         ) {
                             Text(
                                 text = if (canAct) "Apply to Queue ($selCount)" else "Select Match",
-                                color = if (canAct) VoidBlack else TextTertiary,
+                                color = if (canAct) BulkObsidianTokens.OnAccentInk else BulkObsidianTokens.TextMuted,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,

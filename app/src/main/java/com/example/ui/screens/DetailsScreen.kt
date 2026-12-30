@@ -113,11 +113,11 @@ import com.example.ui.design.PulsingLiveDot
 import com.example.ui.design.SkeletonGloss
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.design.BulkObsidianTokens
+import com.example.ui.design.rememberNovaMotionProfile
 import com.example.ui.design.statusAccentColor
 import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.AlertDotRed
-import com.example.ui.theme.CompletedMint
-import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
@@ -129,7 +129,6 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
-import com.example.ui.theme.WatchlistGold
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -387,7 +386,7 @@ fun DetailsScreen(
                                         append(statusLabel)
                                     }
                                 },
-                                color = FrostCyan,
+                                color = BulkObsidianTokens.AccentIvory,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 1.4.sp
@@ -395,16 +394,16 @@ fun DetailsScreen(
                             if (publicRating != null && publicRating > 0f) {
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
-                                    color = Color(0xAA0A0A10),
-                                    border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.5f))
+                                    color = BulkObsidianTokens.SurfaceElevated.copy(alpha = 0.85f),
+                                    border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(12.dp))
-                                        Text(String.format("%.1f", publicRating), color = PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = BulkObsidianTokens.AccentIvory, modifier = Modifier.size(12.dp))
+                                        Text(String.format("%.1f", publicRating), color = BulkObsidianTokens.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -442,12 +441,54 @@ fun DetailsScreen(
                         .padding(start = 16.dp, end = 16.dp, top = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // Calm obsidian Upcoming preview lock banner (active for both previewed & tracked unreleased entries)
+                    if (isUnreleased) {
+                        val releaseDateText = (activeRemote?.summary?.releaseDate?.ifBlank { fallbackSummary?.releaseDate.orEmpty() }
+                            ?: fallbackSummary?.releaseDate.orEmpty())
+                            .takeIf { it.isNotBlank() && !it.equals("null", true) }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = BulkObsidianTokens.StatusSlateSoft,
+                            border = BorderStroke(1.dp, BulkObsidianTokens.StatusSlate.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("details_upcoming_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Upcoming locked preview",
+                                    tint = BulkObsidianTokens.StatusSlate,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (releaseDateText != null) "Upcoming · $releaseDateText" else "Upcoming · Release Date TBA",
+                                        color = BulkObsidianTokens.TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Progress steppers, Watching/Completed, and recaps stay locked until release.",
+                                        color = BulkObsidianTokens.TextSecondary,
+                                        fontSize = 11.sp,
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Progress Card (if tracked) — uniform obsidian glass surface, zero poster bleed, Edit strictly inside border
                     if (localItem != null) {
                         val displayStatus = if (isUnreleased) "watchlist" else localItem.status
                         val displayProgress = if (isUnreleased) 0 else localItem.primaryProgress
                         val displayMovieWatched = if (isUnreleased) 0 else localItem.watchedMinutes
-                        val accent = if (isUnreleased) WatchlistGold else statusAccentColor(displayStatus)
+                        val accent = if (isUnreleased) BulkObsidianTokens.StatusSlate else BulkObsidianTokens.AccentIvory
                         val remaining = if (isUnreleased) null else TrackingEngine.remainingCount(
                             displayProgress, resolvedPrimaryTotal, airedCount, localItem.isOngoing
                         )
@@ -511,8 +552,8 @@ fun DetailsScreen(
                                         )
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
-                                            color = CompletedMint.copy(alpha = 0.16f),
-                                            border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.5f))
+                                            color = BulkObsidianTokens.StatusSageSoft,
+                                            border = BorderStroke(1.dp, BulkObsidianTokens.StatusSage.copy(alpha = 0.45f))
                                         ) {
                                             Row(
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -522,12 +563,12 @@ fun DetailsScreen(
                                                 Icon(
                                                     Icons.Rounded.Check,
                                                     contentDescription = null,
-                                                    tint = CompletedMint,
+                                                    tint = BulkObsidianTokens.StatusSage,
                                                     modifier = Modifier.size(11.dp)
                                                 )
                                                 Text(
                                                     text = "In Vault",
-                                                    color = CompletedMint,
+                                                    color = BulkObsidianTokens.StatusSage,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1,
@@ -693,16 +734,16 @@ fun DetailsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = WatchlistGold, modifier = Modifier.size(13.dp))
+                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = BulkObsidianTokens.StatusSlate, modifier = Modifier.size(13.dp))
                                         Text(
                                             text = "${MediaTerminology.toastNotReleased(localItem.mediaType, isSeason = isSeasonContext)} Locked in Plan.",
-                                            color = WatchlistGold,
+                                            color = BulkObsidianTokens.StatusSlate,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                     }
                                 } else if (finishEstimate != null) {
-                                    Text(finishEstimate, color = CompletedMint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text(finishEstimate, color = BulkObsidianTokens.StatusSage, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
@@ -827,13 +868,13 @@ fun DetailsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Icon(Icons.Rounded.Book, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(22.dp))
+                                    Icon(Icons.Rounded.Book, contentDescription = null, tint = BulkObsidianTokens.AccentIvory, modifier = Modifier.size(22.dp))
                                     Column {
-                                        Text("Secret Notes Diary", color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("$resolvedNotesLimit private plain-text pages", color = TextSecondary, fontSize = 12.sp)
+                                        Text("Secret Notes Diary", color = BulkObsidianTokens.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("$resolvedNotesLimit private plain-text pages", color = BulkObsidianTokens.TextSecondary, fontSize = 12.sp)
                                     }
                                 }
-                                Text("Open", color = FrostCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Open", color = BulkObsidianTokens.AccentIvory, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -843,8 +884,101 @@ fun DetailsScreen(
                         SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
                     }
 
-                    // Multi-Season Selector (shows full unified chain from S1 with unique split-cour labels)
-                    if (activeRemote != null && activeRemote.seasons.size > 1) {
+                    // Movies NEVER show SEASONS — show Franchise / Collection row instead
+                    if (isMovie && activeRemote != null && activeRemote.relations.size > 1) {
+                        val colHeading = activeRemote.summary.collectionName?.takeIf { it.isNotBlank() } ?: "Franchise / Collection"
+                        val currentColKey = CanonicalMediaMatcher.canonicalKey(
+                            activeRemote.summary.source,
+                            activeRemote.summary.providerId
+                        )
+                        SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        colHeading.uppercase(),
+                                        color = BulkObsidianTokens.TextMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.4.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        "${activeRemote.relations.size} films",
+                                        color = BulkObsidianTokens.AccentIvory,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    items(
+                                        items = activeRemote.relations,
+                                        key = { "col_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
+                                    ) { rel ->
+                                        val isCurrentFilm = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId) == currentColKey
+                                        Column(
+                                            modifier = Modifier
+                                                .width(104.dp)
+                                                .clickable(enabled = !isCurrentFilm) {
+                                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                    onOpenRelation(rel.summary)
+                                                }
+                                                .testTag("collection_item_${rel.summary.providerId}"),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .then(
+                                                        if (isCurrentFilm) {
+                                                            Modifier.border(1.5.dp, BulkObsidianTokens.BorderActive, RoundedCornerShape(12.dp))
+                                                        } else {
+                                                            Modifier.border(1.dp, BulkObsidianTokens.BorderHairline, RoundedCornerShape(12.dp))
+                                                        }
+                                                    )
+                                            ) {
+                                                NovaPosterImage(
+                                                    title = rel.summary.title,
+                                                    posterUrlOrPath = rel.summary.posterUrl,
+                                                    accentHexA = rel.summary.accentHex,
+                                                    accentHexB = null,
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                            Text(
+                                                text = rel.summary.title,
+                                                color = if (isCurrentFilm) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isCurrentFilm) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 2,
+                                                lineHeight = 14.sp,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val filmYear = rel.summary.releaseDate.take(4)
+                                            if (filmYear.isNotBlank()) {
+                                                Text(
+                                                    text = if (isCurrentFilm) "$filmYear · Current" else filmYear,
+                                                    color = BulkObsidianTokens.TextSecondary,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-Season Selector (episodic ONLY — never shown on Movies)
+                    if (!isMovie && activeRemote != null && activeRemote.seasons.size > 1) {
                         val distinctSeasonCount = remember(activeRemote.seasons) {
                             activeRemote.seasons.map { it.seasonNumber }.toSet().size
                         }
@@ -861,20 +995,20 @@ fun DetailsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("SEASONS", color = TextTertiary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
-                                    Text(seasonCountLabel, color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("SEASONS", color = BulkObsidianTokens.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                                    Text(seasonCountLabel, color = BulkObsidianTokens.AccentIvory, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(activeRemote.seasons, key = { "${it.source}_${it.providerId}_${it.label}" }) { season ->
                                         val isActive = season.isCurrent
                                         val bg = when {
-                                            isActive -> FrostCyan.copy(alpha = 0.2f)
-                                            else -> GlassFillBright
+                                            isActive -> BulkObsidianTokens.AccentIvorySoft
+                                            else -> BulkObsidianTokens.SurfaceSubtle
                                         }
                                         val borderColor = when {
-                                            isActive -> FrostCyan.copy(alpha = 0.7f)
-                                            season.isUpcoming -> WatchlistGold.copy(alpha = 0.45f)
-                                            else -> GlassBorder
+                                            isActive -> BulkObsidianTokens.BorderActive
+                                            season.isUpcoming -> BulkObsidianTokens.StatusSlate.copy(alpha = 0.45f)
+                                            else -> BulkObsidianTokens.BorderHairline
                                         }
                                         val meta = com.example.domain.SeasonPartConsolidator.formatSeasonChipMeta(season, activeRemote.seasons)
                                         Surface(
@@ -889,7 +1023,9 @@ fun DetailsScreen(
                                             shape = RoundedCornerShape(14.dp),
                                             color = bg,
                                             border = BorderStroke(1.dp, borderColor),
-                                            modifier = Modifier.heightIn(min = 48.dp)
+                                            modifier = Modifier
+                                                .heightIn(min = 52.dp)
+                                                .testTag("season_chip_${season.providerId}")
                                         ) {
                                             Column(
                                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -897,14 +1033,18 @@ fun DetailsScreen(
                                             ) {
                                                 Text(
                                                     text = season.label,
-                                                    color = if (isActive) FrostCyan else PureWhite,
+                                                    color = if (isActive) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextPrimary,
                                                     fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold,
+                                                    fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1
                                                 )
                                                 Text(
                                                     text = meta,
-                                                    color = if (season.isUpcoming) WatchlistGold else TextSecondary,
+                                                    color = when {
+                                                        season.isUpcoming -> BulkObsidianTokens.StatusSlate
+                                                        season.airingStatus.equals("airing", true) -> BulkObsidianTokens.StatusLinen
+                                                        else -> BulkObsidianTokens.TextSecondary
+                                                    },
                                                     fontSize = 11.sp,
                                                     maxLines = 1
                                                 )
@@ -916,18 +1056,23 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Collapsible Extras Card (OVAs, mini-anime ONAs, Specials, Recaps, Movies)
+                    // Collapsible Categorized Extras Card (7 honest buckets with interactive filter chips)
                     if (activeRemote != null && activeRemote.extras.isNotEmpty()) {
                         val extrasList = activeRemote.extras
-                        val summaryLabel = remember(extrasList) {
-                            val grouped = extrasList
-                                .groupingBy { FranchiseTimelineResolver.formatBadgeLabel(it.summary, it.relationType) }
-                                .eachCount()
-                            val order = listOf("Movie", "OVA", "ONA", "Special", "Recap", "Spin-off", "Source", "Parent", "Extra")
-                            grouped.entries
-                                .sortedBy { order.indexOf(it.key).let { idx -> if (idx >= 0) idx else 99 } }
-                                .joinToString(" · ") { "${it.value} ${it.key}" }
+                        val groupedExtras = remember(extrasList) {
+                            extrasList.groupBy { FranchiseTimelineResolver.extraCategoryGroup(it.summary, it.relationType) }
                         }
+                        val availableGroups = remember(groupedExtras) {
+                            FranchiseTimelineResolver.EXTRA_GROUP_ORDER.filter { !groupedExtras[it].isNullOrEmpty() }
+                        }
+                        var selectedExtraGroup by remember(activeRemote.summary.providerId) { mutableStateOf("All") }
+                        val visibleExtras = remember(extrasList, selectedExtraGroup, groupedExtras) {
+                            if (selectedExtraGroup == "All") extrasList else groupedExtras[selectedExtraGroup].orEmpty()
+                        }
+                        val summaryLabel = remember(availableGroups, groupedExtras) {
+                            availableGroups.joinToString(" · ") { grp -> "${groupedExtras[grp]?.size ?: 0} $grp" }
+                        }
+                        val motionProfile = rememberNovaMotionProfile()
                         val chevronRotation by animateFloatAsState(
                             targetValue = if (extrasExpanded) 180f else 0f,
                             animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -958,19 +1103,19 @@ fun DetailsScreen(
                                         ) {
                                             Text(
                                                 "EXTRAS",
-                                                color = TextTertiary,
+                                                color = BulkObsidianTokens.TextMuted,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 1.4.sp
                                             )
                                             Surface(
                                                 shape = RoundedCornerShape(999.dp),
-                                                color = GlassFillBright,
-                                                border = BorderStroke(1.dp, GlassBorder)
+                                                color = BulkObsidianTokens.SurfaceSubtle,
+                                                border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline)
                                             ) {
                                                 Text(
                                                     "${extrasList.size}",
-                                                    color = FrostCyan,
+                                                    color = BulkObsidianTokens.AccentIvory,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
@@ -979,7 +1124,7 @@ fun DetailsScreen(
                                         }
                                         Text(
                                             text = summaryLabel,
-                                            color = TextSecondary,
+                                            color = BulkObsidianTokens.TextSecondary,
                                             fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -992,103 +1137,142 @@ fun DetailsScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.KeyboardArrowDown,
                                             contentDescription = if (extrasExpanded) "Collapse extras" else "Expand extras",
-                                            tint = TextSecondary,
+                                            tint = BulkObsidianTokens.TextSecondary,
                                             modifier = Modifier.size(22.dp).rotate(chevronRotation)
                                         )
                                     }
                                 }
                                 AnimatedVisibility(
                                     visible = extrasExpanded,
-                                    enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
-                                    exit = shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
+                                    enter = if (motionProfile.reducedMotion) fadeIn() else expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                                    exit = if (motionProfile.reducedMotion) fadeOut() else shrinkVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeOut()
                                 ) {
-                                    LazyRow(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(bottom = 16.dp),
-                                        contentPadding = PaddingValues(horizontal = 16.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        items(
-                                            items = extrasList,
-                                            key = { "extra_${it.relationType}_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
-                                        ) { rel ->
-                                            val formatBadge = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
-                                            val extraIsUpcoming = rel.summary.airingStatus.equals("upcoming", ignoreCase = true)
-                                            val extraMeta = when {
-                                                extraIsUpcoming -> "Upcoming"
-                                                rel.summary.totalEpisodes != null && rel.summary.totalEpisodes > 0 && formatBadge != "Movie" ->
-                                                    "${rel.summary.totalEpisodes} ep"
-                                                rel.summary.releaseDate.isNotBlank() -> rel.summary.releaseDate.take(4)
-                                                else -> formatBadge
-                                            }
-                                            Column(
-                                                modifier = Modifier
-                                                    .width(110.dp)
-                                                    .clickable {
-                                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                        onOpenRelation(rel.summary)
-                                                    }
-                                                    .testTag("extra_item_${rel.summary.providerId}"),
-                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (availableGroups.size > 1) {
+                                            LazyRow(
+                                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(12.dp))
-                                                ) {
-                                                    NovaPosterImage(
-                                                        title = rel.summary.title,
-                                                        posterUrlOrPath = rel.summary.posterUrl,
-                                                        accentHexA = rel.summary.accentHex,
-                                                        accentHexB = null,
-                                                        shape = RoundedCornerShape(12.dp),
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    )
+                                                items(listOf("All") + availableGroups, key = { "extra_grp_$it" }) { grp ->
+                                                    val active = selectedExtraGroup == grp
+                                                    val grpCount = if (grp == "All") extrasList.size else groupedExtras[grp]?.size ?: 0
                                                     Surface(
-                                                        shape = RoundedCornerShape(6.dp),
-                                                        color = Color(0xCC0A0C12),
+                                                        onClick = {
+                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                            selectedExtraGroup = grp
+                                                        },
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = if (active) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
                                                         border = BorderStroke(
                                                             1.dp,
-                                                            when (formatBadge) {
-                                                                "Recap" -> WatchlistGold.copy(alpha = 0.55f)
-                                                                "Movie" -> FrostCyan.copy(alpha = 0.55f)
-                                                                else -> GlassBorder
-                                                            }
+                                                            if (active) BulkObsidianTokens.BorderActive else BulkObsidianTokens.BorderHairline
                                                         ),
-                                                        modifier = Modifier
-                                                            .align(Alignment.TopStart)
-                                                            .padding(6.dp)
+                                                        modifier = Modifier.heightIn(min = 40.dp)
                                                     ) {
-                                                        Text(
-                                                            text = formatBadge.uppercase(),
-                                                            color = when (formatBadge) {
-                                                                "Recap" -> WatchlistGold
-                                                                "Movie" -> FrostCyan
-                                                                else -> PureWhite
-                                                            },
-                                                            fontSize = 8.sp,
-                                                            fontWeight = FontWeight.ExtraBold,
-                                                            letterSpacing = 0.6.sp,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                                        )
+                                                        Box(
+                                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Text(
+                                                                text = "$grp · $grpCount",
+                                                                color = if (active) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextSecondary,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                                maxLines = 1
+                                                            )
+                                                        }
                                                     }
                                                 }
-                                                Text(
-                                                    text = rel.summary.title,
-                                                    color = TextPrimary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 2,
-                                                    lineHeight = 14.sp,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = extraMeta,
-                                                    color = if (extraIsUpcoming) WatchlistGold else TextSecondary,
-                                                    fontSize = 10.sp,
-                                                    maxLines = 1
-                                                )
+                                            }
+                                        }
+                                        LazyRow(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 16.dp),
+                                            contentPadding = PaddingValues(horizontal = 16.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            items(
+                                                items = visibleExtras,
+                                                key = { "extra_${it.relationType}_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
+                                            ) { rel ->
+                                                val formatBadge = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
+                                                val extraIsUpcoming = rel.summary.airingStatus.equals("upcoming", ignoreCase = true)
+                                                val extraMeta = when {
+                                                    extraIsUpcoming -> "Upcoming"
+                                                    rel.summary.totalEpisodes != null && rel.summary.totalEpisodes > 0 && formatBadge != "Movie" ->
+                                                        "${rel.summary.totalEpisodes} ep"
+                                                    rel.summary.releaseDate.isNotBlank() -> rel.summary.releaseDate.take(4)
+                                                    else -> formatBadge
+                                                }
+                                                Column(
+                                                    modifier = Modifier
+                                                        .width(110.dp)
+                                                        .clickable {
+                                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                            onOpenRelation(rel.summary)
+                                                        }
+                                                        .testTag("extra_item_${rel.summary.providerId}"),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                    ) {
+                                                        NovaPosterImage(
+                                                            title = rel.summary.title,
+                                                            posterUrlOrPath = rel.summary.posterUrl,
+                                                            accentHexA = rel.summary.accentHex,
+                                                            accentHexB = null,
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        )
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = BulkObsidianTokens.CanvasVoid.copy(alpha = 0.84f),
+                                                            border = BorderStroke(
+                                                                1.dp,
+                                                                when (formatBadge) {
+                                                                    "Recap" -> BulkObsidianTokens.StatusLinen.copy(alpha = 0.55f)
+                                                                    "Movie" -> BulkObsidianTokens.BorderActive
+                                                                    else -> BulkObsidianTokens.BorderHairline
+                                                                }
+                                                            ),
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopStart)
+                                                                .padding(6.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = formatBadge.uppercase(),
+                                                                color = when (formatBadge) {
+                                                                    "Recap" -> BulkObsidianTokens.StatusLinen
+                                                                    "Movie" -> BulkObsidianTokens.AccentIvory
+                                                                    else -> BulkObsidianTokens.TextPrimary
+                                                                },
+                                                                fontSize = 8.sp,
+                                                                fontWeight = FontWeight.ExtraBold,
+                                                                letterSpacing = 0.6.sp,
+                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = rel.summary.title,
+                                                        color = BulkObsidianTokens.TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2,
+                                                        lineHeight = 14.sp,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = extraMeta,
+                                                        color = if (extraIsUpcoming) BulkObsidianTokens.StatusSlate else BulkObsidianTokens.TextSecondary,
+                                                        fontSize = 10.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1120,8 +1304,8 @@ fun DetailsScreen(
                                     showCastSheet = true
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                color = FrostCyan.copy(alpha = 0.12f),
-                                border = BorderStroke(0.75.dp, FrostCyan.copy(alpha = 0.4f)),
+                                color = BulkObsidianTokens.AccentIvorySoft,
+                                border = BorderStroke(0.75.dp, BulkObsidianTokens.BorderActiveSoft),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("details_cast_all_button")
@@ -1132,7 +1316,7 @@ fun DetailsScreen(
                                 ) {
                                     Text(
                                         text = "All · ${activeRemote.cast.size}",
-                                        color = FrostCyan,
+                                        color = BulkObsidianTokens.AccentIvory,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1
@@ -1217,7 +1401,7 @@ fun DetailsScreen(
                     }
 
                     if (activeRemote != null && resolvedTimeline != null && (resolvedTimeline.nodes.size > 1 || activeRemote.relations.isNotEmpty())) {
-                        val timelineAccent = com.example.ui.design.ChameleonColor.parseHexOrNull(accentA) ?: FrostCyan
+                        val timelineAccent = com.example.ui.design.ChameleonColor.parseHexOrNull(accentA) ?: BulkObsidianTokens.AccentIvory
                         SpatialGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Row(
@@ -1230,11 +1414,11 @@ fun DetailsScreen(
                                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Icon(Icons.Rounded.Link, contentDescription = null, tint = FrostCyan, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.Link, contentDescription = null, tint = BulkObsidianTokens.AccentIvory, modifier = Modifier.size(18.dp))
                                         Column {
                                             Text(
                                                 text = if (resolvedTimeline.isCuratedBlueprint) "Story Timeline" else "Franchise Timeline",
-                                                color = PureWhite,
+                                                color = BulkObsidianTokens.TextPrimary,
                                                 fontSize = 16.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
@@ -1242,7 +1426,7 @@ fun DetailsScreen(
                                             )
                                             Text(
                                                 text = "${resolvedTimeline.nodes.size} steps · ${resolvedTimeline.sourceLabel}",
-                                                color = TextTertiary,
+                                                color = BulkObsidianTokens.TextMuted,
                                                 fontSize = 11.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
@@ -1260,12 +1444,12 @@ fun DetailsScreen(
                                             )
                                         },
                                         shape = RoundedCornerShape(999.dp),
-                                        color = FrostCyan.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.5f)),
+                                        color = BulkObsidianTokens.AccentIvorySoft,
+                                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                                         modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                             Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                                Text("Add all", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                                Text("Add all", color = BulkObsidianTokens.AccentIvory, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                             }
                                         }
                                 }
@@ -1323,8 +1507,8 @@ fun DetailsScreen(
                                 if (storyOrderMode == TimelineOrderMode.MY_ORDER && !resolvedTimeline.nextBreakpointCallout.isNullOrBlank()) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = FrostCyan.copy(alpha = 0.1f),
-                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.35f)),
+                                        color = BulkObsidianTokens.AccentIvorySoft,
+                                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
@@ -1335,7 +1519,7 @@ fun DetailsScreen(
                                             Icon(
                                                 imageVector = Icons.Rounded.PauseCircleOutline,
                                                 contentDescription = null,
-                                                tint = FrostCyan,
+                                                tint = BulkObsidianTokens.AccentIvory,
                                                 modifier = Modifier.size(16.dp)
                                             )
                                             Text(
@@ -1368,9 +1552,9 @@ fun DetailsScreen(
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .then(
                                                         when {
-                                                            node.isCurrentDetail -> Modifier.border(2.dp, FrostCyan, RoundedCornerShape(12.dp))
-                                                            node.isUpNext -> Modifier.border(1.5.dp, FrostCyan.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                                                            node.segmentCompleted -> Modifier.border(1.dp, CompletedMint.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                                            node.isCurrentDetail -> Modifier.border(2.dp, BulkObsidianTokens.AccentIvory, RoundedCornerShape(12.dp))
+                                                            node.isUpNext -> Modifier.border(1.5.dp, BulkObsidianTokens.BorderActive, RoundedCornerShape(12.dp))
+                                                            node.segmentCompleted -> Modifier.border(1.dp, BulkObsidianTokens.StatusSage.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                                                             else -> Modifier
                                                         }
                                                     )
@@ -1392,9 +1576,9 @@ fun DetailsScreen(
                                                 }
                                                 if (overlayLabel != null) {
                                                     val chipColor = when (overlayLabel) {
-                                                        "DONE" -> CompletedMint
-                                                        "SOON" -> WatchlistGold
-                                                        else -> FrostCyan
+                                                        "DONE" -> BulkObsidianTokens.StatusSage
+                                                        "SOON" -> BulkObsidianTokens.StatusSlate
+                                                        else -> BulkObsidianTokens.AccentIvory
                                                     }
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
@@ -1405,7 +1589,7 @@ fun DetailsScreen(
                                                     ) {
                                                         Text(
                                                             overlayLabel,
-                                                            color = VoidBlack,
+                                                            color = BulkObsidianTokens.OnAccentInk,
                                                             fontSize = 8.sp,
                                                             fontWeight = FontWeight.ExtraBold,
                                                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
@@ -1416,14 +1600,14 @@ fun DetailsScreen(
                                             val tagLabel = node.rangeLabel ?: node.formatBadge
                                             Text(
                                                 tagLabel.uppercase(),
-                                                color = if (node.isCurrentDetail) FrostCyan else if (node.isUpcoming) WatchlistGold else TextSecondary,
+                                                color = if (node.isCurrentDetail) BulkObsidianTokens.AccentIvory else if (node.isUpcoming) BulkObsidianTokens.StatusSlate else BulkObsidianTokens.TextSecondary,
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1
                                             )
                                             Text(
                                                 node.title,
-                                                color = if (node.isCurrentDetail) PureWhite else TextPrimary,
+                                                color = if (node.isCurrentDetail) BulkObsidianTokens.TextPrimary else BulkObsidianTokens.TextPrimary,
                                                 fontSize = 11.sp,
                                                 fontWeight = if (node.isCurrentDetail) FontWeight.SemiBold else FontWeight.Normal,
                                                 maxLines = 1,
@@ -1440,8 +1624,8 @@ fun DetailsScreen(
                                         showFullStorySheet = true
                                     },
                                     shape = RoundedCornerShape(14.dp),
-                                    color = OnyxRaised,
-                                    border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.42f)),
+                                    color = BulkObsidianTokens.SurfaceElevated,
+                                    border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
@@ -1455,13 +1639,13 @@ fun DetailsScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.UnfoldMore,
                                             contentDescription = null,
-                                            tint = FrostCyan,
+                                            tint = BulkObsidianTokens.AccentIvory,
                                             modifier = Modifier.size(16.dp)
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
                                             text = "View Full Story Order (${resolvedTimeline.nodes.size})",
-                                            color = FrostCyan,
+                                            color = BulkObsidianTokens.AccentIvory,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -1628,20 +1812,20 @@ fun DetailsScreen(
                     targetValue = when {
                         isUnreleased -> OnyxRaised
                         atAiredLimit -> OnyxRaised
-                        actionLocked || isCompletedOrCap -> CompletedMint
-                        else -> FrostCyan
+                        actionLocked || isCompletedOrCap -> BulkObsidianTokens.StatusSage
+                        else -> BulkObsidianTokens.AccentIvory
                     },
                     animationSpec = tier.motionSpec(),
                     label = "details_pill_bg"
                 )
                 val pillContentColor = when {
-                    isUnreleased -> WatchlistGold
-                    atAiredLimit -> CompletedMint
-                    else -> VoidBlack
+                    isUnreleased -> BulkObsidianTokens.StatusSlate
+                    atAiredLimit -> BulkObsidianTokens.StatusSage
+                    else -> BulkObsidianTokens.OnAccentInk
                 }
                 val pillBorder = when {
-                    isUnreleased -> BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.5f))
-                    atAiredLimit -> BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f))
+                    isUnreleased -> BorderStroke(1.dp, BulkObsidianTokens.StatusSlate.copy(alpha = 0.45f))
+                    atAiredLimit -> BorderStroke(1.dp, BulkObsidianTokens.StatusSage.copy(alpha = 0.45f))
                     else -> null
                 }
                 Surface(
@@ -1743,10 +1927,10 @@ fun DetailsScreen(
                                 onToggleRemindMe(targetKey, targetSummary.title)
                             },
                             shape = RoundedCornerShape(999.dp),
-                            color = if (isReminded) FrostCyan.copy(alpha = 0.16f) else OnyxRaised,
+                            color = if (isReminded) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceElevated,
                             border = BorderStroke(
                                 1.dp,
-                                if (isReminded) FrostCyan.copy(alpha = 0.5f) else WatchlistGold.copy(alpha = 0.45f)
+                                if (isReminded) BulkObsidianTokens.BorderActive else BulkObsidianTokens.StatusSlate.copy(alpha = 0.45f)
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1761,13 +1945,13 @@ fun DetailsScreen(
                                 Icon(
                                     imageVector = if (isReminded) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
                                     contentDescription = null,
-                                    tint = if (isReminded) FrostCyan else WatchlistGold,
+                                    tint = if (isReminded) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.StatusSlate,
                                     modifier = Modifier.size(19.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = if (isReminded) "$labelText · Reminded" else "$labelText · Remind Me",
-                                    color = if (isReminded) FrostCyan else WatchlistGold,
+                                    color = if (isReminded) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.StatusSlate,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
                                     maxLines = 1,
@@ -1782,7 +1966,10 @@ fun DetailsScreen(
                                 onAddOrOpenPlus(targetSummary)
                             },
                             shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = FrostCyan, contentColor = VoidBlack),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = BulkObsidianTokens.AccentIvory,
+                                contentColor = BulkObsidianTokens.OnAccentInk
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 54.dp)

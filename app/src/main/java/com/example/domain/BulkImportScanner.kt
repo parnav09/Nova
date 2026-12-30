@@ -44,9 +44,7 @@ enum class BulkScanPhase {
 
 enum class BulkReviewTab(val label: String) {
     ALL("All"),
-    ANIME("Anime"),
-    SERIES("Series"),
-    KDRAMA("K-Drama"),
+    SHOWS("Shows"),
     MOVIES("Movies"),
     MANGA("Manga"),
     MANHWA("Manhwa"),
@@ -110,7 +108,8 @@ data class BulkScannedItem(
     val alreadyInVaultItemId: String? = null,
     val fromCachePrePass: Boolean = false,
     val needsReason: String? = null,
-    val selected: Boolean = false
+    val selected: Boolean = false,
+    val contentRuleTag: String? = null
 ) {
     val isSelectable: Boolean get() = bucket != BulkMatchBucket.ALREADY_ADDED && selectedCandidate != null
 
@@ -126,11 +125,19 @@ data class BulkScannedItem(
         volume = volume
     )
 
-    fun matchesTab(tab: BulkReviewTab): Boolean = when (tab) {
+    fun matchesTab(
+        tab: BulkReviewTab,
+        showsSubChip: BulkShowsSubChip = BulkShowsSubChip.ALL
+    ): Boolean = when (tab) {
         BulkReviewTab.ALL -> true
-        BulkReviewTab.ANIME -> mediaKind == SmartDraftMediaKind.ANIME
-        BulkReviewTab.SERIES -> mediaKind == SmartDraftMediaKind.SERIES
-        BulkReviewTab.KDRAMA -> mediaKind == SmartDraftMediaKind.KDRAMA
+        BulkReviewTab.SHOWS -> when (showsSubChip) {
+            BulkShowsSubChip.ALL -> mediaKind == SmartDraftMediaKind.ANIME ||
+                mediaKind == SmartDraftMediaKind.SERIES ||
+                mediaKind == SmartDraftMediaKind.KDRAMA
+            BulkShowsSubChip.LIVE_ACTION -> mediaKind == SmartDraftMediaKind.SERIES
+            BulkShowsSubChip.ANIME -> mediaKind == SmartDraftMediaKind.ANIME
+            BulkShowsSubChip.KDRAMA -> mediaKind == SmartDraftMediaKind.KDRAMA
+        }
         BulkReviewTab.MOVIES -> mediaKind == SmartDraftMediaKind.MOVIE
         BulkReviewTab.MANGA -> mediaKind == SmartDraftMediaKind.MANGA
         BulkReviewTab.MANHWA -> mediaKind == SmartDraftMediaKind.MANHWA
@@ -247,7 +254,9 @@ data class BulkScanUiState(
     val statusMessage: String? = null,
     val cappedOutCount: Int = 0,
     val dedupedCount: Int = 0,
-    val items: List<BulkScannedItem> = emptyList()
+    val items: List<BulkScannedItem> = emptyList(),
+    val contentRuleState: BulkContentRuleState = BulkContentRuleState(),
+    val deltaToastMessage: String? = null
 ) {
     val autoMatchedCount: Int get() = items.count { it.bucket == BulkMatchBucket.AUTO_MATCHED }
     val needsCheckCount: Int get() = items.count { it.bucket == BulkMatchBucket.NEEDS_CHECK }
@@ -435,12 +444,15 @@ class BulkImportScanner(
         const val MAX_CANDIDATES = 15
         private const val RATE_LIMIT_BACKOFF_SEC = 18
         private const val ETA_MIN_SAMPLES = 3
+        private const val MIN_REQUEST_SPACING_MS = 1_350L
     }
 
     private val _state = MutableStateFlow(BulkScanUiState())
     val state: StateFlow<BulkScanUiState> = _state.asStateFlow()
 
     private var scanJob: Job? = null
+    private var deltaJob: Job? = null
+    private var deltaToastJob: Job? = null
     private var pausedFlag: Boolean = false
     private var currentEntries: List<BulkTitleParser.ParsedBulkEntry> = emptyList()
     private var nextIndexToScan: Int = 0
@@ -518,20 +530,257 @@ class BulkImportScanner(
         }
     }
 
-    fun selectAllInTab(tab: BulkReviewTab) {
+    /**
+     * Outer stack checkbox toggle: selects ONLY eligible released members matching active rules
+     * (excludes `Already Added` and keeps `Upcoming` unselected / locked on `Plan`).
+     */
+    fun toggleStackSelected(memberIds: Set<String>) {
+        if (memberIds.isEmpty()) return
         _state.update { cur ->
-            val selectableInTab = cur.items.filter { it.matchesTab(tab) && it.isSelectable }
-            val allAlreadySelected = selectableInTab.isNotEmpty() && selectableInTab.all { it.selected }
+            val stackMembers = cur.items.filter { it.id in memberIds }
+            val eligibleIds = BulkStackEngine.eligibleIdsForStack(stackMembers)
+            if (eligibleIds.isEmpty()) return@update cur
+            val allSelected = stackMembers.filter { it.id in eligibleIds }.all { it.selected }
             cur.copy(items = cur.items.map { item ->
-                if (item.matchesTab(tab) && item.isSelectable) item.copy(selected = !allAlreadySelected) else item
+                if (item.id in eligibleIds) item.copy(selected = !allSelected) else item
             })
         }
     }
 
-    fun selectVerifiedOnly(tab: BulkReviewTab) {
+    fun dismissDeltaToast() {
+        deltaToastJob?.cancel()
+        _state.update { it.copy(deltaToastMessage = null) }
+    }
+
+    private fun showDeltaToast(message: String) {
+        deltaToastJob?.cancel()
+        _state.update { it.copy(deltaToastMessage = message) }
+        deltaToastJob = scope.launch {
+            delay(4_500L)
+            _state.update { cur ->
+                if (cur.deltaToastMessage == message) cur.copy(deltaToastMessage = null) else cur
+            }
+        }
+    }
+
+    fun resetContentRules(tab: BulkReviewTab, showsSubChip: BulkShowsSubChip) {
+        deltaJob?.cancel()
+        val categories = BulkContentRules.optionsFor(tab, showsSubChip)
+        _state.update { cur ->
+            cur.copy(contentRuleState = cur.contentRuleState.resetFor(categories))
+        }
+        emitDraftSnapshot()
+    }
+
+    /**
+     * Context-aware Content Rule toggle with lightweight, pause/resume-safe, rate-limit-safe
+     * delta fetch strictly for queued items not yet checked for `category`.
+     * Never fabricates filler flags; emits one minimal series-counted bottom toast.
+     */
+    fun toggleContentRule(
+        tab: BulkReviewTab,
+        showsSubChip: BulkShowsSubChip,
+        category: BulkContentCategory,
+        enabled: Boolean,
+        blueprintCatalog: StoryBlueprintCatalog?,
+        activeItems: List<VaultWorkView>
+    ) {
+        _state.update { cur ->
+            cur.copy(contentRuleState = cur.contentRuleState.withToggle(category, enabled))
+        }
+        emitDraftSnapshot()
+
+        if (!enabled || !category.requiresDeltaFetch) return
+
+        deltaJob?.cancel()
+        deltaJob = scope.launch {
+            val snapshotItems = _state.value.items
+            val checkedMap = _state.value.contentRuleState.checkedCategoriesByItemId
+            val candidatesToCheck = snapshotItems.filter { item ->
+                item.bucket != BulkMatchBucket.ALREADY_ADDED &&
+                    item.bucket != BulkMatchBucket.NOT_FOUND &&
+                    item.bucket != BulkMatchBucket.FAILED &&
+                    item.selectedCandidate != null &&
+                    category !in checkedMap[item.id].orEmpty()
+            }
+            if (candidatesToCheck.isEmpty()) {
+                val existingMatches = _state.value.items
+                    .filter { BulkContentRules.classify(it) == category }
+                    .map { BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it.selectedCandidate?.summary?.title ?: it.cleanTitle)) }
+                    .distinct()
+                    .count()
+                if (existingMatches > 0) {
+                    showDeltaToast(BulkContentRules.formatDeltaToast(category, existingMatches))
+                }
+                return@launch
+            }
+
+            if (category == BulkContentCategory.FILLERS) {
+                val matchedSeries = mutableSetOf<String>()
+                val checkedIds = candidatesToCheck.map { it.id }.toSet()
+                for (item in candidatesToCheck) {
+                    val s = item.selectedCandidate?.summary ?: continue
+                    val bp = blueprintCatalog?.findForProvider(
+                        source = s.source,
+                        providerId = s.providerId,
+                        franchiseKey = s.franchiseKey,
+                        title = s.title
+                    )
+                    if (bp != null && bp.hasFillerContent) {
+                        matchedSeries.add(bp.key.lowercase(Locale.ROOT))
+                    }
+                }
+                _state.update { cur ->
+                    val nextChecked = cur.contentRuleState.checkedCategoriesByItemId.toMutableMap()
+                    checkedIds.forEach { id ->
+                        nextChecked[id] = nextChecked[id].orEmpty() + category
+                    }
+                    cur.copy(
+                        contentRuleState = cur.contentRuleState.copy(checkedCategoriesByItemId = nextChecked)
+                    )
+                }
+                showDeltaToast(BulkContentRules.formatDeltaToast(category, matchedSeries.size))
+                return@launch
+            }
+
+            // Lightweight delta fetch grouped by unique franchise head (rate-limit safe, skips cached heads)
+            val seenProviderKeys = _state.value.items.mapNotNull { it.selectedCandidate?.providerKey }.toMutableSet()
+            val updatedHeads = mutableSetOf<String>()
+            val newExtras = mutableListOf<BulkScannedItem>()
+            val byHead = candidatesToCheck.groupBy { item ->
+                val title = item.selectedCandidate?.summary?.title ?: item.cleanTitle
+                BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(title))
+            }.filterKeys { it.length >= 3 }
+
+            var hitNetwork = false
+            for ((headKey, groupItems) in byHead) {
+                if (pausedFlag) break
+                val seedItem = groupItems.first()
+                val seedSummary = seedItem.selectedCandidate?.summary ?: continue
+                val coreHead = BulkTitleParser.extractCoreFranchiseHead(seedSummary.title).ifBlank { seedItem.cleanTitle }
+
+                val cachedList = franchiseLookupCache[headKey]
+                val pool = if (cachedList != null) {
+                    cachedList
+                } else {
+                    // Only query remotely when current hint/cache doesn't already cover this franchise
+                    if (hitNetwork) delay(MIN_REQUEST_SPACING_MS)
+                    hitNetwork = true
+                    val fetched = when (val ani = aniList.search(coreHead, mediaType = null, page = 1, perPage = 16)) {
+                        is ProviderResult.Success -> ani.data
+                        is ProviderResult.Error -> emptyList()
+                    }
+                    if (fetched.isNotEmpty()) franchiseLookupCache[headKey] = fetched
+                    fetched
+                }
+
+                val matchingExtras = pool.filter { candSummary ->
+                    val tempKind = resolveSmartDraftMediaKind(
+                        mediaType = candSummary.mediaType,
+                        originCountry = candSummary.originCountry,
+                        genres = candSummary.genres,
+                        providerFormat = candSummary.providerFormat
+                    )
+                    val tempItem = BulkScannedItem(
+                        id = "tmp_${candSummary.providerId}",
+                        rawLine = coreHead,
+                        cleanTitle = candSummary.title,
+                        bucket = BulkMatchBucket.AUTO_MATCHED,
+                        selectedCandidate = BulkCandidate(candSummary, tempKind, 0.9f, candSummary.releaseDate.take(4)),
+                        candidates = emptyList(),
+                        mediaKind = tempKind,
+                        status = "watchlist",
+                        progress = 0,
+                        volume = 0,
+                        selectedSeasons = listOf(1),
+                        hintBadge = null
+                    )
+                    val candHead = BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(candSummary.title))
+                    val matchesFranchise = candHead == headKey || (headKey.length >= 4 && candHead.contains(headKey))
+                    matchesFranchise && BulkContentRules.classify(tempItem) == category
+                }
+
+                for (extra in matchingExtras) {
+                    val pKey = "${extra.source}:${extra.providerId}"
+                    if (pKey in seenProviderKeys) continue
+                    seenProviderKeys.add(pKey)
+                    val kind = resolveSmartDraftMediaKind(
+                        mediaType = extra.mediaType,
+                        originCountry = extra.originCountry,
+                        genres = extra.genres,
+                        providerFormat = extra.providerFormat
+                    )
+                    val year = extra.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
+                    val vaultMatch = CanonicalMediaMatcher.findExactTypeMatch(
+                        activeItems = activeItems,
+                        mediaType = kind.coreMediaType,
+                        source = extra.source,
+                        providerId = extra.providerId,
+                        title = extra.title
+                    )
+                    val cand = BulkCandidate(extra.copy(mediaType = kind.coreMediaType), kind, 0.88f, year)
+                    newExtras += BulkScannedItem(
+                        id = "delta_${category.name.lowercase(Locale.ROOT)}_${extra.source}_${extra.providerId}",
+                        rawLine = seedItem.rawLine,
+                        cleanTitle = extra.title,
+                        bucket = if (vaultMatch != null) BulkMatchBucket.ALREADY_ADDED else BulkMatchBucket.AUTO_MATCHED,
+                        selectedCandidate = cand,
+                        candidates = listOf(cand),
+                        mediaKind = kind,
+                        status = "watchlist",
+                        progress = 0,
+                        volume = 0,
+                        selectedSeasons = listOf(1),
+                        hintBadge = category.label,
+                        alreadyInVaultItemId = vaultMatch?.id,
+                        selected = false,
+                        contentRuleTag = category.name
+                    )
+                    updatedHeads.add(headKey)
+                }
+            }
+
+            val checkedIds = candidatesToCheck.map { it.id }.toSet()
+            _state.update { cur ->
+                val nextChecked = cur.contentRuleState.checkedCategoriesByItemId.toMutableMap()
+                checkedIds.forEach { id ->
+                    nextChecked[id] = nextChecked[id].orEmpty() + category
+                }
+                val mergedItems = if (newExtras.isEmpty()) cur.items else {
+                    val existingIds = cur.items.map { it.id }.toSet()
+                    cur.items + newExtras.filter { it.id !in existingIds }
+                }
+                cur.copy(
+                    items = mergedItems,
+                    totalCount = max(cur.totalCount, mergedItems.size),
+                    contentRuleState = cur.contentRuleState.copy(checkedCategoriesByItemId = nextChecked)
+                )
+            }
+            if (newExtras.isNotEmpty()) emitDraftSnapshot()
+            showDeltaToast(BulkContentRules.formatDeltaToast(category, updatedHeads.size))
+        }
+    }
+
+    fun selectAllInTab(
+        tab: BulkReviewTab,
+        showsSubChip: BulkShowsSubChip = BulkShowsSubChip.ALL
+    ) {
+        _state.update { cur ->
+            val selectableInTab = cur.items.filter { it.matchesTab(tab, showsSubChip) && it.isSelectable }
+            val allAlreadySelected = selectableInTab.isNotEmpty() && selectableInTab.all { it.selected }
+            cur.copy(items = cur.items.map { item ->
+                if (item.matchesTab(tab, showsSubChip) && item.isSelectable) item.copy(selected = !allAlreadySelected) else item
+            })
+        }
+    }
+
+    fun selectVerifiedOnly(
+        tab: BulkReviewTab,
+        showsSubChip: BulkShowsSubChip = BulkShowsSubChip.ALL
+    ) {
         _state.update { cur ->
             cur.copy(items = cur.items.map { item ->
-                if (item.matchesTab(tab)) {
+                if (item.matchesTab(tab, showsSubChip)) {
                     val isUnrel = item.toSmartDraftState().effectiveIsUnreleased
                     item.copy(selected = item.bucket == BulkMatchBucket.AUTO_MATCHED && item.selectedCandidate != null && !isUnrel)
                 } else item
@@ -1084,7 +1333,17 @@ class BulkImportScanner(
                     totalChapters = c.totalChapters,
                     runtimeMin = c.runtimeMin,
                     releaseDate = c.releaseDate,
-                    seasonCount = c.seasonCount
+                    seasonCount = c.seasonCount,
+                    collectionName = c.collectionName,
+                    relationHints = c.relationKeys.mapNotNull { raw ->
+                        val parts = raw.split('|')
+                        if (parts.size < 3) null else com.example.data.remote.UnifiedRelationHint(
+                            relationType = parts[2],
+                            targetSource = parts[0],
+                            targetProviderId = parts[1],
+                            targetFormat = parts.getOrNull(3)?.takeIf { it.isNotBlank() }
+                        )
+                    }
                 )
                 val kind = resolveSmartDraftMediaKind(
                     mediaType = c.mediaType,
@@ -1127,9 +1386,13 @@ class BulkImportScanner(
                 hintBadge = snap.hintBadge,
                 alreadyInVaultItemId = snap.alreadyInVaultItemId,
                 fromCachePrePass = false,
-                selected = bucket == BulkMatchBucket.AUTO_MATCHED && selected != null && !safeDraft.effectiveIsUnreleased
+                selected = bucket == BulkMatchBucket.AUTO_MATCHED && selected != null && !safeDraft.effectiveIsUnreleased,
+                contentRuleTag = snap.contentRuleTag
             )
         }
+        val restoredOverrides = refreshed.ruleOverrides.mapNotNull { (k, v) ->
+            BulkContentCategory.entries.firstOrNull { it.name == k }?.let { it to v }
+        }.toMap()
         val parsed = BulkTitleParser.parse(refreshed.rawPastedText, refreshed.voiceChips)
         currentEntries = parsed.entries
         _state.value = BulkScanUiState(
@@ -1140,6 +1403,7 @@ class BulkImportScanner(
             scannedCount = restoredItems.size,
             etaLabel = "",
             items = restoredItems,
+            contentRuleState = BulkContentRuleState(overrides = restoredOverrides),
             statusMessage = "Draft restored · Vault status refreshed"
         )
     }
@@ -1160,6 +1424,7 @@ class BulkImportScanner(
                 selectedSeasons = item.selectedSeasons,
                 hintBadge = item.hintBadge,
                 alreadyInVaultItemId = item.alreadyInVaultItemId,
+                contentRuleTag = item.contentRuleTag,
                 candidates = item.candidates.take(MAX_CANDIDATES).map { c ->
                     BulkImportDraftStore.SlimCandidateSnapshot(
                         source = c.summary.source,
@@ -1177,7 +1442,11 @@ class BulkImportScanner(
                         runtimeMin = c.summary.runtimeMin,
                         releaseDate = c.summary.releaseDate,
                         seasonCount = c.summary.seasonCount,
-                        confidence = c.confidence
+                        confidence = c.confidence,
+                        relationKeys = c.summary.relationHints.take(12).map { h ->
+                            "${h.targetSource}|${h.targetProviderId}|${h.relationType}|${h.targetFormat.orEmpty()}"
+                        },
+                        collectionName = c.summary.collectionName
                     )
                 }
             )
@@ -1186,7 +1455,8 @@ class BulkImportScanner(
             updatedAtMs = System.currentTimeMillis(),
             rawPastedText = cur.rawPastedText,
             voiceChips = cur.voiceChips,
-            items = slimItems
+            items = slimItems,
+            ruleOverrides = cur.contentRuleState.overrides.mapKeys { it.key.name }
         )
     }
 

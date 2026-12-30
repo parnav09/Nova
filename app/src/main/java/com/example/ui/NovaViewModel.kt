@@ -3714,8 +3714,35 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBulkSelect(itemId: String) = bulkImportScanner.toggleItemSelected(itemId)
+    fun toggleBulkStackSelected(memberIds: Set<String>) = bulkImportScanner.toggleStackSelected(memberIds)
     fun selectAllBulkInTab(tab: com.example.domain.BulkReviewTab) = bulkImportScanner.selectAllInTab(tab)
     fun selectVerifiedBulkOnly(tab: com.example.domain.BulkReviewTab) = bulkImportScanner.selectVerifiedOnly(tab)
+    fun selectAllBulkInShows(
+        tab: com.example.domain.BulkReviewTab,
+        showsSubChip: com.example.domain.BulkShowsSubChip
+    ) = bulkImportScanner.selectAllInTab(tab, showsSubChip)
+    fun selectVerifiedBulkInShows(
+        tab: com.example.domain.BulkReviewTab,
+        showsSubChip: com.example.domain.BulkShowsSubChip
+    ) = bulkImportScanner.selectVerifiedOnly(tab, showsSubChip)
+    fun toggleBulkContentRule(
+        tab: com.example.domain.BulkReviewTab,
+        showsSubChip: com.example.domain.BulkShowsSubChip,
+        category: com.example.domain.BulkContentCategory,
+        enabled: Boolean
+    ) = bulkImportScanner.toggleContentRule(
+        tab = tab,
+        showsSubChip = showsSubChip,
+        category = category,
+        enabled = enabled,
+        blueprintCatalog = _blueprintCatalog.value,
+        activeItems = activeItems.value
+    )
+    fun resetBulkContentRules(
+        tab: com.example.domain.BulkReviewTab,
+        showsSubChip: com.example.domain.BulkShowsSubChip
+    ) = bulkImportScanner.resetContentRules(tab, showsSubChip)
+    fun dismissBulkDeltaToast() = bulkImportScanner.dismissDeltaToast()
     fun applyBulkBatchStatus(requestedStatus: String) = bulkImportScanner.applyBatchStatusToSelected(requestedStatus)
     fun switchBulkCandidate(itemId: String, candidate: com.example.domain.BulkCandidate) =
         bulkImportScanner.switchCandidate(itemId, candidate, activeItems.value)

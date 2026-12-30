@@ -2,8 +2,10 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -16,8 +18,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -71,8 +72,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import com.example.ui.design.NovaMotion
-import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -82,39 +81,34 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.BulkCommitBanner
+import com.example.domain.BulkContentCategory
+import com.example.domain.BulkContentRuleState
+import com.example.domain.BulkContentRules
 import com.example.domain.BulkMatchBucket
 import com.example.domain.BulkReviewTab
 import com.example.domain.BulkScanPhase
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkScannedItem
-import com.example.ui.components.SmartDraftMediaKind
+import com.example.domain.BulkShowsSubChip
+import com.example.domain.BulkStackEngine
+import com.example.domain.BulkStackEntry
+import com.example.domain.StoryBlueprintCatalog
 import com.example.ui.components.SmartDraftStatusChip
 import com.example.ui.components.releaseChipTone
+import com.example.ui.design.BulkObsidianTokens
+import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaPosterImage
 import com.example.ui.design.rememberNovaHaptics
-import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.ChampagneGoldSoft
-import com.example.ui.theme.CompletedMint
-import com.example.ui.theme.DroppedSoftRed
-import com.example.ui.theme.GlassBorder
+import com.example.ui.design.rememberNovaMotionProfile
 import com.example.ui.theme.LocalNovaTier
-import com.example.ui.theme.OnHoldAmber
-import com.example.ui.theme.Onyx
-import com.example.ui.theme.OnyxRaised
-import com.example.ui.theme.PureWhite
-import com.example.ui.theme.TextMeta
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VoidBlack
-import com.example.ui.theme.WatchlistGold
 
 private enum class BulkViewMode { COMPACT_LIST, POSTER_GRID }
 
 /**
- * Full Phase 3 Bulk Review UI optimized for 100–300+ items with zero nested vertical scrolling.
+ * Quiet dark-luxury obsidian Bulk Review UI with unified Shows sub-chips,
+ * context-aware Content Rules sheet, always-visible muted rosewood Clear pill,
+ * and hitbox-safe directional tab transitions.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkReviewPanel(
     scanState: BulkScanUiState,
@@ -135,26 +129,55 @@ fun BulkReviewPanel(
     onUndoCommit: () -> Unit,
     onRedoCommit: () -> Unit,
     onDismissBanner: () -> Unit,
+    contentRuleState: BulkContentRuleState = BulkContentRuleState(),
+    onToggleContentRule: ((BulkReviewTab, BulkShowsSubChip, BulkContentCategory, Boolean) -> Unit)? = null,
+    onResetContentRules: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onSelectAllInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onSelectVerifiedInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    deltaToastMessage: String? = null,
+    onDismissDeltaToast: (() -> Unit)? = null,
+    blueprintCatalog: StoryBlueprintCatalog? = null,
+    onToggleStackSelected: ((Set<String>) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
-    val reducedMotion = rememberNovaReducedMotion()
+    val motionProfile = rememberNovaMotionProfile()
 
     var selectedTab by remember { mutableStateOf(BulkReviewTab.ALL) }
+    var showsSubChip by remember { mutableStateOf(BulkShowsSubChip.ALL) }
+    var localRuleState by remember(contentRuleState) { mutableStateOf(contentRuleState) }
+    var showRulesSheet by remember { mutableStateOf(false) }
+    var activeDrawerFranchiseKey by remember { mutableStateOf<String?>(null) }
     var viewMode by remember { mutableStateOf(BulkViewMode.COMPACT_LIST) }
     var showClearConfirm by remember { mutableStateOf(false) }
-    val listStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyListState>() }
-    val gridStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyGridState>() }
 
-    val tabCounts = remember(scanState.items) {
+    val listStatesByTab = remember { mutableMapOf<String, LazyListState>() }
+    val gridStatesByTab = remember { mutableMapOf<String, LazyGridState>() }
+
+    val effectiveRuleState = if (onToggleContentRule != null) contentRuleState else localRuleState
+
+    val tabCounts = remember(scanState.items, effectiveRuleState) {
         BulkReviewTab.entries.associateWith { tab ->
-            scanState.items.count { it.matchesTab(tab) }
+            scanState.items.count { item ->
+                item.matchesTab(tab, BulkShowsSubChip.ALL) &&
+                    BulkContentRules.matchesRules(item, effectiveRuleState)
+            }
         }
     }
+    val showsSubCounts = remember(scanState.items, effectiveRuleState) {
+        BulkShowsSubChip.entries.associateWith { chip ->
+            scanState.items.count { item ->
+                item.matchesTab(BulkReviewTab.SHOWS, chip) &&
+                    BulkContentRules.matchesRules(item, effectiveRuleState)
+            }
+        }
+    }
+
     val hasSelected = scanState.selectedCount > 0
-    val listBottomPad = if (hasSelected) 118.dp else 20.dp
+    val toastBottomPad = if (!deltaToastMessage.isNullOrBlank()) 56.dp else 0.dp
+    val listBottomPad = (if (hasSelected) 120.dp else 20.dp) + toastBottomPad
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -164,13 +187,12 @@ fun BulkReviewPanel(
             // Undo / Summary Banner
             AnimatedVisibility(visible = commitBanner != null) {
                 commitBanner?.let { banner ->
+                    val bannerTint = if (banner.isUndone) BulkObsidianTokens.StatusLinen else BulkObsidianTokens.StatusSage
+                    val bannerBg = if (banner.isUndone) BulkObsidianTokens.StatusLinenSoft else BulkObsidianTokens.StatusSageSoft
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = if (banner.isUndone) OnyxRaised else CompletedMint.copy(alpha = 0.14f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (banner.isUndone) WatchlistGold.copy(alpha = 0.45f) else CompletedMint.copy(alpha = 0.45f)
-                        ),
+                        color = bannerBg,
+                        border = BorderStroke(1.dp, bannerTint.copy(alpha = 0.42f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp)
@@ -183,7 +205,7 @@ fun BulkReviewPanel(
                         ) {
                             Text(
                                 text = banner.message,
-                                color = if (banner.isUndone) WatchlistGold else CompletedMint,
+                                color = bannerTint,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.weight(1f),
@@ -196,29 +218,34 @@ fun BulkReviewPanel(
                                     if (banner.isUndone) onRedoCommit() else onUndoCommit()
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                color = Onyx,
-                                border = BorderStroke(1.dp, GlassBorder),
+                                color = BulkObsidianTokens.SurfaceElevated,
+                                border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("bulk_banner_undo_button")
                             ) {
                                 Text(
                                     text = if (banner.isUndone) "Restore" else "Undo",
-                                    color = ChampagneGold,
+                                    color = BulkObsidianTokens.AccentIvory,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                 )
                             }
                             IconButton(onClick = onDismissBanner) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = TextTertiary, modifier = Modifier.size(16.dp))
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = BulkObsidianTokens.TextMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Streaming Scan Strip + Early "Add Found So Far"
+            // Streaming Scan Strip
             StreamingScanStrip(
                 scanState = scanState,
                 onPause = onPauseScan,
@@ -229,13 +256,13 @@ fun BulkReviewPanel(
                 modifier = Modifier.padding(horizontal = 20.dp)
             )
 
-            // Calm inline notice when post-expansion 400-entry cap or queue status applies
+            // Cap notice
             AnimatedVisibility(visible = !scanState.statusMessage.isNullOrBlank() && scanState.cappedOutCount > 0) {
                 scanState.statusMessage?.let { msg ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = WatchlistGold.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.35f)),
+                        color = BulkObsidianTokens.StatusLinenSoft,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.StatusLinen.copy(alpha = 0.35f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 20.dp)
@@ -243,7 +270,7 @@ fun BulkReviewPanel(
                     ) {
                         Text(
                             text = msg,
-                            color = WatchlistGold,
+                            color = BulkObsidianTokens.StatusLinen,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
@@ -252,7 +279,7 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Category Filter Tabs
+            // Primary Tabs (All · Shows · Movies · Manga · Manhwa · Needs Check · Already Added)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -272,13 +299,13 @@ fun BulkReviewPanel(
                             }
                         },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (selected) ChampagneGoldSoft else OnyxRaised,
+                        color = if (selected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
                         border = BorderStroke(
                             1.dp,
                             when {
-                                selected -> ChampagneGold.copy(alpha = 0.65f)
-                                tab == BulkReviewTab.NEEDS_CHECK && count > 0 -> WatchlistGold.copy(alpha = 0.35f)
-                                else -> GlassBorder
+                                selected -> BulkObsidianTokens.BorderActive
+                                tab == BulkReviewTab.NEEDS_CHECK && count > 0 -> BulkObsidianTokens.StatusRosewood.copy(alpha = 0.38f)
+                                else -> BulkObsidianTokens.BorderHairlineSubtle
                             }
                         ),
                         modifier = Modifier
@@ -294,9 +321,9 @@ fun BulkReviewPanel(
                             Text(
                                 text = tab.label,
                                 color = when {
-                                    selected -> ChampagneGold
-                                    tab == BulkReviewTab.NEEDS_CHECK && count > 0 -> WatchlistGold
-                                    else -> TextSecondary
+                                    selected -> BulkObsidianTokens.AccentIvory
+                                    tab == BulkReviewTab.NEEDS_CHECK && count > 0 -> BulkObsidianTokens.StatusRosewood
+                                    else -> BulkObsidianTokens.TextSecondary
                                 },
                                 fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -304,7 +331,7 @@ fun BulkReviewPanel(
                             )
                             Text(
                                 text = count.toString(),
-                                color = if (selected) ChampagneGold.copy(alpha = 0.85f) else TextTertiary,
+                                color = if (selected) BulkObsidianTokens.AccentIvoryMuted else BulkObsidianTokens.TextMuted,
                                 fontSize = 11.sp,
                                 style = TextStyle(fontFeatureSettings = "tnum")
                             )
@@ -313,12 +340,69 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Selection helpers + Clear pill + Compact List / Poster Grid toggle
+            // Secondary Shows sub-chips row (All · Live-Action · Anime · K-Drama)
+            AnimatedVisibility(
+                visible = selectedTab == BulkReviewTab.SHOWS,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BulkShowsSubChip.entries.forEach { chip ->
+                        val active = chip == showsSubChip
+                        val count = showsSubCounts[chip] ?: 0
+                        Surface(
+                            onClick = {
+                                if (!active) {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    showsSubChip = chip
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (active) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) BulkObsidianTokens.BorderActiveSoft else BulkObsidianTokens.BorderHairlineSubtle
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("bulk_shows_sub_${chip.name.lowercase()}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = chip.label,
+                                    color = if (active) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = count.toString(),
+                                    color = if (active) BulkObsidianTokens.AccentIvoryMuted else BulkObsidianTokens.TextMuted,
+                                    fontSize = 10.5.sp,
+                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quiet Toolbar: Select All · Verified · Rules ▾ · Clear · List/Grid
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
@@ -328,70 +412,77 @@ fun BulkReviewPanel(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
+                    ToolbarPill(
+                        label = "Select All",
+                        textColor = BulkObsidianTokens.TextPrimary,
+                        borderColor = BulkObsidianTokens.BorderHairline,
+                        testTag = "bulk_select_all_tab",
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            onSelectAllInTab(selectedTab)
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = OnyxRaised,
-                        border = BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("bulk_select_all_tab")
-                    ) {
-                        Text(
-                            text = "Select All",
-                            color = TextPrimary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
-                    }
-                    Surface(
+                            if (selectedTab == BulkReviewTab.SHOWS && onSelectAllInShows != null) {
+                                onSelectAllInShows(selectedTab, showsSubChip)
+                            } else {
+                                onSelectAllInTab(selectedTab)
+                            }
+                        }
+                    )
+                    ToolbarPill(
+                        label = "Verified",
+                        textColor = BulkObsidianTokens.StatusSage,
+                        borderColor = BulkObsidianTokens.StatusSage.copy(alpha = 0.28f),
+                        testTag = "bulk_select_verified_only",
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            onSelectVerifiedOnly(selectedTab)
+                            if (selectedTab == BulkReviewTab.SHOWS && onSelectVerifiedInShows != null) {
+                                onSelectVerifiedInShows(selectedTab, showsSubChip)
+                            } else {
+                                onSelectVerifiedOnly(selectedTab)
+                            }
+                        }
+                    )
+                    Surface(
+                        onClick = {
+                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                            showRulesSheet = true
                         },
                         shape = RoundedCornerShape(999.dp),
-                        color = OnyxRaised,
-                        border = BorderStroke(1.dp, GlassBorder),
+                        color = BulkObsidianTokens.SurfaceSubtle,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("bulk_select_verified_only")
+                            .testTag("bulk_rules_button")
                     ) {
-                        Text(
-                            text = "Verified Only",
-                            color = CompletedMint,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Tune,
+                                contentDescription = "Content rules",
+                                tint = BulkObsidianTokens.AccentIvory,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = effectiveRuleState.buttonLabel(selectedTab, showsSubChip),
+                                color = BulkObsidianTokens.AccentIvory,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
                     }
                     if (onClearQueue != null && scanState.items.isNotEmpty()) {
-                        Surface(
+                        ToolbarPill(
+                            label = "Clear",
+                            textColor = BulkObsidianTokens.StatusRosewood,
+                            borderColor = BulkObsidianTokens.StatusRosewood.copy(alpha = 0.34f),
+                            testTag = "bulk_clear_queue_button",
                             onClick = {
                                 haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                 showClearConfirm = true
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            color = OnyxRaised,
-                            border = BorderStroke(1.dp, DroppedSoftRed.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("bulk_clear_queue_button")
-                        ) {
-                            Text(
-                                text = "Clear",
-                                color = DroppedSoftRed,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                            )
-                        }
+                            }
+                        )
                     }
                 }
 
@@ -406,7 +497,7 @@ fun BulkReviewPanel(
                         Icon(
                             Icons.Rounded.ViewList,
                             contentDescription = "Compact List view",
-                            tint = if (viewMode == BulkViewMode.COMPACT_LIST) ChampagneGold else TextTertiary
+                            tint = if (viewMode == BulkViewMode.COMPACT_LIST) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
                         )
                     }
                     IconButton(
@@ -419,52 +510,83 @@ fun BulkReviewPanel(
                         Icon(
                             Icons.Rounded.GridView,
                             contentDescription = "Poster Grid view",
-                            tint = if (viewMode == BulkViewMode.POSTER_GRID) ChampagneGold else TextTertiary
+                            tint = if (viewMode == BulkViewMode.POSTER_GRID) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
                         )
                     }
                 }
             }
 
-            // Main scrollable items region with clipped 18% directional slides & per-tab scroll preservation
+            // Main scrollable items region with hitbox-safe clipped slide transition
             AnimatedContent(
-                targetState = selectedTab to viewMode,
+                targetState = Triple(selectedTab, showsSubChip, viewMode),
                 transitionSpec = {
-                    val (fromTab, fromMode) = initialState
-                    val (toTab, toMode) = targetState
+                    val (fromTab, fromChip, fromMode) = initialState
+                    val (toTab, toChip, toMode) = targetState
                     val dir = when {
                         fromTab != toTab -> if (toTab.ordinal >= fromTab.ordinal) 1 else -1
+                        fromChip != toChip -> if (toChip.ordinal >= fromChip.ordinal) 1 else -1
                         else -> if (toMode.ordinal >= fromMode.ordinal) 1 else -1
                     }
-                    NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
+                    NovaMotion.tabSlideTransition(direction = dir, profile = motionProfile)
                 },
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .clipToBounds(),
                 label = "bulk_review_tab_content"
-            ) { (tab, mode) ->
-                val tabItems = remember(scanState.items, tab) {
-                    scanState.items.filter { it.matchesTab(tab) }
+            ) { (tab, chip, mode) ->
+                val rawTabItems = remember(scanState.items, tab, chip) {
+                    scanState.items.filter { it.matchesTab(tab, chip) }
                 }
-                val tabListState = remember(tab) { listStatesByTab.getOrPut(tab) { LazyListState() } }
-                val tabGridState = remember(tab) { gridStatesByTab.getOrPut(tab) { LazyGridState() } }
+                val tabItems = remember(rawTabItems, effectiveRuleState) {
+                    rawTabItems.filter { BulkContentRules.matchesRules(it, effectiveRuleState) }
+                }
+                val stateKey = "${tab.name}_${chip.name}"
+                val tabListState = remember(stateKey) { listStatesByTab.getOrPut(stateKey) { LazyListState() } }
+                val tabGridState = remember(stateKey) { gridStatesByTab.getOrPut(stateKey) { LazyGridState() } }
+
+                val stackedEntries = remember(tabItems, blueprintCatalog) {
+                    BulkStackEngine.groupItems(tabItems, blueprintCatalog)
+                }
 
                 if (tabItems.isEmpty()) {
+                    val hiddenByRules = rawTabItems.isNotEmpty()
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(horizontal = 24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = if (scanState.isActiveOrPaused) {
-                                "Matching titles… items will stream in here."
-                            } else {
-                                "No titles in ${tab.label}."
-                            },
-                            color = TextTertiary,
-                            fontSize = 13.sp
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    hiddenByRules -> "No titles match your current rules."
+                                    scanState.isActiveOrPaused -> "Matching titles… items will stream in here."
+                                    else -> "No titles in ${if (tab == BulkReviewTab.SHOWS && chip != BulkShowsSubChip.ALL) chip.label else tab.label}."
+                                },
+                                color = BulkObsidianTokens.TextMuted,
+                                fontSize = 13.sp
+                            )
+                            if (hiddenByRules) {
+                                ToolbarPill(
+                                    label = "Reset rules",
+                                    textColor = BulkObsidianTokens.AccentIvory,
+                                    borderColor = BulkObsidianTokens.BorderActiveSoft,
+                                    testTag = "bulk_empty_reset_rules_button",
+                                    onClick = {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        if (onResetContentRules != null) {
+                                            onResetContentRules(tab, chip)
+                                        } else {
+                                            localRuleState = localRuleState.resetFor(BulkContentRules.optionsFor(tab, chip))
+                                        }
+                                    }
+                                )
+                            }
+                        }
                     }
                 } else if (mode == BulkViewMode.COMPACT_LIST) {
                     LazyColumn(
@@ -478,28 +600,44 @@ fun BulkReviewPanel(
                         ),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(tabItems, key = { it.id }) { item ->
-                            BulkCompactRow(
-                                item = item,
-                                onToggleSelect = {
-                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                    onToggleSelect(item.id)
-                                },
-                                onOpenSwitch = {
-                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                    onOpenSwitchMatch(item)
-                                },
-                                onOpenDraft = {
-                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                    onOpenItemDraft(item)
-                                },
-                                onPreview = onPreviewItem?.let { cb ->
-                                    {
-                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                        cb(item)
-                                    }
+                        items(stackedEntries, key = { it.entryKey }) { entry ->
+                            when (entry) {
+                                is BulkStackEntry.Stacked -> BulkStackCard(
+                                    stack = entry,
+                                    onToggleStackSelect = {
+                                        if (onToggleStackSelected != null) {
+                                            onToggleStackSelected(entry.eligibleIds)
+                                        } else {
+                                            entry.eligibleIds.forEach(onToggleSelect)
+                                        }
+                                    },
+                                    onOpenDrawer = { activeDrawerFranchiseKey = entry.franchiseKey }
+                                )
+                                is BulkStackEntry.Single -> {
+                                    val item = entry.item
+                                    BulkCompactRow(
+                                        item = item,
+                                        onToggleSelect = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onToggleSelect(item.id)
+                                        },
+                                        onOpenSwitch = {
+                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                            onOpenSwitchMatch(item)
+                                        },
+                                        onOpenDraft = {
+                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                            onOpenItemDraft(item)
+                                        },
+                                        onPreview = onPreviewItem?.let { cb ->
+                                            {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                cb(item)
+                                            }
+                                        }
+                                    )
                                 }
-                            )
+                            }
                         }
                     }
                 } else {
@@ -516,23 +654,64 @@ fun BulkReviewPanel(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(tabItems, key = { it.id }) { item ->
-                            BulkPosterGridCard(
-                                item = item,
-                                onTap = {
-                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                    if (item.isSelectable) onToggleSelect(item.id) else onOpenSwitchMatch(item)
-                                },
-                                onPreview = onPreviewItem?.takeIf { item.selectedCandidate != null }?.let { cb ->
-                                    {
-                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                        cb(item)
-                                    }
-                                },
-                                onOpenDraft = { onOpenItemDraft(item) }
-                            )
+                        items(stackedEntries, key = { it.entryKey }) { entry ->
+                            when (entry) {
+                                is BulkStackEntry.Stacked -> BulkStackGridCard(
+                                    stack = entry,
+                                    onOpenDrawer = { activeDrawerFranchiseKey = entry.franchiseKey }
+                                )
+                                is BulkStackEntry.Single -> {
+                                    val item = entry.item
+                                    BulkPosterGridCard(
+                                        item = item,
+                                        onTap = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            if (item.isSelectable) onToggleSelect(item.id) else onOpenSwitchMatch(item)
+                                        },
+                                        onPreview = onPreviewItem?.takeIf { item.selectedCandidate != null }?.let { cb ->
+                                            {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                cb(item)
+                                            }
+                                        },
+                                        onOpenDraft = { onOpenItemDraft(item) }
+                                    )
+                                }
+                            }
                         }
                     }
+                }
+            }
+        }
+
+        // Minimal obsidian bottom delta toast (`Fillers added · 3 series`)
+        AnimatedVisibility(
+            visible = !deltaToastMessage.isNullOrBlank(),
+            enter = slideInVertically { it / 2 } + fadeIn(),
+            exit = slideOutVertically { it / 2 } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 24.dp)
+                .padding(bottom = if (hasSelected) 124.dp else 18.dp)
+        ) {
+            deltaToastMessage?.let { msg ->
+                Surface(
+                    onClick = { onDismissDeltaToast?.invoke() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = BulkObsidianTokens.SurfaceElevated,
+                    border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.testTag("bulk_delta_toast")
+                ) {
+                    Text(
+                        text = msg,
+                        color = BulkObsidianTokens.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    )
                 }
             }
         }
@@ -548,8 +727,8 @@ fun BulkReviewPanel(
         ) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = Color(0xF5121216),
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.42f)),
+                color = BulkObsidianTokens.SurfaceElevated,
+                border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                 shadowElevation = 10.dp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -566,7 +745,7 @@ fun BulkReviewPanel(
                     ) {
                         Text(
                             text = "Selected: ${scanState.selectedCount}",
-                            color = PureWhite,
+                            color = BulkObsidianTokens.TextPrimary,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
                             style = TextStyle(fontFeatureSettings = "tnum")
@@ -583,15 +762,15 @@ fun BulkReviewPanel(
                                         onApplyBatchStatus(key)
                                     },
                                     shape = RoundedCornerShape(999.dp),
-                                    color = OnyxRaised,
-                                    border = BorderStroke(1.dp, GlassBorder),
+                                    color = BulkObsidianTokens.SurfaceSubtle,
+                                    border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairlineSubtle),
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
                                         .testTag("bulk_batch_status_$key")
                                 ) {
                                     Text(
                                         text = label,
-                                        color = if (key == "completed") CompletedMint else TextPrimary,
+                                        color = if (key == "completed") BulkObsidianTokens.StatusSage else BulkObsidianTokens.TextPrimary,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -608,8 +787,8 @@ fun BulkReviewPanel(
                         },
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ChampagneGold,
-                            contentColor = VoidBlack
+                            containerColor = BulkObsidianTokens.AccentIvory,
+                            contentColor = BulkObsidianTokens.OnAccentInk
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -618,7 +797,7 @@ fun BulkReviewPanel(
                     ) {
                         Text(
                             text = "Add (${scanState.selectedCount})",
-                            color = VoidBlack,
+                            color = BulkObsidianTokens.OnAccentInk,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
                             style = TextStyle(fontFeatureSettings = "tnum")
@@ -629,15 +808,71 @@ fun BulkReviewPanel(
         }
     }
 
+    if (showRulesSheet) {
+        BulkContentRuleSheet(
+            selectedTab = selectedTab,
+            showsSubChip = showsSubChip,
+            ruleState = effectiveRuleState,
+            onToggleRule = { category, enabled ->
+                if (onToggleContentRule != null) {
+                    onToggleContentRule(selectedTab, showsSubChip, category, enabled)
+                } else {
+                    localRuleState = localRuleState.withToggle(category, enabled)
+                }
+            },
+            onResetRules = {
+                if (onResetContentRules != null) {
+                    onResetContentRules(selectedTab, showsSubChip)
+                } else {
+                    localRuleState = localRuleState.resetFor(BulkContentRules.optionsFor(selectedTab, showsSubChip))
+                }
+            },
+            onDismiss = { showRulesSheet = false }
+        )
+    }
+
+    activeDrawerFranchiseKey?.let { fKey ->
+        val liveItemsForTab = remember(scanState.items, selectedTab, showsSubChip, effectiveRuleState) {
+            scanState.items.filter {
+                it.matchesTab(selectedTab, showsSubChip) &&
+                    BulkContentRules.matchesRules(it, effectiveRuleState)
+            }
+        }
+        val liveStack = remember(liveItemsForTab, blueprintCatalog, fKey) {
+            BulkStackEngine.groupItems(liveItemsForTab, blueprintCatalog)
+                .filterIsInstance<BulkStackEntry.Stacked>()
+                .firstOrNull { it.franchiseKey == fKey }
+        }
+        if (liveStack != null) {
+            BulkFranchiseDrawer(
+                stack = liveStack,
+                onToggleMemberSelect = onToggleSelect,
+                onToggleAllEligible = {
+                    if (onToggleStackSelected != null) {
+                        onToggleStackSelected(liveStack.eligibleIds)
+                    } else {
+                        liveStack.eligibleIds.forEach(onToggleSelect)
+                    }
+                },
+                onOpenSwitchMatch = onOpenSwitchMatch,
+                onOpenItemDraft = onOpenItemDraft,
+                onPreviewItem = onPreviewItem,
+                onDismiss = { activeDrawerFranchiseKey = null }
+            )
+        } else {
+            activeDrawerFranchiseKey = null
+        }
+    }
+
     if (showClearConfirm && onClearQueue != null) {
         val count = scanState.items.size
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            containerColor = OnyxRaised,
+            containerColor = BulkObsidianTokens.SurfaceElevated,
             title = {
                 Text(
                     text = "Clear Bulk Queue?",
-                    color = PureWhite,
+                    color = BulkObsidianTokens.TextPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -645,7 +880,7 @@ fun BulkReviewPanel(
             text = {
                 Text(
                     text = "Remove $count queued ${if (count == 1) "item" else "items"} from this draft? Items already saved in your Vault library will not be deleted.",
-                    color = TextSecondary,
+                    color = BulkObsidianTokens.TextSecondary,
                     fontSize = 13.5.sp,
                     lineHeight = 19.sp
                 )
@@ -655,7 +890,7 @@ fun BulkReviewPanel(
                     onClick = { showClearConfirm = false },
                     modifier = Modifier.testTag("bulk_clear_cancel_button")
                 ) {
-                    Text("Cancel", color = TextSecondary, fontWeight = FontWeight.Medium)
+                    Text("Cancel", color = BulkObsidianTokens.TextSecondary, fontWeight = FontWeight.Medium)
                 }
             },
             confirmButton = {
@@ -667,9 +902,37 @@ fun BulkReviewPanel(
                     },
                     modifier = Modifier.testTag("bulk_clear_confirm_button")
                 ) {
-                    Text("Clear Queue", color = DroppedSoftRed, fontWeight = FontWeight.Bold)
+                    Text("Clear Queue", color = BulkObsidianTokens.StatusRosewood, fontWeight = FontWeight.Bold)
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun ToolbarPill(
+    label: String,
+    textColor: Color,
+    borderColor: Color,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = BulkObsidianTokens.SurfaceSubtle,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag(testTag)
+    ) {
+        Text(
+            text = label,
+            color = textColor,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
         )
     }
 }
@@ -685,10 +948,10 @@ private fun StreamingScanStrip(
     modifier: Modifier = Modifier
 ) {
     val accent = when (scanState.phase) {
-        BulkScanPhase.RATE_LIMITED -> OnHoldAmber
-        BulkScanPhase.DONE -> CompletedMint
-        BulkScanPhase.PAUSED -> WatchlistGold
-        else -> ChampagneGold
+        BulkScanPhase.RATE_LIMITED -> BulkObsidianTokens.StatusRosewood
+        BulkScanPhase.DONE -> BulkObsidianTokens.StatusSage
+        BulkScanPhase.PAUSED -> BulkObsidianTokens.StatusLinen
+        else -> BulkObsidianTokens.AccentIvory
     }
     val progress = if (scanState.totalCount > 0) {
         (scanState.scannedCount.toFloat() / scanState.totalCount.toFloat()).coerceIn(0f, 1f)
@@ -696,8 +959,8 @@ private fun StreamingScanStrip(
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = OnyxRaised,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.34f)),
+        color = BulkObsidianTokens.SurfaceSubtle,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
@@ -716,7 +979,7 @@ private fun StreamingScanStrip(
                         BulkScanPhase.PAUSED -> "Paused ${scanState.scannedCount}/${scanState.totalCount} · Found ${scanState.autoMatchedCount}"
                         else -> "${scanState.items.size} items · ${scanState.autoMatchedCount} matched"
                     },
-                    color = PureWhite,
+                    color = BulkObsidianTokens.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     style = TextStyle(fontFeatureSettings = "tnum"),
@@ -733,7 +996,7 @@ private fun StreamingScanStrip(
                 LinearProgressIndicator(
                     progress = { progress },
                     color = accent,
-                    trackColor = Color(0x22FFFFFF),
+                    trackColor = BulkObsidianTokens.BorderHairlineSubtle,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp)
@@ -748,28 +1011,28 @@ private fun StreamingScanStrip(
             ) {
                 if (scanState.isActiveOrPaused) {
                     if (scanState.phase == BulkScanPhase.PAUSED) {
-                        CompactStripAction("Resume", Icons.Rounded.PlayArrow, ChampagneGold, onResume)
+                        CompactStripAction("Resume", Icons.Rounded.PlayArrow, BulkObsidianTokens.AccentIvory, onResume)
                     } else {
-                        CompactStripAction("Pause", Icons.Rounded.Pause, TextPrimary, onPause)
+                        CompactStripAction("Pause", Icons.Rounded.Pause, BulkObsidianTokens.TextPrimary, onPause)
                     }
-                    CompactStripAction("Stop", Icons.Rounded.Stop, DroppedSoftRed, onStop)
+                    CompactStripAction("Stop", Icons.Rounded.Stop, BulkObsidianTokens.StatusRosewood, onStop)
                 } else {
-                    CompactStripAction("Add More", Icons.Rounded.Add, ChampagneGold, onAddMoreInput)
+                    CompactStripAction("Add More", Icons.Rounded.Add, BulkObsidianTokens.AccentIvory, onAddMoreInput)
                 }
                 Spacer(Modifier.weight(1f))
                 if (scanState.verifiedSelectableCount > 0 && scanState.isActiveOrPaused) {
                     Surface(
                         onClick = onAddFoundSoFar,
                         shape = RoundedCornerShape(999.dp),
-                        color = CompletedMint.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.5f)),
+                        color = BulkObsidianTokens.StatusSageSoft,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.StatusSage.copy(alpha = 0.42f)),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("bulk_add_found_so_far")
                     ) {
                         Text(
                             text = "Add Found (${scanState.verifiedSelectableCount})",
-                            color = CompletedMint,
+                            color = BulkObsidianTokens.StatusSage,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -791,8 +1054,8 @@ private fun CompactStripAction(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(999.dp),
-        color = Onyx,
-        border = BorderStroke(1.dp, GlassBorder),
+        color = BulkObsidianTokens.SurfaceElevated,
+        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairlineSubtle),
         modifier = Modifier.minimumInteractiveComponentSize()
     ) {
         Row(
@@ -807,7 +1070,7 @@ private fun CompactStripAction(
 }
 
 @Composable
-private fun BulkCompactRow(
+internal fun BulkCompactRow(
     item: BulkScannedItem,
     onToggleSelect: () -> Unit,
     onOpenSwitch: () -> Unit,
@@ -820,11 +1083,16 @@ private fun BulkCompactRow(
     val isCheck = item.bucket == BulkMatchBucket.NEEDS_CHECK ||
         item.bucket == BulkMatchBucket.NOT_FOUND ||
         item.bucket == BulkMatchBucket.FAILED
-    val (relLabel, relTone) = releaseChipTone(
+    val (relLabel, _) = releaseChipTone(
         airingStatus = summary?.airingStatus.orEmpty(),
         isOngoing = draft.isOngoing,
         isUnreleased = draft.effectiveIsUnreleased
     )
+    val relTone = when {
+        draft.effectiveIsUnreleased -> BulkObsidianTokens.StatusSlate
+        relLabel.equals("Finished", true) || relLabel.equals("Completed", true) -> BulkObsidianTokens.StatusSage
+        else -> BulkObsidianTokens.StatusLinen
+    }
     val statusText = when {
         isAlready -> "In Vault"
         draft.effectiveIsUnreleased -> "Plan (Locked)"
@@ -836,24 +1104,24 @@ private fun BulkCompactRow(
         else -> "Plan"
     }
     val statusTone = when {
-        isAlready -> ChampagneGold
-        draft.effectiveIsUnreleased -> WatchlistGold
-        draft.status == "completed" -> CompletedMint
-        draft.isCaughtUp -> ChampagneGold
-        draft.status == "watching" -> TextPrimary
-        else -> TextSecondary
+        isAlready -> BulkObsidianTokens.AccentIvory
+        draft.effectiveIsUnreleased -> BulkObsidianTokens.StatusSlate
+        draft.status == "completed" -> BulkObsidianTokens.StatusSage
+        draft.isCaughtUp -> BulkObsidianTokens.AccentIvory
+        draft.status == "watching" -> BulkObsidianTokens.StatusLinen
+        else -> BulkObsidianTokens.TextSecondary
     }
 
     Surface(
         onClick = { if (item.selectedCandidate != null && !isAlready) onOpenDraft() else onOpenSwitch() },
         shape = RoundedCornerShape(14.dp),
-        color = OnyxRaised,
+        color = BulkObsidianTokens.SurfaceSubtle,
         border = BorderStroke(
             1.dp,
             when {
-                item.selected && item.isSelectable -> ChampagneGold.copy(alpha = 0.62f)
-                isCheck -> WatchlistGold.copy(alpha = 0.35f)
-                else -> GlassBorder
+                item.selected && item.isSelectable -> BulkObsidianTokens.BorderActive
+                isCheck -> BulkObsidianTokens.StatusRosewood.copy(alpha = 0.35f)
+                else -> BulkObsidianTokens.BorderHairlineSubtle
             }
         ),
         modifier = Modifier
@@ -866,19 +1134,18 @@ private fun BulkCompactRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Checkbox (>= 48.dp touch target)
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .size(22.dp)
                     .clip(CircleShape)
-                    .background(if (item.selected && item.isSelectable) ChampagneGold else Color.Transparent)
+                    .background(if (item.selected && item.isSelectable) BulkObsidianTokens.AccentIvory else Color.Transparent)
                     .border(
                         1.5.dp,
                         when {
-                            !item.isSelectable -> TextTertiary.copy(alpha = 0.4f)
-                            item.selected -> ChampagneGold
-                            else -> TextSecondary.copy(alpha = 0.6f)
+                            !item.isSelectable -> BulkObsidianTokens.TextMuted.copy(alpha = 0.45f)
+                            item.selected -> BulkObsidianTokens.AccentIvory
+                            else -> BulkObsidianTokens.TextSecondary.copy(alpha = 0.55f)
                         },
                         CircleShape
                     )
@@ -886,13 +1153,22 @@ private fun BulkCompactRow(
                 contentAlignment = Alignment.Center
             ) {
                 if (item.selected && item.isSelectable) {
-                    Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = VoidBlack, modifier = Modifier.size(14.dp))
+                    Icon(
+                        Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = BulkObsidianTokens.OnAccentInk,
+                        modifier = Modifier.size(14.dp)
+                    )
                 } else if (isAlready) {
-                    Icon(Icons.Rounded.Lock, contentDescription = "Already in Vault", tint = TextTertiary, modifier = Modifier.size(12.dp))
+                    Icon(
+                        Icons.Rounded.Lock,
+                        contentDescription = "Already in Vault",
+                        tint = BulkObsidianTokens.TextMuted,
+                        modifier = Modifier.size(12.dp)
+                    )
                 }
             }
 
-            // Poster + Title zone opens read-only DetailsScreen preview when candidate exists
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -922,7 +1198,7 @@ private fun BulkCompactRow(
                 ) {
                     Text(
                         text = summary?.title ?: item.cleanTitle,
-                        color = PureWhite,
+                        color = BulkObsidianTokens.TextPrimary,
                         fontSize = 13.sp,
                         lineHeight = 16.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -937,7 +1213,7 @@ private fun BulkCompactRow(
                     ).joinToString(" · ")
                     Text(
                         text = metaLine,
-                        color = TextMeta,
+                        color = BulkObsidianTokens.TextMuted,
                         fontSize = 10.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -950,13 +1226,12 @@ private fun BulkCompactRow(
                         if (relLabel.isNotBlank() && !isAlready) {
                             SmartDraftStatusChip(label = relLabel, tone = relTone)
                         } else if (isCheck) {
-                            SmartDraftStatusChip(label = item.bucket.label, tone = WatchlistGold)
+                            SmartDraftStatusChip(label = item.bucket.label, tone = BulkObsidianTokens.StatusRosewood)
                         }
                     }
                 }
             }
 
-            // Switch · N / Edit controls
             Column(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -965,8 +1240,8 @@ private fun BulkCompactRow(
                     Surface(
                         onClick = onOpenSwitch,
                         shape = RoundedCornerShape(999.dp),
-                        color = Onyx,
-                        border = BorderStroke(1.dp, GlassBorder),
+                        color = BulkObsidianTokens.SurfaceElevated,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairlineSubtle),
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Row(
@@ -974,10 +1249,15 @@ private fun BulkCompactRow(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Icon(Icons.Rounded.SwapHoriz, contentDescription = "Switch match", tint = ChampagneGold, modifier = Modifier.size(12.dp))
+                            Icon(
+                                Icons.Rounded.SwapHoriz,
+                                contentDescription = "Switch match",
+                                tint = BulkObsidianTokens.AccentIvory,
+                                modifier = Modifier.size(12.dp)
+                            )
                             Text(
                                 text = "${item.candidates.size}",
-                                color = TextPrimary,
+                                color = BulkObsidianTokens.TextPrimary,
                                 fontSize = 10.5.sp,
                                 style = TextStyle(fontFeatureSettings = "tnum")
                             )
@@ -989,7 +1269,7 @@ private fun BulkCompactRow(
                         Icon(
                             Icons.Rounded.Edit,
                             contentDescription = "Edit draft item",
-                            tint = TextSecondary,
+                            tint = BulkObsidianTokens.TextSecondary,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -1001,7 +1281,7 @@ private fun BulkCompactRow(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BulkPosterGridCard(
+internal fun BulkPosterGridCard(
     item: BulkScannedItem,
     onTap: () -> Unit,
     onPreview: (() -> Unit)? = null,
@@ -1010,18 +1290,18 @@ private fun BulkPosterGridCard(
     val summary = item.selectedCandidate?.summary
     val isAlready = item.bucket == BulkMatchBucket.ALREADY_ADDED
     val selectedBorder = when {
-        item.selected && item.isSelectable -> ChampagneGold
-        item.bucket == BulkMatchBucket.NEEDS_CHECK -> WatchlistGold.copy(alpha = 0.55f)
-        else -> GlassBorder
+        item.selected && item.isSelectable -> BulkObsidianTokens.AccentIvory
+        item.bucket == BulkMatchBucket.NEEDS_CHECK -> BulkObsidianTokens.StatusRosewood.copy(alpha = 0.5f)
+        else -> BulkObsidianTokens.BorderHairlineSubtle
     }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = OnyxRaised,
-        border = BorderStroke(if (item.selected && item.isSelectable) 2.dp else 1.dp, selectedBorder),
+        color = BulkObsidianTokens.SurfaceSubtle,
+        border = BorderStroke(if (item.selected && item.isSelectable) 1.5.dp else 1.dp, selectedBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (isAlready) 0.5f else 1f)
+            .alpha(if (isAlready) 0.52f else 1f)
             .clip(RoundedCornerShape(14.dp))
             .combinedClickable(
                 onClick = onTap,
@@ -1052,22 +1332,27 @@ private fun BulkPosterGridCard(
                             .padding(6.dp)
                             .size(22.dp)
                             .clip(CircleShape)
-                            .background(ChampagneGold),
+                            .background(BulkObsidianTokens.AccentIvory),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = VoidBlack, modifier = Modifier.size(14.dp))
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = BulkObsidianTokens.OnAccentInk,
+                            modifier = Modifier.size(14.dp)
+                        )
                     }
                 } else if (isAlready) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = Color(0xCC0A0A0E),
+                        color = BulkObsidianTokens.Scrim,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(6.dp)
                     ) {
                         Text(
                             "In Vault",
-                            color = ChampagneGold,
+                            color = BulkObsidianTokens.AccentIvory,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1084,7 +1369,7 @@ private fun BulkPosterGridCard(
             ) {
                 Text(
                     text = summary?.title ?: item.cleanTitle,
-                    color = TextPrimary,
+                    color = BulkObsidianTokens.TextPrimary,
                     fontSize = 11.sp,
                     lineHeight = 14.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1093,7 +1378,7 @@ private fun BulkPosterGridCard(
                 )
                 Text(
                     text = item.mediaKind.label,
-                    color = TextTertiary,
+                    color = BulkObsidianTokens.TextMuted,
                     fontSize = 9.5.sp,
                     maxLines = 1
                 )

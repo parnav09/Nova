@@ -86,12 +86,15 @@ import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkCommitBanner
+import com.example.domain.BulkContentCategory
 import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkReviewTab
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkSeasonOption
+import com.example.domain.BulkShowsSubChip
 import com.example.domain.CanonicalMediaMatcher
+import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.MediaTerminology
 import com.example.domain.NovaTextUtils
@@ -237,7 +240,14 @@ fun PlusBottomSheet(
     onBulkUpdateItemDraft: (String, SmartDraftMediaKind, String, Int, Int, List<Int>, BulkCandidate?) -> Unit = { _, _, _, _, _, _, _ -> },
     onBulkUndoCommit: () -> Unit = {},
     onBulkRedoCommit: () -> Unit = {},
-    onBulkDismissBanner: () -> Unit = {}
+    onBulkDismissBanner: () -> Unit = {},
+    bulkBlueprintCatalog: StoryBlueprintCatalog? = null,
+    onBulkToggleStackSelected: ((Set<String>) -> Unit)? = null,
+    onBulkToggleContentRule: ((BulkReviewTab, BulkShowsSubChip, BulkContentCategory, Boolean) -> Unit)? = null,
+    onBulkResetContentRules: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onBulkSelectAllInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onBulkSelectVerifiedInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onBulkDismissDeltaToast: (() -> Unit)? = null
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -1003,6 +1013,15 @@ fun PlusBottomSheet(
                             onUndoCommit = onBulkUndoCommit,
                             onRedoCommit = onBulkRedoCommit,
                             onDismissBanner = onBulkDismissBanner,
+                            contentRuleState = bulkScanState.contentRuleState,
+                            onToggleContentRule = onBulkToggleContentRule,
+                            onResetContentRules = onBulkResetContentRules,
+                            onSelectAllInShows = onBulkSelectAllInShows,
+                            onSelectVerifiedInShows = onBulkSelectVerifiedInShows,
+                            deltaToastMessage = bulkScanState.deltaToastMessage,
+                            onDismissDeltaToast = onBulkDismissDeltaToast,
+                            blueprintCatalog = bulkBlueprintCatalog,
+                            onToggleStackSelected = onBulkToggleStackSelected,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
