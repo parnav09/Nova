@@ -80,7 +80,7 @@ import com.example.data.local.BulkImportDraftStore
 import com.example.domain.BulkScanPhase
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkTitleParser
-import com.example.domain.FuzzySearchEngine
+import com.example.domain.BulkFuzzyMatcher
 import com.example.ui.components.NovaVoiceAudioCue
 import com.example.ui.components.RecognizerBeepAttenuator
 import com.example.ui.components.SmartDraftStatusChip
@@ -154,7 +154,7 @@ fun BulkImportInputPanel(
 
     val recognizerHolder = remember { arrayOfNulls<SpeechRecognizer>(1) }
     val mergedBiasingCorpus = remember(biasingTitles) {
-        (biasingTitles + FuzzySearchEngine.allKnownDictionaryTitles())
+        (biasingTitles + BulkFuzzyMatcher.allKnownDictionaryTitles())
             .map { it.trim() }
             .filter { it.length >= 2 }
             .distinctBy { it.lowercase() }
@@ -276,7 +276,7 @@ fun BulkImportInputPanel(
                 // Restore stream volumes BEFORE playing capture confirmation chime
                 beepAttenuator.restore()
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                val bestSpoken = FuzzySearchEngine.pickBestTranscript(matches, mergedBiasingCorpus)
+                val bestSpoken = BulkFuzzyMatcher.pickBestTranscript(matches, mergedBiasingCorpus)
                     .ifBlank { partialTranscript.trim() }
                 partialTranscript = ""
                 if (bestSpoken.isNotEmpty()) {

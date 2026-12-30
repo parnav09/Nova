@@ -12,7 +12,7 @@ import com.example.domain.BulkImportScanner
 import com.example.domain.BulkMatchBucket
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkTitleParser
-import com.example.domain.FuzzySearchEngine
+import com.example.domain.BulkFuzzyMatcher
 import com.example.domain.buildSmartDraftStateFor
 import com.example.ui.NovaViewModel
 import com.example.ui.components.DraftBounds
@@ -887,28 +887,28 @@ class AddHubUpgradeTest {
     }
 
     @Test
-    fun fuzzySearchEngine_handlesCrossSymbolsTranspositionTokensPhoneticCapAndTranscriptSelection() {
+    fun bulkFuzzyMatcher_handlesCrossSymbolsTranspositionTokensPhoneticCapAndTranscriptSelection() {
         // Cross-symbol equivalence
-        val crossScore = FuzzySearchEngine.score("Spy x Family", "Spy × Family")
+        val crossScore = BulkFuzzyMatcher.score("Spy x Family", "Spy × Family")
         assertTrue("Expected near-exact cross-symbol score, got $crossScore", crossScore >= 95)
 
         // Damerau-Levenshtein transposition (1 edit)
-        assertEquals(1, FuzzySearchEngine.damerauLevenshtein("mashle", "msahle"))
+        assertEquals(1, BulkFuzzyMatcher.damerauLevenshtein("mashle", "msahle"))
 
         // Jaro-Winkler favors shared prefix
-        val jwClose = FuzzySearchEngine.jaroWinkler("frieren", "freiren")
+        val jwClose = BulkFuzzyMatcher.jaroWinkler("frieren", "freiren")
         assertTrue("Expected high Jaro-Winkler similarity, got $jwClose", jwClose >= 0.90f)
 
         // Token-set / order-independent overlap
-        val tokenScore = FuzzySearchEngine.score("family spy", "Spy x Family")
+        val tokenScore = BulkFuzzyMatcher.score("family spy", "Spy x Family")
         assertTrue("Expected strong token-set overlap, got $tokenScore", tokenScore >= 70)
 
         // Conservative phonetic matching works for homophones (capped reasonably)
-        val phoneticScore = FuzzySearchEngine.score("phrieren", "Frieren")
+        val phoneticScore = BulkFuzzyMatcher.score("phrieren", "Frieren")
         assertTrue("Expected moderate phonetic match, got $phoneticScore", phoneticScore in 60..85)
 
         // pickBestTranscript prefers real known title over homophone distortion
-        val best = FuzzySearchEngine.pickBestTranscript(
+        val best = BulkFuzzyMatcher.pickBestTranscript(
             alternatives = listOf("free eren", "frieren"),
             knownTitles = listOf("Frieren", "Jujutsu Kaisen")
         )

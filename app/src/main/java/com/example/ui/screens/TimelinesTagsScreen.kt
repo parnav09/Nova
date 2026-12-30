@@ -99,11 +99,9 @@ import com.example.ui.components.TimelineStepFilter
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
-import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaTabEase
 import com.example.ui.design.NovaTabEnterMs
 import com.example.ui.design.NovaTabExitMs
-import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.draw.clipToBounds
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
@@ -312,12 +310,11 @@ fun TimelinesTagsScreen(
             launch { filterLiftPx.animateTo(0f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
         }
 
-        val reducedMotion = rememberNovaReducedMotion()
         AnimatedContent(
             targetState = mode,
             transitionSpec = {
-                val dir = if (targetState == "tags") 1 else -1
-                NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
+                fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
+                    fadeOut(tween(NovaTabExitMs))
             },
             modifier = Modifier
                 .weight(1f)

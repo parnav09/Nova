@@ -12,9 +12,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import com.example.ui.design.NovaMotion
-import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -1030,16 +1029,15 @@ fun EpisodeJournalBook(
         }
     }
 
-    // Spring-expanded IN PLAY character detail modal (UI-only NovaMotion slide+fade; Ep-locked logic untouched)
-    val modalReducedMotion = rememberNovaReducedMotion()
+    // IN PLAY character detail modal (simple fade; Ep-locked logic untouched)
     var lastCharacterModalPayload by remember { mutableStateOf<InPlayModalPayload?>(null) }
     if (activeCharacterModal != null) {
         lastCharacterModalPayload = activeCharacterModal
     }
     AnimatedVisibility(
         visible = activeCharacterModal != null,
-        enter = NovaMotion.sheetSlideEnter(modalReducedMotion),
-        exit = NovaMotion.sheetSlideExit(modalReducedMotion)
+        enter = fadeIn(tween(160)),
+        exit = fadeOut(tween(130))
     ) {
         lastCharacterModalPayload?.let { payload ->
             InPlayCharacterDetailModal(

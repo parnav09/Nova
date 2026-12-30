@@ -414,50 +414,11 @@ object FuzzySearchEngine {
 
     private val STOP_WORDS = setOf("the", "of", "on", "to", "a", "an", "in", "at", "for", "and", "no", "na", "ni")
 
-    /** Normalizes multiplication/cross symbols (`×`, `✕`, `✖`, `*`), diacritics, punctuation, and whitespace. */
-    private fun normalizeCrossSymbols(raw: String): String =
-        raw.replace('×', 'x')
-            .replace('✕', 'x')
-            .replace('✖', 'x')
-            .replace('*', 'x')
-
     /** Strips accents, spaces, hyphens, colons, apostrophes, and punctuation for exact compound matching. */
     fun compactKey(raw: String): String {
-        val sym = normalizeCrossSymbols(raw.lowercase(Locale.ROOT))
-        val decomposed = Normalizer.normalize(sym, Normalizer.Form.NFD)
+        val decomposed = Normalizer.normalize(raw.lowercase(Locale.ROOT), Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
         return decomposed.replace(Regex("[\\s\\-_:'\".,!?/&()\\[\\]{};·•]+"), "")
-    }
-
-    /** Canonical alias titles for API 33+ SpeechRecognizer biasing and multi-hypothesis transcript scoring. */
-    fun allKnownDictionaryTitles(): List<String> =
-        ALIAS_DICTIONARY.values.flatten().distinct()
-
-    /**
-     * Picks the best spoken transcript out of SpeechRecognizer's `RESULTS_RECOGNITION` alternatives
-     * by checking alias dictionary hits, Vault titles, and popular media titles.
-     */
-    fun pickBestTranscript(alternatives: List<String>, knownTitles: List<String> = emptyList()): String {
-        val cleaned = alternatives.map { it.trim() }.filter { it.isNotEmpty() }
-        if (cleaned.isEmpty()) return ""
-        if (cleaned.size == 1) return cleaned.first()
-        val corpus = (knownTitles + allKnownDictionaryTitles())
-            .map { it.trim() }
-            .filter { it.length >= 2 }
-            .distinctBy { compactKey(it) }
-        var bestText = cleaned.first()
-        var bestScore = -1
-        cleaned.forEachIndexed { idx, cand ->
-            val aliasHit = if (resolveAliases(cand).isNotEmpty()) 100 else 0
-            val corpusBest = if (aliasHit == 100) 100 else corpus.maxOfOrNull { score(cand, it) } ?: 0
-            // Gentle tie-breaker favoring SpeechRecognizer's own higher-ranked hypothesis
-            val weighted = corpusBest - (idx * 2)
-            if (weighted > bestScore && (corpusBest >= 76 || idx == 0)) {
-                bestScore = weighted
-                bestText = cand
-            }
-        }
-        return bestText
     }
 
     /** Resolves known acronym/alias shortcuts to canonical titles (empty if none). */
@@ -484,7 +445,7 @@ object FuzzySearchEngine {
      * - Syllable/doubled initials for iconic 2-word titles ("Jujutsu Kaisen" -> "jk" & "jjk")
      */
     fun generateAcronyms(title: String): Set<String> {
-        val cleaned = Normalizer.normalize(normalizeCrossSymbols(title.lowercase(Locale.ROOT)), Normalizer.Form.NFD)
+        val cleaned = Normalizer.normalize(title.lowercase(Locale.ROOT), Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
             .replace(Regex("['\".,!?():;\\[\\]{}·•]+"), " ")
             .replace(Regex("[\\-_/:]+"), " ")
@@ -492,7 +453,6 @@ object FuzzySearchEngine {
         if (words.size < 2) return emptySet()
 
         val result = linkedSetOf<String>()
-        // All word initials (skip trailing numeric season markers separately)
         val fullInitials = words.joinToString("") { it.first().toString() }
         if (fullInitials.length in 2..10) result.add(fullInitials)
 
@@ -502,10 +462,9 @@ object FuzzySearchEngine {
             if (coreInitials.length in 2..10) result.add(coreInitials)
         }
 
-        // Preserve leading words before colon/subtitle (e.g. "Fullmetal Alchemist: Brotherhood" -> "fa", "fab")
         val beforeColon = title.substringBefore(':').trim()
         if (beforeColon != title && beforeColon.isNotBlank()) {
-            val subWords = normalizeCrossSymbols(beforeColon.lowercase(Locale.ROOT))
+            val subWords = beforeColon.lowercase(Locale.ROOT)
                 .replace(Regex("[^a-z0-9\\s]+"), " ")
                 .split(Regex("\\s+"))
                 .filter { it.isNotBlank() }
@@ -515,7 +474,6 @@ object FuzzySearchEngine {
             }
         }
 
-        // Handle repeated-consonant anime titles like "Jujutsu Kaisen" -> "jjk"
         val firstWord = words[0]
         if (words.size == 2 && firstWord.length >= 4 && firstWord[0] == firstWord[2]) {
             result.add("${firstWord[0]}${firstWord[2]}${words[1][0]}")
@@ -529,17 +487,13 @@ object FuzzySearchEngine {
      * - CamelCase/punctuation splits and compound suffixes follow as secondary variants.
      */
     fun expandSearchQueries(query: String): List<String> {
-        val trimmed = normalizeCrossSymbols(query.trim())
+        val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         val variants = linkedSetOf<String>()
 
-        // 1. Dictionary aliases come FIRST so TMDB/AniList receive the canonical title immediately
         resolveAliases(trimmed).forEach { variants.add(it) }
-
-        // 2. Always keep the user's original query
         variants.add(trimmed)
 
-        // 3. CamelCase / PascalCase split: "BlueLock" -> "Blue Lock", "AttackOnTitan" -> "Attack On Titan"
         val camelSplit = trimmed
             .replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
             .replace(Regex("([A-Z]+)([A-Z][a-z])"), "$1 $2")
@@ -547,11 +501,9 @@ object FuzzySearchEngine {
             .trim()
         if (camelSplit.isNotEmpty()) variants.add(camelSplit)
 
-        // 4. Replace hyphens/underscores/colons with spaces
         val punctSplit = trimmed.replace(Regex("[\\-_.:]+"), " ").replace(Regex("\\s+"), " ").trim()
         if (punctSplit.isNotEmpty()) variants.add(punctSplit)
 
-        // 5. Lowercase compound fallback for popular glued anime words
         if (!trimmed.contains(' ') && trimmed.length >= 6) {
             val lower = trimmed.lowercase(Locale.ROOT)
             val knownSuffixes = listOf(
@@ -576,31 +528,22 @@ object FuzzySearchEngine {
         return variants.toList()
     }
 
-    /**
-     * Hybrid fuzzy match scorer (0..100) combining exact/alias/acronym rules with:
-     * - Damerau-Levenshtein (optimal string alignment — transpositions cost 1)
-     * - Jaro-Winkler prefix-weighted similarity
-     * - Symmetric Token-Set / Jaccard overlap (order-invariant)
-     * - Conservative anime/romanized phonetic key (capped at 72 so homophones never hijack lookalikes)
-     */
+    /** Standard pre-Bulk fuzzy match scorer (0..100) using Levenshtein + token/prefix/window overlap. */
     fun score(query: String, title: String, altTitles: List<String> = emptyList()): Int {
-        val normQueryInput = normalizeCrossSymbols(query)
-        val q = NovaTextUtils.normalizeTitle(normQueryInput)
-        val qCompact = compactKey(normQueryInput)
+        val q = NovaTextUtils.normalizeTitle(query)
+        val qCompact = compactKey(query)
         if (q.isEmpty() || qCompact.isEmpty()) return 100
         val qTokens = q.split(Regex("[\\s\\-_:'\".,!?/&()]+")).filter { it.length >= 2 }.toSet()
-        val qPhonetic = phoneticKey(qCompact)
-        val aliasKeys = resolveAliases(normQueryInput).map(::compactKey).filter { it.isNotEmpty() }.toSet()
+        val aliasKeys = resolveAliases(query).map(::compactKey).filter { it.isNotEmpty() }.toSet()
 
         val candidates = (listOf(title) + altTitles).filter { it.isNotBlank() }
         var best = 0
         for (rawCandidate in candidates) {
-            val normCandInput = normalizeCrossSymbols(rawCandidate)
-            val candidate = NovaTextUtils.normalizeTitle(normCandInput)
-            val cCompact = compactKey(normCandInput)
+            val candidate = NovaTextUtils.normalizeTitle(rawCandidate)
+            val cCompact = compactKey(rawCandidate)
             if (candidate.isEmpty() || cCompact.isEmpty()) continue
 
-            val acronyms = generateAcronyms(normCandInput)
+            val acronyms = generateAcronyms(rawCandidate)
             val candidateScore = when {
                 cCompact == qCompact || candidate == q -> 100
                 aliasKeys.any { cCompact == it } -> 99
@@ -614,74 +557,40 @@ object FuzzySearchEngine {
                     val cWords = candidate.split(Regex("[\\s\\-_:'\".,!?/&()]+")).filter { it.isNotBlank() }
                     val cTokens = cWords.filter { it.length >= 2 }.toSet()
 
-                    // 1. Symmetric Token-Set / Jaccard overlap
-                    val tokenOverlapScore = if (qTokens.isNotEmpty() && cTokens.isNotEmpty()) {
+                    val tokenOverlapScore = if (qTokens.size >= 2 && cTokens.isNotEmpty()) {
                         val fuzzyMatched = qTokens.count { qt ->
-                            cTokens.any { ct -> ct == qt || ct.startsWith(qt) || damerauLevenshtein(qt, ct) <= 1 }
+                            cTokens.any { ct -> ct == qt || ct.startsWith(qt) || levenshtein(qt, ct) <= 1 }
                         }
-                        val coverage = fuzzyMatched.toFloat() / qTokens.size.toFloat()
-                        val jaccard = fuzzyMatched.toFloat() / qTokens.union(cTokens).size.toFloat()
-                        when {
-                            qTokens.size >= 2 && fuzzyMatched == qTokens.size -> (80 + (jaccard * 10f).roundToInt()).coerceAtMost(90)
-                            qTokens.size >= 2 -> ((coverage * 0.55f + jaccard * 0.45f) * 78f).roundToInt()
-                            else -> 0
-                        }
+                        if (fuzzyMatched == qTokens.size) 80 else ((fuzzyMatched.toFloat() / qTokens.size) * 70f).roundToInt()
                     } else 0
 
-                    // 2. Damerau-Levenshtein compact similarity
-                    val compactDist = damerauLevenshtein(qCompact, cCompact)
+                    val compactDist = levenshtein(qCompact, cCompact)
                     val compactMax = max(qCompact.length, cCompact.length).coerceAtLeast(1)
                     val compactSim = ((1f - compactDist.toFloat() / compactMax) * 82f).roundToInt()
 
-                    // 3. Jaro-Winkler similarity (conservative ceiling 86)
-                    val jwScore = if (qCompact.length >= 3 && cCompact.length >= 3) {
-                        val jw = jaroWinkler(qCompact, cCompact)
-                        if (jw >= 0.80f) (jw * 86f).roundToInt() else (jw * 62f).roundToInt()
-                    } else 0
-
-                    // 4. Prefix fuzzy match
                     val prefixSlice = cCompact.take((qCompact.length + 2).coerceAtMost(cCompact.length))
-                    val prefixDist = damerauLevenshtein(qCompact, prefixSlice)
+                    val prefixDist = levenshtein(qCompact, prefixSlice)
                     val prefixMax = max(qCompact.length, prefixSlice.length).coerceAtLeast(1)
                     val prefixSim = ((1f - prefixDist.toFloat() / prefixMax) * 78f).roundToInt()
 
-                    // 5. Best individual word match
                     val wordBest = cWords.maxOfOrNull { word ->
                         val wKey = compactKey(word)
-                        val wd = damerauLevenshtein(qCompact, wKey)
+                        val wd = levenshtein(qCompact, wKey)
                         val wMax = max(qCompact.length, wKey.length).coerceAtLeast(1)
                         ((1f - wd.toFloat() / wMax) * 75f).roundToInt()
                     } ?: 0
 
-                    // 6. Sliding window compact match for compound typos ("jujitsukaisen")
                     val windowBest = if (qCompact.length >= 4 && cCompact.length > qCompact.length) {
                         val winLen = qCompact.length
                         var localMax = 0
                         val maxStart = (cCompact.length - winLen).coerceAtMost(24)
                         for (start in 0..maxStart) {
                             val sub = cCompact.substring(start, start + winLen)
-                            val d = damerauLevenshtein(qCompact, sub)
+                            val d = levenshtein(qCompact, sub)
                             val sim = ((1f - d.toFloat() / winLen) * 78f).roundToInt()
                             if (sim > localMax) localMax = sim
                         }
                         localMax
-                    } else 0
-
-                    // 7. Conservative Phonetic key similarity (capped at 72 — never auto-matches unrelated homophones)
-                    val phoneticScore = if (qPhonetic.length >= 4) {
-                        val cPhonetic = phoneticKey(cCompact)
-                        if (cPhonetic.length >= 4) {
-                            when {
-                                qPhonetic == cPhonetic -> 72
-                                cPhonetic.startsWith(qPhonetic) -> 66
-                                else -> {
-                                    val pDist = damerauLevenshtein(qPhonetic, cPhonetic)
-                                    val pMax = max(qPhonetic.length, cPhonetic.length).coerceAtLeast(1)
-                                    val pSim = 1f - pDist.toFloat() / pMax
-                                    if (pSim >= 0.78f) (pSim * 68f).roundToInt() else 0
-                                }
-                            }
-                        } else 0
                     } else 0
 
                     val transpositionsMatch = if (isOneTranspositionAway(qCompact, cCompact) ||
@@ -691,11 +600,9 @@ object FuzzySearchEngine {
                     maxOf(
                         tokenOverlapScore,
                         compactSim,
-                        jwScore,
                         prefixSim,
                         wordBest,
                         windowBest,
-                        phoneticScore,
                         transpositionsMatch
                     )
                 }
@@ -710,106 +617,23 @@ object FuzzySearchEngine {
         return score(query, title, altTitles) >= 46
     }
 
-    /**
-     * Conservative Soundex / Double-Metaphone-inspired phonetic skeleton tuned for Romanized
-     * Japanese/Korean/English media titles (e.g. "frieren" ~ "freeren", "jujutsu" ~ "jujutso").
-     */
-    internal fun phoneticKey(compact: String): String {
-        if (compact.isEmpty()) return ""
-        val s = compact.lowercase(Locale.ROOT)
-            .replace("ph", "f")
-            .replace("sh", "x")
-            .replace("ch", "x")
-            .replace("ck", "k")
-            .replace("qu", "k")
-            .replace("ts", "s")
-            .replace("dz", "s")
-            .replace("oo", "u")
-            .replace("ee", "i")
-            .replace("ou", "u")
-            .replace("ei", "i")
-        val out = StringBuilder()
-        var prev = '\u0000'
-        for (i in s.indices) {
-            val raw = s[i]
-            val mapped = when (raw) {
-                'a', 'e', 'i', 'o', 'u', 'y', 'h', 'w' -> if (i == 0) 'a' else '\u0000'
-                'c', 'q', 'k' -> 'k'
-                'g', 'j' -> 'j'
-                's', 'z' -> 's'
-                'v', 'f' -> 'f'
-                'b', 'p' -> 'b'
-                'd', 't' -> 'd'
-                else -> raw
-            }
-            if (mapped != '\u0000' && mapped != prev) {
-                out.append(mapped)
-                prev = mapped
-            }
-        }
-        return out.toString()
-    }
-
-    /** Jaro-Winkler similarity in `[0f, 1f]`. */
-    internal fun jaroWinkler(s1: String, s2: String): Float {
-        if (s1 == s2) return 1f
-        val len1 = s1.length
-        val len2 = s2.length
-        if (len1 == 0 || len2 == 0) return 0f
-        val matchDist = (max(len1, len2) / 2) - 1
-        val s1Matches = BooleanArray(len1)
-        val s2Matches = BooleanArray(len2)
-        var matches = 0
-        for (i in 0 until len1) {
-            val start = max(0, i - matchDist)
-            val end = min(i + matchDist + 1, len2)
-            for (j in start until end) {
-                if (s2Matches[j]) continue
-                if (s1[i] != s2[j]) continue
-                s1Matches[i] = true
-                s2Matches[j] = true
-                matches++
-                break
-            }
-        }
-        if (matches == 0) return 0f
-        var t = 0
-        var k = 0
-        for (i in 0 until len1) {
-            if (!s1Matches[i]) continue
-            while (!s2Matches[k]) k++
-            if (s1[i] != s2[k]) t++
-            k++
-        }
-        val m = matches.toFloat()
-        val jaro = (m / len1 + m / len2 + (m - t / 2f) / m) / 3f
-        var prefix = 0
-        val maxPrefix = min(4, min(len1, len2))
-        while (prefix < maxPrefix && s1[prefix] == s2[prefix]) prefix++
-        return (jaro + prefix * 0.1f * (1f - jaro)).coerceIn(0f, 1f)
-    }
-
-    /** Optimal String Alignment Damerau-Levenshtein distance (adjacent transposition = cost 1). */
-    internal fun damerauLevenshtein(a: String, b: String): Int {
+    private fun levenshtein(a: String, b: String): Int {
         if (a == b) return 0
         if (a.isEmpty()) return b.length
         if (b.isEmpty()) return a.length
-        val rows = a.length + 1
-        val cols = b.length + 1
-        val d = Array(rows) { IntArray(cols) }
-        for (i in 0 until rows) d[i][0] = i
-        for (j in 0 until cols) d[0][j] = j
-        for (i in 1 until rows) {
-            for (j in 1 until cols) {
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
                 val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                var best = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost)
-                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                    best = min(best, d[i - 2][j - 2] + 1)
-                }
-                d[i][j] = best
+                curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
             }
+            val tmp = prev
+            prev = curr
+            curr = tmp
         }
-        return d[a.length][b.length]
+        return prev[b.length]
     }
 
     private fun isOneTranspositionAway(a: String, b: String): Boolean {

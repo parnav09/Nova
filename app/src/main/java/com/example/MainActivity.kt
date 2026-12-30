@@ -133,15 +133,29 @@ import com.example.ui.screens.TrashScreen
 import com.example.ui.screens.UniverseScreen
 import com.example.ui.splash.NovaLogoSplashPortal
 import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.ChampagneGoldSoft
+import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassFillStatic
 import com.example.ui.theme.NovaTheme
 import com.example.ui.theme.LocalNovaTier
+import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.PerformanceTier
+import com.example.ui.theme.PureWhite
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidBlack
 import com.example.ui.theme.WatchlistGold
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Button
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 
 class MainActivity : ComponentActivity() {
     private val viewModel: NovaViewModel by viewModels()
@@ -302,15 +316,11 @@ fun NovaApp(viewModel: NovaViewModel) {
                     .then(if (modalBackdropBlur > 0.dp) Modifier.blur(modalBackdropBlur) else Modifier)
             ) {
             // Root tab content — each tab host collects ONLY its own state slices for zero cross-tab recomposition
-            val reducedMotion = rememberNovaReducedMotion()
             AnimatedContent(
                 targetState = currentTab,
                 transitionSpec = {
-                    val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
-                    val fromIdx = tabOrder.indexOf(initialState)
-                    val toIdx = tabOrder.indexOf(targetState)
-                    val direction = if (toIdx >= fromIdx) 1 else -1
-                    NovaMotion.tabSlideTransition(direction = direction, reducedMotion = reducedMotion)
+                    fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
+                        fadeOut(tween(NovaTabExitMs))
                 },
                 modifier = Modifier.clipToBounds(),
                 label = "tab_content"
@@ -370,18 +380,17 @@ fun NovaApp(viewModel: NovaViewModel) {
             }
 
             // Plus Sheet Overlay (isolated state host)
-            val sheetReducedMotion = rememberNovaReducedMotion()
             AnimatedVisibility(
                 visible = plusSheet.isOpen,
-                enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else NovaMotion.SHEET_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)),
-                exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else NovaMotion.SHEET_EXIT_MS, easing = NovaMotion.EmphasizedEaseOut))
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150))
             ) {
                 PlusSheetHost(
                     viewModel = viewModel,
                     plusSheet = plusSheet,
                     sheetModifier = Modifier.animateEnterExit(
-                        enter = NovaMotion.sheetSlideEnter(sheetReducedMotion),
-                        exit = NovaMotion.sheetSlideExit(sheetReducedMotion)
+                        enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it }),
+                        exit = slideOutVertically(animationSpec = tierConfig.sheetSpringSpec(), targetOffsetY = { it })
                     )
                 )
             }
@@ -962,17 +971,11 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
 
 @Composable
 private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRoute>) {
-    val reducedMotion = rememberNovaReducedMotion()
     AnimatedContent(
         targetState = backStack.lastOrNull(),
         transitionSpec = {
-            if (targetState != null && initialState == null) {
-                NovaMotion.detailOverlayTransition(opening = true, reducedMotion = reducedMotion)
-            } else if (targetState == null && initialState != null) {
-                NovaMotion.detailCloseTransition(reducedMotion = reducedMotion)
-            } else {
-                NovaMotion.tabSlideTransition(direction = 1, reducedMotion = reducedMotion)
-            }
+            fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
+                fadeOut(tween(NovaTabExitMs))
         },
         modifier = Modifier.clipToBounds(),
         label = "subroute_overlay"
@@ -1583,17 +1586,205 @@ private fun BulkPreviewOverlayHost(
                     remindedKeys = remindMeKeys,
                     onToggleRemindMe = viewModel::toggleRemindMe,
                     spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
-                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit,
-                    previewMode = true,
-                    allowActionsInPreview = true,
-                    remoteError = previewError,
-                    onRetryRemote = viewModel::retryBulkPreview,
-                    onUsePreviewMatch = if (target.switchItemId != null) {
-                        { viewModel.useActiveBulkPreviewMatch() }
-                    } else {
-                        null
-                    }
+                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit
                 )
+
+                // Bulk-only remote error banner with Retry
+                if (previewRemote == null && !previewLoading && !previewError.isNullOrBlank()) {
+                    val haptics = rememberNovaHaptics()
+                    val view = LocalView.current
+                    val tier = LocalNovaTier.current
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(start = 68.dp, end = 16.dp, top = 8.dp)
+                            .fillMaxWidth()
+                            .testTag("details_remote_error_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Could not load full details",
+                                    color = PureWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = previewError.orEmpty(),
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    viewModel.retryBulkPreview()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = ChampagneGoldSoft,
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("details_remote_retry_button")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        color = ChampagneGold,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Bulk-only bottom docked action bar (strictly isolated outside DetailsScreen)
+                if (target.switchItemId != null) {
+                    val haptics = rememberNovaHaptics()
+                    val view = LocalView.current
+                    val tier = LocalNovaTier.current
+                    val targetSummary = previewRemote?.summary ?: target.summary
+                    val isUnreleased = targetSummary.airingStatus.equals("upcoming", ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, VoidBlack.copy(alpha = 0.94f), VoidBlack)
+                                )
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (matchingLocal == null && !isUnreleased) {
+                                Surface(
+                                    onClick = {
+                                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                        viewModel.quickAddFromBulkPreview(targetSummary)
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = OnyxRaised,
+                                    border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.52f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 54.dp)
+                                        .testTag("details_preview_add_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 18.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Add,
+                                            contentDescription = "Add to Vault",
+                                            tint = ChampagneGold,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "Add",
+                                            color = ChampagneGold,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                    viewModel.useActiveBulkPreviewMatch()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ChampagneGold,
+                                    contentColor = VoidBlack
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 54.dp)
+                                    .testTag("details_use_preview_match_button")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = VoidBlack,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Use This Match",
+                                    color = VoidBlack,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp
+                                )
+                            }
+                        }
+                    }
+                } else if (matchingLocal != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, VoidBlack.copy(alpha = 0.94f), VoidBlack)
+                                )
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .testTag("details_preview_in_library_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = CompletedMint,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Preview · Already in Library",
+                                    color = CompletedMint,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

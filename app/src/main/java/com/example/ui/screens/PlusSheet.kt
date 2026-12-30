@@ -105,8 +105,8 @@ import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftReducer
 import com.example.ui.components.SmartDraftState
 import com.example.ui.components.SmartMovieRuntimeControl
-import com.example.ui.components.SmartThreePillStatusBar
 import com.example.ui.components.resolveSmartDraftMediaKind
+import com.example.ui.design.MagneticStatusTrack
 import com.example.ui.design.NovaMotion
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
@@ -1284,11 +1284,36 @@ fun PlusBottomSheet(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            SmartThreePillStatusBar(
-                                draft = currentDraft,
-                                onSelectStatus = { requested ->
-                                    val result = SmartDraftReducer.applyManualStatus(currentDraft, requested)
-                                    applyDraftResult(result, true)
+                            val disabledStatuses = buildSet {
+                                if (isUnreleased) {
+                                    add("watching")
+                                    add("completed")
+                                    add("onhold")
+                                    add("dropped")
+                                } else if (isOngoing) {
+                                    add("completed")
+                                }
+                            }
+                            MagneticStatusTrack(
+                                options = listOf("watchlist", "watching", "completed", "onhold", "dropped"),
+                                selectedStatus = status,
+                                isManga = mediaKind == SmartDraftMediaKind.MANGA || mediaKind == SmartDraftMediaKind.MANHWA,
+                                disabledOptions = disabledStatuses,
+                                onDisabledSelect = { blocked ->
+                                    if (isUnreleased) {
+                                        onShowToast(MediaTerminology.toastNotReleased(mediaType))
+                                    } else if (isOngoing && blocked == "completed") {
+                                        val result = SmartDraftReducer.applyManualStatus(currentDraft, "completed")
+                                        applyDraftResult(result, true)
+                                    }
+                                },
+                                onSelect = { requested ->
+                                    if (requested == "onhold" || requested == "dropped") {
+                                        status = requested
+                                    } else {
+                                        val result = SmartDraftReducer.applyManualStatus(currentDraft, requested)
+                                        applyDraftResult(result, true)
+                                    }
                                 }
                             )
 
@@ -1907,7 +1932,7 @@ fun PlusBottomSheet(
                             )
                         } else {
                             Text(
-                                text = SmartDraftReducer.ctaLabel(currentDraft, existingItem != null),
+                                text = if (existingItem != null) "Save Changes" else "Add to Vault",
                                 color = saveFgColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp

@@ -8,10 +8,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.ui.graphics.graphicsLayer
-import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaTabEase
 import com.example.ui.design.NovaTabEnterMs
-import com.example.ui.design.rememberNovaReducedMotion
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -182,8 +180,7 @@ fun HomeScreen(
     var prevFilterPair by remember { mutableStateOf(filter.status to filter.mediaType) }
     val gridAlpha = remember { Animatable(1f) }
     val gridOffsetX = remember { Animatable(0f) }
-    val reducedMotion = rememberNovaReducedMotion()
-    LaunchedEffect(filter.status, filter.mediaType, reducedMotion) {
+    LaunchedEffect(filter.status, filter.mediaType) {
         val (prevStatus, prevMedia) = prevFilterPair
         if (prevStatus == filter.status && prevMedia == filter.mediaType) return@LaunchedEffect
         val dir = if (prevStatus != filter.status) {
@@ -192,16 +189,10 @@ fun HomeScreen(
             if (mediaOrder.indexOf(filter.mediaType) >= mediaOrder.indexOf(prevMedia)) 1f else -1f
         }
         prevFilterPair = filter.status to filter.mediaType
-        if (reducedMotion) {
-            gridAlpha.snapTo(0.45f)
-            gridOffsetX.snapTo(0f)
-            gridAlpha.animateTo(1f, tween(NovaMotion.REDUCED_FADE_MS, easing = NovaMotion.EmphasizedEaseOut))
-        } else {
-            gridAlpha.snapTo(0.22f)
-            gridOffsetX.snapTo(dir * 68f)
-            launch { gridAlpha.animateTo(1f, tween(NovaMotion.TAB_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)) }
-            launch { gridOffsetX.animateTo(0f, tween(NovaMotion.TAB_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)) }
-        }
+        gridAlpha.snapTo(0.32f)
+        gridOffsetX.snapTo(dir * 20f)
+        launch { gridAlpha.animateTo(1f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
+        launch { gridOffsetX.animateTo(0f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
     }
 
     val displayedItems = remember(mediaFiltered, allItems, filter.status, filter.searchQuery) {

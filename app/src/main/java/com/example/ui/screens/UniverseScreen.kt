@@ -10,11 +10,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaTabEase
 import com.example.ui.design.NovaTabEnterMs
 import com.example.ui.design.NovaTabExitMs
-import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -420,20 +418,11 @@ fun UniverseScreen(
             }
         }
 
-        val reducedMotion = rememberNovaReducedMotion()
         AnimatedContent(
             targetState = contentMode to state.selectedCategory,
             transitionSpec = {
-                val (fromMode, fromCat) = initialState
-                val (toMode, toCat) = targetState
-                if (fromMode == toMode && toMode == "discover") {
-                    val dir = if (categoryOrder.indexOf(toCat) >= categoryOrder.indexOf(fromCat)) 1 else -1
-                    NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
-                } else {
-                    (fadeIn(NovaMotion.floatEnterSpec(reducedMotion)) +
-                        if (reducedMotion) androidx.compose.animation.EnterTransition.None else slideInVertically(tween(NovaMotion.TAB_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)) { 18 }) togetherWith
-                        fadeOut(NovaMotion.floatExitSpec(reducedMotion))
-                }
+                fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
+                    fadeOut(tween(NovaTabExitMs))
             },
             modifier = Modifier
                 .weight(1f)
