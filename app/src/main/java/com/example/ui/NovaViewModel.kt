@@ -1196,6 +1196,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Returns true if consumed internally; false lets Android exit natively from Home with no toast. */
     fun handleBack(): Boolean {
+        if (_bulkPreviewStack.value.isNotEmpty()) {
+            popBulkPreview()
+            return true
+        }
         if (_miniPad.value != null) {
             _miniPad.value = null
             return true
@@ -3706,17 +3710,161 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun applyBulkBatchStatus(requestedStatus: String) = bulkImportScanner.applyBatchStatusToSelected(requestedStatus)
     fun switchBulkCandidate(itemId: String, candidate: com.example.domain.BulkCandidate) =
         bulkImportScanner.switchCandidate(itemId, candidate, activeItems.value)
+    suspend fun loadBulkFranchiseAlternatives(
+        item: com.example.domain.BulkScannedItem
+    ): com.example.domain.BulkFranchiseLookupResult =
+        bulkImportScanner.loadFranchiseAlternatives(item, activeItems.value)
+
+    fun addBulkSiblingSeasonCard(
+        sourceItemId: String,
+        option: com.example.domain.BulkSeasonOption
+    ) = bulkImportScanner.addSiblingSeasonCard(sourceItemId, option, activeItems.value)
+
     fun updateBulkItemDraft(
         itemId: String,
         nextKind: com.example.ui.components.SmartDraftMediaKind,
         nextStatus: String,
         nextProgress: Int,
         nextVolume: Int,
-        nextSeasons: List<Int>
-    ) = bulkImportScanner.updateItemDraft(itemId, nextKind, nextStatus, nextProgress, nextVolume, nextSeasons)
+        nextSeasons: List<Int>,
+        replacementCandidate: com.example.domain.BulkCandidate? = null
+    ) = bulkImportScanner.updateItemDraft(
+        itemId = itemId,
+        nextKind = nextKind,
+        nextStatus = nextStatus,
+        nextProgress = nextProgress,
+        nextVolume = nextVolume,
+        nextSeasons = nextSeasons,
+        replacementCandidate = replacementCandidate,
+        activeItems = activeItems.value
+    )
 
     fun dismissBulkCommitBanner() {
         _bulkCommitBanner.value = null
+    }
+
+    // --- Isolated Bulk Import Read-Only DetailsScreen Preview Stack (never mutates normal _backStack) ---
+    data class BulkPreviewTarget(
+        val summary: UnifiedMediaSummary,
+        val switchItemId: String? = null
+    )
+
+    private val _bulkPreviewStack = MutableStateFlow<List<BulkPreviewTarget>>(emptyList())
+    val bulkPreviewStack: StateFlow<List<BulkPreviewTarget>> = _bulkPreviewStack.asStateFlow()
+
+    private val _bulkPreviewRemoteData = MutableStateFlow<UnifiedMediaDetails?>(null)
+    val bulkPreviewRemoteData: StateFlow<UnifiedMediaDetails?> = _bulkPreviewRemoteData.asStateFlow()
+
+    private val _bulkPreviewLoading = MutableStateFlow(false)
+    val bulkPreviewLoading: StateFlow<Boolean> = _bulkPreviewLoading.asStateFlow()
+
+    private var bulkPreviewFetchJob: Job? = null
+    private val bulkPreviewDetailsCache = object : LinkedHashMap<String, UnifiedMediaDetails>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, UnifiedMediaDetails>?): Boolean =
+            size > 24
+    }
+
+    fun openBulkPreview(summary: UnifiedMediaSummary, switchItemId: String? = null) {
+        _bulkPreviewStack.value = listOf(BulkPreviewTarget(summary = summary, switchItemId = switchItemId))
+        loadBulkPreviewDetails(summary)
+    }
+
+    fun pushBulkPreviewRelation(summary: UnifiedMediaSummary) {
+        val current = _bulkPreviewStack.value
+        val activeSwitchId = current.lastOrNull()?.switchItemId
+        _bulkPreviewStack.value = current + BulkPreviewTarget(summary = summary, switchItemId = activeSwitchId)
+        loadBulkPreviewDetails(summary)
+    }
+
+    fun popBulkPreview() {
+        val current = _bulkPreviewStack.value
+        if (current.isEmpty()) return
+        val next = current.dropLast(1)
+        _bulkPreviewStack.value = next
+        val top = next.lastOrNull()
+        if (top == null) {
+            bulkPreviewFetchJob?.cancel()
+            _bulkPreviewRemoteData.value = null
+            _bulkPreviewLoading.value = false
+        } else {
+            loadBulkPreviewDetails(top.summary)
+        }
+    }
+
+    fun clearBulkPreview() {
+        bulkPreviewFetchJob?.cancel()
+        _bulkPreviewStack.value = emptyList()
+        _bulkPreviewRemoteData.value = null
+        _bulkPreviewLoading.value = false
+    }
+
+    fun useActiveBulkPreviewMatch() {
+        val top = _bulkPreviewStack.value.lastOrNull() ?: return
+        val targetItemId = top.switchItemId ?: return
+        val remote = _bulkPreviewRemoteData.value?.summary
+        val chosenSummary = if (remote != null &&
+            CanonicalMediaMatcher.canonicalKey(remote.source, remote.providerId) ==
+            CanonicalMediaMatcher.canonicalKey(top.summary.source, top.summary.providerId)
+        ) {
+            remote
+        } else {
+            top.summary
+        }
+        val kind = com.example.ui.components.resolveSmartDraftMediaKind(
+            mediaType = chosenSummary.mediaType,
+            originCountry = chosenSummary.originCountry,
+            genres = chosenSummary.genres,
+            providerFormat = chosenSummary.providerFormat
+        )
+        val year = chosenSummary.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
+        switchBulkCandidate(
+            itemId = targetItemId,
+            candidate = com.example.domain.BulkCandidate(
+                summary = chosenSummary,
+                mediaKind = kind,
+                confidence = 0.96f,
+                year = year
+            )
+        )
+        clearBulkPreview()
+    }
+
+    private fun loadBulkPreviewDetails(summary: UnifiedMediaSummary) {
+        bulkPreviewFetchJob?.cancel()
+        val key = CanonicalMediaMatcher.canonicalKey(summary.source, summary.providerId)
+        val cached = synchronized(bulkPreviewDetailsCache) { bulkPreviewDetailsCache[key] }
+        if (cached != null) {
+            _bulkPreviewRemoteData.value = cached
+            _bulkPreviewLoading.value = false
+            return
+        }
+        _bulkPreviewRemoteData.value = null
+        if (summary.providerId.isBlank() || summary.source.equals("custom", ignoreCase = true)) {
+            _bulkPreviewLoading.value = false
+            return
+        }
+        _bulkPreviewLoading.value = true
+        bulkPreviewFetchJob = viewModelScope.launch {
+            val width = tierConfig.value.posterDetailWidth
+            when (val res = repo.loadDetailsWithCache(summary.source, summary.providerId, summary.mediaType, width)) {
+                is ProviderResult.Success -> {
+                    synchronized(bulkPreviewDetailsCache) {
+                        bulkPreviewDetailsCache[key] = res.data
+                    }
+                    val stillTop = _bulkPreviewStack.value.lastOrNull()?.summary
+                    if (stillTop != null && CanonicalMediaMatcher.canonicalKey(stillTop.source, stillTop.providerId) == key) {
+                        _bulkPreviewRemoteData.value = res.data
+                    }
+                }
+                is ProviderResult.Error -> {
+                    val stillTop = _bulkPreviewStack.value.lastOrNull()?.summary
+                    if (stillTop != null && CanonicalMediaMatcher.canonicalKey(stillTop.source, stillTop.providerId) == key) {
+                        _bulkPreviewRemoteData.value = null
+                    }
+                }
+            }
+            _bulkPreviewLoading.value = false
+        }
     }
 
     /**

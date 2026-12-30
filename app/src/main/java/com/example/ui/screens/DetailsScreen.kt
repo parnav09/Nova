@@ -116,6 +116,7 @@ import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.design.statusAccentColor
 import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.AlertDotRed
+import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
@@ -165,7 +166,9 @@ fun DetailsScreen(
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: (String, String) -> Unit = { _, _ -> },
     spoilerShatterSoundEnabled: Boolean = true,
-    onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> }
+    onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> },
+    previewMode: Boolean = false,
+    onUsePreviewMatch: (() -> Unit)? = null
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -536,23 +539,25 @@ fun DetailsScreen(
                                             }
                                         }
                                     }
-                                    Surface(
-                                        onClick = {
-                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                            onEditItem(localItem.id)
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = GlassFillBright,
-                                        border = BorderStroke(1.dp, GlassBorder),
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    if (!previewMode) {
+                                        Surface(
+                                            onClick = {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                onEditItem(localItem.id)
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = GlassFillBright,
+                                            border = BorderStroke(1.dp, GlassBorder),
+                                            modifier = Modifier.heightIn(min = 48.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
-                                            Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
+                                                Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                            }
                                         }
                                     }
                                 }
@@ -562,7 +567,7 @@ fun DetailsScreen(
                                         compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder })
                                     )
                                 }
-                                if (!localItem.isMovie && sortedUnits.size > 1) {
+                                if (!previewMode && !localItem.isMovie && sortedUnits.size > 1) {
                                     val activeUnitId = localItem.activeUnit?.unitId
                                     LazyRow(
                                         modifier = Modifier
@@ -804,8 +809,8 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Secret Notes Entry (when tracked)
-                    if (localItem != null) {
+                    // Secret Notes Entry (when tracked and not in read-only preview)
+                    if (localItem != null && !previewMode) {
                         val resolvedNotesLimit = effectiveNotesPageLimit ?: localItem.notesPageLimit
                         SpatialGlassSurface(
                             modifier = Modifier
@@ -1242,23 +1247,25 @@ fun DetailsScreen(
                                             )
                                         }
                                     }
-                                    Surface(
-                                        onClick = {
-                                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                                            onAddSuggestedPath(
-                                                localItem?.id,
-                                                activeRemote.relations.map { it.summary },
-                                                resolvedTimeline.universeKey,
-                                                resolvedTimeline.universeName
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = FrostCyan.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.5f)),
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                                            Text("Add all", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    if (!previewMode) {
+                                        Surface(
+                                            onClick = {
+                                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                                onAddSuggestedPath(
+                                                    localItem?.id,
+                                                    activeRemote.relations.map { it.summary },
+                                                    resolvedTimeline.universeKey,
+                                                    resolvedTimeline.universeName
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = FrostCyan.copy(alpha = 0.16f),
+                                            border = BorderStroke(1.dp, FrostCyan.copy(alpha = 0.5f)),
+                                            modifier = Modifier.heightIn(min = 48.dp)
+                                        ) {
+                                            Box(modifier = Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                                                Text("Add all", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
                                 }
@@ -1553,12 +1560,12 @@ fun DetailsScreen(
                                                     showFullStorySheet = false
                                                     if (!node.isCurrentDetail) onOpenTimelineNode(node)
                                                 },
-                                                onMarkNodeWatched = onMarkTimelineNodeWatched,
-                                                onJumpToEpisode = onJumpToTimelineEpisode,
+                                                onMarkNodeWatched = if (previewMode) ({}) else onMarkTimelineNodeWatched,
+                                                onJumpToEpisode = if (previewMode) ({ _, _ -> }) else onJumpToTimelineEpisode,
                                                 onShowFiller = { showSheetAddPopover = true },
                                                 onResetFilters = { onResetContentFilter(resolvedTimeline.universeKey) },
                                                 remindedKeys = remindedKeys,
-                                                onToggleRemindMe = { node -> onToggleRemindMe(node.canonicalKey, node.title) }
+                                                onToggleRemindMe = if (previewMode) ({}) else { node -> onToggleRemindMe(node.canonicalKey, node.title) }
                                             )
                                         }
                                     }
@@ -1579,14 +1586,76 @@ fun DetailsScreen(
                 .padding(start = 12.dp, top = 8.dp)
         )
 
-        // Floating Thumb-Zone Action Pill (2s spam lock, Blueprint 3.6)
+        // Floating Thumb-Zone Action Pill (2s spam lock, Blueprint 3.6) or Read-Only Preview Pill
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 18.dp)
         ) {
-            if (localItem != null) {
+            if (previewMode) {
+                if (onUsePreviewMatch != null) {
+                    Button(
+                        onClick = {
+                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                            onUsePreviewMatch()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ChampagneGold,
+                            contentColor = VoidBlack
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .testTag("details_use_preview_match_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = VoidBlack,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Use This Match",
+                            color = VoidBlack,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+                } else if (localItem != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = OnyxRaised,
+                        border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .testTag("details_preview_in_library_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = CompletedMint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Preview · Already in Library",
+                                color = CompletedMint,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                }
+            } else if (localItem != null) {
                 val pillInteraction = remember { MutableInteractionSource() }
                 val pillPressed by pillInteraction.collectIsPressedAsState()
                 val effectiveAiredCount = TrackingEngine.effectiveProgressCap(

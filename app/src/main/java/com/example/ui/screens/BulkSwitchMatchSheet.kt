@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -39,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.BulkBatchLogic
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkScannedItem
 import com.example.domain.TrackingEngine
@@ -60,14 +63,18 @@ import com.example.ui.theme.TextMeta
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.ui.theme.VoidBlack
 
 /**
- * Compact dark-luxury bottom sheet showing up to top 5 fuzzy candidates for disambiguation.
+ * Dark-luxury bottom sheet showing up to top 5 fuzzy candidates with split tap zones:
+ * - Left zone (poster + title): opens read-only `DetailsScreen` preview (with `"Use This Match"` bar).
+ * - Right zone (radio/check pill): switches the active match directly with zero accidental switches.
  */
 @Composable
 fun BulkSwitchMatchSheet(
     item: BulkScannedItem,
     onSelectCandidate: (BulkCandidate) -> Unit,
+    onPreviewCandidate: ((BulkCandidate) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val tier = LocalNovaTier.current
@@ -130,9 +137,9 @@ fun BulkSwitchMatchSheet(
                             color = PureWhite
                         )
                         Text(
-                            text = "Parsed: \"${item.cleanTitle}\"",
+                            text = "Tap poster/title to preview · check to switch",
                             color = TextTertiary,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -154,7 +161,7 @@ fun BulkSwitchMatchSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp)
+                            .heightIn(max = 420.dp)
                     ) {
                         items(item.candidates.take(5), key = { "${it.providerKey}:${it.mediaKind.name}" }) { cand ->
                             val isSelected = cand.providerKey == currentKey && cand.mediaKind == item.mediaKind
@@ -170,6 +177,7 @@ fun BulkSwitchMatchSheet(
                                 isOngoing = cand.summary.isOngoing,
                                 isUnreleased = isUpcoming
                             )
+                            val seasonTag = BulkBatchLogic.extractExplicitSeasonNumber(cand.summary)?.let { "S$it" }
                             val countText = when {
                                 cand.mediaKind == SmartDraftMediaKind.MOVIE && cand.summary.runtimeMin != null && cand.summary.runtimeMin > 0 ->
                                     "${cand.summary.runtimeMin}m"
@@ -181,16 +189,12 @@ fun BulkSwitchMatchSheet(
                             }
                             val meta = listOfNotNull(
                                 cand.mediaKind.label,
+                                seasonTag,
                                 cand.year.takeIf { it.isNotBlank() },
                                 countText
                             ).joinToString(" · ")
 
                             Surface(
-                                onClick = {
-                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                    onSelectCandidate(cand)
-                                    onDismiss()
-                                },
                                 shape = RoundedCornerShape(14.dp),
                                 color = if (isSelected) ChampagneGoldSoft else OnyxRaised,
                                 border = BorderStroke(
@@ -199,57 +203,103 @@ fun BulkSwitchMatchSheet(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 64.dp)
+                                    .heightIn(min = 68.dp)
                                     .testTag("bulk_switch_option_${cand.summary.providerId}")
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(11.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Box(modifier = Modifier.width(40.dp)) {
-                                        NovaPosterImage(
-                                            title = cand.summary.title,
-                                            posterUrlOrPath = cand.summary.posterUrl,
-                                            accentHexA = cand.summary.accentHex,
-                                            accentHexB = null,
-                                            shape = RoundedCornerShape(8.dp),
-                                            targetWidthPx = 140,
-                                            targetHeightPx = 210,
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    // LEFT TAP ZONE: Poster + Title -> read-only DetailsScreen preview
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                if (onPreviewCandidate != null) {
+                                                    onPreviewCandidate(cand)
+                                                } else {
+                                                    onSelectCandidate(cand)
+                                                    onDismiss()
+                                                }
+                                            }
+                                            .padding(end = 4.dp)
+                                            .testTag("bulk_switch_preview_${cand.summary.providerId}"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(11.dp)
                                     ) {
-                                        Text(
-                                            text = cand.summary.title,
-                                            color = if (isSelected) PureWhite else TextPrimary,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = meta,
-                                            color = TextMeta,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Box(modifier = Modifier.width(42.dp)) {
+                                            NovaPosterImage(
+                                                title = cand.summary.title,
+                                                posterUrlOrPath = cand.summary.posterUrl,
+                                                accentHexA = cand.summary.accentHex,
+                                                accentHexB = null,
+                                                shape = RoundedCornerShape(8.dp),
+                                                targetWidthPx = 140,
+                                                targetHeightPx = 210,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = cand.summary.title,
+                                                color = if (isSelected) PureWhite else TextPrimary,
+                                                fontSize = 13.5.sp,
+                                                lineHeight = 17.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = meta,
+                                                color = TextMeta,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
+
+                                    // RIGHT TAP ZONE: Status chip + radio/check selector -> direct switch
                                     Column(
                                         horizontalAlignment = Alignment.End,
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                                onSelectCandidate(cand)
+                                                onDismiss()
+                                            }
+                                            .padding(start = 4.dp)
+                                            .testTag("bulk_switch_select_${cand.summary.providerId}")
                                     ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Current match",
-                                                tint = ChampagneGold,
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                        Box(
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isSelected) ChampagneGold else Color.Transparent)
+                                                .border(
+                                                    1.5.dp,
+                                                    if (isSelected) ChampagneGold else TextSecondary.copy(alpha = 0.65f),
+                                                    CircleShape
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "Selected match",
+                                                    tint = VoidBlack,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
                                         }
                                         if (chipLabel.isNotBlank()) {
                                             SmartDraftStatusChip(label = chipLabel, tone = chipTone)

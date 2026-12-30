@@ -7,12 +7,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -84,9 +86,11 @@ import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkCommitBanner
+import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkReviewTab
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkScannedItem
+import com.example.domain.BulkSeasonOption
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.MediaTerminology
@@ -103,8 +107,10 @@ import com.example.ui.components.SmartDraftState
 import com.example.ui.components.SmartMovieRuntimeControl
 import com.example.ui.components.SmartThreePillStatusBar
 import com.example.ui.components.resolveSmartDraftMediaKind
+import com.example.ui.design.NovaMotion
 import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.design.rememberNovaReducedMotion
 import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.ChampagneGoldSoft
@@ -217,7 +223,16 @@ fun PlusBottomSheet(
     onBulkApplyBatchStatus: (String) -> Unit = {},
     onBulkCommitSelected: (Boolean) -> Unit = {},
     onBulkSwitchCandidate: (String, BulkCandidate) -> Unit = { _, _ -> },
-    onBulkUpdateItemDraft: (String, SmartDraftMediaKind, String, Int, Int, List<Int>) -> Unit = { _, _, _, _, _, _ -> },
+    onBulkLoadFranchise: suspend (BulkScannedItem) -> BulkFranchiseLookupResult = { item ->
+        BulkFranchiseLookupResult(
+            baseTitle = item.cleanTitle,
+            alternatives = emptyList(),
+            seasonOptions = emptyList()
+        )
+    },
+    onBulkAddSiblingSeason: (String, BulkSeasonOption) -> Unit = { _, _ -> },
+    onBulkPreviewSummary: ((UnifiedMediaSummary, String?) -> Unit)? = null,
+    onBulkUpdateItemDraft: (String, SmartDraftMediaKind, String, Int, Int, List<Int>, BulkCandidate?) -> Unit = { _, _, _, _, _, _, _ -> },
     onBulkUndoCommit: () -> Unit = {},
     onBulkRedoCommit: () -> Unit = {},
     onBulkDismissBanner: () -> Unit = {}
@@ -875,11 +890,40 @@ fun PlusBottomSheet(
                     )
                 }
 
-                if (existingItem == null && selectedHubTab == AddHubTab.BULK) {
-                    var showBulkInput by remember(state) { mutableStateOf(bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused) }
+                val reducedMotion = rememberNovaReducedMotion()
+                var showBulkInput by remember(state) { mutableStateOf(bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused) }
+                val activeHubMode = if (existingItem == null) selectedHubTab else AddHubTab.SINGLE
 
-                    val showInputView = showBulkInput && !bulkScanState.isActiveOrPaused
-                    if (showInputView || (bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused)) {
+                AnimatedContent(
+                    targetState = activeHubMode,
+                    transitionSpec = {
+                        val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                        NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clipToBounds()
+                        .animateContentSize(animationSpec = tween(if (reducedMotion) NovaMotion.REDUCED_FADE_MS else NovaMotion.TAB_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)),
+                    label = "add_hub_mode_content"
+                ) { currentHubMode ->
+                Column(modifier = Modifier.fillMaxSize()) {
+                if (currentHubMode == AddHubTab.BULK) {
+                    val showInputView = (showBulkInput && !bulkScanState.isActiveOrPaused) ||
+                        (bulkScanState.items.isEmpty() && !bulkScanState.isActiveOrPaused)
+                    AnimatedContent(
+                        targetState = showInputView,
+                        transitionSpec = {
+                            val dir = if (targetState) -1 else 1
+                            NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clipToBounds(),
+                        label = "bulk_input_vs_review"
+                    ) { isInput ->
+                    if (isInput) {
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -944,11 +988,17 @@ fun PlusBottomSheet(
                             onCommitSelected = onBulkCommitSelected,
                             onOpenSwitchMatch = { bulkSwitchSheetItemId = it.id },
                             onOpenItemDraft = { bulkDraftSheetItemId = it.id },
+                            onPreviewItem = onBulkPreviewSummary?.let { cb ->
+                                { item ->
+                                    item.selectedCandidate?.summary?.let { summary -> cb(summary, null) }
+                                }
+                            },
                             onUndoCommit = onBulkUndoCommit,
                             onRedoCommit = onBulkRedoCommit,
                             onDismissBanner = onBulkDismissBanner,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxSize()
                         )
+                    }
                     }
                     return@Column
                 }
@@ -1829,8 +1879,14 @@ fun PlusBottomSheet(
                             .tactilePressScale(savePressed, pressedScale = 0.97f)
                             .testTag("plus_save_button")
                     ) {
+                        val saveFgColor = if (title.isNotBlank()) VoidBlack else TextTertiary
                         if (savedLock || isActiveTabSaved) {
-                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = saveFgColor,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = if (activeExactVaultMatch != null && onEditExisting != null) {
@@ -1838,44 +1894,73 @@ fun PlusBottomSheet(
                                 } else {
                                     stringResource(R.string.action_saved)
                                 },
+                                color = saveFgColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
                         } else {
                             Text(
                                 text = SmartDraftReducer.ctaLabel(currentDraft, existingItem != null),
+                                color = saveFgColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
                         }
                     }
                 }
+                } // end activeHubMode Column
+                } // end add_hub_mode_content AnimatedContent
             }
         }
 
-        // Full-screen Bulk modal overlays rendered cleanly above SpatialGlassSurface
+        // Full-screen Bulk modal overlays with smooth scrim fade + slide transitions
         val activeSwitchItem = bulkSwitchSheetItemId?.let { id ->
             bulkScanState.items.firstOrNull { it.id == id }
         }
-        if (activeSwitchItem != null) {
-            BulkSwitchMatchSheet(
-                item = activeSwitchItem,
-                onSelectCandidate = { cand -> onBulkSwitchCandidate(activeSwitchItem.id, cand) },
-                onDismiss = { bulkSwitchSheetItemId = null }
-            )
+        var lastSwitchItem by remember { mutableStateOf<BulkScannedItem?>(null) }
+        if (activeSwitchItem != null) lastSwitchItem = activeSwitchItem
+        val sheetReducedMotion = rememberNovaReducedMotion()
+        AnimatedVisibility(
+            visible = activeSwitchItem != null,
+            enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut)),
+            exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 150, easing = NovaMotion.EmphasizedEaseOut))
+        ) {
+            lastSwitchItem?.let { swItem ->
+                BulkSwitchMatchSheet(
+                    item = swItem,
+                    onSelectCandidate = { cand -> onBulkSwitchCandidate(swItem.id, cand) },
+                    onPreviewCandidate = onBulkPreviewSummary?.let { cb ->
+                        { cand -> cb(cand.summary, swItem.id) }
+                    },
+                    onDismiss = { bulkSwitchSheetItemId = null }
+                )
+            }
         }
 
         val activeDraftItem = bulkDraftSheetItemId?.let { id ->
             bulkScanState.items.firstOrNull { it.id == id }
         }
-        if (activeDraftItem != null) {
-            BulkItemDraftSheet(
-                item = activeDraftItem,
-                onApply = { kind, st, prog, vol, seasons ->
-                    onBulkUpdateItemDraft(activeDraftItem.id, kind, st, prog, vol, seasons)
-                },
-                onDismiss = { bulkDraftSheetItemId = null }
-            )
+        var lastDraftItem by remember { mutableStateOf<BulkScannedItem?>(null) }
+        if (activeDraftItem != null) lastDraftItem = activeDraftItem
+        AnimatedVisibility(
+            visible = activeDraftItem != null,
+            enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut)),
+            exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 150, easing = NovaMotion.EmphasizedEaseOut))
+        ) {
+            lastDraftItem?.let { drItem ->
+                BulkItemDraftSheet(
+                    item = drItem,
+                    onLoadFranchise = onBulkLoadFranchise,
+                    onAddSiblingSeason = { opt -> onBulkAddSiblingSeason(drItem.id, opt) },
+                    onPreviewSummary = onBulkPreviewSummary?.let { cb ->
+                        { summary -> cb(summary, null) }
+                    },
+                    onApply = { kind, st, prog, vol, seasons, replacement ->
+                        onBulkUpdateItemDraft(drItem.id, kind, st, prog, vol, seasons, replacement)
+                    },
+                    onDismiss = { bulkDraftSheetItemId = null }
+                )
+            }
         }
     }
 }

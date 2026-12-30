@@ -99,9 +99,12 @@ import com.example.ui.components.TimelineStepFilter
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.FranchiseLogoBadge
 import com.example.ui.design.NovaEmblemBadge
+import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaTabEase
 import com.example.ui.design.NovaTabEnterMs
 import com.example.ui.design.NovaTabExitMs
+import com.example.ui.design.rememberNovaReducedMotion
+import androidx.compose.ui.draw.clipToBounds
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.CompletedMint
@@ -309,16 +312,16 @@ fun TimelinesTagsScreen(
             launch { filterLiftPx.animateTo(0f, tween(NovaTabEnterMs, easing = NovaTabEase)) }
         }
 
+        val reducedMotion = rememberNovaReducedMotion()
         AnimatedContent(
             targetState = mode,
             transitionSpec = {
                 val dir = if (targetState == "tags") 1 else -1
-                (fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) +
-                    slideInHorizontally(tween(NovaTabEnterMs, easing = NovaTabEase)) { full -> (dir * (full / 36)).coerceIn(-34, 34) }) togetherWith
-                    (fadeOut(tween(NovaTabExitMs, easing = NovaTabExitMsEasing)) +
-                        slideOutHorizontally(tween(NovaTabExitMs, easing = NovaTabEase)) { full -> (-dir * (full / 48)).coerceIn(-24, 24) })
+                NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
             },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .clipToBounds(),
             label = "timelines_mode_content"
         ) { currentMode ->
             Column(modifier = Modifier.fillMaxSize()) {

@@ -13,6 +13,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import com.example.ui.design.NovaMotion
+import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -1028,27 +1030,38 @@ fun EpisodeJournalBook(
         }
     }
 
-    // Spring-expanded IN PLAY character detail modal (strictly Ep-locked + adaptive muted tint)
-    activeCharacterModal?.let { payload ->
-        InPlayCharacterDetailModal(
-            entities = payload.entities,
-            initialIndex = payload.initialIndex,
-            castRoster = castRoster,
-            displayLabel = payload.displayLabel,
-            imageTier = imageTier,
-            mediaType = mediaType,
-            spoilerMode = spoilerMode,
-            language = language,
-            workId = payload.workId,
-            workTitle = workTitle,
-            unitId = payload.unitId,
-            pageUnitNumber = payload.pageUnitNumber,
-            episodeContext = payload.episodeContext,
-            debutChapterByName = debutChapterByName,
-            artworkTint = artworkTint,
-            allowDeepDive = payload.allowDeepDive,
-            onDismiss = { activeCharacterModal = null }
-        )
+    // Spring-expanded IN PLAY character detail modal (UI-only NovaMotion slide+fade; Ep-locked logic untouched)
+    val modalReducedMotion = rememberNovaReducedMotion()
+    var lastCharacterModalPayload by remember { mutableStateOf<InPlayModalPayload?>(null) }
+    if (activeCharacterModal != null) {
+        lastCharacterModalPayload = activeCharacterModal
+    }
+    AnimatedVisibility(
+        visible = activeCharacterModal != null,
+        enter = NovaMotion.sheetSlideEnter(modalReducedMotion),
+        exit = NovaMotion.sheetSlideExit(modalReducedMotion)
+    ) {
+        lastCharacterModalPayload?.let { payload ->
+            InPlayCharacterDetailModal(
+                entities = payload.entities,
+                initialIndex = payload.initialIndex,
+                castRoster = castRoster,
+                displayLabel = payload.displayLabel,
+                imageTier = imageTier,
+                mediaType = mediaType,
+                spoilerMode = spoilerMode,
+                language = language,
+                workId = payload.workId,
+                workTitle = workTitle,
+                unitId = payload.unitId,
+                pageUnitNumber = payload.pageUnitNumber,
+                episodeContext = payload.episodeContext,
+                debutChapterByName = debutChapterByName,
+                artworkTint = artworkTint,
+                allowDeepDive = payload.allowDeepDive,
+                onDismiss = { activeCharacterModal = null }
+            )
+        }
     }
 
     // Episode Scrubber / Grid Jump Sheet

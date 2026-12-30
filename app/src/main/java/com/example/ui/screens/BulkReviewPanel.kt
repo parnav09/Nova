@@ -1,14 +1,17 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,7 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -61,6 +66,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import com.example.ui.design.NovaMotion
+import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -117,6 +125,7 @@ fun BulkReviewPanel(
     onCommitSelected: (onlyVerified: Boolean) -> Unit,
     onOpenSwitchMatch: (BulkScannedItem) -> Unit,
     onOpenItemDraft: (BulkScannedItem) -> Unit,
+    onPreviewItem: ((BulkScannedItem) -> Unit)? = null,
     onUndoCommit: () -> Unit,
     onRedoCommit: () -> Unit,
     onDismissBanner: () -> Unit,
@@ -125,17 +134,17 @@ fun BulkReviewPanel(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val reducedMotion = rememberNovaReducedMotion()
 
     var selectedTab by remember { mutableStateOf(BulkReviewTab.ALL) }
     var viewMode by remember { mutableStateOf(BulkViewMode.COMPACT_LIST) }
+    val listStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyListState>() }
+    val gridStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyGridState>() }
 
     val tabCounts = remember(scanState.items) {
         BulkReviewTab.entries.associateWith { tab ->
             scanState.items.count { it.matchesTab(tab) }
         }
-    }
-    val filteredItems = remember(scanState.items, selectedTab) {
-        scanState.items.filter { it.matchesTab(selectedTab) }
     }
     val hasSelected = scanState.selectedCount > 0
     val listBottomPad = if (hasSelected) 118.dp else 20.dp
@@ -212,6 +221,29 @@ fun BulkReviewPanel(
                 onAddMoreInput = onAddMoreInput,
                 modifier = Modifier.padding(horizontal = 20.dp)
             )
+
+            // Calm inline notice when post-expansion 400-entry cap or queue status applies
+            AnimatedVisibility(visible = !scanState.statusMessage.isNullOrBlank() && scanState.cappedOutCount > 0) {
+                scanState.statusMessage?.let { msg ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = WatchlistGold.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, WatchlistGold.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .testTag("bulk_cap_notice")
+                    ) {
+                        Text(
+                            text = msg,
+                            color = WatchlistGold,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
 
             // Category Filter Tabs
             Row(
@@ -355,80 +387,113 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Main scrollable items region (zero nested vertical scroll!)
-            if (filteredItems.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (scanState.isActiveOrPaused) {
-                            "Matching titles… items will stream in here."
-                        } else {
-                            "No titles in ${selectedTab.label}."
-                        },
-                        color = TextTertiary,
-                        fontSize = 13.sp
-                    )
+            // Main scrollable items region with clipped 18% directional slides & per-tab scroll preservation
+            AnimatedContent(
+                targetState = selectedTab to viewMode,
+                transitionSpec = {
+                    val (fromTab, fromMode) = initialState
+                    val (toTab, toMode) = targetState
+                    val dir = when {
+                        fromTab != toTab -> if (toTab.ordinal >= fromTab.ordinal) 1 else -1
+                        else -> if (toMode.ordinal >= fromMode.ordinal) 1 else -1
+                    }
+                    NovaMotion.tabSlideTransition(direction = dir, reducedMotion = reducedMotion)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clipToBounds(),
+                label = "bulk_review_tab_content"
+            ) { (tab, mode) ->
+                val tabItems = remember(scanState.items, tab) {
+                    scanState.items.filter { it.matchesTab(tab) }
                 }
-            } else if (viewMode == BulkViewMode.COMPACT_LIST) {
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(
-                        start = 20.dp,
-                        end = 20.dp,
-                        top = 2.dp,
-                        bottom = listBottomPad
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        BulkCompactRow(
-                            item = item,
-                            onToggleSelect = {
-                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                onToggleSelect(item.id)
+                val tabListState = remember(tab) { listStatesByTab.getOrPut(tab) { LazyListState() } }
+                val tabGridState = remember(tab) { gridStatesByTab.getOrPut(tab) { LazyGridState() } }
+
+                if (tabItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (scanState.isActiveOrPaused) {
+                                "Matching titles… items will stream in here."
+                            } else {
+                                "No titles in ${tab.label}."
                             },
-                            onOpenSwitch = {
-                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                onOpenSwitchMatch(item)
-                            },
-                            onOpenDraft = {
-                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                onOpenItemDraft(item)
-                            }
+                            color = TextTertiary,
+                            fontSize = 13.sp
                         )
                     }
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 104.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(
-                        start = 20.dp,
-                        end = 20.dp,
-                        top = 2.dp,
-                        bottom = listBottomPad
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        BulkPosterGridCard(
-                            item = item,
-                            onTap = {
-                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                if (item.isSelectable) onToggleSelect(item.id) else onOpenSwitchMatch(item)
-                            },
-                            onOpenDraft = { onOpenItemDraft(item) }
-                        )
+                } else if (mode == BulkViewMode.COMPACT_LIST) {
+                    LazyColumn(
+                        state = tabListState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 20.dp,
+                            end = 20.dp,
+                            top = 2.dp,
+                            bottom = listBottomPad
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(tabItems, key = { it.id }) { item ->
+                            BulkCompactRow(
+                                item = item,
+                                onToggleSelect = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onToggleSelect(item.id)
+                                },
+                                onOpenSwitch = {
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                    onOpenSwitchMatch(item)
+                                },
+                                onOpenDraft = {
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                    onOpenItemDraft(item)
+                                },
+                                onPreview = onPreviewItem?.let { cb ->
+                                    {
+                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                        cb(item)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        state = tabGridState,
+                        columns = GridCells.Adaptive(minSize = 104.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 20.dp,
+                            end = 20.dp,
+                            top = 2.dp,
+                            bottom = listBottomPad
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(tabItems, key = { it.id }) { item ->
+                            BulkPosterGridCard(
+                                item = item,
+                                onTap = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    if (item.isSelectable) onToggleSelect(item.id) else onOpenSwitchMatch(item)
+                                },
+                                onPreview = onPreviewItem?.takeIf { item.selectedCandidate != null }?.let { cb ->
+                                    {
+                                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                        cb(item)
+                                    }
+                                },
+                                onOpenDraft = { onOpenItemDraft(item) }
+                            )
+                        }
                     }
                 }
             }
@@ -515,6 +580,7 @@ fun BulkReviewPanel(
                     ) {
                         Text(
                             text = "Add (${scanState.selectedCount})",
+                            color = VoidBlack,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
                             style = TextStyle(fontFeatureSettings = "tnum")
@@ -663,7 +729,8 @@ private fun BulkCompactRow(
     item: BulkScannedItem,
     onToggleSelect: () -> Unit,
     onOpenSwitch: () -> Unit,
-    onOpenDraft: () -> Unit
+    onOpenDraft: () -> Unit,
+    onPreview: (() -> Unit)? = null
 ) {
     val summary = item.selectedCandidate?.summary
     val draft = remember(item) { item.toSmartDraftState() }
@@ -674,11 +741,11 @@ private fun BulkCompactRow(
     val (relLabel, relTone) = releaseChipTone(
         airingStatus = summary?.airingStatus.orEmpty(),
         isOngoing = draft.isOngoing,
-        isUnreleased = draft.isUnreleased
+        isUnreleased = draft.effectiveIsUnreleased
     )
     val statusText = when {
         isAlready -> "In Vault"
-        draft.isUnreleased -> "Plan (Locked)"
+        draft.effectiveIsUnreleased -> "Plan (Locked)"
         draft.isCaughtUp -> "${draft.activeLabel} · Caught Up"
         draft.status == "completed" -> "Completed"
         draft.status == "watching" && draft.progress > 0 ->
@@ -688,7 +755,7 @@ private fun BulkCompactRow(
     }
     val statusTone = when {
         isAlready -> ChampagneGold
-        draft.isUnreleased -> WatchlistGold
+        draft.effectiveIsUnreleased -> WatchlistGold
         draft.status == "completed" -> CompletedMint
         draft.isCaughtUp -> ChampagneGold
         draft.status == "watching" -> TextPrimary
@@ -743,55 +810,66 @@ private fun BulkCompactRow(
                 }
             }
 
-            // Compact thumbnail
-            Box(modifier = Modifier.width(42.dp)) {
-                NovaPosterImage(
-                    title = summary?.title ?: item.cleanTitle,
-                    posterUrlOrPath = summary?.posterUrl,
-                    accentHexA = summary?.accentHex,
-                    accentHexB = null,
-                    shape = RoundedCornerShape(8.dp),
-                    targetWidthPx = 140,
-                    targetHeightPx = 210,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            // Info column
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+            // Poster + Title zone opens read-only DetailsScreen preview when candidate exists
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(enabled = summary != null && onPreview != null) {
+                        onPreview?.invoke()
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = summary?.title ?: item.cleanTitle,
-                    color = PureWhite,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val metaLine = listOfNotNull(
-                    item.mediaKind.label,
-                    item.selectedCandidate?.year?.takeIf { it.isNotBlank() },
-                    item.selectedSeasons.takeIf { it.size > 1 || it.firstOrNull() != 1 }
-                        ?.joinToString("·") { "S$it" }
-                ).joinToString(" · ")
-                Text(
-                    text = metaLine,
-                    color = TextMeta,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                Box(modifier = Modifier.width(42.dp)) {
+                    NovaPosterImage(
+                        title = summary?.title ?: item.cleanTitle,
+                        posterUrlOrPath = summary?.posterUrl,
+                        accentHexA = summary?.accentHex,
+                        accentHexB = null,
+                        shape = RoundedCornerShape(8.dp),
+                        targetWidthPx = 140,
+                        targetHeightPx = 210,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    SmartDraftStatusChip(label = statusText, tone = statusTone)
-                    if (relLabel.isNotBlank() && !isAlready) {
-                        SmartDraftStatusChip(label = relLabel, tone = relTone)
-                    } else if (isCheck) {
-                        SmartDraftStatusChip(label = item.bucket.label, tone = WatchlistGold)
+                    Text(
+                        text = summary?.title ?: item.cleanTitle,
+                        color = PureWhite,
+                        fontSize = 13.sp,
+                        lineHeight = 16.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val metaLine = listOfNotNull(
+                        item.mediaKind.label,
+                        item.selectedCandidate?.year?.takeIf { it.isNotBlank() },
+                        item.selectedSeasons.firstOrNull()?.takeIf { it > 1 || item.hintBadge?.contains("S") == true }
+                            ?.let { "S$it" }
+                    ).joinToString(" · ")
+                    Text(
+                        text = metaLine,
+                        color = TextMeta,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        SmartDraftStatusChip(label = statusText, tone = statusTone)
+                        if (relLabel.isNotBlank() && !isAlready) {
+                            SmartDraftStatusChip(label = relLabel, tone = relTone)
+                        } else if (isCheck) {
+                            SmartDraftStatusChip(label = item.bucket.label, tone = WatchlistGold)
+                        }
                     }
                 }
             }
@@ -839,10 +917,12 @@ private fun BulkCompactRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BulkPosterGridCard(
     item: BulkScannedItem,
     onTap: () -> Unit,
+    onPreview: (() -> Unit)? = null,
     onOpenDraft: () -> Unit
 ) {
     val summary = item.selectedCandidate?.summary
@@ -854,13 +934,17 @@ private fun BulkPosterGridCard(
     }
 
     Surface(
-        onClick = onTap,
         shape = RoundedCornerShape(14.dp),
         color = OnyxRaised,
         border = BorderStroke(if (item.selected && item.isSelectable) 2.dp else 1.dp, selectedBorder),
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (isAlready) 0.5f else 1f)
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(
+                onClick = onTap,
+                onLongClick = onPreview
+            )
             .testTag("bulk_grid_${item.id}")
     ) {
         Column {
@@ -920,8 +1004,9 @@ private fun BulkPosterGridCard(
                     text = summary?.title ?: item.cleanTitle,
                     color = TextPrimary,
                     fontSize = 11.sp,
+                    lineHeight = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(

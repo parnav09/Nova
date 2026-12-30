@@ -349,13 +349,14 @@ fun <T> SlidingSegmentedControl(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val reducedMotion = rememberNovaReducedMotion()
     val density = LocalDensity.current
     val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
     val count = options.size.coerceAtLeast(1)
 
     val animatedIndex by animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
-        animationSpec = tier.motionSpec(),
+        animationSpec = if (reducedMotion) tween(NovaMotion.REDUCED_FADE_MS) else NovaMotion.pillSpring(false),
         label = "sliding_seg_idx"
     )
     val strokePx = with(density) { 1.dp.toPx() }
@@ -393,7 +394,7 @@ fun <T> SlidingSegmentedControl(
                 val isSelected = key == selected
                 val fg by animateColorAsState(
                     targetValue = if (isSelected) accentColor else TextSecondary,
-                    animationSpec = tween(160, easing = NovaTabEase),
+                    animationSpec = tween(if (reducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut),
                     label = "seg_fg"
                 )
                 val interactionSource = remember { MutableInteractionSource() }

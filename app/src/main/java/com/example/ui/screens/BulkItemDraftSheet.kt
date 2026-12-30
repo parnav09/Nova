@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,20 +17,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,16 +43,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import com.example.ui.design.NovaMotion
+import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.remote.UnifiedMediaSummary
+import com.example.domain.BulkCandidate
+import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkScannedItem
-import com.example.domain.TodayWatchTimeEngine
+import com.example.domain.BulkSeasonOption
+import com.example.domain.BulkTitleParser
+import com.example.domain.buildSmartDraftStateFor
+import com.example.ui.components.DraftBounds
 import com.example.ui.components.SmartCompactStepper
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftReducer
@@ -59,7 +75,9 @@ import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.ChampagneGoldSoft
+import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.Onyx
 import com.example.ui.theme.OnyxRaised
@@ -69,21 +87,31 @@ import com.example.ui.theme.ScrimModal
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
 
 /**
- * Inline modal draft drawer reusing Phase 1's exact SharedSmartDraftController.
- * Handles all 6 media kinds, Ongoing Caught Up, Upcoming Plan lock, chapter-only Manga/Manhwa
- * auto-switching, movie slider, and multi-season selection toggles.
+ * Bulk draft drawer with:
+ * - Lazy on-demand cross-media franchise switcher (`All`, primary type pinned visible, real counts,
+ *   replace-on-switch with zero fake type mutations, calm empty state disabling Save).
+ * - Structurally decoupled `Movie` (`durationMinutes`) vs `Episodic` / `Reading` draft bounds.
+ * - Single-select radio `S1 / S2 / S3` switcher with verified `Upcoming` Plan locks and fresh
+ *   recomputation on every season change (plus optional `+ Add another season` action).
+ * - High-contrast obsidian text on `ChampagneGold` primary action button.
+ * - Header poster + title preview tap opening read-only `DetailsScreen`.
  */
 @Composable
 fun BulkItemDraftSheet(
     item: BulkScannedItem,
+    onLoadFranchise: suspend (BulkScannedItem) -> BulkFranchiseLookupResult,
+    onAddSiblingSeason: (BulkSeasonOption) -> Unit = {},
+    onPreviewSummary: ((UnifiedMediaSummary) -> Unit)? = null,
     onApply: (
         nextKind: SmartDraftMediaKind,
         nextStatus: String,
         nextProgress: Int,
         nextVolume: Int,
-        nextSeasons: List<Int>
+        nextSeasons: List<Int>,
+        replacementCandidate: BulkCandidate?
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -91,28 +119,43 @@ fun BulkItemDraftSheet(
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
 
-    val baseDraft = remember(item) { item.toSmartDraftState() }
-    var mediaKind by remember(item) { mutableStateOf(item.mediaKind) }
-    var status by remember(item) { mutableStateOf(baseDraft.status) }
-    var progress by remember(item) { mutableIntStateOf(baseDraft.progress) }
-    var volume by remember(item) { mutableIntStateOf(item.volume) }
-    var selectedSeasons by remember(item) { mutableStateOf(item.selectedSeasons.ifEmpty { listOf(1) }) }
-    var noticeText by remember(item) { mutableStateOf<String?>(null) }
+    var activeCandidate by remember(item.id) { mutableStateOf(item.selectedCandidate) }
+    var selectedFilterKind by remember(item.id) { mutableStateOf<SmartDraftMediaKind?>(null) } // null = All (active)
+    var status by remember(item.id) { mutableStateOf(item.status) }
+    var progress by remember(item.id) { mutableIntStateOf(item.progress) }
+    var volume by remember(item.id) { mutableIntStateOf(item.volume) }
+    var selectedSeason by remember(item.id) { mutableIntStateOf(item.selectedSeasons.firstOrNull() ?: 1) }
+    var activeAlreadyInVaultId by remember(item.id) { mutableStateOf(item.alreadyInVaultItemId) }
+    var noticeText by remember(item.id) { mutableStateOf<String?>(null) }
 
-    val summary = item.selectedCandidate?.summary
-    val isTmdbSeries = summary?.source.equals("tmdb", ignoreCase = true) && !mediaKind.isReading && mediaKind != SmartDraftMediaKind.MOVIE
-    val maxSelectedSeason = selectedSeasons.maxOrNull() ?: 1
-    val maxSeasons: Int = when {
-        mediaKind == SmartDraftMediaKind.MOVIE || mediaKind.isReading -> 1
-        summary?.seasonCount != null && summary.seasonCount > 1 -> summary.seasonCount.coerceAtMost(20)
-        summary?.source.equals("anilist", ignoreCase = true) && (summary?.isMultiSeason == true) -> 4
-        maxSelectedSeason > 1 -> maxSelectedSeason.coerceAtMost(20)
-        else -> 1
+    var franchiseResult by remember(item.id) { mutableStateOf<BulkFranchiseLookupResult?>(null) }
+    var franchiseLoading by remember(item.id) { mutableStateOf(true) }
+
+    LaunchedEffect(item.id) {
+        franchiseLoading = true
+        val res = runCatching { onLoadFranchise(item) }.getOrNull()
+        franchiseResult = res
+        franchiseLoading = false
     }
 
-    val currentDraft = remember(mediaKind, status, progress, volume, baseDraft) {
-        baseDraft.copy(
-            mediaKind = mediaKind,
+    val baseFranchiseTitle = remember(item.cleanTitle, activeCandidate, franchiseResult) {
+        franchiseResult?.baseTitle?.takeIf { it.isNotBlank() }
+            ?: BulkTitleParser.extractCoreFranchiseHead(activeCandidate?.summary?.title ?: item.cleanTitle)
+    }
+
+    val isViewingEmptyFormat = selectedFilterKind != null &&
+        franchiseResult != null &&
+        !franchiseLoading &&
+        franchiseResult?.firstForKind(selectedFilterKind!!) == null
+
+    val effectiveKind = activeCandidate?.mediaKind ?: item.mediaKind
+    val summary = activeCandidate?.summary
+
+    // Always rebuild draft bounds strictly from the active real candidate (never leak episode caps into Movie!)
+    val currentDraft = remember(summary, effectiveKind, status, progress, volume) {
+        buildSmartDraftStateFor(
+            summary = summary,
+            mediaKind = effectiveKind,
             status = status,
             progress = progress,
             volume = volume
@@ -122,8 +165,36 @@ fun BulkItemDraftSheet(
     val (chipLabel, chipTone) = releaseChipTone(
         airingStatus = summary?.airingStatus.orEmpty(),
         isOngoing = currentDraft.isOngoing,
-        isUnreleased = currentDraft.isUnreleased
+        isUnreleased = currentDraft.effectiveIsUnreleased
     )
+
+    // Order format pills keeping "All" and the active item's real primary type immediately visible!
+    val orderedFormatKinds = remember(item.mediaKind) {
+        val rest = SmartDraftMediaKind.entries.filter { it != item.mediaKind }
+        listOf(item.mediaKind) + rest
+    }
+    val countsByKind = franchiseResult?.countByKind.orEmpty()
+    val seasonOptions = franchiseResult?.seasonOptions.orEmpty()
+    val currentSeasonOption = seasonOptions.firstOrNull { it.seasonNumber == selectedSeason }
+
+    fun applyCandidateReset(cand: BulkCandidate, seasonNum: Int? = null, vaultId: String? = null) {
+        activeCandidate = cand
+        activeAlreadyInVaultId = vaultId
+        val fresh = buildSmartDraftStateFor(
+            summary = cand.summary,
+            mediaKind = cand.mediaKind,
+            status = "watchlist",
+            progress = 0,
+            volume = 0
+        )
+        status = fresh.status
+        progress = fresh.progress
+        volume = 0
+        if (seasonNum != null) selectedSeason = seasonNum
+        noticeText = if (fresh.effectiveIsUnreleased) {
+            "Upcoming — locked to Plan"
+        } else null
+    }
 
     Box(
         modifier = Modifier
@@ -167,41 +238,64 @@ fun BulkItemDraftSheet(
                     )
                 }
 
-                // Header
+                // Header — poster + title opens read-only DetailsScreen preview
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(modifier = Modifier.width(48.dp)) {
-                        NovaPosterImage(
-                            title = summary?.title ?: item.cleanTitle,
-                            posterUrlOrPath = summary?.posterUrl,
-                            accentHexA = summary?.accentHex,
-                            accentHexB = null,
-                            shape = RoundedCornerShape(10.dp),
-                            targetWidthPx = 180,
-                            targetHeightPx = 270,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            text = summary?.title ?: item.cleanTitle,
-                            fontFamily = OutfitFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.5.sp,
-                            color = PureWhite,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = summary != null && onPreviewSummary != null) {
+                                summary?.let { s ->
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                    onPreviewSummary?.invoke(s)
+                                }
+                            }
+                            .padding(end = 4.dp)
+                            .testTag("bulk_drawer_preview_header"),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(modifier = Modifier.width(50.dp)) {
+                            NovaPosterImage(
+                                title = summary?.title ?: item.cleanTitle,
+                                posterUrlOrPath = summary?.posterUrl,
+                                accentHexA = summary?.accentHex,
+                                accentHexB = null,
+                                shape = RoundedCornerShape(10.dp),
+                                targetWidthPx = 180,
+                                targetHeightPx = 270,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            SmartDraftStatusChip(label = mediaKind.label, tone = ChampagneGold)
-                            if (chipLabel.isNotBlank()) {
-                                SmartDraftStatusChip(label = chipLabel, tone = chipTone)
+                            Text(
+                                text = summary?.title ?: item.cleanTitle,
+                                fontFamily = OutfitFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                lineHeight = 20.sp,
+                                color = PureWhite,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SmartDraftStatusChip(label = effectiveKind.label, tone = ChampagneGold)
+                                if (chipLabel.isNotBlank()) {
+                                    SmartDraftStatusChip(label = chipLabel, tone = chipTone)
+                                }
+                                if (activeAlreadyInVaultId != null) {
+                                    SmartDraftStatusChip(label = "In Vault", tone = CompletedMint)
+                                }
                             }
                         }
                     }
@@ -210,168 +304,391 @@ fun BulkItemDraftSheet(
                     }
                 }
 
-                // Shared 6-type media override strip
-                SingleAddMediaKindStrip(
-                    selectedKind = mediaKind,
-                    onSelectKind = { nextKind ->
-                        mediaKind = nextKind
-                        val clamped = SmartDraftReducer.applyProgress(
-                            currentDraft.copy(mediaKind = nextKind),
-                            if (nextKind == SmartDraftMediaKind.MOVIE) 0 else progress
-                        ).state
-                        status = clamped.status
-                        progress = clamped.progress
-                    }
-                )
-
-                // Shared 3-pill auto-switching status bar + progress controls
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Onyx,
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                // Real cross-media franchise filter/switcher (`All` + primary type always visible first!)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SmartThreePillStatusBar(
-                            draft = currentDraft,
-                            onSelectStatus = { req ->
-                                val res = SmartDraftReducer.applyManualStatus(currentDraft, req)
-                                status = res.state.status
-                                progress = res.state.progress
-                                noticeText = res.notice
-                            }
-                        )
-
-                        when (mediaKind) {
-                            SmartDraftMediaKind.MOVIE -> {
-                                val runtime = summary?.runtimeMin?.takeIf { it > 0 }
-                                    ?: TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN
-                                SmartMovieRuntimeControl(
-                                    watchedMinutes = progress,
-                                    runtimeMin = runtime,
-                                    isUnreleased = currentDraft.isUnreleased,
-                                    releaseDate = currentDraft.releaseDate,
-                                    onMinutesChange = { min ->
-                                        val res = SmartDraftReducer.applyProgress(currentDraft, min)
-                                        status = res.state.status
-                                        progress = res.state.progress
-                                        noticeText = res.notice
-                                    }
-                                )
-                            }
-                            SmartDraftMediaKind.MANGA, SmartDraftMediaKind.MANHWA -> {
-                                SmartCompactStepper(
-                                    label = "Chapter",
-                                    value = currentDraft.progress,
-                                    maxValue = currentDraft.maxAvailable,
-                                    unitSuffix = "ch",
-                                    subtitle = if (currentDraft.isCaughtUp) "Caught up with latest release" else "Drives Plan / Reading / Completed",
-                                    enabled = !currentDraft.isUnreleased,
-                                    onChange = { nextCh ->
-                                        val res = SmartDraftReducer.applyProgress(currentDraft, nextCh)
-                                        status = res.state.status
-                                        progress = res.state.progress
-                                        noticeText = res.notice
-                                    },
-                                    testTagPrefix = "bulk_drawer_chapter"
-                                )
-                                SmartCompactStepper(
-                                    label = "Volume (optional)",
-                                    value = volume,
-                                    maxValue = null,
-                                    unitSuffix = "vol",
-                                    subtitle = "Never changes status",
-                                    onChange = { nextVol ->
-                                        volume = SmartDraftReducer.applyVolume(currentDraft, nextVol).volume
-                                    },
-                                    testTagPrefix = "bulk_drawer_volume"
-                                )
-                            }
-                            else -> {
-                                SmartCompactStepper(
-                                    label = "Episode",
-                                    value = currentDraft.progress,
-                                    maxValue = currentDraft.maxAvailable,
-                                    unitSuffix = "ep",
-                                    subtitle = if (currentDraft.isCaughtUp) "Caught up with latest aired episode" else null,
-                                    enabled = !currentDraft.isUnreleased,
-                                    onChange = { nextEp ->
-                                        val res = SmartDraftReducer.applyProgress(currentDraft, nextEp)
-                                        status = res.state.status
-                                        progress = res.state.progress
-                                        noticeText = res.notice
-                                    },
-                                    testTagPrefix = "bulk_drawer_episode"
+                        val allSelected = selectedFilterKind == null
+                        Surface(
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                selectedFilterKind = null
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (allSelected) ChampagneGoldSoft else OnyxRaised,
+                            border = BorderStroke(
+                                1.dp,
+                                if (allSelected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("bulk_franchise_filter_all")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 13.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "All",
+                                    color = if (allSelected) ChampagneGold else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1
                                 )
                             }
                         }
 
-                        if (!noticeText.isNullOrBlank()) {
-                            Text(
-                                text = noticeText!!,
+                        orderedFormatKinds.forEach { kind ->
+                            val isSelected = selectedFilterKind == kind || (selectedFilterKind == null && kind == effectiveKind)
+                            val availCount = countsByKind[kind] ?: if (kind == item.mediaKind) 1 else 0
+                            val hasRealEntry = availCount > 0
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    selectedFilterKind = kind
+                                    val found = franchiseResult?.firstForKind(kind)
+                                        ?: if (kind == item.mediaKind) item.selectedCandidate else null
+                                    if (found != null) {
+                                        if (found.providerKey != activeCandidate?.providerKey || found.mediaKind != activeCandidate?.mediaKind) {
+                                            applyCandidateReset(found)
+                                        }
+                                    } else {
+                                        noticeText = null
+                                    }
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isSelected) ChampagneGoldSoft else OnyxRaised,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .alpha(if (hasRealEntry || franchiseLoading || isSelected) 1f else 0.56f)
+                                    .testTag("bulk_franchise_filter_${kind.name.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 13.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (hasRealEntry) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isSelected) ChampagneGold else CompletedMint)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (availCount > 1) "${kind.label} · $availCount" else kind.label,
+                                        color = if (isSelected) ChampagneGold else TextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (franchiseLoading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(start = 4.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 1.5.dp,
                                 color = ChampagneGold,
-                                fontSize = 11.5.sp
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "Checking other formats for $baseFranchiseTitle…",
+                                color = TextTertiary,
+                                fontSize = 11.sp
                             )
                         }
                     }
                 }
 
-                // Multi-season toggles (distinguishing TMDB single-show seasons vs AniList separate works)
-                if (maxSeasons > 1 && mediaKind != SmartDraftMediaKind.MOVIE && !mediaKind.isReading) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (isTmdbSeries) {
-                                "Season (tracked inside one series entry)"
-                            } else {
-                                "Seasons to include"
-                            },
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Empty format state or decoupled controls with smooth clipped NovaMotion slide
+                val draftReducedMotion = rememberNovaReducedMotion()
+                val draftContentKey = Triple(isViewingEmptyFormat, selectedFilterKind?.name ?: "ALL", selectedSeason)
+                AnimatedContent(
+                    targetState = draftContentKey,
+                    transitionSpec = {
+                        val dir = if (targetState.third >= initialState.third) 1 else -1
+                        NovaMotion.tabSlideTransition(direction = dir, reducedMotion = draftReducedMotion)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clipToBounds(),
+                    label = "bulk_draft_body_transition"
+                ) { (viewingEmpty, _, _) ->
+                if (viewingEmpty) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Onyx,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bulk_empty_format_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            (1..maxSeasons).forEach { sNum ->
-                                val active = sNum in selectedSeasons
+                            Text(
+                                text = "No ${selectedFilterKind?.label.orEmpty()} found for $baseFranchiseTitle",
+                                color = PureWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Switch back to an available format dot to keep editing this match.",
+                                color = TextTertiary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                } else {
+                    // Shared 3-pill status bar + decoupled media-specific progress controls
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Onyx,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SmartThreePillStatusBar(
+                                draft = currentDraft,
+                                onSelectStatus = { req ->
+                                    val res = SmartDraftReducer.applyManualStatus(currentDraft, req)
+                                    status = res.state.status
+                                    progress = res.state.progress
+                                    noticeText = res.notice
+                                }
+                            )
+
+                            when (val b = currentDraft.effectiveBounds) {
+                                is DraftBounds.Movie -> {
+                                    SmartMovieRuntimeControl(
+                                        watchedMinutes = currentDraft.progress,
+                                        runtimeMin = b.durationMinutes,
+                                        isUnreleased = b.isUnreleased,
+                                        releaseDate = currentDraft.releaseDate,
+                                        onMinutesChange = { min ->
+                                            val res = SmartDraftReducer.applyProgress(currentDraft, min)
+                                            status = res.state.status
+                                            progress = res.state.progress
+                                            noticeText = res.notice
+                                        }
+                                    )
+                                }
+                                is DraftBounds.Reading -> {
+                                    SmartCompactStepper(
+                                        label = "Chapter",
+                                        value = currentDraft.progress,
+                                        maxValue = currentDraft.effectiveMaxAvailable,
+                                        unitSuffix = "ch",
+                                        subtitle = if (currentDraft.isCaughtUp) "Caught up with latest release" else "Drives Plan / Reading / Completed",
+                                        enabled = !b.isUnreleased,
+                                        onChange = { nextCh ->
+                                            val res = SmartDraftReducer.applyProgress(currentDraft, nextCh)
+                                            status = res.state.status
+                                            progress = res.state.progress
+                                            noticeText = res.notice
+                                        },
+                                        testTagPrefix = "bulk_drawer_chapter"
+                                    )
+                                    SmartCompactStepper(
+                                        label = "Volume (optional)",
+                                        value = volume,
+                                        maxValue = null,
+                                        unitSuffix = "vol",
+                                        subtitle = "Never changes status",
+                                        onChange = { nextVol ->
+                                            volume = SmartDraftReducer.applyVolume(currentDraft, nextVol).volume
+                                        },
+                                        testTagPrefix = "bulk_drawer_volume"
+                                    )
+                                }
+                                is DraftBounds.Episodic -> {
+                                    SmartCompactStepper(
+                                        label = "Episode",
+                                        value = currentDraft.progress,
+                                        maxValue = currentDraft.effectiveMaxAvailable,
+                                        unitSuffix = "ep",
+                                        subtitle = when {
+                                            b.isUnreleased -> "Upcoming · locked to Plan"
+                                            currentDraft.isCaughtUp -> "Caught up with latest aired episode"
+                                            else -> null
+                                        },
+                                        enabled = !b.isUnreleased,
+                                        onChange = { nextEp ->
+                                            val res = SmartDraftReducer.applyProgress(currentDraft, nextEp)
+                                            status = res.state.status
+                                            progress = res.state.progress
+                                            noticeText = res.notice
+                                        },
+                                        testTagPrefix = "bulk_drawer_episode"
+                                    )
+                                }
+                            }
+
+                            if (!noticeText.isNullOrBlank()) {
+                                Text(
+                                    text = noticeText!!,
+                                    color = ChampagneGold,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
+
+                    // Single-select radio S1 / S2 / S3 switcher with verified Upcoming locks!
+                    if (seasonOptions.size > 1 && effectiveKind != SmartDraftMediaKind.MOVIE && !effectiveKind.isReading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Season",
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                currentSeasonOption?.takeIf { it.year.isNotBlank() }?.let { opt ->
+                                    Text(
+                                        text = buildString {
+                                            append(opt.year)
+                                            opt.episodeCount?.let { append(" · $it ep") }
+                                            if (opt.isUnreleased) append(" · Upcoming")
+                                        },
+                                        color = if (opt.isUnreleased) WatchlistGold else TextTertiary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                seasonOptions.forEach { opt ->
+                                    val isActive = opt.seasonNumber == selectedSeason
+                                    val isLocked = opt.isUnreleased
+                                    val isAlready = opt.alreadyInVaultId != null
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            // Always reset status/progress/bounds cleanly from the chosen season!
+                                            applyCandidateReset(
+                                                cand = BulkCandidate(
+                                                    summary = opt.summary,
+                                                    mediaKind = opt.mediaKind,
+                                                    confidence = 0.96f,
+                                                    year = opt.year
+                                                ),
+                                                seasonNum = opt.seasonNumber,
+                                                vaultId = opt.alreadyInVaultId
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = when {
+                                            isActive && isLocked -> WatchlistGold.copy(alpha = 0.14f)
+                                            isActive -> ChampagneGoldSoft
+                                            else -> OnyxRaised
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            when {
+                                                isActive && isLocked -> WatchlistGold.copy(alpha = 0.65f)
+                                                isActive -> ChampagneGold.copy(alpha = 0.65f)
+                                                else -> GlassBorder
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .alpha(if (isLocked && !isActive) 0.72f else 1f)
+                                            .testTag("bulk_season_radio_${opt.seasonNumber}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 13.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            if (isLocked) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Lock,
+                                                    contentDescription = "Upcoming locked",
+                                                    tint = WatchlistGold,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = if (isLocked) "${opt.label} · Upcoming" else opt.label,
+                                                color = when {
+                                                    isLocked -> WatchlistGold
+                                                    isActive -> ChampagneGold
+                                                    isAlready -> CompletedMint
+                                                    else -> TextSecondary
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Optional explicit "+ Add another season" action
+                            val otherSeason = seasonOptions.firstOrNull {
+                                it.seasonNumber != selectedSeason && it.alreadyInVaultId == null
+                            }
+                            if (otherSeason != null) {
                                 Surface(
                                     onClick = {
                                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        selectedSeasons = if (isTmdbSeries) {
-                                            listOf(sNum)
-                                        } else {
-                                            if (active && selectedSeasons.size > 1) {
-                                                selectedSeasons - sNum
-                                            } else if (!active) {
-                                                (selectedSeasons + sNum).sorted()
-                                            } else selectedSeasons
-                                        }
+                                        onAddSiblingSeason(otherSeason)
                                     },
                                     shape = RoundedCornerShape(999.dp),
-                                    color = if (active) ChampagneGoldSoft else OnyxRaised,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (active) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
-                                    ),
+                                    color = GlassFillBright,
+                                    border = BorderStroke(1.dp, GlassBorder),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("bulk_season_toggle_$sNum")
+                                        .testTag("bulk_add_another_season_button")
                                 ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 14.dp),
-                                        contentAlignment = Alignment.Center
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = ChampagneGold,
+                                            modifier = Modifier.size(14.dp)
+                                        )
                                         Text(
-                                            text = "S$sNum",
-                                            color = if (active) ChampagneGold else TextSecondary,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.SemiBold
+                                            text = "Add ${otherSeason.label} as separate card",
+                                            color = PureWhite,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium
                                         )
                                     }
                                 }
@@ -379,26 +696,44 @@ fun BulkItemDraftSheet(
                         }
                     }
                 }
+                } // end bulk_draft_body_transition AnimatedContent
 
                 Spacer(Modifier.height(2.dp))
 
+                val canSave = !isViewingEmptyFormat && activeCandidate != null
                 Button(
                     onClick = {
                         haptics.success(view, tier.hapticsEnabled, tier.activeTier)
-                        onApply(mediaKind, status, progress, volume, selectedSeasons)
+                        onApply(
+                            effectiveKind,
+                            if (currentDraft.effectiveIsUnreleased) "watchlist" else status,
+                            if (currentDraft.effectiveIsUnreleased) 0 else progress,
+                            if (effectiveKind.isReading) volume else 0,
+                            listOf(selectedSeason),
+                            activeCandidate
+                        )
                         onDismiss()
                     },
+                    enabled = canSave,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ChampagneGold,
-                        contentColor = VoidBlack
+                        contentColor = VoidBlack,
+                        disabledContainerColor = GlassFillBright,
+                        disabledContentColor = TextTertiary
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 52.dp)
                         .testTag("bulk_drawer_apply_button")
                 ) {
-                    Text("Save Draft Changes", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    // Explicit color overrides NovaTypography.labelLarge's hardcoded TextPrimary!
+                    Text(
+                        text = if (isViewingEmptyFormat) "No Match Selected" else "Save Draft Changes",
+                        color = if (canSave) VoidBlack else TextTertiary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
                 }
             }
         }

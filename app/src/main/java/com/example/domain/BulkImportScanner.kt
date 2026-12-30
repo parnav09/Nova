@@ -6,6 +6,7 @@ import com.example.data.remote.AniListClient
 import com.example.data.remote.ProviderResult
 import com.example.data.remote.TmdbClient
 import com.example.data.remote.UnifiedMediaSummary
+import com.example.ui.components.DraftBounds
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftReducer
 import com.example.ui.components.SmartDraftState
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -67,6 +69,31 @@ data class BulkCandidate(
     val providerKey: String get() = "${summary.source}:${summary.providerId}"
 }
 
+data class BulkSeasonOption(
+    val seasonNumber: Int,
+    val label: String,
+    val summary: UnifiedMediaSummary,
+    val mediaKind: SmartDraftMediaKind,
+    val year: String,
+    val episodeCount: Int?,
+    val isOngoing: Boolean,
+    val isUnreleased: Boolean,
+    val alreadyInVaultId: String? = null
+)
+
+data class BulkFranchiseLookupResult(
+    val baseTitle: String,
+    val alternatives: List<BulkCandidate>,
+    val seasonOptions: List<BulkSeasonOption>,
+    val isLoading: Boolean = false
+) {
+    val countByKind: Map<SmartDraftMediaKind, Int>
+        get() = alternatives.groupingBy { it.mediaKind }.eachCount()
+
+    fun firstForKind(kind: SmartDraftMediaKind): BulkCandidate? =
+        alternatives.firstOrNull { it.mediaKind == kind }
+}
+
 data class BulkScannedItem(
     val id: String,
     val rawLine: String,
@@ -87,49 +114,17 @@ data class BulkScannedItem(
 ) {
     val isSelectable: Boolean get() = bucket != BulkMatchBucket.ALREADY_ADDED && selectedCandidate != null
 
-    /** Shared conversion into Phase 1's pure SmartDraftState so drawer + batch Done stay 100% consistent. */
-    fun toSmartDraftState(): SmartDraftState {
-        val summary = selectedCandidate?.summary
-        val airingStatus = summary?.airingStatus.orEmpty()
-        val isOngoing = if (mediaKind == SmartDraftMediaKind.MOVIE) false else (summary?.isOngoing == true)
-        val isHiatus = airingStatus.contains("hiatus", ignoreCase = true)
-        val total = if (mediaKind.isReading) summary?.totalChapters else summary?.totalEpisodes
-        val releaseDate = summary?.releaseDate.orEmpty()
-        val isUnreleased = summary != null && TrackingEngine.isUnreleased(
-            airingStatus = airingStatus,
-            isOngoing = isOngoing,
-            airedCount = null,
-            total = total,
-            releaseDate = releaseDate
-        )
-        val maxCap = when {
-            isUnreleased -> 0
-            mediaKind == SmartDraftMediaKind.MOVIE ->
-                (summary?.runtimeMin?.takeIf { it > 0 } ?: TodayWatchTimeEngine.DEFAULT_MOVIE_RUNTIME_MIN)
-            mediaKind.isReading -> total ?: summary?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-            else -> {
-                val aired = summary?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-                if (isOngoing && aired != null && aired > 0) aired else total ?: aired
-            }
-        }
-        val knownTotal = when {
-            mediaKind == SmartDraftMediaKind.MOVIE -> maxCap
-            isOngoing || isHiatus -> null
-            else -> total
-        }
-        return SmartDraftState(
-            mediaKind = mediaKind,
-            status = if (isUnreleased) "watchlist" else status,
-            progress = if (isUnreleased) 0 else progress,
-            maxAvailable = maxCap,
-            knownTotal = knownTotal,
-            volume = volume,
-            isOngoing = isOngoing,
-            isHiatus = isHiatus,
-            isUnreleased = isUnreleased,
-            releaseDate = releaseDate
-        )
-    }
+    /**
+     * Structurally decoupled conversion into SmartDraftState.
+     * Guarantees Movie runtime NEVER inherits Anime/Series episode counts and never invents fake durations.
+     */
+    fun toSmartDraftState(): SmartDraftState = buildSmartDraftStateFor(
+        summary = selectedCandidate?.summary,
+        mediaKind = mediaKind,
+        status = status,
+        progress = progress,
+        volume = volume
+    )
 
     fun matchesTab(tab: BulkReviewTab): Boolean = when (tab) {
         BulkReviewTab.ALL -> true
@@ -142,6 +137,97 @@ data class BulkScannedItem(
         BulkReviewTab.NEEDS_CHECK -> bucket == BulkMatchBucket.NEEDS_CHECK || bucket == BulkMatchBucket.NOT_FOUND || bucket == BulkMatchBucket.FAILED
         BulkReviewTab.ALREADY_ADDED -> bucket == BulkMatchBucket.ALREADY_ADDED
     }
+}
+
+/**
+ * Shared pure builder producing decoupled `DraftBounds` (`Movie`, `Reading`, `Episodic`)
+ * strictly from the selected real provider summary.
+ */
+fun buildSmartDraftStateFor(
+    summary: UnifiedMediaSummary?,
+    mediaKind: SmartDraftMediaKind,
+    status: String,
+    progress: Int,
+    volume: Int
+): SmartDraftState {
+    val isMovie = mediaKind == SmartDraftMediaKind.MOVIE
+    val isReading = mediaKind.isReading
+    val airingStatus = summary?.airingStatus.orEmpty()
+    val isOngoing = if (isMovie) false else (summary?.isOngoing == true)
+    val isHiatus = !isMovie && airingStatus.contains("hiatus", ignoreCase = true)
+    val total = when {
+        isMovie -> null
+        isReading -> summary?.totalChapters
+        else -> summary?.totalEpisodes
+    }
+    val releaseDate = summary?.releaseDate.orEmpty()
+    val isUnreleased = summary != null && TrackingEngine.isUnreleased(
+        airingStatus = airingStatus,
+        isOngoing = isOngoing,
+        airedCount = null,
+        total = total,
+        releaseDate = releaseDate
+    )
+    val bounds: DraftBounds = when {
+        isMovie -> DraftBounds.Movie(
+            durationMinutes = summary?.runtimeMin?.takeIf { it > 0 },
+            isUnreleased = isUnreleased
+        )
+        isReading -> {
+            val released = summary?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+            val maxCh = if (isUnreleased) 0 else total ?: released
+            DraftBounds.Reading(
+                maxChapters = maxCh,
+                knownTotalChapters = if (isOngoing || isHiatus) null else total,
+                isOngoing = isOngoing,
+                isHiatus = isHiatus,
+                isUnreleased = isUnreleased
+            )
+        }
+        else -> {
+            val aired = summary?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
+            val maxEp = when {
+                isUnreleased -> 0
+                isOngoing && aired != null && aired > 0 -> aired
+                else -> total ?: aired
+            }
+            DraftBounds.Episodic(
+                maxEpisodes = maxEp,
+                knownTotalEpisodes = if (isOngoing || isHiatus) null else total,
+                isOngoing = isOngoing,
+                isHiatus = isHiatus,
+                isUnreleased = isUnreleased
+            )
+        }
+    }
+    val effectiveCap = when (bounds) {
+        is DraftBounds.Movie -> if (bounds.isUnreleased) 0 else bounds.durationMinutes
+        is DraftBounds.Reading -> if (bounds.isUnreleased) 0 else bounds.maxChapters
+        is DraftBounds.Episodic -> if (bounds.isUnreleased) 0 else bounds.maxEpisodes
+    }
+    val clampedProgress = when {
+        isUnreleased -> 0
+        isMovie && effectiveCap == null -> progress.coerceAtLeast(0)
+        effectiveCap != null && effectiveCap >= 0 -> progress.coerceIn(0, effectiveCap)
+        else -> progress.coerceAtLeast(0)
+    }
+    return SmartDraftState(
+        mediaKind = mediaKind,
+        status = if (isUnreleased) "watchlist" else status,
+        progress = clampedProgress,
+        maxAvailable = effectiveCap,
+        knownTotal = when (bounds) {
+            is DraftBounds.Movie -> if (bounds.isUnreleased) null else bounds.durationMinutes
+            is DraftBounds.Reading -> if (bounds.isOngoing || bounds.isHiatus) null else bounds.knownTotalChapters
+            is DraftBounds.Episodic -> if (bounds.isOngoing || bounds.isHiatus) null else bounds.knownTotalEpisodes
+        },
+        volume = volume,
+        isOngoing = isOngoing,
+        isHiatus = isHiatus,
+        isUnreleased = isUnreleased,
+        releaseDate = releaseDate,
+        bounds = bounds
+    )
 }
 
 data class BulkScanUiState(
@@ -163,7 +249,9 @@ data class BulkScanUiState(
     val notFoundCount: Int get() = items.count { it.bucket == BulkMatchBucket.NOT_FOUND }
     val failedCount: Int get() = items.count { it.bucket == BulkMatchBucket.FAILED }
     val selectedCount: Int get() = items.count { it.selected && it.isSelectable }
-    val verifiedSelectableCount: Int get() = items.count { it.bucket == BulkMatchBucket.AUTO_MATCHED && it.selectedCandidate != null }
+    val verifiedSelectableCount: Int get() = items.count {
+        it.bucket == BulkMatchBucket.AUTO_MATCHED && it.selectedCandidate != null && !it.toSmartDraftState().effectiveIsUnreleased
+    }
     val isActiveOrPaused: Boolean
         get() = phase == BulkScanPhase.SCANNING ||
             phase == BulkScanPhase.PAUSED ||
@@ -171,11 +259,22 @@ data class BulkScanUiState(
 }
 
 /**
- * Pure batch status override helper reusing Phase 1's SmartDraftReducer verbatim.
- * Guarantees Ongoing/Airing/Hiatus items map safely to Watching/Reading + Caught Up,
- * and Upcoming items remain locked to Plan.
+ * Pure batch status override & season classification helpers reusable in unit tests.
  */
 object BulkBatchLogic {
+    private val NON_MAIN_SEASON_REGEX = Regex(
+        """(?i)\b(?:ova|ona|special|recap|movie|film|prologue|epilogue|pilot|picture\s+drama|minis|chibi)\b"""
+    )
+    private val SPLIT_COUR_PART_REGEX = Regex(
+        """(?i)\b(?:part|cour)\s*[2-9]\b"""
+    )
+    private val EXPLICIT_SEASON_NUM_REGEX = Regex(
+        """(?i)\b(?:season|s\.?)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b"""
+    )
+    private val ROMAN_SEASON_SUFFIX = Regex(
+        """(?i)(?:\s|^)(ii|iii|iv|v|vi)\s*$"""
+    )
+
     fun applyBatchStatusOverride(
         items: List<BulkScannedItem>,
         targetIds: Set<String>,
@@ -193,6 +292,115 @@ object BulkBatchLogic {
         items: List<BulkScannedItem>,
         committedDraftIds: Set<String>
     ): List<BulkScannedItem> = items.filterNot { it.id in committedDraftIds }
+
+    /** Rejects split-cour Part 2/Cour 2, Movies, OVAs, ONAs, Recaps, and Specials from numbered Season slots. */
+    fun isMainNumberedSeasonWork(summary: UnifiedMediaSummary): Boolean {
+        val fmt = summary.providerFormat?.uppercase(Locale.ROOT).orEmpty()
+        if (fmt in setOf("MOVIE", "OVA", "ONA", "SPECIAL", "MUSIC")) return false
+        val t = summary.title
+        if (NON_MAIN_SEASON_REGEX.containsMatchIn(t)) return false
+        if (SPLIT_COUR_PART_REGEX.containsMatchIn(t)) return false
+        return true
+    }
+
+    /** Extract explicit season number if present (e.g., "Season 2", "2nd Season", trailing "II"). */
+    fun extractExplicitSeasonNumber(summary: UnifiedMediaSummary): Int? {
+        if (!isMainNumberedSeasonWork(summary)) return null
+        summary.seasonNumber?.takeIf { it in 1..40 }?.let { return it }
+        val names = listOfNotNull(summary.title, summary.englishTitle, summary.romajiTitle)
+        for (n in names) {
+            val m = EXPLICIT_SEASON_NUM_REGEX.find(n)
+            if (m != null) {
+                val parsed = (m.groupValues[1].ifBlank { m.groupValues[2] }).toIntOrNull()
+                if (parsed != null && parsed in 1..40) return parsed
+            }
+            val r = ROMAN_SEASON_SUFFIX.find(n.trim())
+            if (r != null) {
+                when (r.groupValues[1].lowercase(Locale.ROOT)) {
+                    "ii" -> return 2
+                    "iii" -> return 3
+                    "iv" -> return 4
+                    "v" -> return 5
+                    "vi" -> return 6
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Build clean, chronological single-select season options (S1, S2, S3…) strictly from real
+     * main-series entries — excluding split-cour Part 2, OVAs, ONAs, Recaps, Specials, and Movies.
+     */
+    fun buildMainSeasonOptions(
+        baseTitle: String,
+        pool: List<UnifiedMediaSummary>,
+        preferredKind: SmartDraftMediaKind,
+        activeItems: List<VaultWorkView>
+    ): List<BulkSeasonOption> {
+        if (preferredKind == SmartDraftMediaKind.MOVIE || preferredKind.isReading) return emptyList()
+        val headCompact = BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(baseTitle))
+        if (headCompact.length < 2) return emptyList()
+
+        val matchingSeries = pool.filter { s ->
+            if (!isMainNumberedSeasonWork(s)) return@filter false
+            val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+                source = s.source,
+                rawType = s.mediaType,
+                rawFormat = s.providerFormat,
+                durationMin = s.runtimeMin,
+                fallbackMediaType = s.mediaType
+            )
+            val kind = resolveSmartDraftMediaKind(resolvedType, s.originCountry, s.genres, s.providerFormat)
+            if (kind != preferredKind && kind.coreMediaType != preferredKind.coreMediaType) return@filter false
+            val candHead = BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(s.title))
+            val candFull = BulkTitleParser.compactSpacingKey(s.title)
+            val engHead = s.englishTitle?.let { BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it)) }.orEmpty()
+            val romHead = s.romajiTitle?.let { BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it)) }.orEmpty()
+            candHead == headCompact || engHead == headCompact || romHead == headCompact ||
+                (headCompact.length >= 4 && candFull.startsWith(headCompact))
+        }.distinctBy { "${it.source}:${it.providerId}" }
+
+        if (matchingSeries.isEmpty()) return emptyList()
+
+        val sorted = matchingSeries.sortedWith(
+            compareBy<UnifiedMediaSummary> { extractExplicitSeasonNumber(it) ?: 99 }
+                .thenBy { it.releaseDate.ifBlank { "9999" } }
+        )
+
+        val assigned = LinkedHashMap<Int, BulkSeasonOption>()
+        var nextAutoNum = 1
+        for (s in sorted) {
+            val sNum = extractExplicitSeasonNumber(s) ?: nextAutoNum
+            if (sNum in assigned) continue
+            nextAutoNum = max(nextAutoNum, sNum + 1)
+            val year = s.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
+            val isUnrel = TrackingEngine.isUnreleased(
+                airingStatus = s.airingStatus,
+                isOngoing = s.isOngoing,
+                airedCount = null,
+                total = s.totalEpisodes,
+                releaseDate = s.releaseDate
+            )
+            val vaultHit = activeItems.firstOrNull { v ->
+                (v.source.equals(s.source, true) && v.providerId == s.providerId && v.mediaType == preferredKind.coreMediaType) ||
+                    (BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(v.title)) == headCompact &&
+                        v.season == sNum && v.mediaType == preferredKind.coreMediaType)
+            }
+            assigned[sNum] = BulkSeasonOption(
+                seasonNumber = sNum,
+                label = "S$sNum",
+                summary = s.copy(mediaType = preferredKind.coreMediaType, seasonNumber = sNum),
+                mediaKind = preferredKind,
+                year = year,
+                episodeCount = s.totalEpisodes?.takeIf { it > 0 },
+                isOngoing = s.isOngoing && !isUnrel,
+                isUnreleased = isUnrel,
+                alreadyInVaultId = vaultHit?.id
+            )
+        }
+        return assigned.values.sortedBy { it.seasonNumber }
+    }
 }
 
 /**
@@ -200,12 +408,12 @@ object BulkBatchLogic {
  *
  * Guarantees:
  * - Zero Gemini / Auto-Recap calls anywhere.
- * - Pre-pass checks live Vault + in-memory cache pool with 0 network calls.
- * - Initial wave issues AT MOST 1 primary search query per title using clean `entry.searchQuery`
- *   (parenthetical year/tags stripped strictly from outbound query, year used to boost ranking!).
- * - Secondary `expandQueries` fallback runs ONLY for weak / `NEEDS_CHECK` / `NOT_FOUND` results.
- * - Calm HTTP 429 cooldown countdown preserving all already-matched items.
- * - Pause / Resume / Stop safe cancellation (always rethrows `CancellationException`).
+ * - Initial wave stays fast & rate-limit safe (`AniListClient <= 26 req/min` / `1,350ms` spacing).
+ * - Progressive 3-tier fallback ladder runs ONLY on weak / `Not Found` matches.
+ * - Multi-season hints like `(Season 1, 2)` auto-expand into separate review cards with stable
+ *   `{baseId}:s{N}` IDs, per-season Vault checks, released-only auto-selection, and post-expansion
+ *   `400`-entry soft cap notice.
+ * - Cross-media franchise lookups are strictly lazy, on-demand, and cached in memory per base title.
  */
 class BulkImportScanner(
     private val scope: CoroutineScope,
@@ -233,6 +441,9 @@ class BulkImportScanner(
     private var cachedVaultSnapshot: List<VaultWorkView> = emptyList()
     private var cachedPoolSnapshot: List<UnifiedMediaSummary> = emptyList()
     private val durationWindowMs = ArrayDeque<Long>()
+
+    // Lazy in-memory cache per normalized base franchise head (never populated eagerly!)
+    private val franchiseLookupCache = ConcurrentHashMap<String, List<UnifiedMediaSummary>>()
 
     fun updateInputText(text: String) {
         _state.update { it.copy(rawPastedText = text) }
@@ -291,7 +502,7 @@ class BulkImportScanner(
         onQueueEmptied()
     }
 
-    // --- Phase 3 Review Mutations ---
+    // --- Phase 3 Review & Drawer Mutations ---
 
     fun toggleItemSelected(itemId: String) {
         _state.update { cur ->
@@ -315,7 +526,8 @@ class BulkImportScanner(
         _state.update { cur ->
             cur.copy(items = cur.items.map { item ->
                 if (item.matchesTab(tab)) {
-                    item.copy(selected = item.bucket == BulkMatchBucket.AUTO_MATCHED && item.selectedCandidate != null)
+                    val isUnrel = item.toSmartDraftState().effectiveIsUnreleased
+                    item.copy(selected = item.bucket == BulkMatchBucket.AUTO_MATCHED && item.selectedCandidate != null && !isUnrel)
                 } else item
             })
         }
@@ -334,6 +546,7 @@ class BulkImportScanner(
         emitDraftSnapshot()
     }
 
+    /** Scoped strictly to `itemId` — never mutates sibling expanded season cards. */
     fun switchCandidate(itemId: String, candidate: BulkCandidate, activeItems: List<VaultWorkView>) {
         _state.update { cur ->
             val next = cur.items.map { item ->
@@ -346,47 +559,232 @@ class BulkImportScanner(
                     title = candidate.summary.title
                 )
                 val isAlreadyInVault = vaultMatch != null
-                val nextProgress = if (candidate.mediaKind == SmartDraftMediaKind.MOVIE) 0 else item.progress
-                val temp = item.copy(
+                val cleanDraft = buildSmartDraftStateFor(
+                    summary = candidate.summary,
+                    mediaKind = candidate.mediaKind,
+                    status = "watchlist",
+                    progress = 0,
+                    volume = if (candidate.mediaKind.isReading) item.volume else 0
+                )
+                val seasonNum = BulkBatchLogic.extractExplicitSeasonNumber(candidate.summary) ?: item.selectedSeasons.firstOrNull() ?: 1
+                item.copy(
                     selectedCandidate = candidate,
+                    candidates = (listOf(candidate) + item.candidates.filterNot {
+                        it.providerKey == candidate.providerKey && it.mediaKind == candidate.mediaKind
+                    }).take(MAX_CANDIDATES),
                     mediaKind = candidate.mediaKind,
                     bucket = if (isAlreadyInVault) BulkMatchBucket.ALREADY_ADDED else BulkMatchBucket.AUTO_MATCHED,
                     alreadyInVaultItemId = vaultMatch?.id,
                     needsReason = null,
-                    progress = nextProgress,
-                    selected = !isAlreadyInVault
+                    status = cleanDraft.status,
+                    progress = cleanDraft.progress,
+                    volume = cleanDraft.volume,
+                    selectedSeasons = listOf(seasonNum),
+                    selected = !isAlreadyInVault && !cleanDraft.effectiveIsUnreleased
                 )
-                // Re-clamp against new candidate's release/ongoing rules
-                val draft = SmartDraftReducer.applyProgress(temp.toSmartDraftState(), temp.progress).state
-                temp.copy(status = draft.status, progress = draft.progress)
             }
             cur.copy(items = next)
         }
         emitDraftSnapshot()
     }
 
+    /**
+     * Save drawer edits strictly using the real selected candidate (never mutating an Anime into a fake Movie!).
+     */
     fun updateItemDraft(
         itemId: String,
         nextKind: SmartDraftMediaKind,
         nextStatus: String,
         nextProgress: Int,
         nextVolume: Int,
-        nextSeasons: List<Int>
+        nextSeasons: List<Int>,
+        replacementCandidate: BulkCandidate? = null,
+        activeItems: List<VaultWorkView> = cachedVaultSnapshot
     ) {
         _state.update { cur ->
             val next = cur.items.map { item ->
                 if (item.id != itemId) return@map item
-                item.copy(
-                    mediaKind = nextKind,
+                val effectiveCandidate = replacementCandidate ?: item.selectedCandidate
+                val effectiveKind = replacementCandidate?.mediaKind ?: item.mediaKind
+                val vaultMatch = effectiveCandidate?.let { cand ->
+                    CanonicalMediaMatcher.findExactTypeMatch(
+                        activeItems = activeItems,
+                        mediaType = cand.mediaKind.coreMediaType,
+                        source = cand.summary.source,
+                        providerId = cand.summary.providerId,
+                        title = cand.summary.title
+                    )
+                }
+                val isAlready = vaultMatch != null
+                val draft = buildSmartDraftStateFor(
+                    summary = effectiveCandidate?.summary,
+                    mediaKind = effectiveKind,
                     status = nextStatus,
                     progress = nextProgress,
-                    volume = nextVolume,
-                    selectedSeasons = nextSeasons.distinct().sorted().ifEmpty { listOf(1) }
+                    volume = if (effectiveKind.isReading) nextVolume else 0
+                )
+                val finalStatus = if (draft.effectiveIsUnreleased) "watchlist" else draft.status
+                val finalProgress = if (draft.effectiveIsUnreleased) 0 else draft.progress
+                val updatedCandidates = if (replacementCandidate != null) {
+                    (listOf(replacementCandidate) + item.candidates.filterNot {
+                        it.providerKey == replacementCandidate.providerKey && it.mediaKind == replacementCandidate.mediaKind
+                    }).take(MAX_CANDIDATES)
+                } else item.candidates
+
+                item.copy(
+                    selectedCandidate = effectiveCandidate,
+                    candidates = updatedCandidates,
+                    mediaKind = effectiveKind,
+                    bucket = when {
+                        isAlready -> BulkMatchBucket.ALREADY_ADDED
+                        effectiveCandidate != null -> BulkMatchBucket.AUTO_MATCHED
+                        else -> item.bucket
+                    },
+                    alreadyInVaultItemId = vaultMatch?.id,
+                    status = finalStatus,
+                    progress = finalProgress,
+                    volume = if (effectiveKind.isReading) nextVolume else 0,
+                    selectedSeasons = nextSeasons.distinct().sorted().ifEmpty { listOf(1) },
+                    selected = when {
+                        isAlready -> false
+                        draft.effectiveIsUnreleased -> false
+                        else -> item.selected
+                    }
                 )
             }
             cur.copy(items = next)
         }
         emitDraftSnapshot()
+    }
+
+    /** Optional explicit "+ Add another season" action from inside BulkItemDraftSheet. */
+    fun addSiblingSeasonCard(
+        sourceItemId: String,
+        option: BulkSeasonOption,
+        activeItems: List<VaultWorkView>
+    ) {
+        _state.update { cur ->
+            if (cur.items.size >= BulkTitleParser.DEFAULT_SOFT_CAP) {
+                return@update cur.copy(
+                    statusMessage = "Queue capped at ${BulkTitleParser.DEFAULT_SOFT_CAP} items"
+                )
+            }
+            val srcIdx = cur.items.indexOfFirst { it.id == sourceItemId }
+            if (srcIdx < 0) return@update cur
+            val src = cur.items[srcIdx]
+            val baseId = src.id.substringBefore(":s")
+            val newId = "$baseId:s${option.seasonNumber}"
+            if (cur.items.any { it.id == newId }) return@update cur
+            val vaultMatch = activeItems.firstOrNull { v ->
+                v.source.equals(option.summary.source, true) &&
+                    v.providerId == option.summary.providerId &&
+                    v.mediaType == option.mediaKind.coreMediaType
+            }
+            val isAlready = vaultMatch != null
+            val cand = BulkCandidate(
+                summary = option.summary,
+                mediaKind = option.mediaKind,
+                confidence = 0.96f,
+                year = option.year
+            )
+            val newItem = BulkScannedItem(
+                id = newId,
+                rawLine = src.rawLine,
+                cleanTitle = option.summary.title,
+                bucket = if (isAlready) BulkMatchBucket.ALREADY_ADDED else BulkMatchBucket.AUTO_MATCHED,
+                selectedCandidate = cand,
+                candidates = listOf(cand),
+                mediaKind = option.mediaKind,
+                status = "watchlist",
+                progress = 0,
+                volume = 0,
+                selectedSeasons = listOf(option.seasonNumber),
+                hintBadge = "S${option.seasonNumber}",
+                alreadyInVaultItemId = vaultMatch?.id,
+                selected = !isAlready && !option.isUnreleased
+            )
+            val nextList = cur.items.toMutableList()
+            nextList.add(srcIdx + 1, newItem)
+            cur.copy(items = nextList, totalCount = max(cur.totalCount, nextList.size), scannedCount = nextList.size)
+        }
+        emitDraftSnapshot()
+    }
+
+    /** Lazy, cached cross-media + season lookup triggered strictly when opening BulkItemDraftSheet or tapping a format pill. */
+    suspend fun loadFranchiseAlternatives(
+        item: BulkScannedItem,
+        activeItems: List<VaultWorkView>
+    ): BulkFranchiseLookupResult {
+        val seedTitle = item.selectedCandidate?.summary?.title ?: item.cleanTitle
+        val coreHead = BulkTitleParser.extractCoreFranchiseHead(seedTitle).ifBlank { seedTitle }
+        val cacheKey = BulkTitleParser.compactSpacingKey(coreHead).ifBlank { seedTitle.lowercase(Locale.ROOT) }
+
+        val mergedPool = LinkedHashMap<String, UnifiedMediaSummary>()
+        fun addAll(list: List<UnifiedMediaSummary>) {
+            list.forEach { s ->
+                mergedPool["${s.source}:${s.providerId}:${s.mediaType}"] = s
+            }
+        }
+        item.selectedCandidate?.summary?.let { addAll(listOf(it)) }
+        addAll(item.candidates.map { it.summary })
+        addAll(cachedPoolSnapshot)
+
+        val cached = franchiseLookupCache[cacheKey]
+        if (cached != null) {
+            addAll(cached)
+        } else {
+            val fetched = mutableListOf<UnifiedMediaSummary>()
+            val queries = listOf(coreHead).distinct()
+            for (q in queries) {
+                when (val ani = aniList.search(q, mediaType = null, page = 1, perPage = 16)) {
+                    is ProviderResult.Success -> fetched += ani.data
+                    is ProviderResult.Error -> Unit
+                }
+                if (tmdb.isConfigured) {
+                    when (val tm = tmdb.search(q, posterWidth = posterWidthProvider(), page = 1)) {
+                        is ProviderResult.Success -> fetched += tm.data.take(12)
+                        is ProviderResult.Error -> Unit
+                    }
+                }
+            }
+            if (fetched.isNotEmpty()) {
+                franchiseLookupCache[cacheKey] = fetched
+                addAll(fetched)
+            }
+        }
+
+        val allSummaries = mergedPool.values.toList()
+        val syntheticEntry = BulkTitleParser.ParsedBulkEntry(
+            id = item.id,
+            rawLine = item.rawLine,
+            cleanTitle = coreHead,
+            normalizedKey = BulkTitleParser.normalizeForSearch(coreHead),
+            searchQuery = coreHead
+        )
+        val rankedAll = scoreAndRankCandidates(syntheticEntry, allSummaries, limit = 24)
+            .filter { cand ->
+                val ch = BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(cand.summary.title))
+                val cf = BulkTitleParser.compactSpacingKey(cand.summary.title)
+                val eh = cand.summary.englishTitle?.let { BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it)) }.orEmpty()
+                ch == cacheKey || eh == cacheKey || (cacheKey.length >= 4 && (cf.contains(cacheKey) || cacheKey.contains(ch)))
+            }
+        val preferredSeasonKind = if (item.mediaKind == SmartDraftMediaKind.MOVIE || item.mediaKind.isReading) {
+            rankedAll.firstOrNull { !it.mediaKind.isReading && it.mediaKind != SmartDraftMediaKind.MOVIE }?.mediaKind ?: item.mediaKind
+        } else item.mediaKind
+
+        val seasons = BulkBatchLogic.buildMainSeasonOptions(
+            baseTitle = coreHead,
+            pool = allSummaries,
+            preferredKind = preferredSeasonKind,
+            activeItems = activeItems
+        )
+
+        return BulkFranchiseLookupResult(
+            baseTitle = coreHead,
+            alternatives = rankedAll,
+            seasonOptions = seasons,
+            isLoading = false
+        )
     }
 
     /** `Keep Remaining`: remove only committed items and persist updated slim draft (or delete when empty). */
@@ -421,7 +819,7 @@ class BulkImportScanner(
         localCachePool: List<UnifiedMediaSummary>
     ) {
         val cur = _state.value
-        val parsed = BulkTitleParser.parse(cur.rawPastedText, cur.voiceChips)
+        val parsed = BulkTitleParser.parse(cur.rawPastedText, cur.voiceChips, softCap = Int.MAX_VALUE)
         if (parsed.entries.isEmpty()) {
             _state.update {
                 it.copy(statusMessage = "Paste titles or add voice chips first.")
@@ -429,18 +827,38 @@ class BulkImportScanner(
             return
         }
 
+        // Expand explicit multi-season lines cleanly BEFORE applying the 400-entry soft cap
+        val expandedAll = mutableListOf<BulkTitleParser.ParsedBulkEntry>()
+        for (entry in parsed.entries) {
+            val seasons = entry.effectiveSeasons
+            if (seasons.size > 1 && entry.hintChapter == null && entry.hintVolume == null && entry.hintFormatTag != "movie") {
+                for (sNum in seasons) {
+                    expandedAll += entry.copy(
+                        id = "${entry.id}:s$sNum",
+                        hintSeasonStart = sNum,
+                        hintSeasonEnd = null,
+                        requestedSeasons = listOf(sNum)
+                    )
+                }
+            } else {
+                expandedAll += entry
+            }
+        }
+        val cappedEntries = expandedAll.take(BulkTitleParser.DEFAULT_SOFT_CAP)
+        val postCapTrimmed = (expandedAll.size - cappedEntries.size).coerceAtLeast(0)
+
         stopScan()
         pausedFlag = false
         cachedVaultSnapshot = activeItems
         cachedPoolSnapshot = localCachePool
-        currentEntries = parsed.entries
+        currentEntries = cappedEntries
         nextIndexToScan = 0
         durationWindowMs.clear()
 
         val preResolved = mutableListOf<BulkScannedItem>()
         val pendingIndices = mutableListOf<Int>()
 
-        parsed.entries.forEachIndexed { idx, entry ->
+        cappedEntries.forEachIndexed { idx, entry ->
             val vaultMatch = findVaultMatchRespectingSeason(activeItems, entry)
             if (vaultMatch != null) {
                 val kind = resolveSmartDraftMediaKind(
@@ -472,6 +890,7 @@ class BulkImportScanner(
                 val second = localCandidates.getOrNull(1)
                 val isStrongLocal = top != null &&
                     top.confidence >= 0.90f &&
+                    entry.hintSeasonStart == null &&
                     (second == null || (top.confidence - second.confidence) >= AMBIGUITY_TIE_GAP)
                 if (isStrongLocal && top != null) {
                     preResolved += buildScannedItemFromCandidates(
@@ -489,18 +908,18 @@ class BulkImportScanner(
 
         _state.value = cur.copy(
             phase = if (pendingIndices.isEmpty()) BulkScanPhase.DONE else BulkScanPhase.SCANNING,
-            totalCount = parsed.entries.size,
+            totalCount = cappedEntries.size,
             scannedCount = preResolved.size,
             etaLabel = if (pendingIndices.isEmpty()) "Done" else "Calculating…",
             cooldownRemainingSec = 0,
             statusMessage = when {
-                parsed.cappedOutCount > 0 ->
-                    "Loaded first ${parsed.softCap} titles (${parsed.cappedOutCount} extra ignored)"
+                postCapTrimmed > 0 ->
+                    "Loaded first ${BulkTitleParser.DEFAULT_SOFT_CAP} items ($postCapTrimmed extra trimmed after season expansion)"
                 pendingIndices.isEmpty() ->
-                    "All ${parsed.entries.size} titles matched locally"
+                    "All ${cappedEntries.size} items matched locally"
                 else -> null
             },
-            cappedOutCount = parsed.cappedOutCount,
+            cappedOutCount = postCapTrimmed,
             dedupedCount = parsed.dedupedCount,
             items = preResolved
         )
@@ -606,8 +1025,15 @@ class BulkImportScanner(
                 ?: candidates.firstOrNull()
             val bucket = runCatching { BulkMatchBucket.valueOf(snap.bucket) }
                 .getOrDefault(BulkMatchBucket.NEEDS_CHECK)
-            val kind = runCatching { SmartDraftMediaKind.valueOf(snap.mediaKindName) }
-                .getOrDefault(selected?.mediaKind ?: SmartDraftMediaKind.ANIME)
+            val kind = selected?.mediaKind ?: runCatching { SmartDraftMediaKind.valueOf(snap.mediaKindName) }
+                .getOrDefault(SmartDraftMediaKind.ANIME)
+            val safeDraft = buildSmartDraftStateFor(
+                summary = selected?.summary,
+                mediaKind = kind,
+                status = snap.status,
+                progress = snap.progress,
+                volume = snap.volume
+            )
             BulkScannedItem(
                 id = snap.id,
                 rawLine = snap.rawLine,
@@ -616,22 +1042,20 @@ class BulkImportScanner(
                 selectedCandidate = selected,
                 candidates = candidates,
                 mediaKind = kind,
-                status = snap.status,
-                progress = snap.progress,
+                status = if (safeDraft.effectiveIsUnreleased) "watchlist" else safeDraft.status,
+                progress = if (safeDraft.effectiveIsUnreleased) 0 else safeDraft.progress,
                 volume = snap.volume,
                 selectedSeasons = snap.selectedSeasons.ifEmpty { listOf(1) },
                 hintBadge = snap.hintBadge,
                 alreadyInVaultItemId = snap.alreadyInVaultItemId,
                 fromCachePrePass = false,
-                selected = bucket == BulkMatchBucket.AUTO_MATCHED && selected != null
+                selected = bucket == BulkMatchBucket.AUTO_MATCHED && selected != null && !safeDraft.effectiveIsUnreleased
             )
         }
         val parsed = BulkTitleParser.parse(refreshed.rawPastedText, refreshed.voiceChips)
         currentEntries = parsed.entries
         _state.value = BulkScanUiState(
-            phase = if (restoredItems.isNotEmpty() && restoredItems.size >= parsed.entries.size) {
-                BulkScanPhase.DONE
-            } else BulkScanPhase.IDLE,
+            phase = if (restoredItems.isNotEmpty()) BulkScanPhase.DONE else BulkScanPhase.IDLE,
             rawPastedText = refreshed.rawPastedText,
             voiceChips = refreshed.voiceChips,
             totalCount = max(parsed.entries.size, restoredItems.size),
@@ -730,7 +1154,7 @@ class BulkImportScanner(
                         phase = BulkScanPhase.DONE,
                         cooldownRemainingSec = 0,
                         etaLabel = "Done",
-                        statusMessage = null
+                        statusMessage = if (it.cappedOutCount > 0) it.statusMessage else null
                     )
                 }
                 emitDraftSnapshot()
@@ -751,23 +1175,30 @@ class BulkImportScanner(
     private suspend fun resolveSingleEntry(
         entry: BulkTitleParser.ParsedBulkEntry
     ): Pair<BulkScannedItem, Boolean> {
+        val outboundQuery = entry.searchQuery.ifBlank { entry.cleanTitle }
+        val coreHead = BulkTitleParser.extractCoreFranchiseHead(outboundQuery)
+        val cacheKey = BulkTitleParser.compactSpacingKey(coreHead)
         val pool = mutableListOf<UnifiedMediaSummary>()
         var saw429 = false
         var sawHardError = false
-        val outboundQuery = entry.searchQuery.ifBlank { entry.cleanTitle }
 
-        // INITIAL WAVE: strictly 1 primary AniList query + 1 primary TMDB query (no parenthetical tags!)
-        when (val aniRes = aniList.search(outboundQuery, mediaType = null, page = 1, perPage = 8)) {
-            is ProviderResult.Success -> pool += aniRes.data
-            is ProviderResult.Error -> {
-                if (isRateLimitError(aniRes)) saw429 = true else sawHardError = true
-            }
-        }
-        if (!saw429 && tmdb.isConfigured) {
-            when (val tmdbRes = tmdb.search(outboundQuery, posterWidth = posterWidthProvider(), page = 1)) {
-                is ProviderResult.Success -> pool += tmdbRes.data.take(8)
+        // Reuse session franchise cache immediately when an expanded sibling season already searched this franchise!
+        franchiseLookupCache[cacheKey]?.let { pool += it }
+
+        // TIER 1: Exact stripped canonical query (strictly 1 primary call per provider when not cached!)
+        if (pool.isEmpty()) {
+            when (val aniRes = aniList.search(outboundQuery, mediaType = null, page = 1, perPage = 12)) {
+                is ProviderResult.Success -> pool += aniRes.data
                 is ProviderResult.Error -> {
-                    if (isRateLimitError(tmdbRes)) saw429 = true else sawHardError = true
+                    if (isRateLimitError(aniRes)) saw429 = true else sawHardError = true
+                }
+            }
+            if (!saw429 && tmdb.isConfigured) {
+                when (val tmdbRes = tmdb.search(outboundQuery, posterWidth = posterWidthProvider(), page = 1)) {
+                    is ProviderResult.Success -> pool += tmdbRes.data.take(10)
+                    is ProviderResult.Error -> {
+                        if (isRateLimitError(tmdbRes)) saw429 = true else sawHardError = true
+                    }
                 }
             }
         }
@@ -779,25 +1210,43 @@ class BulkImportScanner(
         var ranked = scoreAndRankCandidates(entry, pool + cachedPoolSnapshot)
         var top = ranked.firstOrNull()
 
-        // Secondary expandQueries retry runs ONLY for weak / missing initial wave matches!
-        val needsRetry = !saw429 && (top == null || top.confidence < AUTO_MATCH_THRESHOLD)
-        if (needsRetry) {
-            val altQuery = UniversalSearchEngine.expandQueries(outboundQuery)
-                .firstOrNull { !it.equals(outboundQuery, ignoreCase = true) && it.length >= 2 }
-            if (altQuery != null) {
-                when (val retryAni = aniList.search(altQuery, mediaType = null, page = 1, perPage = 6)) {
-                    is ProviderResult.Success -> pool += retryAni.data
-                    is ProviderResult.Error -> if (isRateLimitError(retryAni)) saw429 = true
-                }
-                if (!saw429 && tmdb.isConfigured && pool.none { it.source.equals("tmdb", ignoreCase = true) }) {
-                    when (val retryTmdb = tmdb.search(altQuery, posterWidth = posterWidthProvider(), page = 1)) {
-                        is ProviderResult.Success -> pool += retryTmdb.data.take(6)
-                        is ProviderResult.Error -> if (isRateLimitError(retryTmdb)) saw429 = true
-                    }
-                }
-                ranked = scoreAndRankCandidates(entry, pool + cachedPoolSnapshot)
-                top = ranked.firstOrNull()
+        // TIER 2 & TIER 3 Progressive Fallback Ladder (strictly ONLY for weak / missing matches!)
+        val fallbackQueries = buildList {
+            val compactNoSpaces = BulkTitleParser.compactSpacingKey(outboundQuery)
+            if (compactNoSpaces.length >= 3 && !compactNoSpaces.equals(outboundQuery, ignoreCase = true)) {
+                add(compactNoSpaces)
             }
+            val normalizedClean = BulkTitleParser.normalizeForSearch(outboundQuery)
+            if (normalizedClean.length >= 3 && !normalizedClean.equals(outboundQuery, ignoreCase = true)) {
+                add(normalizedClean)
+            }
+            if (coreHead.length >= 3 && !coreHead.equals(outboundQuery, ignoreCase = true)) {
+                add(coreHead)
+            }
+            UniversalSearchEngine.expandQueries(outboundQuery)
+                .firstOrNull { !it.equals(outboundQuery, ignoreCase = true) && it.length >= 2 }
+                ?.let { add(it) }
+        }.distinctBy { it.lowercase(Locale.ROOT) }.take(2)
+
+        for (altQuery in fallbackQueries) {
+            if (saw429 || (top != null && top.confidence >= AUTO_MATCH_THRESHOLD)) break
+            when (val retryAni = aniList.search(altQuery, mediaType = null, page = 1, perPage = 10)) {
+                is ProviderResult.Success -> pool += retryAni.data
+                is ProviderResult.Error -> if (isRateLimitError(retryAni)) saw429 = true
+            }
+            if (!saw429 && tmdb.isConfigured) {
+                when (val retryTmdb = tmdb.search(altQuery, posterWidth = posterWidthProvider(), page = 1)) {
+                    is ProviderResult.Success -> pool += retryTmdb.data.take(8)
+                    is ProviderResult.Error -> if (isRateLimitError(retryTmdb)) saw429 = true
+                }
+            }
+            ranked = scoreAndRankCandidates(entry, pool + cachedPoolSnapshot)
+            top = ranked.firstOrNull()
+        }
+
+        // Store fetched pool in session franchise cache so sibling expanded seasons (S1, S2, S3) cost 0 extra calls!
+        if (pool.isNotEmpty() && cacheKey.length >= 2) {
+            franchiseLookupCache[cacheKey] = pool.distinctBy { "${it.source}:${it.providerId}:${it.mediaType}" }
         }
 
         if (ranked.isEmpty()) {
@@ -805,21 +1254,47 @@ class BulkImportScanner(
             return buildFallbackItem(entry, bucket, if (sawHardError) "Network error" else "No match found") to false
         }
 
-        val winning = ranked.first()
+        // If this card targets a specific expanded season number (e.g. S1, S2, S3), match the exact main season entry!
+        val requestedSeason = entry.hintSeasonStart
+        val seasonOptions = if (requestedSeason != null) {
+            BulkBatchLogic.buildMainSeasonOptions(
+                baseTitle = coreHead,
+                pool = pool,
+                preferredKind = ranked.first().mediaKind,
+                activeItems = cachedVaultSnapshot
+            )
+        } else emptyList()
+
+        val exactSeasonOption = requestedSeason?.let { rn ->
+            seasonOptions.firstOrNull { it.seasonNumber == rn }
+        }
+        val winning = if (exactSeasonOption != null) {
+            BulkCandidate(
+                summary = exactSeasonOption.summary,
+                mediaKind = exactSeasonOption.mediaKind,
+                confidence = 0.96f,
+                year = exactSeasonOption.year
+            )
+        } else ranked.first()
+
+        val orderedCandidates = (listOf(winning) + ranked.filterNot {
+            it.providerKey == winning.providerKey && it.mediaKind == winning.mediaKind
+        }).take(MAX_CANDIDATES)
+
         val vaultMatch = CanonicalMediaMatcher.findExactTypeMatch(
             activeItems = cachedVaultSnapshot,
             mediaType = winning.mediaKind.coreMediaType,
             source = winning.summary.source,
             providerId = winning.summary.providerId,
             title = winning.summary.title
-        )
-        val asksDifferentSeason = entry.hintSeasonStart != null &&
-            vaultMatch != null &&
-            vaultMatch.season != entry.hintSeasonStart
-        if (vaultMatch != null && !asksDifferentSeason) {
+        ) ?: if (requestedSeason != null) {
+            findVaultMatchRespectingSeason(cachedVaultSnapshot, entry)
+        } else null
+
+        if (vaultMatch != null) {
             return buildScannedItemFromCandidates(
                 entry = entry,
-                candidates = ranked,
+                candidates = orderedCandidates,
                 bucket = BulkMatchBucket.ALREADY_ADDED,
                 fromCache = false,
                 needsReason = null,
@@ -827,11 +1302,12 @@ class BulkImportScanner(
             ) to false
         }
 
-        val second = ranked.getOrNull(1)
+        val second = orderedCandidates.getOrNull(1)
         val closeTie = second != null && (winning.confidence - second.confidence) < AMBIGUITY_TIE_GAP
-        val crossMediaTie = closeTie && second != null && second.mediaKind != winning.mediaKind
+        val crossMediaTie = closeTie && second != null && second.mediaKind != winning.mediaKind && entry.hintFormatTag == null
         val sequelTie = closeTie && second != null &&
-            NovaTextUtils.normalizeTitle(second.summary.title) != NovaTextUtils.normalizeTitle(winning.summary.title)
+            BulkTitleParser.compactSpacingKey(second.summary.title) != BulkTitleParser.compactSpacingKey(winning.summary.title) &&
+            exactSeasonOption == null
 
         val (bucket, reason) = when {
             winning.confidence < AUTO_MATCH_THRESHOLD ->
@@ -846,7 +1322,7 @@ class BulkImportScanner(
 
         return buildScannedItemFromCandidates(
             entry = entry,
-            candidates = ranked,
+            candidates = orderedCandidates,
             bucket = bucket,
             fromCache = false,
             needsReason = reason
@@ -886,10 +1362,12 @@ class BulkImportScanner(
 
     private fun scoreAndRankCandidates(
         entry: BulkTitleParser.ParsedBulkEntry,
-        pool: List<UnifiedMediaSummary>
+        pool: List<UnifiedMediaSummary>,
+        limit: Int = MAX_CANDIDATES
     ): List<BulkCandidate> {
-        val targetNorm = NovaTextUtils.normalizeTitle(entry.searchQuery.ifBlank { entry.cleanTitle })
-        if (targetNorm.isBlank()) return emptyList()
+        val targetNorm = BulkTitleParser.normalizeForSearch(entry.searchQuery.ifBlank { entry.cleanTitle })
+        val targetCompact = BulkTitleParser.compactSpacingKey(entry.searchQuery.ifBlank { entry.cleanTitle })
+        if (targetNorm.isBlank() && targetCompact.isBlank()) return emptyList()
         val targetTokens = targetNorm.split(' ').filter { it.isNotBlank() }.toSet()
 
         val deduped = LinkedHashMap<String, BulkCandidate>()
@@ -915,19 +1393,24 @@ class BulkImportScanner(
             }
             var bestScore = 0f
             for (name in allNames) {
-                val candNorm = NovaTextUtils.normalizeTitle(name)
-                if (candNorm.isBlank()) continue
-                val base = scoreNormalizedPair(targetNorm, targetTokens, candNorm)
+                val candNorm = BulkTitleParser.normalizeForSearch(name)
+                val candCompact = BulkTitleParser.compactSpacingKey(name)
+                if (candNorm.isBlank() && candCompact.isBlank()) continue
+                val base = scoreNormalizedPair(targetNorm, targetCompact, targetTokens, candNorm, candCompact)
                 if (base > bestScore) bestScore = base
             }
             if (bestScore < 0.35f) continue
 
             val year = summary.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
-            // Year hint boost from stripped parenthetical e.g. "(2019)"
             if (!entry.hintYear.isNullOrBlank() && year == entry.hintYear) bestScore += 0.08f
+            if (!entry.hintFormatTag.isNullOrBlank() && kind.name.equals(entry.hintFormatTag, ignoreCase = true)) {
+                bestScore += 0.10f
+            }
             if (entry.hintChapter != null && kind.isReading) bestScore += 0.08f
             if (entry.hintEpisode != null && !kind.isReading && kind != SmartDraftMediaKind.MOVIE) bestScore += 0.06f
-            if (entry.hintSeasonStart != null && !kind.isReading && kind != SmartDraftMediaKind.MOVIE) bestScore += 0.04f
+            if (entry.hintSeasonStart != null && !kind.isReading && kind != SmartDraftMediaKind.MOVIE) {
+                if (BulkBatchLogic.isMainNumberedSeasonWork(summary)) bestScore += 0.05f
+            }
 
             val clamped = bestScore.coerceIn(0f, 1f)
             val key = "${summary.source}:${summary.providerId}:${kind.coreMediaType}"
@@ -943,19 +1426,27 @@ class BulkImportScanner(
         }
         return deduped.values
             .sortedWith(compareByDescending<BulkCandidate> { it.confidence }.thenByDescending { it.summary.popularity ?: 0.0 })
-            .take(MAX_CANDIDATES)
+            .take(limit)
     }
 
     private fun scoreNormalizedPair(
         targetNorm: String,
+        targetCompact: String,
         targetTokens: Set<String>,
-        candNorm: String
+        candNorm: String,
+        candCompact: String
     ): Float {
-        if (targetNorm == candNorm) return 1.0f
+        if (targetNorm.isNotEmpty() && targetNorm == candNorm) return 1.0f
+        if (targetCompact.isNotEmpty() && targetCompact == candCompact) return 0.99f // Dandadan == Dan Da Dan, Spy x Family == SPY×FAMILY
         if (candNorm.startsWith("$targetNorm ") || targetNorm.startsWith("$candNorm ")) {
             val ratio = minOf(targetNorm.length, candNorm.length).toFloat() /
                 maxOf(targetNorm.length, candNorm.length).toFloat()
             return 0.72f + (ratio * 0.22f)
+        }
+        if (targetCompact.length >= 5 && (candCompact.startsWith(targetCompact) || targetCompact.startsWith(candCompact))) {
+            val ratio = minOf(targetCompact.length, candCompact.length).toFloat() /
+                maxOf(targetCompact.length, candCompact.length).toFloat()
+            if (ratio >= 0.55f) return 0.68f + (ratio * 0.22f)
         }
         val candTokens = candNorm.split(' ').filter { it.isNotBlank() }.toSet()
         if (candTokens.isEmpty() || targetTokens.isEmpty()) return 0f
@@ -970,10 +1461,11 @@ class BulkImportScanner(
         activeItems: List<VaultWorkView>,
         entry: BulkTitleParser.ParsedBulkEntry
     ): VaultWorkView? {
-        val norm = NovaTextUtils.normalizeTitle(entry.searchQuery.ifBlank { entry.cleanTitle })
-        if (norm.isBlank()) return null
+        val targetCompact = BulkTitleParser.compactSpacingKey(entry.searchQuery.ifBlank { entry.cleanTitle })
+        if (targetCompact.isBlank()) return null
         val matches = activeItems.filter {
-            NovaTextUtils.normalizeTitle(it.title) == norm
+            BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it.title)) == targetCompact ||
+                BulkTitleParser.compactSpacingKey(it.title) == targetCompact
         }
         if (matches.isEmpty()) return null
         val reqSeason = entry.hintSeasonStart ?: return matches.first()
@@ -1001,7 +1493,22 @@ class BulkImportScanner(
             winner.mediaKind == SmartDraftMediaKind.MOVIE -> 0
             else -> entry.hintEpisode ?: 0
         }
-        val temp = BulkScannedItem(
+        val baseDraft = buildSmartDraftStateFor(
+            summary = winner.summary,
+            mediaKind = winner.mediaKind,
+            status = defaultStatus,
+            progress = rawProgress,
+            volume = entry.hintVolume ?: 0
+        )
+        val initialDraft = when {
+            baseDraft.effectiveIsUnreleased -> baseDraft.copy(status = "watchlist", progress = 0)
+            entry.hintStatus != null -> SmartDraftReducer.applyManualStatus(baseDraft, entry.hintStatus).state
+            rawProgress > 0 -> SmartDraftReducer.applyProgress(baseDraft, rawProgress).state
+            else -> baseDraft
+        }
+        val autoSelect = bucket == BulkMatchBucket.AUTO_MATCHED && !initialDraft.effectiveIsUnreleased
+        val seasonNum = entry.hintSeasonStart ?: BulkBatchLogic.extractExplicitSeasonNumber(winner.summary) ?: 1
+        return BulkScannedItem(
             id = entry.id,
             rawLine = entry.rawLine,
             cleanTitle = entry.cleanTitle,
@@ -1009,25 +1516,16 @@ class BulkImportScanner(
             selectedCandidate = winner,
             candidates = candidates.take(MAX_CANDIDATES),
             mediaKind = winner.mediaKind,
-            status = defaultStatus,
-            progress = rawProgress,
+            status = initialDraft.status,
+            progress = initialDraft.progress,
             volume = entry.hintVolume ?: 0,
-            selectedSeasons = buildSelectedSeasons(entry),
+            selectedSeasons = listOf(seasonNum),
             hintBadge = entry.hintBadgeLabel,
             alreadyInVaultItemId = alreadyVaultId,
             fromCachePrePass = fromCache,
             needsReason = needsReason,
-            selected = bucket == BulkMatchBucket.AUTO_MATCHED
+            selected = autoSelect
         )
-        // Enforce Ongoing/Caught Up & Upcoming Plan locks immediately on parsed hints
-        val initialDraft = if (entry.hintStatus != null) {
-            SmartDraftReducer.applyManualStatus(temp.toSmartDraftState(), entry.hintStatus).state
-        } else if (rawProgress > 0) {
-            SmartDraftReducer.applyProgress(temp.toSmartDraftState(), rawProgress).state
-        } else {
-            temp.toSmartDraftState()
-        }
-        return temp.copy(status = initialDraft.status, progress = initialDraft.progress)
     }
 
     private fun buildFallbackItem(
@@ -1041,7 +1539,14 @@ class BulkImportScanner(
         bucket = bucket,
         selectedCandidate = null,
         candidates = emptyList(),
-        mediaKind = if (entry.hintChapter != null || entry.hintVolume != null) SmartDraftMediaKind.MANGA else SmartDraftMediaKind.ANIME,
+        mediaKind = when (entry.hintFormatTag) {
+            "manga" -> SmartDraftMediaKind.MANGA
+            "manhwa" -> SmartDraftMediaKind.MANHWA
+            "movie" -> SmartDraftMediaKind.MOVIE
+            "series" -> SmartDraftMediaKind.SERIES
+            "kdrama" -> SmartDraftMediaKind.KDRAMA
+            else -> if (entry.hintChapter != null || entry.hintVolume != null) SmartDraftMediaKind.MANGA else SmartDraftMediaKind.ANIME
+        },
         status = entry.hintStatus ?: "watchlist",
         progress = entry.hintChapter ?: entry.hintEpisode ?: 0,
         volume = entry.hintVolume ?: 0,
@@ -1051,11 +1556,8 @@ class BulkImportScanner(
         selected = false
     )
 
-    private fun buildSelectedSeasons(entry: BulkTitleParser.ParsedBulkEntry): List<Int> {
-        val start = entry.hintSeasonStart ?: return listOf(1)
-        val end = entry.hintSeasonEnd?.coerceAtLeast(start) ?: start
-        return (start..minOf(end, start + 15)).toList()
-    }
+    private fun buildSelectedSeasons(entry: BulkTitleParser.ParsedBulkEntry): List<Int> =
+        entry.effectiveSeasons.ifEmpty { listOf(1) }
 
     private fun isRateLimitError(err: ProviderResult.Error): Boolean =
         err.code == 429 || err.category.equals("rate_limit", ignoreCase = true) ||

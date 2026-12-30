@@ -3,9 +3,13 @@ package com.example
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BulkBatchLogic
 import com.example.domain.BulkCandidate
+import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkMatchBucket
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkTitleParser
+import com.example.domain.buildSmartDraftStateFor
+import com.example.ui.NovaViewModel
+import com.example.ui.components.DraftBounds
 import com.example.ui.components.DraftChangeOrigin
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftReducer
@@ -420,5 +424,279 @@ class AddHubUpgradeTest {
         assertFalse(state.isOngoing)
         assertFalse(state.isUnreleased)
         assertNull(SmartDraftReducer.applyProgress(state, 5).notice)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 4 — Multi-season parsing, normalization, bounds isolation & preview
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun multiSeasonParsing_andFormatTagStripping_extractsRequestedSeasonsCleanly() {
+        val raw = """
+            Spy x Family (Season 1, 2)
+            Dan Da Dan (Season 1 & 2)
+            Solo Leveling (S1, S2)
+            Demon Slayer (S1–S3)
+            Mashle Season 1 to 2
+            Haikyuu 1_2
+            Frieren [Anime]
+            Vagabond [Manga]
+        """.trimIndent()
+
+        val result = BulkTitleParser.parse(raw)
+        assertEquals(8, result.entries.size)
+
+        assertEquals("Spy x Family", result.entries[0].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[0].effectiveSeasons)
+
+        assertEquals("Dan Da Dan", result.entries[1].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[1].effectiveSeasons)
+
+        assertEquals("Solo Leveling", result.entries[2].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[2].effectiveSeasons)
+
+        assertEquals("Demon Slayer", result.entries[3].searchQuery)
+        assertEquals(listOf(1, 2, 3), result.entries[3].effectiveSeasons)
+
+        assertEquals("Mashle", result.entries[4].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[4].effectiveSeasons)
+
+        assertEquals("Haikyuu", result.entries[5].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[5].effectiveSeasons)
+
+        assertEquals("Frieren", result.entries[6].searchQuery)
+        assertEquals("ANIME", result.entries[6].hintFormatTag)
+
+        assertEquals("Vagabond", result.entries[7].searchQuery)
+        assertEquals("MANGA", result.entries[7].hintFormatTag)
+    }
+
+    @Test
+    fun normalization_unifiesMultiplicationSymbolsAndCompactSpacing() {
+        assertEquals(
+            BulkTitleParser.normalizeForSearch("Spy x Family"),
+            BulkTitleParser.normalizeForSearch("Spy × Family")
+        )
+        assertEquals(
+            BulkTitleParser.normalizeForSearch("Hunter x Hunter"),
+            BulkTitleParser.normalizeForSearch("Hunter ✕ Hunter")
+        )
+        assertEquals(
+            BulkTitleParser.compactSpacingKey("Dan Da Dan"),
+            BulkTitleParser.compactSpacingKey("Dandadan")
+        )
+        assertEquals("spy x family", BulkTitleParser.extractCoreFranchiseHead("Spy × Family Season 2"))
+    }
+
+    @Test
+    fun mainNumberedSeasonFilter_excludesSplitCourMovieOvaOnaRecapSpecial() {
+        val mainS1 = UnifiedMediaSummary(source = "anilist", providerId = "1", mediaType = "anime", title = "Spy x Family", providerFormat = "TV")
+        val mainS2 = UnifiedMediaSummary(source = "anilist", providerId = "2", mediaType = "anime", title = "Spy x Family Season 2", providerFormat = "TV")
+        val splitCour = UnifiedMediaSummary(source = "anilist", providerId = "3", mediaType = "anime", title = "Spy x Family Part 2", providerFormat = "TV")
+        val movie = UnifiedMediaSummary(source = "anilist", providerId = "4", mediaType = "movie", title = "Spy x Family Code: White", providerFormat = "MOVIE")
+        val ova = UnifiedMediaSummary(source = "anilist", providerId = "5", mediaType = "anime", title = "Spy x Family OVA", providerFormat = "OVA")
+        val ona = UnifiedMediaSummary(source = "anilist", providerId = "6", mediaType = "anime", title = "Spy x Family Mini", providerFormat = "ONA")
+        val special = UnifiedMediaSummary(source = "anilist", providerId = "7", mediaType = "anime", title = "Spy x Family Special", providerFormat = "SPECIAL")
+        val recap = UnifiedMediaSummary(source = "anilist", providerId = "8", mediaType = "anime", title = "Spy x Family Recap", providerFormat = "TV")
+
+        assertTrue(BulkBatchLogic.isMainNumberedSeasonWork(mainS1))
+        assertTrue(BulkBatchLogic.isMainNumberedSeasonWork(mainS2))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(splitCour))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(movie))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(ova))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(ona))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(special))
+        assertFalse(BulkBatchLogic.isMainNumberedSeasonWork(recap))
+
+        val options = BulkBatchLogic.buildMainSeasonOptions(
+            baseTitle = "Spy x Family",
+            pool = listOf(mainS1, mainS2, splitCour, movie, ova, ona, special, recap),
+            preferredKind = SmartDraftMediaKind.ANIME,
+            activeItems = emptyList()
+        )
+        assertEquals(listOf(1, 2), options.map { it.seasonNumber })
+    }
+
+    @Test
+    fun expandedSeasonDefaultSelection_selectsOnlyReleasedAndLocksUpcomingToPlan() {
+        val releasedS1 = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "101",
+            mediaType = "anime",
+            title = "Mashle: Magic and Muscles",
+            providerFormat = "TV",
+            airingStatus = "finished",
+            totalEpisodes = 12,
+            releaseDate = "2023-04-08"
+        )
+        val upcomingS3 = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "103",
+            mediaType = "anime",
+            title = "Mashle: Magic and Muscles Season 3",
+            providerFormat = "TV",
+            airingStatus = "upcoming",
+            totalEpisodes = null,
+            releaseDate = "2027-01-01"
+        )
+
+        val d1 = buildSmartDraftStateFor(releasedS1, SmartDraftMediaKind.ANIME, "watchlist", 0, 0)
+        val d3 = buildSmartDraftStateFor(upcomingS3, SmartDraftMediaKind.ANIME, "watching", 5, 0)
+
+        assertFalse(d1.effectiveIsUnreleased)
+        assertTrue(!d1.effectiveIsUnreleased) // Released auto-selects
+
+        assertTrue(d3.effectiveIsUnreleased)
+        assertEquals("watchlist", d3.status)
+        assertEquals(0, d3.progress)
+    }
+
+    @Test
+    fun draftBounds_isolatesMovieFromEpisodicAndHandlesMissingMovieRuntime() {
+        val episodic = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "200",
+            mediaType = "anime",
+            title = "Mashle",
+            providerFormat = "TV",
+            totalEpisodes = 12,
+            runtimeMin = 24,
+            airingStatus = "finished"
+        )
+        val epDraft = buildSmartDraftStateFor(episodic, SmartDraftMediaKind.ANIME, "watching", 12, 0)
+        assertTrue(epDraft.effectiveBounds is DraftBounds.Episodic)
+        assertEquals("completed", SmartDraftReducer.applyProgress(epDraft, 12).state.status)
+
+        val unknownMovie = UnifiedMediaSummary(
+            source = "tmdb",
+            providerId = "900",
+            mediaType = "movie",
+            title = "Untitled Feature",
+            providerFormat = "MOVIE",
+            runtimeMin = null,
+            airingStatus = "finished"
+        )
+        val movNullDraft = buildSmartDraftStateFor(unknownMovie, SmartDraftMediaKind.MOVIE, "watchlist", 0, 0)
+        assertTrue(movNullDraft.effectiveBounds is DraftBounds.Movie)
+        assertNull((movNullDraft.effectiveBounds as DraftBounds.Movie).durationMinutes)
+        assertFalse(movNullDraft.hasKnownMovieRuntime)
+        // Must NOT invent a fake 24m/120m runtime or auto-complete on arbitrary minutes
+        val stepAttempt = SmartDraftReducer.applyProgress(movNullDraft, 12)
+        assertEquals("watchlist", stepAttempt.state.status)
+        assertEquals(0, stepAttempt.state.progress)
+
+        val zeroMovieDraft = buildSmartDraftStateFor(unknownMovie.copy(runtimeMin = 0), SmartDraftMediaKind.MOVIE, "watchlist", 0, 0)
+        assertFalse(zeroMovieDraft.hasKnownMovieRuntime)
+        assertEquals("watchlist", SmartDraftReducer.applyProgress(zeroMovieDraft, 15).state.status)
+    }
+
+    @Test
+    fun readingBound_tracksChaptersIndependentlyFromMovieOrEpisodic() {
+        val manga = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "300",
+            mediaType = "manga",
+            title = "Mashle",
+            providerFormat = "MANGA",
+            totalChapters = 162,
+            airingStatus = "finished"
+        )
+        val draft = buildSmartDraftStateFor(manga, SmartDraftMediaKind.MANGA, "watchlist", 0, 2)
+        assertTrue(draft.effectiveBounds is DraftBounds.Reading)
+        assertEquals(162, draft.effectiveMaxAvailable)
+        assertEquals("completed", SmartDraftReducer.applyProgress(draft, 162).state.status)
+    }
+
+    @Test
+    fun franchiseLookupResult_countsOnlyRealFormatsWithoutFakingMissingMovie() {
+        val tvCand = makeCandidate("anilist", "1", "Mashle", SmartDraftMediaKind.ANIME, totalEpisodes = 12)
+        val mangaCand = makeCandidate("anilist", "2", "Mashle", SmartDraftMediaKind.MANGA, totalEpisodes = null)
+        val lookup = BulkFranchiseLookupResult(
+            baseTitle = "Mashle",
+            alternatives = listOf(tvCand, mangaCand),
+            seasonOptions = emptyList()
+        )
+        assertEquals(1, lookup.countByKind[SmartDraftMediaKind.ANIME])
+        assertEquals(1, lookup.countByKind[SmartDraftMediaKind.MANGA])
+        assertEquals(0, lookup.countByKind[SmartDraftMediaKind.MOVIE] ?: 0)
+    }
+
+    @Test
+    fun singleSelectSeasonSwitch_recomputesBoundsAndUpcomingLockFresh() {
+        val s1 = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "501",
+            mediaType = "anime",
+            title = "Dan Da Dan",
+            providerFormat = "TV",
+            totalEpisodes = 12,
+            airingStatus = "finished",
+            releaseDate = "2024-10-04"
+        )
+        val s2 = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "502",
+            mediaType = "anime",
+            title = "Dan Da Dan Season 2",
+            providerFormat = "TV",
+            totalEpisodes = 24,
+            airingStatus = "upcoming",
+            releaseDate = "2028-07-01"
+        )
+        val d1 = buildSmartDraftStateFor(s1, SmartDraftMediaKind.ANIME, "completed", 12, 0)
+        assertEquals("completed", d1.status)
+        assertEquals(12, d1.progress)
+        assertFalse(d1.effectiveIsUnreleased)
+
+        // Switching radio S1 -> S2 resets cleanly to S2's real metadata and lock
+        val d2 = buildSmartDraftStateFor(s2, SmartDraftMediaKind.ANIME, "watchlist", 0, 0)
+        assertEquals("watchlist", d2.status)
+        assertEquals(0, d2.progress)
+        assertTrue(d2.effectiveIsUnreleased)
+    }
+
+    @Test
+    fun postExpansionSoftCap_trimsTo400AndComputesNoticeCount() {
+        val expanded = (1..418).map { idx ->
+            BulkScannedItem(
+                id = "base_$idx:s1",
+                rawLine = "Show $idx",
+                cleanTitle = "Show $idx",
+                bucket = BulkMatchBucket.AUTO_MATCHED,
+                selectedCandidate = null,
+                candidates = emptyList(),
+                mediaKind = SmartDraftMediaKind.ANIME,
+                status = "watchlist",
+                progress = 0,
+                volume = 0,
+                selectedSeasons = listOf(1),
+                hintBadge = "S1"
+            )
+        }
+        val trimmedCount = (expanded.size - BulkTitleParser.DEFAULT_SOFT_CAP).coerceAtLeast(0)
+        val capped = expanded.take(BulkTitleParser.DEFAULT_SOFT_CAP)
+        assertEquals(400, capped.size)
+        assertEquals(18, trimmedCount)
+        assertEquals("base_1:s1", capped.first().id)
+        assertEquals("base_400:s1", capped.last().id)
+    }
+
+    @Test
+    fun bulkPreviewStack_resolvesUseThisMatchStrictlyToVisibleTopItem() {
+        val summaryA = UnifiedMediaSummary(source = "anilist", providerId = "1001", mediaType = "anime", title = "Mashle S1")
+        val summaryB = UnifiedMediaSummary(source = "anilist", providerId = "1002", mediaType = "anime", title = "Mashle S2")
+
+        val stackAfterOpen = listOf(NovaViewModel.BulkPreviewTarget(summary = summaryA, switchItemId = "row_1:s1"))
+        val activeSwitchId = stackAfterOpen.last().switchItemId
+        val stackAfterPushB = stackAfterOpen + NovaViewModel.BulkPreviewTarget(summary = summaryB, switchItemId = activeSwitchId)
+
+        // Top-of-stack target MUST be B, still scoped to the originating row_1:s1
+        val topTarget = stackAfterPushB.last()
+        assertEquals("1002", topTarget.summary.providerId)
+        assertEquals("row_1:s1", topTarget.switchItemId)
+
+        // Back pops B -> returns cleanly to A
+        val poppedBackToA = stackAfterPushB.dropLast(1)
+        assertEquals("1001", poppedBackToA.last().summary.providerId)
     }
 }

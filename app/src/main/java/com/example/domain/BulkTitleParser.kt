@@ -1,5 +1,6 @@
 package com.example.domain
 
+import java.text.Normalizer
 import java.util.Locale
 
 /**
@@ -9,11 +10,14 @@ import java.util.Locale
  * - Newline priority: multi-line pastes split strictly on newlines so subtitles with commas
  *   (e.g. "Re:Zero, Starting Life in Another World") stay intact. Single-line pastes fall back
  *   to smart comma splitting that ignores commas inside parentheses/brackets.
- * - Trailing-only hint peeling: peels optional hints from the END of each line so titles
- *   containing numbers or words like "Mob Psycho 100", "86", "Episode of Sabo", or "Abandoned"
- *   are never corrupted.
+ * - Multi-season parenthetical & trailing hints: recognizes `(Season 1, 2)`, `(Season 1 & 2)`,
+ *   `(S1, S2)`, `(S1–S3)`, `Season 1 to 2`, `1_2`, `[Anime]` / `[Manga]` / `[Movie]` etc.,
+ *   stripping tags strictly from `searchQuery` while preserving display labels.
+ * - Unicode & spacing normalization: maps `×` / `✕` / `✖` -> `x`, folds diacritics, strips
+ *   punctuation for matching, and exposes `compactSpacingKey` so `Dandadan` matches `Dan Da Dan`.
+ * - Trailing-only hint peeling: titles containing numbers/words like `Mob Psycho 100`, `86`,
+ *   `Episode of Sabo`, or `Abandoned` are never corrupted.
  * - Case-insensitive deduplication keeping the entry with the richer inline hint.
- * - Soft cap prevents accidental mega-pastes from blowing up memory/UI.
  */
 object BulkTitleParser {
 
@@ -33,7 +37,9 @@ object BulkTitleParser {
         val hintOngoing: Boolean = false,
         val fromVoiceChip: Boolean = false,
         val hintYear: String? = null,
-        val searchQuery: String = cleanTitle
+        val searchQuery: String = cleanTitle,
+        val requestedSeasons: List<Int> = emptyList(),
+        val hintFormatTag: String? = null   // "anime" | "manga" | "manhwa" | "movie" | "series" | "kdrama"
     ) {
         val hintRichness: Int
             get() = listOfNotNull(
@@ -42,18 +48,29 @@ object BulkTitleParser {
                 hintEpisode,
                 hintChapter,
                 hintVolume,
-                hintStatus
-            ).size + if (hintOngoing) 1 else 0
+                hintStatus,
+                hintFormatTag
+            ).size + requestedSeasons.size + if (hintOngoing) 1 else 0
+
+        val effectiveSeasons: List<Int>
+            get() = when {
+                requestedSeasons.isNotEmpty() -> requestedSeasons.distinct().sorted()
+                hintSeasonStart != null -> {
+                    val end = hintSeasonEnd?.coerceAtLeast(hintSeasonStart) ?: hintSeasonStart
+                    (hintSeasonStart..minOf(end, hintSeasonStart + 15)).toList()
+                }
+                else -> emptyList()
+            }
 
         val hintBadgeLabel: String?
             get() {
                 val parts = mutableListOf<String>()
-                if (hintSeasonStart != null) {
-                    if (hintSeasonEnd != null && hintSeasonEnd > hintSeasonStart) {
-                        parts += "S$hintSeasonStart-S$hintSeasonEnd"
-                    } else {
-                        parts += "S$hintSeasonStart"
-                    }
+                val seasons = effectiveSeasons
+                if (seasons.size > 1) {
+                    val contiguous = seasons.last() - seasons.first() + 1 == seasons.size
+                    parts += if (contiguous) "S${seasons.first()}-S${seasons.last()}" else seasons.joinToString(",") { "S$it" }
+                } else if (seasons.size == 1) {
+                    parts += "S${seasons.first()}"
                 }
                 if (hintEpisode != null) parts += "Ep $hintEpisode"
                 if (hintChapter != null) parts += "Ch $hintChapter"
@@ -80,19 +97,21 @@ object BulkTitleParser {
         """^\s*(?:[-*•–—·+]|\d{1,4}[.):\]]|\[\d{1,4}\]|#\d{1,4})\s+"""
     )
 
-    // Trailing parenthesized wrapper, e.g. "(ep 12)", "[done]", "(S1-S2)"
-    private val TRAILING_PAREN_HINT = Regex(
-        """\s*[\(\[]([^\)\]]{1,48})[\)\]]\s*$"""
+    private val TRAILING_PAREN_BLOCK = Regex(
+        """\s*[\(\[]([^\)\]]{1,64})[\)\]]\s*$"""
     )
 
-    // Trailing word-bounded separator + hint token(s)
     private val TRAILING_SEPARATOR = Regex("""[\s,;:\-|–—/]+$""")
+    private val COMBINING_MARKS = Regex("""\p{InCombiningDiacriticalMarks}+""")
 
     private val TRAILING_EP = Regex("""(?i)(?:^|[\s,;\-|–—/]+)(?:ep(?:isode)?\.?\s*(\d{1,4}))\s*$""")
     private val TRAILING_CH = Regex("""(?i)(?:^|[\s,;\-|–—/]+)(?:ch(?:apter)?\.?\s*(\d{1,5}))\s*$""")
     private val TRAILING_VOL = Regex("""(?i)(?:^|[\s,;\-|–—/]+)(?:vol(?:ume)?\.?\s*(\d{1,4}))\s*$""")
     private val TRAILING_SEASON_RANGE = Regex(
-        """(?i)(?:^|[\s,;\-|–—/]+)(?:s(?:eason)?\.?\s*(\d{1,2})\s*[-–—to]+\s*s?(?:eason)?\.?\s*(\d{1,2}))\s*$"""
+        """(?i)(?:^|[\s,;\-|–—/]+)(?:s(?:easons?)?\.?\s*(\d{1,2})\s*(?:[-–—_]|to|&|\+)\s*s?(?:easons?)?\.?\s*(\d{1,2}))\s*$"""
+    )
+    private val TRAILING_SEASON_LIST = Regex(
+        """(?i)(?:^|[\s,;\-|–—/]+)(?:seasons?|s\.?)\s*(\d{1,2}(?:\s*(?:,|&|and|_|[-–—]|to)\s*s?(?:eason)?\.?\s*\d{1,2})+)\s*$"""
     )
     private val TRAILING_SEASON_SINGLE = Regex(
         """(?i)(?:^|[\s,;\-|–—/]+)(?:s(?:eason)?\.?\s*(\d{1,2}))\s*$"""
@@ -101,16 +120,55 @@ object BulkTitleParser {
         """(?i)(?:^|[\s,;\-|–—/]+)(done|watched|finished|completed|complete|plan(?:\s+to\s+(?:watch|read))?|watchlist|ptw|ptr|watching|reading|ongoing|airing)\s*$"""
     )
 
-    // Used purely inside a trailing parenthesized block to ensure we don't strip e.g. "(2019)" or "(TV)"
-    private val PAREN_FULL_HINT = Regex(
-        """(?i)^(?:(?:ep(?:isode)?\.?\s*\d{1,4}|ch(?:apter)?\.?\s*\d{1,5}|vol(?:ume)?\.?\s*\d{1,4}|s(?:eason)?\.?\s*\d{1,2}(?:\s*[-–—to]+\s*s?(?:eason)?\.?\s*\d{1,2})?|done|watched|finished|completed|complete|plan(?:\s+to\s+(?:watch|read))?|watchlist|ptw|ptr|watching|reading|ongoing|airing)[\s,;\-|/]*)+$"""
+    private val PAREN_FORMAT_TAG = Regex(
+        """(?i)^(anime|manga|manhwa|manhua|movie|film|series|tv|k-?drama|kdrama|ova|ona|special|dub|sub|jp|kr|cn|en|remake)$"""
     )
+    private val PAREN_YEAR_TAG = Regex("""^(19\d{2}|20\d{2})$""")
+    private val PAREN_COMPACT_NUM_RANGE = Regex("""^(\d{1,2})\s*(?:[-–—_]|to)\s*(\d{1,2})$""", RegexOption.IGNORE_CASE)
+    private val PAREN_COMPACT_NUM_LIST = Regex("""^(\d{1,2})(?:\s*(?:,|&|and|_)\s*(\d{1,2}))+$""", RegexOption.IGNORE_CASE)
 
-    // Non-hint tags stripped strictly from outbound API search strings (never from display cleanTitle!)
     private val SEARCH_STRIP_PAREN_TAG = Regex(
-        """(?i)\s*[\(\[]\s*(?:(19\d{2}|20\d{2})|tv|ova|ona|movie|film|special|dub|sub|jp|kr|cn|en|remake|series)\s*[\)\]]"""
+        """(?i)\s*[\(\[]\s*(?:(19\d{2}|20\d{2})|tv|anime|manga|manhwa|manhua|ova|ona|movie|film|special|dub|sub|jp|kr|cn|en|remake|series|k-?drama|kdrama|(?:seasons?|s\.?)\s*[\d,\s\-–—_&toand]+)\s*[\)\]]"""
     )
     private val EXTRACT_YEAR_PAREN = Regex("""[\(\[]\s*(19\d{2}|20\d{2})\s*[\)\]]""")
+
+    // Core franchise head cleanup for Tier 3 progressive fallback
+    private val TRAILING_SEASON_PART_HEAD = Regex(
+        """(?i)\s*(?:[:\-–—]\s*(?:season|part|cour|chapter|arc|the\s+final|final\s+season|special|movie).*$|(?:season|s\.?|part|cour)\s*\d+.*$|\d+(?:st|nd|rd|th)\s+season.*$|\b(?:ii|iii|iv|v|vi)\s*$)"""
+    )
+
+    /** Unicode-safe normalization for fuzzy title comparison (`×` -> `x`, strip diacritics/punct). */
+    fun normalizeForSearch(raw: String): String {
+        val pre = raw
+            .replace('×', 'x')
+            .replace('✕', 'x')
+            .replace('✖', 'x')
+            .replace('’', '\'')
+            .replace('‘', '\'')
+            .replace('–', '-')
+            .replace('—', '-')
+            .replace(':', ' ')
+        val decomposed = Normalizer.normalize(pre, Normalizer.Form.NFD)
+        return decomposed
+            .replace(COMBINING_MARKS, "")
+            .lowercase(Locale.ROOT)
+            .replace(Regex("""[^a-z0-9\s]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    /** Space-insensitive compact key so `Dandadan` == `Dan Da Dan` and `SpyxFamily` == `Spy x Family`. */
+    fun compactSpacingKey(raw: String): String =
+        normalizeForSearch(raw).replace(" ", "")
+
+    /** Extract core franchise head by stripping subtitles, trailing season/part tags, and Roman numerals. */
+    fun extractCoreFranchiseHead(raw: String): String {
+        val noParens = raw.replace(Regex("""\s*[\(\[][^\)\]]{1,48}[\)\]]"""), " ").trim()
+        val beforeColon = noParens.substringBefore(":").substringBefore(" - ").trim()
+        val base = if (beforeColon.length >= 3) beforeColon else noParens
+        val stripped = base.replace(TRAILING_SEASON_PART_HEAD, "").replace(TRAILING_SEPARATOR, "").trim()
+        return stripped.ifBlank { noParens.ifBlank { raw.trim() } }
+    }
 
     fun parse(
         pastedText: String,
@@ -128,10 +186,8 @@ object BulkTitleParser {
                 .filter { it.isNotEmpty() }
 
             if (lines.size >= 2) {
-                // Multi-line paste: STRICTLY split on newlines to protect titles containing commas!
                 lines.forEach { rawSegments += it to false }
             } else if (lines.size == 1) {
-                // Single-line paste: smart comma split ignoring commas inside parentheses/brackets
                 splitSingleLineSmart(lines.first()).forEach { seg ->
                     val clean = seg.trim()
                     if (clean.isNotEmpty()) rawSegments += clean to false
@@ -158,12 +214,16 @@ object BulkTitleParser {
                 deduped[entry.normalizedKey] = entry
             } else {
                 dupCount++
-                if (entry.hintRichness > existing.hintRichness) {
-                    deduped[entry.normalizedKey] = entry.copy(
-                        id = existing.id,
-                        fromVoiceChip = existing.fromVoiceChip || entry.fromVoiceChip
-                    )
-                }
+                val mergedSeasons = (existing.effectiveSeasons + entry.effectiveSeasons).distinct().sorted()
+                val winner = if (entry.hintRichness > existing.hintRichness) entry else existing
+                deduped[entry.normalizedKey] = winner.copy(
+                    id = existing.id,
+                    fromVoiceChip = existing.fromVoiceChip || entry.fromVoiceChip,
+                    requestedSeasons = if (mergedSeasons.size > 1) mergedSeasons else winner.requestedSeasons,
+                    hintSeasonStart = mergedSeasons.firstOrNull() ?: winner.hintSeasonStart,
+                    hintSeasonEnd = mergedSeasons.lastOrNull()?.takeIf { it > (mergedSeasons.firstOrNull() ?: 0) }
+                        ?: winner.hintSeasonEnd
+                )
             }
         }
 
@@ -232,6 +292,45 @@ object BulkTitleParser {
         return s
     }
 
+    private fun parseSeasonListNumbers(spec: String): List<Int> {
+        val out = linkedSetOf<Int>()
+        val normalized = spec
+            .replace(Regex("""(?i)\b(?:seasons?|s\.?)\s*"""), "")
+            .replace(Regex("""(?i)\band\b"""), ",")
+            .replace("&", ",")
+            .replace("_", "-")
+            .replace("–", "-")
+            .replace("—", "-")
+            .replace(Regex("""(?i)\bto\b"""), "-")
+        normalized.split(',').forEach { chunk ->
+            val part = chunk.trim()
+            if (part.isEmpty()) return@forEach
+            if ('-' in part) {
+                val bounds = part.split('-').mapNotNull { it.trim().toIntOrNull() }
+                if (bounds.size == 2) {
+                    val a = minOf(bounds[0], bounds[1]).coerceIn(1, 40)
+                    val b = maxOf(bounds[0], bounds[1]).coerceIn(1, 40)
+                    val cappedEnd = minOf(b, a + 15)
+                    for (n in a..cappedEnd) out += n
+                    return@forEach
+                }
+            }
+            val single = part.toIntOrNull()
+            if (single != null && single in 1..40) out += single
+        }
+        return out.toList().sorted()
+    }
+
+    private fun parseFormatTag(raw: String): String? = when (raw.trim().lowercase(Locale.ROOT)) {
+        "anime" -> "anime"
+        "manga" -> "manga"
+        "manhwa", "manhua" -> "manhwa"
+        "movie", "film" -> "movie"
+        "series", "tv" -> "series"
+        "kdrama", "k-drama" -> "kdrama"
+        else -> null
+    }
+
     fun parseSingleLine(
         rawLine: String,
         id: String,
@@ -244,11 +343,22 @@ object BulkTitleParser {
 
         var hintSeasonStart: Int? = null
         var hintSeasonEnd: Int? = null
+        val requestedSeasons = linkedSetOf<Int>()
         var hintEpisode: Int? = null
         var hintChapter: Int? = null
         var hintVolume: Int? = null
         var hintStatus: String? = null
         var hintOngoing = false
+        var hintYear: String? = null
+        var hintFormatTag: String? = null
+
+        fun recordSeasons(list: List<Int>) {
+            if (list.isEmpty()) return
+            requestedSeasons.addAll(list)
+            val sorted = requestedSeasons.sorted()
+            hintSeasonStart = sorted.first()
+            hintSeasonEnd = sorted.last().takeIf { it > sorted.first() }
+        }
 
         fun applyHintToken(text: String): Boolean {
             var remaining = text.trim()
@@ -293,15 +403,29 @@ object BulkTitleParser {
                         }
                     }
                 }
+                val sList = TRAILING_SEASON_LIST.find(remaining)
+                if (sList != null && sList.range.last == remaining.lastIndex) {
+                    val nums = parseSeasonListNumbers(sList.groupValues[1])
+                    if (nums.isNotEmpty()) {
+                        val candidateBase = remaining.substring(0, sList.range.first).trim()
+                        if (candidateBase.isNotEmpty()) {
+                            recordSeasons(nums)
+                            remaining = candidateBase
+                            changedAny = true
+                            continue
+                        }
+                    }
+                }
                 val sr = TRAILING_SEASON_RANGE.find(remaining)
                 if (sr != null && sr.range.last == remaining.lastIndex) {
                     val a = sr.groupValues[1].toIntOrNull()
                     val b = sr.groupValues[2].toIntOrNull()
-                    if (a != null && b != null && a in 1..40 && b in 1..40 && hintSeasonStart == null) {
+                    if (a != null && b != null && a in 1..40 && b in 1..40) {
                         val candidateBase = remaining.substring(0, sr.range.first).trim()
                         if (candidateBase.isNotEmpty()) {
-                            hintSeasonStart = minOf(a, b)
-                            hintSeasonEnd = maxOf(a, b)
+                            val lo = minOf(a, b)
+                            val hi = minOf(maxOf(a, b), lo + 15)
+                            recordSeasons((lo..hi).toList())
                             remaining = candidateBase
                             changedAny = true
                             continue
@@ -311,10 +435,10 @@ object BulkTitleParser {
                 val ss = TRAILING_SEASON_SINGLE.find(remaining)
                 if (ss != null && ss.range.last == remaining.lastIndex) {
                     val a = ss.groupValues[1].toIntOrNull()
-                    if (a != null && a in 1..40 && hintSeasonStart == null) {
+                    if (a != null && a in 1..40 && requestedSeasons.isEmpty()) {
                         val candidateBase = remaining.substring(0, ss.range.first).trim()
                         if (candidateBase.isNotEmpty()) {
-                            hintSeasonStart = a
+                            recordSeasons(listOf(a))
                             remaining = candidateBase
                             changedAny = true
                             continue
@@ -347,26 +471,78 @@ object BulkTitleParser {
             return changedAny
         }
 
-        // Iteratively peel trailing parenthesized hint blocks & trailing inline hints
+        // Iteratively peel trailing parenthesized/bracketed blocks (seasons, hints, [Anime]/[Manga], years)
         var peeled = true
         var guard = 0
-        while (peeled && guard++ < 8) {
+        val preservedDisplaySuffixes = mutableListOf<String>()
+        while (peeled && guard++ < 10) {
             peeled = false
-            val paren = TRAILING_PAREN_HINT.find(working)
+            val paren = TRAILING_PAREN_BLOCK.find(working)
             if (paren != null) {
+                val rawParen = paren.value.trim()
                 val inner = paren.groupValues[1].trim()
                 val withoutParen = working.substring(0, paren.range.first).trim()
-                if (withoutParen.isNotEmpty() && PAREN_FULL_HINT.matches(inner)) {
-                    // Extract hints strictly from inner block using a sentinel prefix
-                    val savedWorking = working
-                    working = "__SENTINEL__ $inner"
-                    val parsedInner = applyHintToken(working)
-                    if (parsedInner) {
+                if (withoutParen.isNotEmpty()) {
+                    // Year tag e.g. (2019): keep in display label, capture hintYear, strip from searchQuery
+                    val yr = PAREN_YEAR_TAG.matchEntire(inner)?.groupValues?.getOrNull(1)
+                    if (yr != null) {
+                        if (hintYear == null) hintYear = yr
+                        preservedDisplaySuffixes.add(0, rawParen)
                         working = withoutParen
                         peeled = true
                         continue
-                    } else {
-                        working = savedWorking
+                    }
+                    // Format tag e.g. [Anime] / [Manga] / (TV)
+                    if (PAREN_FORMAT_TAG.matches(inner)) {
+                        val fmt = parseFormatTag(inner)
+                        if (fmt != null && hintFormatTag == null) hintFormatTag = fmt
+                        preservedDisplaySuffixes.add(0, rawParen)
+                        working = withoutParen
+                        peeled = true
+                        continue
+                    }
+                    // Compact numeric range/list inside parens e.g. "(1_2)", "(1, 2)", "(1-3)"
+                    if (PAREN_COMPACT_NUM_RANGE.matches(inner) || PAREN_COMPACT_NUM_LIST.matches(inner)) {
+                        val nums = parseSeasonListNumbers(inner)
+                        if (nums.isNotEmpty() && nums.all { it in 1..25 }) {
+                            recordSeasons(nums)
+                            working = withoutParen
+                            peeled = true
+                            continue
+                        }
+                    }
+                    // Mixed comma/slash hint blocks inside parens e.g. "(Season 1, 2)", "(S1 & S2, done)"
+                    val subSegments = inner.split(Regex("""[;/]+""")).map { it.trim() }.filter { it.isNotEmpty() }
+                    var innerMatchedAll = subSegments.isNotEmpty()
+                    val tempSeasons = mutableListOf<Int>()
+                    var matchedHintHere = false
+                    for (seg in subSegments) {
+                        val saved = working
+                        working = "__SENTINEL__ $seg"
+                        val prevS = requestedSeasons.toList()
+                        val didParse = applyHintToken(working)
+                        if (didParse && working.trim() == "__SENTINEL__") {
+                            matchedHintHere = true
+                        } else if (PAREN_FORMAT_TAG.matches(seg)) {
+                            parseFormatTag(seg)?.let { if (hintFormatTag == null) hintFormatTag = it }
+                            matchedHintHere = true
+                        } else if (PAREN_YEAR_TAG.matches(seg)) {
+                            if (hintYear == null) hintYear = seg
+                            matchedHintHere = true
+                        } else {
+                            // Restore seasons if partial parse failed
+                            requestedSeasons.clear()
+                            requestedSeasons.addAll(prevS)
+                            innerMatchedAll = false
+                        }
+                        working = saved
+                        tempSeasons.addAll(requestedSeasons)
+                    }
+                    if (innerMatchedAll && matchedHintHere) {
+                        recordSeasons(tempSeasons)
+                        working = withoutParen
+                        peeled = true
+                        continue
                     }
                 }
             }
@@ -375,21 +551,33 @@ object BulkTitleParser {
             }
         }
 
-        val cleanTitle = working
+        val cleanBase = working
             .replace(TRAILING_SEPARATOR, "")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        if (cleanTitle.isEmpty()) return null
+        if (cleanBase.isEmpty()) return null
 
-        val normalizedKey = buildString {
-            append(NovaTextUtils.normalizeTitle(cleanTitle).ifBlank { cleanTitle.lowercase(Locale.ROOT) })
-        }
-        val hintYear = EXTRACT_YEAR_PAREN.find(cleanTitle)?.groupValues?.getOrNull(1)
-        val searchQuery = cleanTitle
+        val cleanTitle = buildString {
+            append(cleanBase)
+            if (preservedDisplaySuffixes.isNotEmpty()) {
+                append(" ")
+                append(preservedDisplaySuffixes.joinToString(" "))
+            }
+        }.trim()
+
+        val searchQuery = cleanBase
             .replace(SEARCH_STRIP_PAREN_TAG, " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-            .ifBlank { cleanTitle }
+            .ifBlank { cleanBase }
+
+        if (hintYear == null) {
+            hintYear = EXTRACT_YEAR_PAREN.find(cleanTitle)?.groupValues?.getOrNull(1)
+        }
+
+        val normalizedKey = normalizeForSearch(searchQuery).ifBlank {
+            NovaTextUtils.normalizeTitle(cleanTitle).ifBlank { cleanTitle.lowercase(Locale.ROOT) }
+        }
 
         return ParsedBulkEntry(
             id = id,
@@ -405,7 +593,9 @@ object BulkTitleParser {
             hintOngoing = hintOngoing,
             fromVoiceChip = fromVoiceChip,
             hintYear = hintYear,
-            searchQuery = searchQuery
+            searchQuery = searchQuery,
+            requestedSeasons = requestedSeasons.toList().sorted(),
+            hintFormatTag = hintFormatTag
         )
     }
 }

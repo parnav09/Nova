@@ -77,9 +77,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
+import com.example.ui.design.NovaMotion
 import com.example.ui.design.NovaTabEase
 import com.example.ui.design.NovaTabEnterMs
 import com.example.ui.design.NovaTabExitMs
+import com.example.ui.design.rememberNovaReducedMotion
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -241,6 +244,7 @@ fun NovaApp(viewModel: NovaViewModel) {
     val timelineBuilderProgress by viewModel.timelineBuilderProgress.collectAsStateWithLifecycle()
     val pendingExternalRestore by viewModel.pendingExternalRestore.collectAsStateWithLifecycle()
     val externalRestoreError by viewModel.externalRestoreError.collectAsStateWithLifecycle()
+    val bulkPreviewStack by viewModel.bulkPreviewStack.collectAsStateWithLifecycle()
     val tabSaveableStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
 
     val imeVisible = WindowInsets.isImeVisible
@@ -264,8 +268,8 @@ fun NovaApp(viewModel: NovaViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Exact Blueprint 3.1 Back Policy: stack drawer -> sub-pages -> tab root -> Home -> native exit (no toast!)
-    BackHandler(enabled = activeStackKey != null || backStack.isNotEmpty() || plusSheet.isOpen || miniPad != null || currentTab != NovaTab.HOME) {
+    // Exact Blueprint 3.1 Back Policy: preview stack -> stack drawer -> sub-pages -> tab root -> Home -> native exit
+    BackHandler(enabled = bulkPreviewStack.isNotEmpty() || activeStackKey != null || backStack.isNotEmpty() || plusSheet.isOpen || miniPad != null || currentTab != NovaTab.HOME) {
         viewModel.handleBack()
     }
 
@@ -298,23 +302,17 @@ fun NovaApp(viewModel: NovaViewModel) {
                     .then(if (modalBackdropBlur > 0.dp) Modifier.blur(modalBackdropBlur) else Modifier)
             ) {
             // Root tab content — each tab host collects ONLY its own state slices for zero cross-tab recomposition
+            val reducedMotion = rememberNovaReducedMotion()
             AnimatedContent(
                 targetState = currentTab,
                 transitionSpec = {
-                    val enterSpec = tween<Float>(NovaTabEnterMs, easing = NovaTabEase)
-                    if (!tierConfig.allowTabSlide) {
-                        fadeIn(tween(tierConfig.morphDurationMs)) togetherWith fadeOut(tween(110))
-                    } else {
-                        val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
-                        val fromIdx = tabOrder.indexOf(initialState)
-                        val toIdx = tabOrder.indexOf(targetState)
-                        val direction = if (toIdx >= fromIdx) 1 else -1
-                        val slideEnterSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabEnterMs, easing = NovaTabEase)
-                        val slideExitSpec = tween<androidx.compose.ui.unit.IntOffset>(NovaTabExitMs, easing = NovaTabEase)
-                        (fadeIn(enterSpec) + slideInHorizontally(slideEnterSpec) { full -> (direction * (full / 36)).coerceIn(-34, 34) }) togetherWith
-                            (fadeOut(tween(NovaTabExitMs, easing = NovaTabEase)) + slideOutHorizontally(slideExitSpec) { full -> (-direction * (full / 48)).coerceIn(-24, 24) })
-                    }
+                    val tabOrder = listOf(NovaTab.HOME, NovaTab.UNIVERSE, NovaTab.TIMELINES, NovaTab.PROFILE)
+                    val fromIdx = tabOrder.indexOf(initialState)
+                    val toIdx = tabOrder.indexOf(targetState)
+                    val direction = if (toIdx >= fromIdx) 1 else -1
+                    NovaMotion.tabSlideTransition(direction = direction, reducedMotion = reducedMotion)
                 },
+                modifier = Modifier.clipToBounds(),
                 label = "tab_content"
             ) { tab ->
                 tabSaveableStateHolder.SaveableStateProvider(tab.key) {
@@ -372,20 +370,27 @@ fun NovaApp(viewModel: NovaViewModel) {
             }
 
             // Plus Sheet Overlay (isolated state host)
+            val sheetReducedMotion = rememberNovaReducedMotion()
             AnimatedVisibility(
                 visible = plusSheet.isOpen,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(150))
+                enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else NovaMotion.SHEET_ENTER_MS, easing = NovaMotion.EmphasizedEaseOut)),
+                exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else NovaMotion.SHEET_EXIT_MS, easing = NovaMotion.EmphasizedEaseOut))
             ) {
                 PlusSheetHost(
                     viewModel = viewModel,
                     plusSheet = plusSheet,
                     sheetModifier = Modifier.animateEnterExit(
-                        enter = slideInVertically(animationSpec = tierConfig.sheetSpringSpec(), initialOffsetY = { it / 2 }),
-                        exit = slideOutVertically(animationSpec = tween(170), targetOffsetY = { it / 2 })
+                        enter = NovaMotion.sheetSlideEnter(sheetReducedMotion),
+                        exit = NovaMotion.sheetSlideExit(sheetReducedMotion)
                     )
                 )
             }
+
+            // Bulk Import Read-Only DetailsScreen Preview Overlay (strictly above PlusSheetHost & outside blurred box)
+            BulkPreviewOverlayHost(
+                viewModel = viewModel,
+                previewStack = bulkPreviewStack
+            )
 
             // Mini-Pad Numeric Replace Overlay with smooth open/close transition
             var lastMiniPad by remember { mutableStateOf(miniPad) }
@@ -957,19 +962,19 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
 
 @Composable
 private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRoute>) {
-    val tierConfig = LocalNovaTier.current
+    val reducedMotion = rememberNovaReducedMotion()
     AnimatedContent(
         targetState = backStack.lastOrNull(),
         transitionSpec = {
-            val dur = tierConfig.heroTransitionMs
-            if (targetState != null) {
-                (fadeIn(tween(dur)) + scaleIn(initialScale = 0.97f, animationSpec = tween(dur))) togetherWith
-                    fadeOut(tween(dur / 2))
+            if (targetState != null && initialState == null) {
+                NovaMotion.detailOverlayTransition(opening = true, reducedMotion = reducedMotion)
+            } else if (targetState == null && initialState != null) {
+                NovaMotion.detailCloseTransition(reducedMotion = reducedMotion)
             } else {
-                fadeIn(tween(140)) togetherWith
-                    (fadeOut(tween(160)) + scaleOut(targetScale = 0.97f, animationSpec = tween(160)))
+                NovaMotion.tabSlideTransition(direction = 1, reducedMotion = reducedMotion)
             }
         },
+        modifier = Modifier.clipToBounds(),
         label = "subroute_overlay"
     ) { route ->
         when (route) {
@@ -1470,10 +1475,119 @@ private fun PlusSheetHost(
         onBulkApplyBatchStatus = viewModel::applyBulkBatchStatus,
         onBulkCommitSelected = viewModel::commitBulkSelected,
         onBulkSwitchCandidate = viewModel::switchBulkCandidate,
+        onBulkLoadFranchise = viewModel::loadBulkFranchiseAlternatives,
+        onBulkAddSiblingSeason = viewModel::addBulkSiblingSeasonCard,
+        onBulkPreviewSummary = viewModel::openBulkPreview,
         onBulkUpdateItemDraft = viewModel::updateBulkItemDraft,
         onBulkUndoCommit = viewModel::undoLastBulkCommit,
         onBulkRedoCommit = viewModel::redoLastBulkCommit,
         onBulkDismissBanner = viewModel::dismissBulkCommitBanner,
         sheetModifier = sheetModifier
     )
+}
+
+@Composable
+private fun BulkPreviewOverlayHost(
+    viewModel: NovaViewModel,
+    previewStack: List<NovaViewModel.BulkPreviewTarget>
+) {
+    val reducedMotion = rememberNovaReducedMotion()
+    BackHandler(enabled = previewStack.isNotEmpty()) {
+        viewModel.popBulkPreview()
+    }
+    AnimatedContent(
+        targetState = previewStack.lastOrNull(),
+        transitionSpec = {
+            when {
+                targetState != null && initialState == null ->
+                    NovaMotion.detailOverlayTransition(opening = true, reducedMotion = reducedMotion)
+                targetState == null && initialState != null ->
+                    NovaMotion.detailCloseTransition(reducedMotion = reducedMotion)
+                else ->
+                    NovaMotion.tabSlideTransition(direction = 1, reducedMotion = reducedMotion)
+            }
+        },
+        modifier = Modifier.clipToBounds(),
+        label = "bulk_preview_overlay"
+    ) { target ->
+        if (target != null) {
+            val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
+            val previewRemote by viewModel.bulkPreviewRemoteData.collectAsStateWithLifecycle()
+            val previewLoading by viewModel.bulkPreviewLoading.collectAsStateWithLifecycle()
+            val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
+            val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+            val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
+            val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
+            val timelineContentFilters by viewModel.timelineContentFilters.collectAsStateWithLifecycle()
+            val spoilerShatterSoundEnabled by viewModel.spoilerShatterSoundEnabled.collectAsStateWithLifecycle()
+
+            val matchingLocal = remember(activeItems, target.summary, previewRemote?.summary) {
+                CanonicalMediaMatcher.findMatch(
+                    activeItems = activeItems,
+                    summary = target.summary
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(VoidBlack)
+            ) {
+                DetailsScreen(
+                    localItem = matchingLocal,
+                    fallbackSummary = target.summary,
+                    remoteDetails = previewRemote,
+                    isLoadingRemote = previewLoading,
+                    stats = vaultStats,
+                    allItems = activeItems,
+                    blueprintCatalog = blueprintCatalog,
+                    globalSkipFiller = timelineSkipFiller,
+                    perFranchiseSkipFiller = timelineFillerOverrides,
+                    perFranchiseContentFilters = timelineContentFilters,
+                    effectiveNotesPageLimit = null,
+                    onSetContentFilter = { _, _, _ -> },
+                    onResetContentFilter = {},
+                    onLoadSpoilerTeaser = viewModel::loadSpoilerTeaser,
+                    onOpenTimelineNode = { node ->
+                        if (node.providerId.isNotBlank()) {
+                            viewModel.pushBulkPreviewRelation(
+                                com.example.data.remote.UnifiedMediaSummary(
+                                    source = node.source,
+                                    providerId = node.providerId,
+                                    mediaType = node.mediaType,
+                                    title = node.title,
+                                    posterUrl = node.posterUrl,
+                                    accentHex = node.accentHex,
+                                    totalEpisodes = node.totalEpisodes,
+                                    runtimeMin = node.runtimeMin,
+                                    providerFormat = node.formatBadge.uppercase(),
+                                    airingStatus = if (node.isUpcoming) "upcoming" else "finished",
+                                    isOngoing = false
+                                )
+                            )
+                        }
+                    },
+                    onMarkTimelineNodeWatched = {},
+                    onJumpToTimelineEpisode = { _, _ -> },
+                    onBack = viewModel::popBulkPreview,
+                    onAddOrOpenPlus = {},
+                    onEditItem = {},
+                    onStepProgress = { _, _ -> },
+                    onOpenNotes = { _, _, _ -> },
+                    onOpenRelation = viewModel::pushBulkPreviewRelation,
+                    onAddSuggestedPath = { _, _, _, _ -> },
+                    castChangeKindByKey = emptyMap(),
+                    remindedKeys = emptySet(),
+                    onToggleRemindMe = { _, _ -> },
+                    spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
+                    onSwitchSeasonUnit = { _, _ -> },
+                    previewMode = true,
+                    onUsePreviewMatch = if (target.switchItemId != null) {
+                        { viewModel.useActiveBulkPreviewMatch() }
+                    } else {
+                        null
+                    }
+                )
+            }
+        }
+    }
 }

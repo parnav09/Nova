@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -13,6 +14,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,8 +52,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import com.example.ui.design.NovaMotion
+import com.example.ui.design.rememberNovaReducedMotion
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -119,26 +125,113 @@ enum class DraftChangeOrigin {
     MANUAL_PILL
 }
 
+/**
+ * Structurally decoupled progress bounds preventing episode counts from ever leaking
+ * into Movie runtime sliders (or inventing fake durations when runtime is unknown).
+ */
+sealed interface DraftBounds {
+    val isUnreleased: Boolean
+
+    data class Episodic(
+        val maxEpisodes: Int? = null,
+        val knownTotalEpisodes: Int? = null,
+        val isOngoing: Boolean = false,
+        val isHiatus: Boolean = false,
+        override val isUnreleased: Boolean = false
+    ) : DraftBounds
+
+    data class Reading(
+        val maxChapters: Int? = null,
+        val knownTotalChapters: Int? = null,
+        val isOngoing: Boolean = false,
+        val isHiatus: Boolean = false,
+        override val isUnreleased: Boolean = false
+    ) : DraftBounds
+
+    data class Movie(
+        val durationMinutes: Int? = null,
+        override val isUnreleased: Boolean = false
+    ) : DraftBounds {
+        val hasKnownRuntime: Boolean get() = durationMinutes != null && durationMinutes > 0
+    }
+}
+
 /** Pure immutable draft snapshot shared by Single Add and Bulk Import drawers. */
 data class SmartDraftState(
     val mediaKind: SmartDraftMediaKind,
     val status: String = "watchlist", // watchlist | watching | completed | onhold | dropped
     val progress: Int = 0,            // Episode for video, Chapter for print, Minutes for movie
-    val maxAvailable: Int? = null,    // Released/aired cap or total episodes/chapters or movie runtime
-    val knownTotal: Int? = null,      // Total when truly ended / finished (null for unknown ongoing)
+    val maxAvailable: Int? = null,    // Legacy constructor convenience; derived strictly from bounds for Movie/Episodic/Reading
+    val knownTotal: Int? = null,      // Total when truly ended / finished (null for unknown ongoing or unknown movie runtime)
     val volume: Int = 0,              // Never drives status auto-switch!
     val isOngoing: Boolean = false,
     val isHiatus: Boolean = false,
     val isUnreleased: Boolean = false,
     val releaseDate: String = "",
     val watchCount: Int = 0,
-    val changeOrigin: DraftChangeOrigin = DraftChangeOrigin.AUTO_FROM_PROGRESS
+    val changeOrigin: DraftChangeOrigin = DraftChangeOrigin.AUTO_FROM_PROGRESS,
+    val bounds: DraftBounds? = null
 ) {
     val isMovie: Boolean get() = mediaKind == SmartDraftMediaKind.MOVIE
     val isReading: Boolean get() = mediaKind.isReading
-    val isEffectivelyOngoing: Boolean get() = !isMovie && !isUnreleased && (isOngoing || isHiatus)
+
+    /** Resolved structural bounds guaranteed to match `mediaKind` (zero cross-media cap leakage). */
+    val effectiveBounds: DraftBounds
+        get() = when {
+            bounds != null && (
+                (isMovie && bounds is DraftBounds.Movie) ||
+                    (isReading && bounds is DraftBounds.Reading) ||
+                    (!isMovie && !isReading && bounds is DraftBounds.Episodic)
+                ) -> bounds
+            isMovie -> DraftBounds.Movie(
+                durationMinutes = maxAvailable?.takeIf { it > 0 },
+                isUnreleased = isUnreleased
+            )
+            isReading -> DraftBounds.Reading(
+                maxChapters = maxAvailable,
+                knownTotalChapters = knownTotal,
+                isOngoing = isOngoing,
+                isHiatus = isHiatus,
+                isUnreleased = isUnreleased
+            )
+            else -> DraftBounds.Episodic(
+                maxEpisodes = maxAvailable,
+                knownTotalEpisodes = knownTotal,
+                isOngoing = isOngoing,
+                isHiatus = isHiatus,
+                isUnreleased = isUnreleased
+            )
+        }
+
+    val effectiveMaxAvailable: Int?
+        get() = when (val b = effectiveBounds) {
+            is DraftBounds.Movie -> if (b.isUnreleased) 0 else b.durationMinutes?.takeIf { it > 0 }
+            is DraftBounds.Reading -> if (b.isUnreleased) 0 else b.maxChapters
+            is DraftBounds.Episodic -> if (b.isUnreleased) 0 else b.maxEpisodes
+        }
+
+    val effectiveKnownTotal: Int?
+        get() = when (val b = effectiveBounds) {
+            is DraftBounds.Movie -> if (b.isUnreleased) null else b.durationMinutes?.takeIf { it > 0 }
+            is DraftBounds.Reading -> if (b.isOngoing || b.isHiatus) null else b.knownTotalChapters
+            is DraftBounds.Episodic -> if (b.isOngoing || b.isHiatus) null else b.knownTotalEpisodes
+        }
+
+    val effectiveIsUnreleased: Boolean get() = effectiveBounds.isUnreleased || isUnreleased
+    val isEffectivelyOngoing: Boolean
+        get() = when (val b = effectiveBounds) {
+            is DraftBounds.Movie -> false
+            is DraftBounds.Reading -> !b.isUnreleased && (b.isOngoing || b.isHiatus)
+            is DraftBounds.Episodic -> !b.isUnreleased && (b.isOngoing || b.isHiatus)
+        }
+    val hasKnownMovieRuntime: Boolean
+        get() = (effectiveBounds as? DraftBounds.Movie)?.hasKnownRuntime == true
+
     val isCaughtUp: Boolean
-        get() = isEffectivelyOngoing && maxAvailable != null && maxAvailable > 0 && progress >= maxAvailable
+        get() {
+            val cap = effectiveMaxAvailable
+            return isEffectivelyOngoing && cap != null && cap > 0 && progress >= cap
+        }
     val activeLabel: String get() = if (isReading) "Reading" else "Watching"
 }
 
@@ -155,11 +248,12 @@ data class DraftTransitionResult(
  * - Ongoing / Airing / Hiatus items NEVER falsely stamp permanent Completed; hitting latest release
  *   or tapping Completed maps cleanly to Watching/Reading + `Caught Up` badge.
  * - Manga / Manhwa auto-switching is driven strictly by Chapter progress (never Volume).
+ * - Movies use `DraftBounds.Movie.durationMinutes` exclusively (never episode caps!).
  */
 object SmartDraftReducer {
 
     fun applyProgress(current: SmartDraftState, rawProgress: Int): DraftTransitionResult {
-        if (current.isUnreleased) {
+        if (current.effectiveIsUnreleased) {
             return DraftTransitionResult(
                 state = current.copy(
                     status = "watchlist",
@@ -170,7 +264,20 @@ object SmartDraftReducer {
                 notice = releaseLockedNotice(current)
             )
         }
-        val cap = current.maxAvailable
+        val b = current.effectiveBounds
+        if (b is DraftBounds.Movie && !b.hasKnownRuntime) {
+            val clamped = rawProgress.coerceAtLeast(0)
+            return DraftTransitionResult(
+                state = current.copy(
+                    status = if (clamped > 0) "watching" else "watchlist",
+                    progress = clamped,
+                    watchCount = 0,
+                    changeOrigin = DraftChangeOrigin.AUTO_FROM_PROGRESS
+                ),
+                notice = "Runtime unavailable — use Plan / Watching / Completed pills"
+            )
+        }
+        val cap = current.effectiveMaxAvailable
         val clamped = when {
             rawProgress < 0 -> 0
             cap != null && cap >= 0 -> rawProgress.coerceAtMost(cap)
@@ -180,16 +287,17 @@ object SmartDraftReducer {
         val nextStatus = when {
             clamped <= 0 -> "watchlist"
             current.isEffectivelyOngoing -> "watching" // Stays Watching/Reading (+ Caught Up when hitCap)
-            hitCap && (current.isMovie || current.knownTotal != null || cap > 0) -> "completed"
+            hitCap && (current.isMovie || current.effectiveKnownTotal != null || cap > 0) -> "completed"
             else -> "watching"
         }
         val nextWatchCount = if (current.isMovie) {
             if (nextStatus == "completed") current.watchCount.coerceAtLeast(1) else 0
         } else current.watchCount
 
-        val notice = if (current.maxAvailable != null && rawProgress > current.maxAvailable) {
-            if (current.isEffectivelyOngoing) "Caught up at latest release (${current.maxAvailable})"
-            else "Max available is ${current.maxAvailable}"
+        val notice = if (cap != null && rawProgress > cap) {
+            if (current.isMovie) "Max runtime is $cap min"
+            else if (current.isEffectivelyOngoing) "Caught up at latest release ($cap)"
+            else "Max available is $cap"
         } else null
 
         return DraftTransitionResult(
@@ -213,7 +321,7 @@ object SmartDraftReducer {
      */
     fun applyManualStatus(current: SmartDraftState, requestedStatus: String): DraftTransitionResult {
         val target = requestedStatus.trim().lowercase()
-        if (current.isUnreleased && target != "watchlist") {
+        if (current.effectiveIsUnreleased && target != "watchlist") {
             return DraftTransitionResult(
                 state = current.copy(status = "watchlist", progress = 0, watchCount = 0),
                 notice = releaseLockedNotice(current)
@@ -229,8 +337,9 @@ object SmartDraftReducer {
                 )
             )
             "watching", "reading" -> {
-                val cap = current.maxAvailable
+                val cap = current.effectiveMaxAvailable
                 val nextProgress = when {
+                    current.isMovie && !current.hasKnownMovieRuntime -> 0
                     current.progress <= 0 -> if (cap == 0) 0 else 1
                     current.status == "completed" && cap != null && cap > 1 && current.progress >= cap ->
                         (cap - 1).coerceAtLeast(1)
@@ -247,7 +356,7 @@ object SmartDraftReducer {
             }
             "completed", "done" -> {
                 if (current.isEffectivelyOngoing) {
-                    val caughtUpProg = current.maxAvailable?.takeIf { it > 0 } ?: current.progress.coerceAtLeast(1)
+                    val caughtUpProg = current.effectiveMaxAvailable?.takeIf { it > 0 } ?: current.progress.coerceAtLeast(1)
                     DraftTransitionResult(
                         state = current.copy(
                             status = "watching",
@@ -257,9 +366,12 @@ object SmartDraftReducer {
                         notice = "Ongoing — marked Caught Up in ${current.activeLabel}"
                     )
                 } else {
-                    val completeProg = current.knownTotal?.takeIf { it > 0 }
-                        ?: current.maxAvailable?.takeIf { it > 0 }
-                        ?: current.progress
+                    val completeProg = when {
+                        current.isMovie && !current.hasKnownMovieRuntime -> 0
+                        else -> current.effectiveKnownTotal?.takeIf { it > 0 }
+                            ?: current.effectiveMaxAvailable?.takeIf { it > 0 }
+                            ?: current.progress
+                    }
                     DraftTransitionResult(
                         state = current.copy(
                             status = "completed",
@@ -282,7 +394,7 @@ object SmartDraftReducer {
 
     fun ctaLabel(state: SmartDraftState, isEditing: Boolean): String {
         if (isEditing) return "Save Changes"
-        if (state.isUnreleased) return "Add to Plan"
+        if (state.effectiveIsUnreleased) return "Add to Plan"
         return when (state.status.lowercase()) {
             "watchlist" -> "Add to Plan"
             "completed" -> "Add as Completed"
@@ -318,6 +430,8 @@ fun SmartThreePillStatusBar(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val reducedMotion = rememberNovaReducedMotion()
+    val density = LocalDensity.current
     val pills = remember(draft.isReading) {
         listOf(
             "watchlist" to "Plan",
@@ -325,6 +439,23 @@ fun SmartThreePillStatusBar(
             "completed" to "Completed"
         )
     }
+    val selectedIndex = pills.indexOfFirst { (k, _) -> draft.status.equals(k, ignoreCase = true) }.coerceAtLeast(0)
+    val isCompletedActive = draft.status.equals("completed", ignoreCase = true)
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = if (reducedMotion) tween(NovaMotion.REDUCED_FADE_MS) else NovaMotion.pillSpring(),
+        label = "smart_pill_slide_index"
+    )
+    val capsuleFill by animateColorAsState(
+        targetValue = if (isCompletedActive) CompletedMint.copy(alpha = 0.16f) else ChampagneGoldSoft,
+        animationSpec = tween(if (reducedMotion) NovaMotion.REDUCED_FADE_MS else 180),
+        label = "smart_pill_capsule_fill"
+    )
+    val capsuleBorder by animateColorAsState(
+        targetValue = if (isCompletedActive) CompletedMint.copy(alpha = 0.55f) else ChampagneGold.copy(alpha = 0.62f),
+        animationSpec = tween(if (reducedMotion) NovaMotion.REDUCED_FADE_MS else 180),
+        label = "smart_pill_capsule_border"
+    )
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -336,64 +467,67 @@ fun SmartThreePillStatusBar(
             border = BorderStroke(1.dp, GlassBorder),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    .padding(4.dp)
             ) {
-                pills.forEach { (key, label) ->
-                    val selected = draft.status.equals(key, ignoreCase = true)
-                    val isLockedUpcoming = draft.isUnreleased && key != "watchlist"
-                    val isOngoingMutedComplete = draft.isEffectivelyOngoing && key == "completed"
-                    val bgColor by animateColorAsState(
-                        targetValue = when {
-                            selected && key == "completed" -> CompletedMint.copy(alpha = 0.16f)
-                            selected -> ChampagneGoldSoft
-                            else -> Color.Transparent
-                        },
-                        animationSpec = tween(180),
-                        label = "smart_pill_bg_$key"
-                    )
-                    val borderColor by animateColorAsState(
-                        targetValue = when {
-                            selected && key == "completed" -> CompletedMint.copy(alpha = 0.55f)
-                            selected -> ChampagneGold.copy(alpha = 0.62f)
-                            else -> Color.Transparent
-                        },
-                        animationSpec = tween(180),
-                        label = "smart_pill_border_$key"
-                    )
-                    val textColor = when {
-                        isLockedUpcoming -> TextTertiary.copy(alpha = 0.55f)
-                        isOngoingMutedComplete -> TextTertiary
-                        selected && key == "completed" -> CompletedMint
-                        selected -> ChampagneGold
-                        else -> TextSecondary
-                    }
+                val gapPx = with(density) { 4.dp.toPx() }
+                val segWidth = (maxWidth - 8.dp) / pills.size.toFloat()
+                val segWidthPx = with(density) { segWidth.toPx() }
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(bgColor)
-                            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-                            .clickable {
-                                if (isLockedUpcoming) {
-                                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                                } else {
-                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                Box(
+                    modifier = Modifier
+                        .width(segWidth)
+                        .height(48.dp)
+                        .graphicsLayer {
+                            translationX = animatedIndex * (segWidthPx + gapPx)
+                        }
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(capsuleFill)
+                        .border(1.dp, capsuleBorder, RoundedCornerShape(12.dp))
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    pills.forEach { (key, label) ->
+                        val selected = draft.status.equals(key, ignoreCase = true)
+                        val isLockedUpcoming = draft.isUnreleased && key != "watchlist"
+                        val isOngoingMutedComplete = draft.isEffectivelyOngoing && key == "completed"
+                        val textColor by animateColorAsState(
+                            targetValue = when {
+                                isLockedUpcoming -> TextTertiary.copy(alpha = 0.55f)
+                                isOngoingMutedComplete -> TextTertiary
+                                selected && key == "completed" -> CompletedMint
+                                selected -> ChampagneGold
+                                else -> TextSecondary
+                            },
+                            animationSpec = tween(if (reducedMotion) NovaMotion.REDUCED_FADE_MS else 180),
+                            label = "smart_pill_text_$key"
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    if (isLockedUpcoming) {
+                                        haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                    } else {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    }
+                                    onSelectStatus(key)
                                 }
-                                onSelectStatus(key)
-                            }
-                            .testTag("smart_status_pill_$key"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                .testTag("smart_status_pill_$key"),
+                            contentAlignment = Alignment.Center
                         ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
                             if (isLockedUpcoming) {
                                 Icon(
                                     imageVector = Icons.Rounded.Lock,
@@ -420,6 +554,7 @@ fun SmartThreePillStatusBar(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -684,16 +819,12 @@ fun SmartCompactStepper(
 @Composable
 fun SmartMovieRuntimeControl(
     watchedMinutes: Int,
-    runtimeMin: Int,
+    runtimeMin: Int?,
     isUnreleased: Boolean,
     releaseDate: String,
     onMinutesChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val safeRuntime = runtimeMin.coerceAtLeast(1)
-    val clamped = if (isUnreleased) 0 else watchedMinutes.coerceIn(0, safeRuntime)
-    val pct = ((clamped.toFloat() / safeRuntime.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
-    val isDone = !isUnreleased && clamped >= safeRuntime
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
@@ -725,6 +856,28 @@ fun SmartMovieRuntimeControl(
             }
             return@Column
         }
+
+        if (runtimeMin == null || runtimeMin <= 0) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = OnyxRaised,
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Runtime unavailable — use Plan / Watching / Completed pills above.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+            return@Column
+        }
+
+        val safeRuntime = runtimeMin.coerceAtLeast(1)
+        val clamped = watchedMinutes.coerceIn(0, safeRuntime)
+        val pct = ((clamped.toFloat() / safeRuntime.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
+        val isDone = clamped >= safeRuntime
 
         Row(
             modifier = Modifier.fillMaxWidth(),
