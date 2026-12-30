@@ -22,7 +22,7 @@ object BulkObsidianTokens {
 
     // Single restrained primary accent: muted champagne-ivory
     val AccentIvory = Color(0xFFD9C9A3)
-    val AccentIvorySoft = Color(0x21D9C9A3)      // ~13% subtle tonal fill
+    val AccentIvorySoft = Color(0x1AD9C9A3)      // ~10% subtle tonal fill (solid reserved for primary CTAs)
     val AccentIvoryMuted = Color(0xB8D9C9A3)     // ~72% secondary ivory ink
 
     // High-contrast quiet ink hierarchy

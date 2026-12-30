@@ -62,7 +62,8 @@ data class BulkCandidate(
     val summary: UnifiedMediaSummary,
     val mediaKind: SmartDraftMediaKind,
     val confidence: Float,
-    val year: String
+    val year: String,
+    val isUnverified: Boolean = false
 ) {
     val providerKey: String get() = "${summary.source}:${summary.providerId}"
 }
@@ -76,8 +77,11 @@ data class BulkSeasonOption(
     val episodeCount: Int?,
     val isOngoing: Boolean,
     val isUnreleased: Boolean,
-    val alreadyInVaultId: String? = null
-)
+    val alreadyInVaultId: String? = null,
+    val partNumber: Int? = null
+) {
+    val selectionKey: String get() = "${seasonNumber}_${partNumber ?: 1}"
+}
 
 data class BulkFranchiseLookupResult(
     val baseTitle: String,
@@ -278,17 +282,51 @@ data class BulkScanUiState(
  */
 object BulkBatchLogic {
     private val NON_MAIN_SEASON_REGEX = Regex(
-        """(?i)\b(?:ova|ona|special|recap|movie|film|prologue|epilogue|pilot|picture\s+drama|minis|chibi)\b"""
+        """(?i)\b(?:ova|ona|special|specials|recap|movie|film|prologue|epilogue|pilot|picture\s+drama|minis|chibi)\b"""
     )
     private val SPLIT_COUR_PART_REGEX = Regex(
-        """(?i)\b(?:part|cour)\s*[2-9]\b"""
+        """(?i)\b(?:part|cour)\s*([2-9])\b|\b(?:second|2nd)\s+(?:half|cour)\b|\bk[oō]hen\b|後編"""
     )
+    private val SEASON_BADGE_REGEX = Regex("""(?i)^S\d+(?:\s*P\d+)?$""")
     private val EXPLICIT_SEASON_NUM_REGEX = Regex(
         """(?i)\b(?:season|s\.?)\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b"""
     )
     private val ROMAN_SEASON_SUFFIX = Regex(
         """(?i)(?:\s|^)(ii|iii|iv|v|vi)\s*$"""
     )
+
+    /** Strict badge test — avoids false positives like `"Special".contains("S")`. */
+    fun isSeasonBadge(badge: String?): Boolean =
+        !badge.isNullOrBlank() && SEASON_BADGE_REGEX.matches(badge.trim())
+
+    /** Formats e.g. `S1`, `S2`, `S3`, or `S3 P2` consistently for Bulk-only season UI. */
+    fun formatSeasonPartLabel(seasonNumber: Int, partNumber: Int? = null): String =
+        if (partNumber != null && partNumber >= 2) "S$seasonNumber P$partNumber" else "S$seasonNumber"
+
+    /** True when a raw provider candidate lacks poster, release date, overview, counts, AND ratings/votes. */
+    fun isMetadataGhost(summary: UnifiedMediaSummary): Boolean {
+        val hasPoster = !summary.posterUrl.isNullOrBlank()
+        val hasDate = summary.releaseDate.trim().let { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val hasSynopsis = summary.synopsis.trim().let { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val hasVotes = (summary.voteCount ?: 0) > 0
+        val hasRating = (summary.publicRating ?: 0f) > 0f
+        val hasCounts = (summary.totalEpisodes ?: 0) > 0 || (summary.totalChapters ?: 0) > 0 || (summary.runtimeMin ?: 0) > 0
+        return !hasPoster && !hasDate && !hasSynopsis && !hasVotes && !hasRating && !hasCounts
+    }
+
+    /**
+     * Hides metadata-empty ghost entries whenever at least 1 real verified match exists.
+     * Only when ZERO real matches exist are ghosts kept, explicitly marked `isUnverified = true`.
+     */
+    fun filterGhostCandidates(candidates: List<BulkCandidate>): List<BulkCandidate> {
+        if (candidates.isEmpty()) return emptyList()
+        val verified = candidates.filterNot { isMetadataGhost(it.summary) }
+        return if (verified.isNotEmpty()) {
+            verified
+        } else {
+            candidates.map { it.copy(isUnverified = true) }
+        }
+    }
 
     fun applyBatchStatusOverride(
         items: List<BulkScannedItem>,
@@ -308,21 +346,54 @@ object BulkBatchLogic {
         committedDraftIds: Set<String>
     ): List<BulkScannedItem> = items.filterNot { it.id in committedDraftIds }
 
-    /** Rejects split-cour Part 2/Cour 2, Movies, OVAs, ONAs, Recaps, and Specials from numbered Season slots. */
+    /** Rejects TMDB season_number == 0 Specials, Movies, OVAs, ONAs, Recaps, and Specials from numbered Season slots. */
     fun isMainNumberedSeasonWork(summary: UnifiedMediaSummary): Boolean {
+        if (summary.seasonNumber == 0) return false
         val fmt = summary.providerFormat?.uppercase(Locale.ROOT).orEmpty()
         if (fmt in setOf("MOVIE", "OVA", "ONA", "SPECIAL", "MUSIC")) return false
         val t = summary.title
         if (NON_MAIN_SEASON_REGEX.containsMatchIn(t)) return false
-        if (SPLIT_COUR_PART_REGEX.containsMatchIn(t)) return false
         return true
     }
 
-    /** Extract explicit season number if present (e.g., "Season 2", "2nd Season", trailing "II"). */
+    /** Detects split-cour / second-half / Kouhen continuation markers (never maps them to a brand-new season number). */
+    fun extractExplicitPartNumber(summary: UnifiedMediaSummary): Int? {
+        val fromEngine = FranchiseSeasonEngine.extractPartNumberFromAny(
+            title = summary.title,
+            altTitles = buildList {
+                summary.englishTitle?.let(::add)
+                summary.romajiTitle?.let(::add)
+                addAll(summary.altTitles)
+            }
+        )
+        if (fromEngine != null && fromEngine >= 2) return fromEngine
+        val names = buildList {
+            add(summary.title)
+            summary.englishTitle?.let(::add)
+            summary.romajiTitle?.let(::add)
+            addAll(summary.altTitles)
+        }
+        for (n in names) {
+            val m = SPLIT_COUR_PART_REGEX.find(n) ?: continue
+            val digit = m.groupValues.getOrNull(1)?.toIntOrNull()
+            return digit?.takeIf { it >= 2 } ?: 2
+        }
+        return null
+    }
+
+    /** Extract explicit season number if present (delegating to read-only FranchiseSeasonEngine + altTitles, ignoring S0). */
     fun extractExplicitSeasonNumber(summary: UnifiedMediaSummary): Int? {
         if (!isMainNumberedSeasonWork(summary)) return null
+        if (summary.seasonNumber == 0) return null
         summary.seasonNumber?.takeIf { it in 1..40 }?.let { return it }
-        val names = listOfNotNull(summary.title, summary.englishTitle, summary.romajiTitle)
+        val alts = buildList {
+            summary.englishTitle?.let(::add)
+            summary.romajiTitle?.let(::add)
+            addAll(summary.altTitles)
+        }
+        val fromEngine = FranchiseSeasonEngine.extractSeasonNumberFromAny(summary.title, alts)
+        if (fromEngine != null && fromEngine in 1..40) return fromEngine
+        val names = listOf(summary.title) + alts
         for (n in names) {
             val m = EXPLICIT_SEASON_NUM_REGEX.find(n)
             if (m != null) {
@@ -343,9 +414,21 @@ object BulkBatchLogic {
         return null
     }
 
+    private fun sortableReleaseDate(raw: String): String {
+        val cleaned = raw.trim()
+        if (cleaned.isBlank() || cleaned.equals("null", ignoreCase = true)) return "9999-99-99"
+        return when {
+            cleaned.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) -> cleaned
+            cleaned.matches(Regex("^\\d{4}-\\d{2}$")) -> "$cleaned-28"
+            cleaned.matches(Regex("^\\d{4}$")) -> "$cleaned-12-31"
+            else -> cleaned.take(10).ifBlank { "9999-99-99" }
+        }
+    }
+
     /**
-     * Build clean, chronological single-select season options (S1, S2, S3…) strictly from real
-     * main-series entries — excluding split-cour Part 2, OVAs, ONAs, Recaps, Specials, and Movies.
+     * Build clean, chronological released-first season & split-cour options (S1, S2, S3, S3 P2…)
+     * mirroring `FranchiseTimelineResolver`'s ordering without modifying shared resolvers.
+     * Strictly locks to exact `preferredKind` (zero cross-kind bleed) and drops TMDB S0 Specials.
      */
     fun buildMainSeasonOptions(
         baseTitle: String,
@@ -359,6 +442,7 @@ object BulkBatchLogic {
 
         val matchingSeries = pool.filter { s ->
             if (!isMainNumberedSeasonWork(s)) return@filter false
+            if (isMetadataGhost(s)) return@filter false
             val resolvedType = ContentClassifierAndRuntimeResolver.resolveMediaType(
                 source = s.source,
                 rawType = s.mediaType,
@@ -367,7 +451,8 @@ object BulkBatchLogic {
                 fallbackMediaType = s.mediaType
             )
             val kind = resolveSmartDraftMediaKind(resolvedType, s.originCountry, s.genres, s.providerFormat)
-            if (kind != preferredKind && kind.coreMediaType != preferredKind.coreMediaType) return@filter false
+            // Strict exact kind match prevents K-Drama / Live-Action / Anime cross-kind bleed
+            if (kind != preferredKind) return@filter false
             val candHead = BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(s.title))
             val candFull = BulkTitleParser.compactSpacingKey(s.title)
             val engHead = s.englishTitle?.let { BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(it)) }.orEmpty()
@@ -378,43 +463,90 @@ object BulkBatchLogic {
 
         if (matchingSeries.isEmpty()) return emptyList()
 
-        val sorted = matchingSeries.sortedWith(
-            compareBy<UnifiedMediaSummary> { extractExplicitSeasonNumber(it) ?: 99 }
-                .thenBy { it.releaseDate.ifBlank { "9999" } }
+        fun isUpcomingSummary(s: UnifiedMediaSummary): Boolean = TrackingEngine.isUnreleased(
+            airingStatus = s.airingStatus,
+            isOngoing = s.isOngoing,
+            airedCount = null,
+            total = s.totalEpisodes,
+            releaseDate = s.releaseDate
         )
 
-        val assigned = LinkedHashMap<Int, BulkSeasonOption>()
-        var nextAutoNum = 1
-        for (s in sorted) {
-            val sNum = extractExplicitSeasonNumber(s) ?: nextAutoNum
-            if (sNum in assigned) continue
-            nextAutoNum = max(nextAutoNum, sNum + 1)
-            val year = s.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
-            val isUnrel = TrackingEngine.isUnreleased(
-                airingStatus = s.airingStatus,
-                isOngoing = s.isOngoing,
-                airedCount = null,
-                total = s.totalEpisodes,
-                releaseDate = s.releaseDate
+        // Released-first, strictly chronological comparator (fixes S1 dropping behind S2/S3!)
+        val sorted = matchingSeries.sortedWith(
+            compareBy<UnifiedMediaSummary>(
+                { if (isUpcomingSummary(it)) 1 else 0 },
+                { sortableReleaseDate(it.releaseDate) },
+                { if (it.providerFormat.equals("TV", ignoreCase = true)) 0 else 1 },
+                { extractExplicitSeasonNumber(it) ?: 99 },
+                { extractExplicitPartNumber(it) ?: 0 },
+                { it.providerId.toIntOrNull() ?: Int.MAX_VALUE }
             )
+        )
+
+        val assigned = LinkedHashMap<String, BulkSeasonOption>()
+        var currentSeason = 0
+        var currentPart = 1
+
+        for ((idx, s) in sorted.withIndex()) {
+            val explicitSeason = extractExplicitSeasonNumber(s)
+            val explicitPart = extractExplicitPartNumber(s)
+            val (sNum, pNum) = when {
+                idx == 0 -> {
+                    val base = explicitSeason ?: 1
+                    val pt = explicitPart ?: 1
+                    currentSeason = base
+                    currentPart = pt
+                    base to pt
+                }
+                explicitPart != null && explicitPart >= 2 && (explicitSeason == null || explicitSeason == currentSeason) -> {
+                    val resolvedPt = if (explicitPart > currentPart) explicitPart else currentPart + 1
+                    currentPart = resolvedPt
+                    currentSeason to resolvedPt
+                }
+                explicitSeason != null && explicitSeason == currentSeason -> {
+                    val nextPt = currentPart + 1
+                    currentPart = nextPt
+                    currentSeason to nextPt
+                }
+                explicitSeason != null && explicitSeason > currentSeason -> {
+                    currentSeason = explicitSeason
+                    currentPart = explicitPart ?: 1
+                    currentSeason to currentPart
+                }
+                else -> {
+                    currentSeason += 1
+                    currentPart = 1
+                    currentSeason to 1
+                }
+            }
+
+            val dedupeKey = "${sNum}_${pNum}"
+            if (dedupeKey in assigned) continue
+
+            val year = s.releaseDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }.orEmpty()
+            val isUnrel = isUpcomingSummary(s)
             val vaultHit = activeItems.firstOrNull { v ->
                 (v.source.equals(s.source, true) && v.providerId == s.providerId && v.mediaType == preferredKind.coreMediaType) ||
-                    (BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(v.title)) == headCompact &&
+                    (pNum == 1 && BulkTitleParser.compactSpacingKey(BulkTitleParser.extractCoreFranchiseHead(v.title)) == headCompact &&
                         v.season == sNum && v.mediaType == preferredKind.coreMediaType)
             }
-            assigned[sNum] = BulkSeasonOption(
+            val effectivePart = pNum.takeIf { it >= 2 }
+            assigned[dedupeKey] = BulkSeasonOption(
                 seasonNumber = sNum,
-                label = "S$sNum",
+                label = formatSeasonPartLabel(sNum, effectivePart),
                 summary = s.copy(mediaType = preferredKind.coreMediaType, seasonNumber = sNum),
                 mediaKind = preferredKind,
                 year = year,
                 episodeCount = s.totalEpisodes?.takeIf { it > 0 },
                 isOngoing = s.isOngoing && !isUnrel,
                 isUnreleased = isUnrel,
-                alreadyInVaultId = vaultHit?.id
+                alreadyInVaultId = vaultHit?.id,
+                partNumber = effectivePart
             )
         }
-        return assigned.values.sortedBy { it.seasonNumber }
+        return assigned.values.sortedWith(
+            compareBy<BulkSeasonOption>({ it.seasonNumber }, { it.partNumber ?: 1 })
+        )
     }
 }
 
@@ -842,10 +974,30 @@ class BulkImportScanner(
                     progress = 0,
                     volume = if (idx == 0 && candidate.mediaKind.isReading) baseItem.volume else 0
                 )
-                // Strictly derive season number from the NEW candidate — never carry over stale S2 from old match!
-                val seasonNum = BulkBatchLogic.extractExplicitSeasonNumber(candidate.summary) ?: 1
+                // Derive season + part strictly from the NEW candidate (resolves via Bulk chronological helper when available)
+                val poolForSeason = (listOf(candidate.summary) + baseItem.candidates.map { it.summary })
+                val resolvedOpt = if (candidate.mediaKind != SmartDraftMediaKind.MOVIE && !candidate.mediaKind.isReading) {
+                    val core = BulkTitleParser.extractCoreFranchiseHead(candidate.summary.title).ifBlank { baseItem.cleanTitle }
+                    BulkBatchLogic.buildMainSeasonOptions(
+                        baseTitle = core,
+                        pool = poolForSeason,
+                        preferredKind = candidate.mediaKind,
+                        activeItems = activeItems
+                    ).firstOrNull {
+                        it.summary.source.equals(candidate.summary.source, true) &&
+                            it.summary.providerId == candidate.summary.providerId
+                    }
+                } else null
+                val seasonNum = resolvedOpt?.seasonNumber
+                    ?: BulkBatchLogic.extractExplicitSeasonNumber(candidate.summary)
+                    ?: 1
+                val partNum = resolvedOpt?.partNumber
+                    ?: BulkBatchLogic.extractExplicitPartNumber(candidate.summary)
+                val seasonBadge = if (seasonNum > 1 || (partNum != null && partNum >= 2)) {
+                    BulkBatchLogic.formatSeasonPartLabel(seasonNum, partNum)
+                } else null
                 val cleanHintBadge = baseItem.hintBadge
-                    ?.takeIf { idx == 0 && !it.contains("S", ignoreCase = false) && !it.contains("Season", ignoreCase = true) }
+                    ?.takeIf { idx == 0 && !BulkBatchLogic.isSeasonBadge(it) && !it.contains("Season", ignoreCase = true) }
                 baseItem.copy(
                     id = if (idx == 0) baseItem.id else "${baseItem.id}:sw_${candidate.summary.providerId}_${candidate.mediaKind.name.lowercase()}",
                     cleanTitle = if (idx == 0) baseItem.cleanTitle else candidate.summary.title,
@@ -861,7 +1013,7 @@ class BulkImportScanner(
                     progress = cleanDraft.progress,
                     volume = cleanDraft.volume,
                     selectedSeasons = listOf(seasonNum),
-                    hintBadge = if (seasonNum > 1) "S$seasonNum" else cleanHintBadge,
+                    hintBadge = seasonBadge ?: cleanHintBadge,
                     selected = !isAlreadyInVault && !cleanDraft.effectiveIsUnreleased
                 )
             }
@@ -1000,7 +1152,11 @@ class BulkImportScanner(
             if (srcIdx < 0) return@update cur
             val src = cur.items[srcIdx]
             val baseId = src.id.substringBefore(":s")
-            val newId = "$baseId:s${option.seasonNumber}"
+            val newId = if (option.partNumber != null && option.partNumber >= 2) {
+                "$baseId:s${option.seasonNumber}p${option.partNumber}"
+            } else {
+                "$baseId:s${option.seasonNumber}"
+            }
             if (cur.items.any { it.id == newId }) return@update cur
             val vaultMatch = activeItems.firstOrNull { v ->
                 v.source.equals(option.summary.source, true) &&
@@ -1014,19 +1170,23 @@ class BulkImportScanner(
                 confidence = 0.96f,
                 year = option.year
             )
+            // Inherit valid alternate matches (starting with the chosen sibling) rather than a dead 1-item list
+            val inheritedCandidates = (listOf(cand) + src.candidates.filterNot {
+                it.providerKey == cand.providerKey && it.mediaKind == cand.mediaKind
+            }).take(MAX_CANDIDATES)
             val newItem = BulkScannedItem(
                 id = newId,
                 rawLine = src.rawLine,
                 cleanTitle = option.summary.title,
                 bucket = if (isAlready) BulkMatchBucket.ALREADY_ADDED else BulkMatchBucket.AUTO_MATCHED,
                 selectedCandidate = cand,
-                candidates = listOf(cand),
+                candidates = inheritedCandidates,
                 mediaKind = option.mediaKind,
                 status = "watchlist",
                 progress = 0,
                 volume = 0,
                 selectedSeasons = listOf(option.seasonNumber),
-                hintBadge = "S${option.seasonNumber}",
+                hintBadge = option.label,
                 alreadyInVaultItemId = vaultMatch?.id,
                 selected = !isAlready && !option.isUnreleased
             )
@@ -1335,6 +1495,12 @@ class BulkImportScanner(
                     releaseDate = c.releaseDate,
                     seasonCount = c.seasonCount,
                     collectionName = c.collectionName,
+                    genres = c.genres,
+                    altTitles = c.altTitles,
+                    englishTitle = c.englishTitle,
+                    romajiTitle = c.romajiTitle,
+                    seasonNumber = c.seasonNumber,
+                    nextAiringEp = c.nextAiringEp,
                     relationHints = c.relationKeys.mapNotNull { raw ->
                         val parts = raw.split('|')
                         if (parts.size < 3) null else com.example.data.remote.UnifiedRelationHint(
@@ -1348,14 +1514,15 @@ class BulkImportScanner(
                 val kind = resolveSmartDraftMediaKind(
                     mediaType = c.mediaType,
                     originCountry = c.originCountry,
-                    genres = emptyList(),
+                    genres = c.genres,
                     providerFormat = c.providerFormat
                 )
                 BulkCandidate(
                     summary = summary,
                     mediaKind = kind,
                     confidence = c.confidence,
-                    year = c.year
+                    year = c.year,
+                    isUnverified = c.isUnverified
                 )
             }
             val selected = candidates.firstOrNull { it.providerKey == snap.selectedProviderKey }
@@ -1446,7 +1613,14 @@ class BulkImportScanner(
                         relationKeys = c.summary.relationHints.take(12).map { h ->
                             "${h.targetSource}|${h.targetProviderId}|${h.relationType}|${h.targetFormat.orEmpty()}"
                         },
-                        collectionName = c.summary.collectionName
+                        collectionName = c.summary.collectionName,
+                        genres = c.summary.genres,
+                        altTitles = c.summary.altTitles.take(12),
+                        englishTitle = c.summary.englishTitle,
+                        romajiTitle = c.summary.romajiTitle,
+                        seasonNumber = c.summary.seasonNumber,
+                        nextAiringEp = c.summary.nextAiringEp,
+                        isUnverified = c.isUnverified
                     )
                 }
             )
@@ -1625,9 +1799,13 @@ class BulkImportScanner(
             )
         } else ranked.first()
 
-        val orderedCandidates = (listOf(winning) + ranked.filterNot {
+        // Deduplicate switch candidates: keep winner first, prefer alternate formats/franchises over duplicate same-kind noise
+        val alternateMatches = ranked.filterNot {
             it.providerKey == winning.providerKey && it.mediaKind == winning.mediaKind
-        }).take(MAX_CANDIDATES)
+        }
+        val orderedCandidates = BulkBatchLogic.filterGhostCandidates(
+            (listOf(winning) + alternateMatches)
+        ).take(MAX_CANDIDATES)
 
         val vaultMatch = CanonicalMediaMatcher.findExactTypeMatch(
             activeItems = cachedVaultSnapshot,
@@ -1772,9 +1950,13 @@ class BulkImportScanner(
                 )
             }
         }
-        return deduped.values
-            .sortedWith(compareByDescending<BulkCandidate> { it.confidence }.thenByDescending { it.summary.popularity ?: 0.0 })
-            .take(limit)
+        val sorted = deduped.values
+            .sortedWith(
+                compareByDescending<BulkCandidate> { !BulkBatchLogic.isMetadataGhost(it.summary) }
+                    .thenByDescending { it.confidence }
+                    .thenByDescending { it.summary.popularity ?: 0.0 }
+            )
+        return BulkBatchLogic.filterGhostCandidates(sorted).take(limit)
     }
 
     private fun scoreNormalizedPair(

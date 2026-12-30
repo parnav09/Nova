@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import com.example.ui.design.NovaMotion
 import com.example.ui.design.rememberNovaReducedMotion
@@ -80,7 +82,6 @@ import com.example.ui.components.SmartThreePillStatusBar
 import com.example.ui.components.releaseChipTone
 import com.example.ui.design.BulkObsidianTokens
 import com.example.ui.design.NovaPosterImage
-import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OutfitFontFamily
@@ -122,6 +123,7 @@ fun BulkItemDraftSheet(
     var progress by remember(item.id) { mutableIntStateOf(item.progress) }
     var volume by remember(item.id) { mutableIntStateOf(item.volume) }
     var selectedSeason by remember(item.id) { mutableIntStateOf(item.selectedSeasons.firstOrNull() ?: 1) }
+    var selectedPart by remember(item.id) { mutableStateOf<Int?>(null) }
     var activeAlreadyInVaultId by remember(item.id) { mutableStateOf(item.alreadyInVaultItemId) }
     var noticeText by remember(item.id) { mutableStateOf<String?>(null) }
 
@@ -172,9 +174,16 @@ fun BulkItemDraftSheet(
     }
     val countsByKind = franchiseResult?.countByKind.orEmpty()
     val seasonOptions = franchiseResult?.seasonOptions.orEmpty()
-    val currentSeasonOption = seasonOptions.firstOrNull { it.seasonNumber == selectedSeason }
+    val currentSeasonOption = seasonOptions.firstOrNull {
+        it.seasonNumber == selectedSeason && it.partNumber == selectedPart
+    } ?: seasonOptions.firstOrNull { it.seasonNumber == selectedSeason }
 
-    fun applyCandidateReset(cand: BulkCandidate, seasonNum: Int? = null, vaultId: String? = null) {
+    fun applyCandidateReset(
+        cand: BulkCandidate,
+        seasonNum: Int? = null,
+        partNum: Int? = null,
+        vaultId: String? = null
+    ) {
         activeCandidate = cand
         activeAlreadyInVaultId = vaultId
         val fresh = buildSmartDraftStateFor(
@@ -187,10 +196,12 @@ fun BulkItemDraftSheet(
         status = fresh.status
         progress = fresh.progress
         volume = 0
-        if (seasonNum != null) selectedSeason = seasonNum
-        noticeText = if (fresh.effectiveIsUnreleased) {
-            "Upcoming — locked to Plan"
-        } else null
+        if (seasonNum != null) {
+            selectedSeason = seasonNum
+            selectedPart = partNum
+        }
+        // SmartThreePillStatusBar already renders the single authoritative "Upcoming (...) · locked to Plan" line.
+        noticeText = null
     }
 
     Box(
@@ -205,7 +216,10 @@ fun BulkItemDraftSheet(
             .testTag("bulk_item_draft_scrim"),
         contentAlignment = Alignment.BottomCenter
     ) {
-        SpatialGlassSurface(
+        Surface(
+            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+            color = BulkObsidianTokens.SurfaceElevated,
+            border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(
@@ -213,9 +227,8 @@ fun BulkItemDraftSheet(
                     indication = null,
                     onClick = {}
                 )
-                .navigationBarsPadding(),
-            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-            isSheetLayer = true
+                .navigationBarsPadding()
+                .imePadding()
         ) {
             Column(
                 modifier = Modifier
@@ -231,7 +244,7 @@ fun BulkItemDraftSheet(
                             .width(36.dp)
                             .height(4.dp)
                             .clip(CircleShape)
-                            .background(Color(0x38FFFFFF))
+                            .background(BulkObsidianTokens.BorderHairline)
                     )
                 }
 
@@ -290,6 +303,9 @@ fun BulkItemDraftSheet(
                                 if (chipLabel.isNotBlank()) {
                                     SmartDraftStatusChip(label = chipLabel, tone = BulkObsidianTokens.StatusSlate.takeIf { currentDraft.effectiveIsUnreleased } ?: BulkObsidianTokens.StatusSage.takeIf { chipLabel.equals("Finished", true) || chipLabel.equals("Completed", true) } ?: BulkObsidianTokens.StatusLinen)
                                 }
+                                if (activeCandidate?.isUnverified == true) {
+                                    SmartDraftStatusChip(label = "Unverified", tone = BulkObsidianTokens.StatusRosewood)
+                                }
                                 if (activeAlreadyInVaultId != null) {
                                     SmartDraftStatusChip(label = "In Vault", tone = BulkObsidianTokens.StatusSage)
                                 }
@@ -301,12 +317,14 @@ fun BulkItemDraftSheet(
                     }
                 }
 
-                // Real cross-media franchise filter/switcher (`All` + primary type always visible first!)
+                // Real cross-media franchise filter/switcher (`All` + primary type always visible first, trailing fade cue)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 24.dp),
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -392,6 +410,18 @@ fun BulkItemDraftSheet(
                                 }
                             }
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(26.dp)
+                            .height(48.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(Color.Transparent, BulkObsidianTokens.SurfaceElevated)
+                                )
+                            )
+                    )
                     }
 
                     if (franchiseLoading) {
@@ -527,7 +557,7 @@ fun BulkItemDraftSheet(
                                         maxValue = currentDraft.effectiveMaxAvailable,
                                         unitSuffix = "ep",
                                         subtitle = when {
-                                            b.isUnreleased -> "Upcoming · locked to Plan"
+                                            b.isUnreleased -> null
                                             currentDraft.isCaughtUp -> "Caught up with latest aired episode"
                                             else -> null
                                         },
@@ -543,7 +573,7 @@ fun BulkItemDraftSheet(
                                 }
                             }
 
-                            if (!noticeText.isNullOrBlank()) {
+                            if (!currentDraft.effectiveIsUnreleased && !noticeText.isNullOrBlank()) {
                                 Text(
                                     text = noticeText!!,
                                     color = BulkObsidianTokens.AccentIvory,
@@ -601,7 +631,7 @@ fun BulkItemDraftSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             seasonOptions.forEach { opt ->
-                                val isActive = opt.seasonNumber == selectedSeason
+                                val isActive = opt.seasonNumber == selectedSeason && opt.partNumber == selectedPart
                                 val isLocked = opt.isUnreleased
                                 val isAlready = opt.alreadyInVaultId != null
                                 Surface(
@@ -615,6 +645,7 @@ fun BulkItemDraftSheet(
                                                 year = opt.year
                                             ),
                                             seasonNum = opt.seasonNumber,
+                                            partNum = opt.partNumber,
                                             vaultId = opt.alreadyInVaultId
                                         )
                                     },
@@ -635,7 +666,7 @@ fun BulkItemDraftSheet(
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
                                         .alpha(if (isLocked && !isActive) 0.72f else 1f)
-                                        .testTag("bulk_season_radio_${opt.seasonNumber}")
+                                        .testTag("bulk_season_radio_${opt.selectionKey}")
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 13.dp),
@@ -668,7 +699,12 @@ fun BulkItemDraftSheet(
                         }
 
                         val otherSeason = seasonOptions.firstOrNull {
-                            it.seasonNumber != selectedSeason && it.alreadyInVaultId == null
+                            (it.seasonNumber != selectedSeason || it.partNumber != selectedPart) &&
+                                it.alreadyInVaultId == null &&
+                                !it.isUnreleased
+                        } ?: seasonOptions.firstOrNull {
+                            (it.seasonNumber != selectedSeason || it.partNumber != selectedPart) &&
+                                it.alreadyInVaultId == null
                         }
                         if (otherSeason != null) {
                             Surface(

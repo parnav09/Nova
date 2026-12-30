@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,7 +62,6 @@ import com.example.ui.components.SmartDraftStatusChip
 import com.example.ui.components.releaseChipTone
 import com.example.ui.design.BulkObsidianTokens
 import com.example.ui.design.NovaPosterImage
-import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OutfitFontFamily
@@ -130,7 +130,10 @@ fun BulkSwitchMatchSheet(
             .testTag("bulk_switch_match_scrim"),
         contentAlignment = Alignment.BottomCenter
     ) {
-        SpatialGlassSurface(
+        Surface(
+            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+            color = BulkObsidianTokens.SurfaceElevated,
+            border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(
@@ -138,9 +141,8 @@ fun BulkSwitchMatchSheet(
                     indication = null,
                     onClick = {}
                 )
-                .navigationBarsPadding(),
-            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-            isSheetLayer = true
+                .navigationBarsPadding()
+                .imePadding()
         ) {
             Column(
                 modifier = Modifier
@@ -155,7 +157,7 @@ fun BulkSwitchMatchSheet(
                             .width(36.dp)
                             .height(4.dp)
                             .clip(CircleShape)
-                            .background(Color(0x38FFFFFF))
+                            .background(BulkObsidianTokens.BorderHairline)
                     )
                 }
 
@@ -224,7 +226,10 @@ fun BulkSwitchMatchSheet(
                                 isOngoing = cand.summary.isOngoing,
                                 isUnreleased = isUpcoming
                             )
-                            val seasonTag = BulkBatchLogic.extractExplicitSeasonNumber(cand.summary)?.let { "S$it" }
+                            val explicitPart = BulkBatchLogic.extractExplicitPartNumber(cand.summary)
+                            val seasonTag = BulkBatchLogic.extractExplicitSeasonNumber(cand.summary)?.let { sNum ->
+                                BulkBatchLogic.formatSeasonPartLabel(sNum, explicitPart)
+                            } ?: explicitPart?.let { "P$it" }
                             val countText = when {
                                 cand.mediaKind == SmartDraftMediaKind.MOVIE && cand.summary.runtimeMin != null && cand.summary.runtimeMin > 0 ->
                                     "${cand.summary.runtimeMin}m"
@@ -395,6 +400,8 @@ fun BulkSwitchMatchSheet(
                                         }
                                         if (isInVault) {
                                             SmartDraftStatusChip(label = "In Vault", tone = BulkObsidianTokens.StatusSage)
+                                        } else if (cand.isUnverified) {
+                                            SmartDraftStatusChip(label = "Unverified", tone = BulkObsidianTokens.StatusRosewood)
                                         } else if (chipLabel.isNotBlank()) {
                                             SmartDraftStatusChip(label = chipLabel, tone = mutedChipTone)
                                         }

@@ -43,7 +43,14 @@ object BulkImportDraftStore {
         val seasonCount: Int?,
         val confidence: Float,
         val relationKeys: List<String> = emptyList(),
-        val collectionName: String? = null
+        val collectionName: String? = null,
+        val genres: List<String> = emptyList(),
+        val altTitles: List<String> = emptyList(),
+        val englishTitle: String? = null,
+        val romajiTitle: String? = null,
+        val seasonNumber: Int? = null,
+        val nextAiringEp: Int? = null,
+        val isUnverified: Boolean = false
     )
 
     data class SlimDraftItemSnapshot(
@@ -225,6 +232,27 @@ object BulkImportDraftStore {
                                 if (!c.collectionName.isNullOrBlank()) {
                                     put("collectionName", c.collectionName)
                                 }
+                                if (c.genres.isNotEmpty()) {
+                                    put("genres", JSONArray().apply { c.genres.forEach { put(it) } })
+                                }
+                                if (c.altTitles.isNotEmpty()) {
+                                    put("altTitles", JSONArray().apply { c.altTitles.forEach { put(it) } })
+                                }
+                                if (!c.englishTitle.isNullOrBlank()) {
+                                    put("englishTitle", c.englishTitle)
+                                }
+                                if (!c.romajiTitle.isNullOrBlank()) {
+                                    put("romajiTitle", c.romajiTitle)
+                                }
+                                if (c.seasonNumber != null && c.seasonNumber > 0) {
+                                    put("seasonNumber", c.seasonNumber)
+                                }
+                                if (c.nextAiringEp != null && c.nextAiringEp > 0) {
+                                    put("nextAiringEp", c.nextAiringEp)
+                                }
+                                if (c.isUnverified) {
+                                    put("isUnverified", true)
+                                }
                             })
                         }
                     })
@@ -271,7 +299,18 @@ object BulkImportDraftStore {
                         relationKeys = c.optJSONArray("relationKeys")?.let { arr ->
                             List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
                         }.orEmpty(),
-                        collectionName = c.optString("collectionName").takeIf { it.isNotBlank() && it != "null" }
+                        collectionName = c.optString("collectionName").takeIf { it.isNotBlank() && it != "null" },
+                        genres = c.optJSONArray("genres")?.let { arr ->
+                            List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
+                        }.orEmpty(),
+                        altTitles = c.optJSONArray("altTitles")?.let { arr ->
+                            List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
+                        }.orEmpty(),
+                        englishTitle = c.optString("englishTitle").takeIf { it.isNotBlank() && it != "null" },
+                        romajiTitle = c.optString("romajiTitle").takeIf { it.isNotBlank() && it != "null" },
+                        seasonNumber = c.optInt("seasonNumber", -1).takeIf { it > 0 && !c.isNull("seasonNumber") },
+                        nextAiringEp = c.optInt("nextAiringEp", -1).takeIf { it > 0 && !c.isNull("nextAiringEp") },
+                        isUnverified = c.optBoolean("isUnverified", false)
                     )
                 }
                 items += SlimDraftItemSnapshot(

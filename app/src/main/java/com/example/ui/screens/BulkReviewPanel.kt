@@ -72,6 +72,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -80,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.BulkBatchLogic
 import com.example.domain.BulkCommitBanner
 import com.example.domain.BulkContentCategory
 import com.example.domain.BulkContentRuleState
@@ -138,6 +140,8 @@ fun BulkReviewPanel(
     onDismissDeltaToast: (() -> Unit)? = null,
     blueprintCatalog: StoryBlueprintCatalog? = null,
     onToggleStackSelected: ((Set<String>) -> Unit)? = null,
+    onRequestOpenRules: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onRequestOpenFranchiseDrawer: ((String, BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -279,12 +283,13 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Primary Tabs (All · Shows · Movies · Manga · Manhwa · Needs Check · Already Added)
+            // Primary Tabs (All · Shows · Movies · Manga · Manhwa · Needs Check · Already Added) with subtle right-edge fade
+            Box(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp),
+                    .padding(start = 20.dp, end = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 BulkReviewTab.entries.forEach { tab ->
@@ -299,7 +304,7 @@ fun BulkReviewPanel(
                             }
                         },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (selected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
+                        color = if (selected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceElevated,
                         border = BorderStroke(
                             1.dp,
                             when {
@@ -338,6 +343,18 @@ fun BulkReviewPanel(
                         }
                     }
                 }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(28.dp)
+                    .height(48.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, BulkObsidianTokens.CanvasVoid)
+                        )
+                    )
+            )
             }
 
             // Secondary Shows sub-chips row (All · Live-Action · Anime · K-Drama)
@@ -397,80 +414,126 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Quiet Toolbar: Select All · Verified · Rules ▾ · Clear · List/Grid
-            Row(
+            // Non-clipping 2-row Split Toolbar (font-scale safe up to 1.3x+ with zero horizontal scroll clipping)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                // Row 1: Rules pill (left, ellipsizes safely) + List / Grid switcher (right, always visible)
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ToolbarPill(
-                        label = "Select All",
-                        textColor = BulkObsidianTokens.TextPrimary,
-                        borderColor = BulkObsidianTokens.BorderHairline,
-                        testTag = "bulk_select_all_tab",
-                        onClick = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            if (selectedTab == BulkReviewTab.SHOWS && onSelectAllInShows != null) {
-                                onSelectAllInShows(selectedTab, showsSubChip)
-                            } else {
-                                onSelectAllInTab(selectedTab)
-                            }
-                        }
-                    )
-                    ToolbarPill(
-                        label = "Verified",
-                        textColor = BulkObsidianTokens.StatusSage,
-                        borderColor = BulkObsidianTokens.StatusSage.copy(alpha = 0.28f),
-                        testTag = "bulk_select_verified_only",
-                        onClick = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            if (selectedTab == BulkReviewTab.SHOWS && onSelectVerifiedInShows != null) {
-                                onSelectVerifiedInShows(selectedTab, showsSubChip)
-                            } else {
-                                onSelectVerifiedOnly(selectedTab)
-                            }
-                        }
-                    )
                     Surface(
                         onClick = {
                             haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                            showRulesSheet = true
+                            if (onRequestOpenRules != null) {
+                                onRequestOpenRules(selectedTab, showsSubChip)
+                            } else {
+                                showRulesSheet = true
+                            }
                         },
                         shape = RoundedCornerShape(999.dp),
-                        color = BulkObsidianTokens.SurfaceSubtle,
+                        color = BulkObsidianTokens.SurfaceElevated,
                         border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .minimumInteractiveComponentSize()
                             .testTag("bulk_rules_button")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
                                 Icons.Rounded.Tune,
                                 contentDescription = "Content rules",
                                 tint = BulkObsidianTokens.AccentIvory,
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(14.dp)
                             )
                             Text(
                                 text = effectiveRuleState.buttonLabel(selectedTab, showsSubChip),
                                 color = BulkObsidianTokens.AccentIvory,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = {
+                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                viewMode = BulkViewMode.COMPACT_LIST
+                            },
+                            modifier = Modifier.testTag("bulk_view_list")
+                        ) {
+                            Icon(
+                                Icons.Rounded.ViewList,
+                                contentDescription = "Compact List view",
+                                tint = if (viewMode == BulkViewMode.COMPACT_LIST) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                viewMode = BulkViewMode.POSTER_GRID
+                            },
+                            modifier = Modifier.testTag("bulk_view_grid")
+                        ) {
+                            Icon(
+                                Icons.Rounded.GridView,
+                                contentDescription = "Poster Grid view",
+                                tint = if (viewMode == BulkViewMode.POSTER_GRID) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
+                            )
+                        }
+                    }
+                }
+
+                // Row 2: Selection pills (left) + Clear queue action (right, never pushed off-screen)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ToolbarPill(
+                            label = "Select All",
+                            textColor = BulkObsidianTokens.TextPrimary,
+                            borderColor = BulkObsidianTokens.BorderHairline,
+                            testTag = "bulk_select_all_tab",
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                if (selectedTab == BulkReviewTab.SHOWS && onSelectAllInShows != null) {
+                                    onSelectAllInShows(selectedTab, showsSubChip)
+                                } else {
+                                    onSelectAllInTab(selectedTab)
+                                }
+                            }
+                        )
+                        ToolbarPill(
+                            label = "Verified",
+                            textColor = BulkObsidianTokens.StatusSage,
+                            borderColor = BulkObsidianTokens.StatusSage.copy(alpha = 0.30f),
+                            testTag = "bulk_select_verified_only",
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                if (selectedTab == BulkReviewTab.SHOWS && onSelectVerifiedInShows != null) {
+                                    onSelectVerifiedInShows(selectedTab, showsSubChip)
+                                } else {
+                                    onSelectVerifiedOnly(selectedTab)
+                                }
+                            }
+                        )
                     }
                     if (onClearQueue != null && scanState.items.isNotEmpty()) {
                         ToolbarPill(
@@ -482,35 +545,6 @@ fun BulkReviewPanel(
                                 haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
                                 showClearConfirm = true
                             }
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    IconButton(
-                        onClick = {
-                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                            viewMode = BulkViewMode.COMPACT_LIST
-                        },
-                        modifier = Modifier.testTag("bulk_view_list")
-                    ) {
-                        Icon(
-                            Icons.Rounded.ViewList,
-                            contentDescription = "Compact List view",
-                            tint = if (viewMode == BulkViewMode.COMPACT_LIST) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                            viewMode = BulkViewMode.POSTER_GRID
-                        },
-                        modifier = Modifier.testTag("bulk_view_grid")
-                    ) {
-                        Icon(
-                            Icons.Rounded.GridView,
-                            contentDescription = "Poster Grid view",
-                            tint = if (viewMode == BulkViewMode.POSTER_GRID) BulkObsidianTokens.AccentIvory else BulkObsidianTokens.TextMuted
                         )
                     }
                 }
@@ -611,7 +645,13 @@ fun BulkReviewPanel(
                                             entry.eligibleIds.forEach(onToggleSelect)
                                         }
                                     },
-                                    onOpenDrawer = { activeDrawerFranchiseKey = entry.franchiseKey }
+                                    onOpenDrawer = {
+                                        if (onRequestOpenFranchiseDrawer != null) {
+                                            onRequestOpenFranchiseDrawer(entry.franchiseKey, selectedTab, showsSubChip)
+                                        } else {
+                                            activeDrawerFranchiseKey = entry.franchiseKey
+                                        }
+                                    }
                                 )
                                 is BulkStackEntry.Single -> {
                                     val item = entry.item
@@ -808,7 +848,7 @@ fun BulkReviewPanel(
         }
     }
 
-    if (showRulesSheet) {
+    if (onRequestOpenRules == null && showRulesSheet) {
         BulkContentRuleSheet(
             selectedTab = selectedTab,
             showsSubChip = showsSubChip,
@@ -831,7 +871,7 @@ fun BulkReviewPanel(
         )
     }
 
-    activeDrawerFranchiseKey?.let { fKey ->
+    if (onRequestOpenFranchiseDrawer == null) activeDrawerFranchiseKey?.let { fKey ->
         val liveItemsForTab = remember(scanState.items, selectedTab, showsSubChip, effectiveRuleState) {
             scanState.items.filter {
                 it.matchesTab(selectedTab, showsSubChip) &&
@@ -864,50 +904,74 @@ fun BulkReviewPanel(
         }
     }
 
-    if (showClearConfirm && onClearQueue != null) {
-        val count = scanState.items.size
-        AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
-            containerColor = BulkObsidianTokens.SurfaceElevated,
-            title = {
-                Text(
-                    text = "Clear Bulk Queue?",
-                    color = BulkObsidianTokens.TextPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = "Remove $count queued ${if (count == 1) "item" else "items"} from this draft? Items already saved in your Vault library will not be deleted.",
-                    color = BulkObsidianTokens.TextSecondary,
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showClearConfirm = false },
-                    modifier = Modifier.testTag("bulk_clear_cancel_button")
-                ) {
-                    Text("Cancel", color = BulkObsidianTokens.TextSecondary, fontWeight = FontWeight.Medium)
+        if (showClearConfirm && onClearQueue != null) {
+            val count = scanState.items.size
+            AlertDialog(
+                onDismissRequest = { showClearConfirm = false },
+                shape = RoundedCornerShape(22.dp),
+                containerColor = BulkObsidianTokens.SurfaceElevated,
+                tonalElevation = 0.dp,
+                title = {
+                    Text(
+                        text = "Clear Bulk Queue?",
+                        color = BulkObsidianTokens.TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Remove $count queued ${if (count == 1) "item" else "items"} from this draft? Items already saved in your Vault library will not be deleted.",
+                        color = BulkObsidianTokens.TextSecondary,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp
+                    )
+                },
+                dismissButton = {
+                    Surface(
+                        onClick = { showClearConfirm = false },
+                        shape = RoundedCornerShape(999.dp),
+                        color = BulkObsidianTokens.SurfaceSubtle,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("bulk_clear_cancel_button")
+                    ) {
+                        Text(
+                            "Cancel",
+                            color = BulkObsidianTokens.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
+                },
+                confirmButton = {
+                    Surface(
+                        onClick = {
+                            showClearConfirm = false
+                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                            onClearQueue()
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = BulkObsidianTokens.StatusRosewoodSoft,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.StatusRosewood.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("bulk_clear_confirm_button")
+                    ) {
+                        Text(
+                            "Clear Queue",
+                            color = BulkObsidianTokens.StatusRosewood,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                        )
+                    }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showClearConfirm = false
-                        haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                        onClearQueue()
-                    },
-                    modifier = Modifier.testTag("bulk_clear_confirm_button")
-                ) {
-                    Text("Clear Queue", color = BulkObsidianTokens.StatusRosewood, fontWeight = FontWeight.Bold)
-                }
-            }
-        )
+            )
+        }
     }
-}
 
 @Composable
 private fun ToolbarPill(
@@ -1115,13 +1179,13 @@ internal fun BulkCompactRow(
     Surface(
         onClick = { if (item.selectedCandidate != null && !isAlready) onOpenDraft() else onOpenSwitch() },
         shape = RoundedCornerShape(14.dp),
-        color = BulkObsidianTokens.SurfaceSubtle,
+        color = BulkObsidianTokens.SurfaceElevated,
         border = BorderStroke(
             1.dp,
             when {
                 item.selected && item.isSelectable -> BulkObsidianTokens.BorderActive
-                isCheck -> BulkObsidianTokens.StatusRosewood.copy(alpha = 0.35f)
-                else -> BulkObsidianTokens.BorderHairlineSubtle
+                isCheck -> BulkObsidianTokens.StatusRosewood.copy(alpha = 0.38f)
+                else -> BulkObsidianTokens.BorderHairline
             }
         ),
         modifier = Modifier
@@ -1205,11 +1269,15 @@ internal fun BulkCompactRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val seasonPartLabel = when {
+                        BulkBatchLogic.isSeasonBadge(item.hintBadge) -> item.hintBadge
+                        (item.selectedSeasons.firstOrNull() ?: 1) > 1 -> "S${item.selectedSeasons.first()}"
+                        else -> null
+                    }
                     val metaLine = listOfNotNull(
                         item.mediaKind.label,
                         item.selectedCandidate?.year?.takeIf { it.isNotBlank() },
-                        item.selectedSeasons.firstOrNull()?.takeIf { it > 1 || item.hintBadge?.contains("S") == true }
-                            ?.let { "S$it" }
+                        seasonPartLabel
                     ).joinToString(" · ")
                     Text(
                         text = metaLine,

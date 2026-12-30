@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,12 +88,15 @@ import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkCommitBanner
 import com.example.domain.BulkContentCategory
+import com.example.domain.BulkContentRules
 import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkReviewTab
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkSeasonOption
 import com.example.domain.BulkShowsSubChip
+import com.example.domain.BulkStackEngine
+import com.example.domain.BulkStackEntry
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.ContentClassifierAndRuntimeResolver
@@ -302,6 +306,10 @@ fun PlusBottomSheet(
     var selectedHubTab by remember(state, existingItem) { mutableStateOf(AddHubTab.SINGLE) }
     var bulkSwitchSheetItemId by remember(state) { mutableStateOf<String?>(null) }
     var bulkDraftSheetItemId by remember(state) { mutableStateOf<String?>(null) }
+    var bulkShowRulesSheet by remember(state) { mutableStateOf(false) }
+    var bulkRulesTabContext by remember(state) { mutableStateOf(BulkReviewTab.ALL to BulkShowsSubChip.ALL) }
+    var bulkDrawerFranchiseKey by remember(state) { mutableStateOf<String?>(null) }
+    var bulkDrawerTabContext by remember(state) { mutableStateOf(BulkReviewTab.ALL to BulkShowsSubChip.ALL) }
     var source by remember(state, existingItem) { mutableStateOf(initialSource) }
     var providerId by remember(state, existingItem) { mutableStateOf(existingItem?.providerId ?: prefill?.providerId ?: "") }
     var providerFormat by remember(state, existingItem) { mutableStateOf(initialFormat) }
@@ -1022,6 +1030,14 @@ fun PlusBottomSheet(
                             onDismissDeltaToast = onBulkDismissDeltaToast,
                             blueprintCatalog = bulkBlueprintCatalog,
                             onToggleStackSelected = onBulkToggleStackSelected,
+                            onRequestOpenRules = { tab, chip ->
+                                bulkRulesTabContext = tab to chip
+                                bulkShowRulesSheet = true
+                            },
+                            onRequestOpenFranchiseDrawer = { fKey, tab, chip ->
+                                bulkDrawerTabContext = tab to chip
+                                bulkDrawerFranchiseKey = fKey
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1964,13 +1980,116 @@ fun PlusBottomSheet(
             }
         }
 
-        // Full-screen Bulk modal overlays with smooth scrim fade + slide transitions
+        // Unified Single-Window Bulk Overlay Stack (deterministic z-order + LIFO BackHandler)
+        // Layer order: Rules (2) < FranchiseDrawer (3) < SwitchMatch (4A) < ItemDraft (4B) < MainActivity BulkPreviewOverlayHost (5)
+        val sheetReducedMotion = rememberNovaReducedMotion()
+
+        val liveDrawerStack: BulkStackEntry.Stacked? = remember(
+            bulkDrawerFranchiseKey,
+            bulkDrawerTabContext,
+            bulkScanState.items,
+            bulkScanState.contentRuleState,
+            bulkBlueprintCatalog
+        ) {
+            val fKey = bulkDrawerFranchiseKey ?: return@remember null
+            val (dTab, dChip) = bulkDrawerTabContext
+            val filtered = bulkScanState.items.filter {
+                it.matchesTab(dTab, dChip) &&
+                    BulkContentRules.matchesRules(it, bulkScanState.contentRuleState)
+            }
+            BulkStackEngine.groupItems(filtered, bulkBlueprintCatalog)
+                .filterIsInstance<BulkStackEntry.Stacked>()
+                .firstOrNull { it.franchiseKey == fKey }
+        }
+        LaunchedEffect(bulkDrawerFranchiseKey, liveDrawerStack) {
+            if (bulkDrawerFranchiseKey != null && liveDrawerStack == null) {
+                bulkDrawerFranchiseKey = null
+            }
+        }
+
         val activeSwitchItem = bulkSwitchSheetItemId?.let { id ->
             bulkScanState.items.firstOrNull { it.id == id }
         }
+        val activeDraftItem = bulkDraftSheetItemId?.let { id ->
+            bulkScanState.items.firstOrNull { it.id == id }
+        }
+        LaunchedEffect(bulkSwitchSheetItemId, activeSwitchItem) {
+            if (bulkSwitchSheetItemId != null && activeSwitchItem == null) {
+                bulkSwitchSheetItemId = null
+            }
+        }
+        LaunchedEffect(bulkDraftSheetItemId, activeDraftItem) {
+            if (bulkDraftSheetItemId != null && activeDraftItem == null) {
+                bulkDraftSheetItemId = null
+            }
+        }
+
+        // Single LIFO BackHandler strictly for active Bulk overlays (zero leak when hidden)
+        val anyBulkOverlayOpen = bulkShowRulesSheet || liveDrawerStack != null || activeSwitchItem != null || activeDraftItem != null
+        BackHandler(enabled = anyBulkOverlayOpen) {
+            when {
+                activeDraftItem != null -> bulkDraftSheetItemId = null
+                activeSwitchItem != null -> bulkSwitchSheetItemId = null
+                liveDrawerStack != null -> bulkDrawerFranchiseKey = null
+                bulkShowRulesSheet -> bulkShowRulesSheet = false
+            }
+        }
+
+        // Layer 2: Bulk Content Rules Sheet
+        AnimatedVisibility(
+            visible = bulkShowRulesSheet,
+            enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut)),
+            exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 150, easing = NovaMotion.EmphasizedEaseOut))
+        ) {
+            val (rTab, rChip) = bulkRulesTabContext
+            BulkContentRuleSheet(
+                selectedTab = rTab,
+                showsSubChip = rChip,
+                ruleState = bulkScanState.contentRuleState,
+                onToggleRule = { category, enabled ->
+                    onBulkToggleContentRule?.invoke(rTab, rChip, category, enabled)
+                },
+                onResetRules = {
+                    onBulkResetContentRules?.invoke(rTab, rChip)
+                },
+                onDismiss = { bulkShowRulesSheet = false }
+            )
+        }
+
+        // Layer 3: Bulk Franchise Drawer (refreshes live; sits BELOW SwitchMatch & ItemDraft!)
+        var lastDrawerStack by remember { mutableStateOf<BulkStackEntry.Stacked?>(null) }
+        if (liveDrawerStack != null) lastDrawerStack = liveDrawerStack
+        AnimatedVisibility(
+            visible = liveDrawerStack != null,
+            enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut)),
+            exit = fadeOut(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 150, easing = NovaMotion.EmphasizedEaseOut))
+        ) {
+            lastDrawerStack?.let { drawerStack ->
+                BulkFranchiseDrawer(
+                    stack = drawerStack,
+                    onToggleMemberSelect = onBulkToggleSelect,
+                    onToggleAllEligible = {
+                        if (onBulkToggleStackSelected != null) {
+                            onBulkToggleStackSelected(drawerStack.eligibleIds)
+                        } else {
+                            drawerStack.eligibleIds.forEach(onBulkToggleSelect)
+                        }
+                    },
+                    onOpenSwitchMatch = { member -> bulkSwitchSheetItemId = member.id },
+                    onOpenItemDraft = { member -> bulkDraftSheetItemId = member.id },
+                    onPreviewItem = onBulkPreviewSummary?.let { cb ->
+                        { member ->
+                            member.selectedCandidate?.summary?.let { summary -> cb(summary, null) }
+                        }
+                    },
+                    onDismiss = { bulkDrawerFranchiseKey = null }
+                )
+            }
+        }
+
+        // Layer 4A: Bulk Switch Match Sheet (strictly ABOVE Franchise Drawer!)
         var lastSwitchItem by remember { mutableStateOf<BulkScannedItem?>(null) }
         if (activeSwitchItem != null) lastSwitchItem = activeSwitchItem
-        val sheetReducedMotion = rememberNovaReducedMotion()
         AnimatedVisibility(
             visible = activeSwitchItem != null,
             enter = fadeIn(tween(if (sheetReducedMotion) NovaMotion.REDUCED_FADE_MS else 180, easing = NovaMotion.EmphasizedEaseOut)),
@@ -1991,9 +2110,7 @@ fun PlusBottomSheet(
             }
         }
 
-        val activeDraftItem = bulkDraftSheetItemId?.let { id ->
-            bulkScanState.items.firstOrNull { it.id == id }
-        }
+        // Layer 4B: Bulk Item Draft Sheet (explicit highest precedence above SwitchMatch & FranchiseDrawer!)
         var lastDraftItem by remember { mutableStateOf<BulkScannedItem?>(null) }
         if (activeDraftItem != null) lastDraftItem = activeDraftItem
         AnimatedVisibility(

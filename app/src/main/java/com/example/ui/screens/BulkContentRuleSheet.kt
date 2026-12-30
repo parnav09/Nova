@@ -2,14 +2,20 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -18,27 +24,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.domain.BulkContentCategory
 import com.example.domain.BulkContentRuleState
 import com.example.domain.BulkContentRules
@@ -53,7 +63,6 @@ import com.example.ui.theme.OutfitFontFamily
  * Context-aware dark-luxury obsidian content rules sheet strictly scoped to Bulk Import.
  * Displays ONLY toggles relevant to the active tab and Shows sub-chip.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BulkContentRuleSheet(
     selectedTab: BulkReviewTab,
@@ -66,37 +75,76 @@ fun BulkContentRuleSheet(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val options = BulkContentRules.optionsFor(selectedTab, showsSubChip)
     val contextTitle = BulkContentRules.contextLabel(selectedTab, showsSubChip)
     val mainOptions = options.filter { it.defaultEnabled }
     val extraOptions = options.filter { !it.defaultEnabled }
+    var dragOffsetY by remember(selectedTab, showsSubChip) { mutableFloatStateOf(0f) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = BulkObsidianTokens.SurfaceElevated,
-        scrimColor = BulkObsidianTokens.Scrim,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 10.dp, bottom = 6.dp)
-                    .width(36.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(BulkObsidianTokens.BorderHairline)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BulkObsidianTokens.Scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
             )
-        },
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+            .testTag("bulk_rules_sheet_scrim"),
+        contentAlignment = Alignment.BottomCenter
     ) {
-        Column(
+        Surface(
+            shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+            color = BulkObsidianTokens.SurfaceElevated,
+            border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
+                .offset { IntOffset(0, dragOffsetY.roundToInt().coerceAtLeast(0)) }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .imePadding()
+                .testTag("bulk_rules_sheet_surface")
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(top = 10.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(selectedTab, showsSubChip) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    if (dragOffsetY > 140f) {
+                                        onDismiss()
+                                    } else {
+                                        dragOffsetY = 0f
+                                    }
+                                },
+                                onDragCancel = { dragOffsetY = 0f },
+                                onVerticalDrag = { _, dragAmount ->
+                                    dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
+                                }
+                            )
+                        }
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(BulkObsidianTokens.BorderHairline)
+                    )
+                }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -181,6 +229,7 @@ fun BulkContentRuleSheet(
                                 onToggleRule(category, enabled)
                             }
                         )
+                    }
                     }
                 }
             }

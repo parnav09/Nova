@@ -1,10 +1,11 @@
 package com.example.ui.screens
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -29,27 +31,31 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkStackEntry
 import com.example.ui.components.SmartDraftStatusChip
@@ -354,7 +360,6 @@ fun BulkStackGridCard(
 /**
  * Isolated bottom franchise drawer for Bulk Import mirroring Home Watchlist's sheet ergonomics.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BulkFranchiseDrawer(
     stack: BulkStackEntry.Stacked,
@@ -368,127 +373,170 @@ fun BulkFranchiseDrawer(
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetContentShape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+    var dragOffsetY by remember(stack.franchiseKey) { mutableFloatStateOf(0f) }
 
-    BackHandler(onBack = onDismiss)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = BulkObsidianTokens.SurfaceElevated,
-        scrimColor = BulkObsidianTokens.Scrim,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 10.dp, bottom = 6.dp)
-                    .width(36.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(BulkObsidianTokens.BorderHairline)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BulkObsidianTokens.Scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
             )
-        },
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+            .testTag("bulk_franchise_drawer_scrim"),
+        contentAlignment = Alignment.BottomCenter
     ) {
-        Column(
+        Surface(
+            shape = sheetContentShape,
+            color = BulkObsidianTokens.SurfaceElevated,
+            border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
             modifier = Modifier
                 .fillMaxWidth()
+                .offset { IntOffset(0, dragOffsetY.roundToInt().coerceAtLeast(0)) }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .imePadding()
+                .testTag("bulk_franchise_drawer_sheet")
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(top = 10.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stack.franchiseTitle,
-                        fontFamily = OutfitFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp,
-                        color = BulkObsidianTokens.TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = buildString {
-                            append(stack.breakdownLabel)
-                            if (stack.upcomingCount > 0) append(" · Upcoming stays on Plan")
-                        },
-                        color = BulkObsidianTokens.TextMuted,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(stack.franchiseKey) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    if (dragOffsetY > 140f) {
+                                        onDismiss()
+                                    } else {
+                                        dragOffsetY = 0f
+                                    }
+                                },
+                                onDragCancel = { dragOffsetY = 0f },
+                                onVerticalDrag = { _, dragAmount ->
+                                    dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
+                                }
+                            )
+                        }
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(BulkObsidianTokens.BorderHairline)
                     )
                 }
-                if (stack.eligibleIds.isNotEmpty()) {
-                    Surface(
-                        onClick = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            onToggleAllEligible()
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        color = BulkObsidianTokens.SurfaceSubtle,
-                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("bulk_drawer_select_eligible")
-                    ) {
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (stack.isAllEligibleSelected) {
-                                "Clear (${stack.eligibleIds.size})"
-                            } else {
-                                "Select (${stack.eligibleIds.size})"
+                            text = stack.franchiseTitle,
+                            fontFamily = OutfitFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = BulkObsidianTokens.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = buildString {
+                                append(stack.breakdownLabel)
+                                if (stack.upcomingCount > 0) append(" · Upcoming stays on Plan")
                             },
-                            color = BulkObsidianTokens.AccentIvory,
+                            color = BulkObsidianTokens.TextMuted,
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (stack.eligibleIds.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                onToggleAllEligible()
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (stack.isAllEligibleSelected) BulkObsidianTokens.AccentIvorySoft else BulkObsidianTokens.SurfaceSubtle,
+                            border = BorderStroke(
+                                1.dp,
+                                if (stack.isAllEligibleSelected) BulkObsidianTokens.BorderActive else BulkObsidianTokens.BorderActiveSoft
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("bulk_drawer_select_eligible")
+                        ) {
+                            Text(
+                                text = if (stack.isAllEligibleSelected) {
+                                    "Clear (${stack.eligibleIds.size})"
+                                } else {
+                                    "Select (${stack.eligibleIds.size})"
+                                },
+                                color = BulkObsidianTokens.AccentIvory,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("bulk_franchise_drawer_close")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Close franchise stack",
+                            tint = BulkObsidianTokens.TextSecondary
                         )
                     }
                 }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("bulk_franchise_drawer_close")
-                ) {
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "Close franchise stack",
-                        tint = BulkObsidianTokens.TextSecondary
-                    )
-                }
-            }
 
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(stack.items, key = { it.id }) { member ->
-                    BulkCompactRow(
-                        item = member,
-                        onToggleSelect = {
-                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                            onToggleMemberSelect(member.id)
-                        },
-                        onOpenSwitch = {
-                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                            onOpenSwitchMatch(member)
-                        },
-                        onOpenDraft = {
-                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                            onOpenItemDraft(member)
-                        },
-                        onPreview = onPreviewItem?.let { cb ->
-                            {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(stack.items, key = { it.id }) { member ->
+                        BulkCompactRow(
+                            item = member,
+                            onToggleSelect = {
+                                haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                onToggleMemberSelect(member.id)
+                            },
+                            onOpenSwitch = {
                                 haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                cb(member)
+                                onOpenSwitchMatch(member)
+                            },
+                            onOpenDraft = {
+                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                onOpenItemDraft(member)
+                            },
+                            onPreview = onPreviewItem?.let { cb ->
+                                {
+                                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                    cb(member)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
