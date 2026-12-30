@@ -223,6 +223,8 @@ fun PlusBottomSheet(
     onBulkApplyBatchStatus: (String) -> Unit = {},
     onBulkCommitSelected: (Boolean) -> Unit = {},
     onBulkSwitchCandidate: (String, BulkCandidate) -> Unit = { _, _ -> },
+    onBulkApplySwitchSelections: (String, List<BulkCandidate>) -> Unit = { _, _ -> },
+    onBulkAddSwitchSelectionsNow: (String, List<BulkCandidate>) -> Unit = { _, _ -> },
     onBulkLoadFranchise: suspend (BulkScannedItem) -> BulkFranchiseLookupResult = { item ->
         BulkFranchiseLookupResult(
             baseTitle = item.cleanTitle,
@@ -949,9 +951,13 @@ fun PlusBottomSheet(
                                     }
                                 }
                             }
+                            val biasingTitles = remember(activeItems) {
+                                activeItems.map { it.title }.distinct().take(120)
+                            }
                             BulkImportInputPanel(
                                 scanState = bulkScanState,
                                 availableDraft = bulkAvailableDraft,
+                                biasingTitles = biasingTitles,
                                 onInputTextChange = onBulkInputTextChange,
                                 onAddVoiceChips = onBulkAddVoiceChips,
                                 onUpdateVoiceChip = onBulkUpdateVoiceChip,
@@ -993,6 +999,7 @@ fun PlusBottomSheet(
                                     item.selectedCandidate?.summary?.let { summary -> cb(summary, null) }
                                 }
                             },
+                            onClearQueue = onBulkClearAll,
                             onUndoCommit = onBulkUndoCommit,
                             onRedoCommit = onBulkRedoCommit,
                             onDismissBanner = onBulkDismissBanner,
@@ -1928,7 +1935,10 @@ fun PlusBottomSheet(
             lastSwitchItem?.let { swItem ->
                 BulkSwitchMatchSheet(
                     item = swItem,
+                    activeItems = activeItems,
                     onSelectCandidate = { cand -> onBulkSwitchCandidate(swItem.id, cand) },
+                    onApplySelections = { cands -> onBulkApplySwitchSelections(swItem.id, cands) },
+                    onAddSelectionsNow = { cands -> onBulkAddSwitchSelectionsNow(swItem.id, cands) },
                     onPreviewCandidate = onBulkPreviewSummary?.let { cb ->
                         { cand -> cb(cand.summary, swItem.id) }
                     },

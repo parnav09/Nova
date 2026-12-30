@@ -17,7 +17,8 @@ data class MangaDexReleaseInfo(
     val releasedChapters: Int?,
     val totalVolumes: Int?,
     val matchedTitle: String = "",
-    val mangaDexId: String = ""
+    val mangaDexId: String = "",
+    val status: String = "unknown"
 )
 
 /**
@@ -71,7 +72,8 @@ class MangaDexClient(
             releasedChapters = bestChapters,
             totalVolumes = bestVolumes,
             matchedTitle = match.title,
-            mangaDexId = match.id
+            mangaDexId = match.id,
+            status = match.status
         )
     }
 
@@ -98,7 +100,8 @@ class MangaDexClient(
     internal data class MangaCandidate(
         val id: String,
         val title: String,
-        val lastChapter: Int?
+        val lastChapter: Int?,
+        val status: String = "unknown"
     )
 
     private suspend fun findBestMangaMatch(
@@ -211,8 +214,16 @@ class MangaDexClient(
                 if (score >= MIN_TITLE_MATCH_SCORE && score > bestScore) {
                     val lastChRaw = attrs.optString("lastChapter", "").trim()
                     val lastCh = parsePlausibleChapterNumber(lastChRaw)
+                    val rawStatus = attrs.optString("status", "").trim().lowercase(Locale.ROOT)
+                    val normStatus = when (rawStatus) {
+                        "ongoing" -> "airing"
+                        "hiatus" -> "hiatus"
+                        "completed" -> "finished"
+                        "cancelled" -> "cancelled"
+                        else -> "unknown"
+                    }
                     bestScore = score
-                    best = MangaCandidate(id = id, title = primaryTitle, lastChapter = lastCh)
+                    best = MangaCandidate(id = id, title = primaryTitle, lastChapter = lastCh, status = normStatus)
                 }
             }
             best

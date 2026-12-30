@@ -16,6 +16,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +59,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -110,6 +114,7 @@ private enum class BulkViewMode { COMPACT_LIST, POSTER_GRID }
 /**
  * Full Phase 3 Bulk Review UI optimized for 100–300+ items with zero nested vertical scrolling.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkReviewPanel(
     scanState: BulkScanUiState,
@@ -126,6 +131,7 @@ fun BulkReviewPanel(
     onOpenSwitchMatch: (BulkScannedItem) -> Unit,
     onOpenItemDraft: (BulkScannedItem) -> Unit,
     onPreviewItem: ((BulkScannedItem) -> Unit)? = null,
+    onClearQueue: (() -> Unit)? = null,
     onUndoCommit: () -> Unit,
     onRedoCommit: () -> Unit,
     onDismissBanner: () -> Unit,
@@ -138,6 +144,7 @@ fun BulkReviewPanel(
 
     var selectedTab by remember { mutableStateOf(BulkReviewTab.ALL) }
     var viewMode by remember { mutableStateOf(BulkViewMode.COMPACT_LIST) }
+    var showClearConfirm by remember { mutableStateOf(false) }
     val listStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyListState>() }
     val gridStatesByTab = remember { mutableMapOf<BulkReviewTab, LazyGridState>() }
 
@@ -306,15 +313,21 @@ fun BulkReviewPanel(
                 }
             }
 
-            // Selection helpers + Compact List / Poster Grid toggle
+            // Selection helpers + Clear pill + Compact List / Poster Grid toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
                         onClick = {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
@@ -332,6 +345,7 @@ fun BulkReviewPanel(
                             color = TextPrimary,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         )
                     }
@@ -352,8 +366,32 @@ fun BulkReviewPanel(
                             color = CompletedMint,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                         )
+                    }
+                    if (onClearQueue != null && scanState.items.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                showClearConfirm = true
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(1.dp, DroppedSoftRed.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("bulk_clear_queue_button")
+                        ) {
+                            Text(
+                                text = "Clear",
+                                color = DroppedSoftRed,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
                     }
                 }
 
@@ -589,6 +627,50 @@ fun BulkReviewPanel(
                 }
             }
         }
+    }
+
+    if (showClearConfirm && onClearQueue != null) {
+        val count = scanState.items.size
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            containerColor = OnyxRaised,
+            title = {
+                Text(
+                    text = "Clear Bulk Queue?",
+                    color = PureWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Remove $count queued ${if (count == 1) "item" else "items"} from this draft? Items already saved in your Vault library will not be deleted.",
+                    color = TextSecondary,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearConfirm = false },
+                    modifier = Modifier.testTag("bulk_clear_cancel_button")
+                ) {
+                    Text("Cancel", color = TextSecondary, fontWeight = FontWeight.Medium)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                        onClearQueue()
+                    },
+                    modifier = Modifier.testTag("bulk_clear_confirm_button")
+                ) {
+                    Text("Clear Queue", color = DroppedSoftRed, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 }
 

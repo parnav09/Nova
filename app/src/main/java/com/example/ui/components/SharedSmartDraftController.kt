@@ -672,12 +672,14 @@ fun SmartCompactStepper(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 text = label,
                 color = if (enabled) TextPrimary else TextTertiary,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
@@ -720,7 +722,7 @@ fun SmartCompactStepper(
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(enabled = enabled) { showKeypad = true }
-                        .padding(horizontal = 8.dp)
+                        .padding(horizontal = 6.dp)
                         .testTag("${testTagPrefix}_value"),
                     contentAlignment = Alignment.Center
                 ) {
@@ -729,6 +731,8 @@ fun SmartCompactStepper(
                         color = if (enabled) PureWhite else TextTertiary,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                         style = TextStyle(fontFeatureSettings = "tnum")
                     )
                 }

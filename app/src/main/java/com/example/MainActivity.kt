@@ -1475,6 +1475,8 @@ private fun PlusSheetHost(
         onBulkApplyBatchStatus = viewModel::applyBulkBatchStatus,
         onBulkCommitSelected = viewModel::commitBulkSelected,
         onBulkSwitchCandidate = viewModel::switchBulkCandidate,
+        onBulkApplySwitchSelections = viewModel::applyBulkSwitchSelections,
+        onBulkAddSwitchSelectionsNow = viewModel::addBulkSwitchSelectionsNow,
         onBulkLoadFranchise = viewModel::loadBulkFranchiseAlternatives,
         onBulkAddSiblingSeason = viewModel::addBulkSiblingSeasonCard,
         onBulkPreviewSummary = viewModel::openBulkPreview,
@@ -1514,11 +1516,13 @@ private fun BulkPreviewOverlayHost(
             val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
             val previewRemote by viewModel.bulkPreviewRemoteData.collectAsStateWithLifecycle()
             val previewLoading by viewModel.bulkPreviewLoading.collectAsStateWithLifecycle()
+            val previewError by viewModel.bulkPreviewError.collectAsStateWithLifecycle()
             val vaultStats by viewModel.vaultStats.collectAsStateWithLifecycle()
             val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
             val timelineSkipFiller by viewModel.timelineSkipFiller.collectAsStateWithLifecycle()
             val timelineFillerOverrides by viewModel.timelineFillerOverrides.collectAsStateWithLifecycle()
             val timelineContentFilters by viewModel.timelineContentFilters.collectAsStateWithLifecycle()
+            val remindMeKeys by viewModel.remindMeKeys.collectAsStateWithLifecycle()
             val spoilerShatterSoundEnabled by viewModel.spoilerShatterSoundEnabled.collectAsStateWithLifecycle()
 
             val matchingLocal = remember(activeItems, target.summary, previewRemote?.summary) {
@@ -1544,8 +1548,8 @@ private fun BulkPreviewOverlayHost(
                     perFranchiseSkipFiller = timelineFillerOverrides,
                     perFranchiseContentFilters = timelineContentFilters,
                     effectiveNotesPageLimit = null,
-                    onSetContentFilter = { _, _, _ -> },
-                    onResetContentFilter = {},
+                    onSetContentFilter = viewModel::setFranchiseContentFilter,
+                    onResetContentFilter = viewModel::resetFranchiseContentFilter,
                     onLoadSpoilerTeaser = viewModel::loadSpoilerTeaser,
                     onOpenTimelineNode = { node ->
                         if (node.providerId.isNotBlank()) {
@@ -1569,18 +1573,21 @@ private fun BulkPreviewOverlayHost(
                     onMarkTimelineNodeWatched = {},
                     onJumpToTimelineEpisode = { _, _ -> },
                     onBack = viewModel::popBulkPreview,
-                    onAddOrOpenPlus = {},
+                    onAddOrOpenPlus = viewModel::quickAddFromBulkPreview,
                     onEditItem = {},
                     onStepProgress = { _, _ -> },
                     onOpenNotes = { _, _, _ -> },
                     onOpenRelation = viewModel::pushBulkPreviewRelation,
-                    onAddSuggestedPath = { _, _, _, _ -> },
+                    onAddSuggestedPath = viewModel::addSuggestedPath,
                     castChangeKindByKey = emptyMap(),
-                    remindedKeys = emptySet(),
-                    onToggleRemindMe = { _, _ -> },
+                    remindedKeys = remindMeKeys,
+                    onToggleRemindMe = viewModel::toggleRemindMe,
                     spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
-                    onSwitchSeasonUnit = { _, _ -> },
+                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit,
                     previewMode = true,
+                    allowActionsInPreview = true,
+                    remoteError = previewError,
+                    onRetryRemote = viewModel::retryBulkPreview,
                     onUsePreviewMatch = if (target.switchItemId != null) {
                         { viewModel.useActiveBulkPreviewMatch() }
                     } else {

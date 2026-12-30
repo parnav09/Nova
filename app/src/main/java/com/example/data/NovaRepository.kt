@@ -747,50 +747,60 @@ class NovaRepository(
         )
         val nextAiredCount = when (authoritativeType) {
             "movie" -> existing.airedCount
-            "manga" -> explicitAiredCount?.takeIf { it > 0 }
-                ?: summary.totalChapters?.takeIf { it > 0 }
+            "manga" -> explicitAiredCount?.takeIf { it >= 0 }
+                ?: if (summary.airingStatus == "finished") summary.totalChapters?.takeIf { it > 0 } else null
                 ?: existing.airedCount?.takeIf { it > 0 }
-            else -> explicitAiredCount?.takeIf { it > 0 }
+            else -> explicitAiredCount?.takeIf { it >= 0 }
                 ?: summary.nextAiringEp?.takeIf { it > 1 }?.minus(1)
-                ?: if (summary.isOngoing) existing.airedCount?.takeIf { it > 0 } else existing.airedCount
+                ?: if (summary.airingStatus == "finished") summary.totalEpisodes?.takeIf { it > 0 } else existing.airedCount?.takeIf { it >= 0 }
         }
-        val effectiveSyncCap = TrackingEngine.effectiveProgressCap(
-            mediaType = authoritativeType,
-            airedCount = nextAiredCount,
-            nextAiringEp = summary.nextAiringEp,
-            total = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else (summary.totalEpisodes ?: existing.totalEpisodes),
-            isOngoing = summary.isOngoing
-        )
-        // Vault protection: background syncs must NEVER silently clamp down user-logged progress
-        // when a transient or partial provider response reports a lower episode/chapter count.
-        val clampedNonMovieEpisode = existing.episode.coerceAtLeast(0)
-        val clampedChapter = existing.chapter.coerceAtLeast(0)
-
         val effectiveAiringStatus = if (summary.airingStatus != "unknown") summary.airingStatus else existing.airingStatus
         val effectiveReleaseDate = summary.releaseDate.ifBlank { existing.releaseDate }
         val effectiveIsOngoing = when {
-            summary.isOngoing -> true
+            summary.isOngoing || effectiveAiringStatus.equals("airing", true) -> true
+            effectiveAiringStatus.equals("hiatus", true) -> false
             summary.airingStatus != "unknown" -> false
             else -> existing.isOngoing
         }
+        val isOngoingOrHiatus = effectiveIsOngoing || effectiveAiringStatus.equals("hiatus", true)
         val effectiveNextAiringAt = summary.nextAiringAtUtcMs ?: existing.nextAiringAt
         val effectiveNextAiringEp = summary.nextAiringEp ?: existing.nextAiringEp
+        val effectiveTotalForCap = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else (summary.totalEpisodes ?: existing.totalEpisodes)
         val syncUnreleased = TrackingEngine.isUnreleased(
             airingStatus = effectiveAiringStatus,
             isOngoing = effectiveIsOngoing,
             airedCount = nextAiredCount,
-            total = if (authoritativeType == "manga") (summary.totalChapters ?: existing.totalChapters) else (summary.totalEpisodes ?: existing.totalEpisodes),
+            total = effectiveTotalForCap,
             releaseDate = effectiveReleaseDate
         )
-        val safeClampedEpisode = if (syncUnreleased) 0 else clampedNonMovieEpisode
-        val safeClampedChapter = if (syncUnreleased) 0 else clampedChapter
+        // Non-destructive self-heal:
+        // - Unreleased (aired == 0 / upcoming): reset bogus progress/status to Plan (0)
+        // - Ongoing/Hiatus falsely stamped Completed: return to Watching/Reading & clamp <= airedCount
+        // - Finished/Completed: preserve legitimate user progress untouched!
+        val safeClampedEpisode = when {
+            syncUnreleased -> 0
+            authoritativeType == "manga" -> 0
+            isOngoingOrHiatus && nextAiredCount != null && nextAiredCount > 0 && existing.episode > nextAiredCount -> nextAiredCount
+            else -> existing.episode.coerceAtLeast(0)
+        }
+        val safeClampedChapter = when {
+            syncUnreleased -> 0
+            authoritativeType != "manga" -> 0
+            isOngoingOrHiatus && nextAiredCount != null && nextAiredCount > 0 && existing.chapter > nextAiredCount -> nextAiredCount
+            else -> existing.chapter.coerceAtLeast(0)
+        }
+        val healedNonMovieStatus = when {
+            syncUnreleased -> "watchlist"
+            isOngoingOrHiatus && existing.status.equals("completed", ignoreCase = true) -> "watching"
+            else -> existing.status
+        }
 
         val typeChanged = !existing.mediaType.equals(authoritativeType, ignoreCase = true)
         val runtimeChanged = existing.runtimeMin != resolved.runtimeMin || existing.runtimeSource != resolved.runtimeSource
         val subtypeChanged = existing.subtype != resolved.subtype
         val totalChanged = (authoritativeType == "manga" && summary.totalChapters != null && summary.totalChapters != existing.totalChapters) ||
             (authoritativeType != "manga" && summary.totalEpisodes != null && summary.totalEpisodes != existing.totalEpisodes)
-        val statusMustReset = syncUnreleased && existing.status != "watchlist"
+        val statusMustReset = healedNonMovieStatus != existing.status
         val airingChanged = (summary.airingStatus != "unknown" && summary.airingStatus != existing.airingStatus) ||
             effectiveIsOngoing != existing.isOngoing ||
             effectiveNextAiringAt != existing.nextAiringAt ||
@@ -916,7 +926,7 @@ class NovaRepository(
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
                 runtimeSource = resolved.runtimeSource,
-                status = if (syncUnreleased) "watchlist" else existing.status,
+                status = healedNonMovieStatus,
                 episode = safeClampedEpisode,
                 chapter = safeClampedChapter,
                 totalEpisodes = authoritativeTotalEpisodes,
@@ -1020,6 +1030,8 @@ class NovaRepository(
             val epOffset = if (isCour) runningOffset else 0
             val key = "${s.seasonNumber}:$partNum"
             val prev = existingByKey.remove(key)
+            val seasonStatusLow = s.airingStatus.trim().lowercase()
+            val seasonIsOngoing = s.summary?.isOngoing == true || seasonStatusLow in setOf("airing", "releasing", "ongoing")
             val resolved = com.example.domain.ReleaseEligibilityResolver.resolveFromProvider(
                 mediaType = mediaType,
                 seasonNumber = s.seasonNumber,
@@ -1027,7 +1039,7 @@ class NovaRepository(
                 rawEpisodeCount = s.episodeCount,
                 rawAiredCount = s.verifiedAiredCount,
                 airingStatus = if (s.isUpcoming) "upcoming" else s.airingStatus,
-                isOngoing = s.summary?.isOngoing == true,
+                isOngoing = seasonIsOngoing,
                 airDateIso = s.airDate.ifBlank { s.summary?.releaseDate }.orEmpty().ifBlank { null },
                 nextAiringAtUtcMs = s.nextAiringAtUtcMs ?: s.summary?.nextAiringAtUtcMs,
                 releaseStatusLabel = s.summary?.releaseStatusLabel,
@@ -1041,30 +1053,47 @@ class NovaRepository(
                 prev != null && prev.airingStatus != "unknown" -> prev.airingStatus
                 else -> "unknown"
             }
+            val nextIsOngoing = !resolved.isUpcoming && (seasonIsOngoing || nextAiringStatus.equals("airing", true))
+            val nextIsHiatus = !resolved.isUpcoming && nextAiringStatus.equals("hiatus", true)
             val effectiveCountStatus = com.example.domain.EpisodeCountStatus.normalizeWire(s.episodeCountStatus)
                 ?: resolved.episodeCountStatus.wireValue
             val effectiveEligState = com.example.domain.ReleaseEligibilityState.normalizeWire(s.releaseEligibilityState)
                 ?: resolved.releaseEligibilityState.wireValue
             val unit = if (prev != null) {
-                val preserveExistingData = prev.watchedCount > 0 || prev.watchCount > 0
+                val confirmedUnreleased = resolved.isUpcoming && (resolved.verifiedAiredCount == null || resolved.verifiedAiredCount == 0)
                 val safeTotalEp = when {
-                    resolved.isUpcoming && !preserveExistingData -> null // Never write phantom 0/3 on upcoming TBA
+                    confirmedUnreleased -> null // Clear phantom 0/10 on confirmed unreleased seasons
                     else -> epCount ?: prev.totalEpisodes
                 }
+                // Always prefer freshly verified provider airedCount over stale persisted values
                 val nextAired = resolved.verifiedAiredCount ?: prev.verifiedAiredCount
+                val healedWatched = when {
+                    confirmedUnreleased -> 0
+                    (nextIsOngoing || nextIsHiatus) && nextAired != null && nextAired > 0 && prev.watchedCount > nextAired -> nextAired
+                    else -> prev.watchedCount
+                }
+                val healedUnitStatus = when {
+                    confirmedUnreleased -> "watchlist"
+                    (nextIsOngoing || nextIsHiatus) && prev.unitStatus.equals("completed", true) -> "watching"
+                    else -> prev.unitStatus
+                }
                 prev.copy(
                     unitType = unitType,
                     title = s.title.ifBlank { prev.title },
                     episodeOffset = if (prev.episodeOffset > 0) prev.episodeOffset else epOffset,
+                    watchedCount = healedWatched,
                     totalEpisodes = safeTotalEp,
-                    airedCount = VaultRollupEngine.guardAiredCount(prev.airedCount ?: nextAired, safeTotalEp, prev.isOngoing, nextAiringStatus),
+                    airedCount = VaultRollupEngine.guardAiredCount(nextAired, safeTotalEp, nextIsOngoing, nextAiringStatus),
                     airingStatus = nextAiringStatus,
+                    isOngoing = nextIsOngoing,
+                    unitStatus = healedUnitStatus,
+                    watchCount = if (confirmedUnreleased) 0 else prev.watchCount,
                     releaseDate = s.airDate.ifBlank { prev.releaseDate },
                     nextAiringAt = s.nextAiringAtUtcMs ?: prev.nextAiringAt,
                     sortOrder = idx,
                     updatedAt = nowMs,
                     courNumber = s.courNumber ?: resolved.courNumber ?: prev.courNumber,
-                    episodeCountStatus = if (resolved.isUpcoming && !preserveExistingData) {
+                    episodeCountStatus = if (confirmedUnreleased) {
                         com.example.domain.EpisodeCountStatus.TBA_UNKNOWN.wireValue
                     } else effectiveCountStatus,
                     announcedTotalCours = s.announcedTotalCours ?: resolved.announcedTotalCours ?: prev.announcedTotalCours,
@@ -1073,7 +1102,7 @@ class NovaRepository(
                     } else null,
                     verifiedAiredCount = nextAired,
                     scheduledUpcomingCount = s.scheduledUpcomingCount ?: resolved.scheduledUpcomingCount,
-                    releaseEligibilityState = if (resolved.isUpcoming && !preserveExistingData) {
+                    releaseEligibilityState = if (confirmedUnreleased) {
                         com.example.domain.ReleaseEligibilityState.UPCOMING_UNRELEASED.wireValue
                     } else effectiveEligState
                 ).also {
@@ -1093,10 +1122,10 @@ class NovaRepository(
                     episodeOffset = epOffset,
                     watchedCount = 0,
                     totalEpisodes = epCount,
-                    airedCount = resolved.verifiedAiredCount,
+                    airedCount = VaultRollupEngine.guardAiredCount(resolved.verifiedAiredCount, epCount, nextIsOngoing, nextAiringStatus),
                     runtimeMin = defaultRuntimeMin,
                     airingStatus = nextAiringStatus,
-                    isOngoing = s.summary?.isOngoing == true,
+                    isOngoing = nextIsOngoing,
                     nextAiringAt = s.nextAiringAtUtcMs,
                     releaseDate = s.airDate,
                     unitStatus = "watchlist",
@@ -1388,7 +1417,8 @@ class NovaRepository(
             ChameleonColor.toHex(p.first) to ChameleonColor.toHex(p.second)
         }
 
-        val safeIsOngoing = if (authoritativeType == "movie") false else summary.isOngoing
+        val safeIsOngoing = if (authoritativeType == "movie") false else (summary.isOngoing || summary.airingStatus.equals("airing", true))
+        val isHiatus = authoritativeType != "movie" && summary.airingStatus.equals("hiatus", true)
         val summaryTotal = if (authoritativeType == "manga") summary.totalChapters else summary.totalEpisodes
         val isUnreleased = TrackingEngine.isUnreleased(
             airingStatus = summary.airingStatus,
@@ -1400,7 +1430,7 @@ class NovaRepository(
         val (effectiveStatus, _) = TrackingEngine.enforceStatusTransition(
             mediaType = authoritativeType,
             requestedStatus = status,
-            isOngoing = safeIsOngoing,
+            isOngoing = safeIsOngoing || isHiatus,
             isUnreleased = isUnreleased
         )
         val movieWatched = if (authoritativeType == "movie") {

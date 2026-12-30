@@ -622,6 +622,7 @@ class AniListClient(
             val aired = when {
                 nextEp != null && nextEp > 1 -> nextEp - 1
                 status == "finished" -> total
+                status == "upcoming" -> 0
                 else -> null
             }
             val sd = media.optJSONObject("startDate")
@@ -1482,7 +1483,8 @@ class TmdbClient(
      */
     suspend fun fetchScheduleLight(
         providerId: String,
-        mediaType: String
+        mediaType: String,
+        seasonNumber: Int? = null
     ): ProviderResult<LightweightAiringSchedule> = withContext(Dispatchers.IO) {
         if (!isConfigured) return@withContext ProviderResult.Error("auth", "TMDB not configured")
         if (isCoolingDown()) {
@@ -1539,13 +1541,19 @@ class TmdbClient(
                     }.getOrNull()
                 }
                 val totalEps = root.optInt("number_of_episodes", 0).takeIf { it > 0 }
+                val totalSeasons = root.optInt("number_of_seasons", 1).coerceAtLeast(1)
+                val targetSeason = seasonNumber?.coerceAtLeast(1)
+                val lastSeason = lastObj?.optInt("season_number", 1) ?: 1
+                val lastEp = lastObj?.optInt("episode_number", 0) ?: 0
                 val airedCount = when {
-                    lastObj != null && lastObj.optInt("episode_number", 0) > 0 && lastObj.optInt("season_number", 1) == 1 ->
-                        lastObj.optInt("episode_number", 0)
+                    lastEp > 0 && targetSeason != null && lastSeason == targetSeason -> lastEp
+                    lastEp > 0 && targetSeason == null && totalSeasons == 1 && lastSeason == 1 -> lastEp
+                    lastEp > 0 && targetSeason == null && lastSeason >= 1 -> lastEp
                     else -> null
                 }
                 val airingStatus = when {
                     rawStatus.contains("returning") || nextObj != null -> "airing"
+                    rawStatus.contains("hiatus") -> "hiatus"
                     rawStatus.contains("ended") || rawStatus.contains("canceled") -> "finished"
                     rawStatus.contains("in production") || rawStatus.contains("planned") -> "upcoming"
                     else -> "unknown"
@@ -1953,7 +1961,7 @@ class TmdbClient(
                 if (backoff[attempt] > 0) delay(backoff[attempt])
                 rateLimiter.awaitSlot()
                 try {
-                    val appendParam = if (pathType == "movie") "credits" else "credits,aggregate_credits"
+                    val appendParam = if (pathType == "movie") "credits,alternative_titles" else "credits,aggregate_credits,alternative_titles"
                     val request = buildRequest("/$pathType/$providerId?language=en-US&append_to_response=$appendParam")
                     httpClient.newCall(request).awaitResponse().use { res ->
                         if (res.code == 401 || res.code == 403) {
@@ -2057,10 +2065,43 @@ class TmdbClient(
                             )
                         }
 
+                        val altTitles = mutableListOf<String>()
+                        val altRoot = o.optJSONObject("alternative_titles")
+                        val altArr = if (isMovie) altRoot?.optJSONArray("titles") else altRoot?.optJSONArray("results")
+                        altArr?.let { arr ->
+                            for (i in 0 until arr.length().coerceAtMost(24)) {
+                                val entry = arr.optJSONObject(i) ?: continue
+                                val altName = NovaTextUtils.sanitizePlainText(entry.optString("title", "")).trim()
+                                if (altName.length >= 2 && !altName.equals(title, ignoreCase = true)) {
+                                    altTitles.add(altName)
+                                }
+                            }
+                        }
+                        val distinctAltTitles = altTitles.distinct()
+
+                        val rawStatusForSeasons = o.optString("status", "").lowercase()
+                        val nextEpObj = o.optJSONObject("next_episode_to_air")
+                        val lastEpObj = o.optJSONObject("last_episode_to_air")
+                        val nextEpSeason = nextEpObj?.optInt("season_number", 0)?.takeIf { it > 0 }
+                        val lastEpSeason = lastEpObj?.optInt("season_number", 0)?.takeIf { it > 0 }
+                        val lastEpNumber = lastEpObj?.optInt("episode_number", 0)?.takeIf { it > 0 }
+                        val isShowReturning = rawStatusForSeasons.contains("returning") || nextEpObj != null
+                        val todayUtcIso = com.example.domain.ReleaseEligibilityResolver.formatUtcIsoDate()
+
                         val seasons = mutableListOf<UnifiedSeasonInfo>()
                         if (!isMovie) {
                             val showMediaType = if (country.equals("KR", true)) "kdrama" else "series"
-                            o.optJSONArray("seasons")?.let { arr ->
+                            val rawArr = o.optJSONArray("seasons")
+                            val lastRegularSeasonNum = buildList {
+                                rawArr?.let { arr ->
+                                    for (i in 0 until arr.length()) {
+                                        val s = arr.optJSONObject(i) ?: continue
+                                        val sn = s.optInt("season_number", 0)
+                                        if (sn > 0) add(sn)
+                                    }
+                                }
+                            }.maxOrNull() ?: 1
+                            rawArr?.let { arr ->
                                 for (i in 0 until arr.length()) {
                                     val s = arr.optJSONObject(i) ?: continue
                                     val sNum = s.optInt("season_number", 0)
@@ -2072,15 +2113,50 @@ class TmdbClient(
                                         airingAtUtcMs = null,
                                         airDateIso = airDate.ifBlank { null }
                                     )
-                                    val isUpcomingRaw = releasedByClock != true
+                                    // Verify exact episode-level aired count for active/latest/ongoing seasons (max ~2 lightweight calls)
+                                    val shouldVerifySeason = sNum > 0 && releasedByClock != false && (
+                                        (isShowReturning && sNum == lastRegularSeasonNum) ||
+                                            sNum == nextEpSeason ||
+                                            sNum == lastEpSeason
+                                        )
+                                    val verifiedStats = if (shouldVerifySeason) {
+                                        fetchSeasonAiredStats(providerId, sNum, todayUtcIso)
+                                    } else null
+                                    val effectiveAnnouncedTotal = verifiedStats?.second?.takeIf { it > 0 } ?: rawEpCount
+                                    val verifiedAiredForSeason = when {
+                                        verifiedStats != null -> verifiedStats.first
+                                        sNum == lastEpSeason && lastEpNumber != null -> lastEpNumber
+                                        releasedByClock == false -> 0
+                                        else -> null
+                                    }
+                                    val seasonIsOngoing = when {
+                                        verifiedAiredForSeason == 0 -> false
+                                        sNum == nextEpSeason -> true
+                                        isShowReturning && sNum == lastRegularSeasonNum &&
+                                            (effectiveAnnouncedTotal == null || verifiedAiredForSeason == null || verifiedAiredForSeason < effectiveAnnouncedTotal) -> true
+                                        verifiedAiredForSeason != null && effectiveAnnouncedTotal != null &&
+                                            verifiedAiredForSeason in 1 until effectiveAnnouncedTotal -> true
+                                        else -> false
+                                    }
+                                    val isUpcomingRaw = when {
+                                        verifiedAiredForSeason == 0 -> true
+                                        releasedByClock != true -> true
+                                        else -> false
+                                    }
+                                    val rawSeasonStatus = when {
+                                        isUpcomingRaw -> "upcoming"
+                                        seasonIsOngoing -> "airing"
+                                        rawStatusForSeasons.contains("hiatus") && sNum == lastRegularSeasonNum -> "hiatus"
+                                        else -> "finished"
+                                    }
                                     val resolved = com.example.domain.ReleaseEligibilityResolver.resolveFromProvider(
                                         mediaType = showMediaType,
                                         seasonNumber = sNum,
                                         title = sName,
-                                        rawEpisodeCount = rawEpCount,
-                                        rawAiredCount = null,
-                                        airingStatus = if (isUpcomingRaw) "upcoming" else "finished",
-                                        isOngoing = false,
+                                        rawEpisodeCount = effectiveAnnouncedTotal,
+                                        rawAiredCount = verifiedAiredForSeason,
+                                        airingStatus = rawSeasonStatus,
+                                        isOngoing = seasonIsOngoing,
                                         airDateIso = airDate.ifBlank { null },
                                         nextAiringAtUtcMs = null,
                                         synopsis = sOverview
@@ -2092,11 +2168,16 @@ class TmdbClient(
                                             episodeCount = resolved.safeTotalEpisodes,
                                             providerId = "$providerId-s$sNum",
                                             source = "tmdb",
-                                            airingStatus = if (resolved.isUpcoming) "upcoming" else "finished",
+                                            airingStatus = when {
+                                                resolved.isUpcoming -> "upcoming"
+                                                seasonIsOngoing -> "airing"
+                                                rawSeasonStatus == "hiatus" -> "hiatus"
+                                                else -> "finished"
+                                            },
                                             posterUrl = imageUrl(s.optString("poster_path"), 780),
                                             year = airDate.take(4),
                                             isUpcoming = resolved.isUpcoming,
-                                            isCurrent = sNum == 1,
+                                            isCurrent = if (lastEpSeason != null) sNum == lastEpSeason else sNum == 1,
                                             airDate = airDate,
                                             courNumber = resolved.courNumber,
                                             announcedTotalCours = resolved.announcedTotalCours,
@@ -2171,6 +2252,7 @@ class TmdbClient(
                             providerId = providerId,
                             mediaType = resolvedMediaType,
                             title = NovaTextUtils.sanitizePlainText(title),
+                            altTitles = distinctAltTitles,
                             posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 1200)),
                             backdropUrl = imageUrl(o.optString("backdrop_path"), 1400, isBackdrop = true),
                             publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
@@ -2218,6 +2300,38 @@ class TmdbClient(
             }
             lastError ?: ProviderResult.Error("network", "Unable to reach TMDB")
         }
+
+    /**
+     * Fetches lightweight TMDB season episode air dates to compute exact `(airedCount, announcedTotal)`.
+     * Never throws; returns `null` when unavailable so caller falls back safely.
+     */
+    private suspend fun fetchSeasonAiredStats(
+        providerId: String,
+        seasonNumber: Int,
+        todayUtcIso: String
+    ): Pair<Int, Int>? = withContext(Dispatchers.IO) {
+        if (!isConfigured || isCoolingDown()) return@withContext null
+        runCatching {
+            rateLimiter.awaitSlot()
+            val req = buildRequest("/tv/$providerId/season/$seasonNumber?language=en-US")
+            httpClient.newCall(req).awaitResponse().use { res ->
+                if (!res.isSuccessful) return@use null
+                val root = JSONObject(res.body?.string().orEmpty())
+                val eps = root.optJSONArray("episodes") ?: return@use null
+                val total = eps.length()
+                if (total <= 0) return@use (0 to 0)
+                var aired = 0
+                for (i in 0 until total) {
+                    val ep = eps.optJSONObject(i) ?: continue
+                    val epAir = ep.optString("air_date", "").takeIf { !it.equals("null", true) }.orEmpty()
+                    if (epAir.length >= 10 && epAir.take(10) <= todayUtcIso) {
+                        aired++
+                    }
+                }
+                aired to total
+            }
+        }.getOrNull()
+    }
 
     /**
      * Fetches season-scoped TMDB credits (`/tv/{id}/season/{s}/credits`) so K-Dramas and

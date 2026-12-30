@@ -169,10 +169,16 @@ fun buildSmartDraftStateFor(
         releaseDate = releaseDate
     )
     val bounds: DraftBounds = when {
-        isMovie -> DraftBounds.Movie(
-            durationMinutes = summary?.runtimeMin?.takeIf { it > 0 },
-            isUnreleased = isUnreleased
-        )
+        isMovie -> {
+            val summaryIsTrueMovie = summary != null && (
+                summary.mediaType.equals("movie", ignoreCase = true) ||
+                    summary.providerFormat.equals("MOVIE", ignoreCase = true)
+                )
+            DraftBounds.Movie(
+                durationMinutes = if (summaryIsTrueMovie) summary?.runtimeMin?.takeIf { it > 0 } else null,
+                isUnreleased = isUnreleased
+            )
+        }
         isReading -> {
             val released = summary?.nextAiringEp?.takeIf { it > 1 }?.minus(1)
             val maxCh = if (isUnreleased) 0 else total ?: released
@@ -426,7 +432,7 @@ class BulkImportScanner(
     companion object {
         const val AUTO_MATCH_THRESHOLD = 0.72f
         const val AMBIGUITY_TIE_GAP = 0.12f
-        const val MAX_CANDIDATES = 5
+        const val MAX_CANDIDATES = 15
         private const val RATE_LIMIT_BACKOFF_SEC = 18
         private const val ETA_MIN_SAMPLES = 3
     }
@@ -546,11 +552,32 @@ class BulkImportScanner(
         emitDraftSnapshot()
     }
 
-    /** Scoped strictly to `itemId` — never mutates sibling expanded season cards. */
+    /** Scoped strictly to `itemId` — never leaks stale season numbers (fixes MASHLE 2023 showing S2). */
     fun switchCandidate(itemId: String, candidate: BulkCandidate, activeItems: List<VaultWorkView>) {
+        applySwitchSelections(itemId = itemId, selectedCandidates = listOf(candidate), activeItems = activeItems)
+    }
+
+    /**
+     * Multi-select Switch Match applier:
+     * - 1 selection replaces `itemId` in place cleanly.
+     * - N > 1 selections replaces `itemId` with the first and inserts the remaining selections
+     *   right after it as independent queue cards (respecting Upcoming Plan locks & Vault checks).
+     */
+    fun applySwitchSelections(
+        itemId: String,
+        selectedCandidates: List<BulkCandidate>,
+        activeItems: List<VaultWorkView>
+    ) {
+        if (selectedCandidates.isEmpty()) return
+        val distinctSelections = selectedCandidates.distinctBy { "${it.providerKey}:${it.mediaKind.name}" }
         _state.update { cur ->
-            val next = cur.items.map { item ->
-                if (item.id != itemId) return@map item
+            val targetIdx = cur.items.indexOfFirst { it.id == itemId }
+            if (targetIdx < 0) return@update cur
+            val baseItem = cur.items[targetIdx]
+            val mergedCandidates = (distinctSelections + baseItem.candidates)
+                .distinctBy { "${it.providerKey}:${it.mediaKind.name}" }
+                .take(MAX_CANDIDATES)
+            val builtRows = distinctSelections.mapIndexed { idx, candidate ->
                 val vaultMatch = CanonicalMediaMatcher.findExactTypeMatch(
                     activeItems = activeItems,
                     mediaType = candidate.mediaKind.coreMediaType,
@@ -564,12 +591,17 @@ class BulkImportScanner(
                     mediaKind = candidate.mediaKind,
                     status = "watchlist",
                     progress = 0,
-                    volume = if (candidate.mediaKind.isReading) item.volume else 0
+                    volume = if (idx == 0 && candidate.mediaKind.isReading) baseItem.volume else 0
                 )
-                val seasonNum = BulkBatchLogic.extractExplicitSeasonNumber(candidate.summary) ?: item.selectedSeasons.firstOrNull() ?: 1
-                item.copy(
+                // Strictly derive season number from the NEW candidate — never carry over stale S2 from old match!
+                val seasonNum = BulkBatchLogic.extractExplicitSeasonNumber(candidate.summary) ?: 1
+                val cleanHintBadge = baseItem.hintBadge
+                    ?.takeIf { idx == 0 && !it.contains("S", ignoreCase = false) && !it.contains("Season", ignoreCase = true) }
+                baseItem.copy(
+                    id = if (idx == 0) baseItem.id else "${baseItem.id}:sw_${candidate.summary.providerId}_${candidate.mediaKind.name.lowercase()}",
+                    cleanTitle = if (idx == 0) baseItem.cleanTitle else candidate.summary.title,
                     selectedCandidate = candidate,
-                    candidates = (listOf(candidate) + item.candidates.filterNot {
+                    candidates = (listOf(candidate) + mergedCandidates.filterNot {
                         it.providerKey == candidate.providerKey && it.mediaKind == candidate.mediaKind
                     }).take(MAX_CANDIDATES),
                     mediaKind = candidate.mediaKind,
@@ -580,12 +612,58 @@ class BulkImportScanner(
                     progress = cleanDraft.progress,
                     volume = cleanDraft.volume,
                     selectedSeasons = listOf(seasonNum),
+                    hintBadge = if (seasonNum > 1) "S$seasonNum" else cleanHintBadge,
                     selected = !isAlreadyInVault && !cleanDraft.effectiveIsUnreleased
                 )
             }
+            val next = cur.items.toMutableList()
+            next.removeAt(targetIdx)
+            val existingIds = next.map { it.id }.toSet()
+            val dedupedRows = builtRows.filterIndexed { idx, row -> idx == 0 || row.id !in existingIds }
+            next.addAll(targetIdx, dedupedRows)
             cur.copy(items = next)
         }
         emitDraftSnapshot()
+    }
+
+    /**
+     * Live queue sync invoked whenever the Vault changes (e.g., Add Single / Add Season / Add All
+     * inside DetailsScreen preview opened from Bulk Import). Immediately flips matching queue rows
+     * to ALREADY_ADDED / unchecked so returning and tapping Add (N) never double-adds.
+     */
+    fun refreshVaultMatches(activeItems: List<VaultWorkView>) {
+        cachedVaultSnapshot = activeItems
+        _state.update { cur ->
+            if (cur.items.isEmpty()) return@update cur
+            var anyChanged = false
+            val next = cur.items.map { item ->
+                val cand = item.selectedCandidate ?: return@map item
+                val vaultMatch = CanonicalMediaMatcher.findExactTypeMatch(
+                    activeItems = activeItems,
+                    mediaType = cand.mediaKind.coreMediaType,
+                    source = cand.summary.source,
+                    providerId = cand.summary.providerId,
+                    title = cand.summary.title
+                )
+                if (vaultMatch != null && (item.bucket != BulkMatchBucket.ALREADY_ADDED || item.selected || item.alreadyInVaultItemId != vaultMatch.id)) {
+                    anyChanged = true
+                    item.copy(
+                        bucket = BulkMatchBucket.ALREADY_ADDED,
+                        alreadyInVaultItemId = vaultMatch.id,
+                        selected = false
+                    )
+                } else if (vaultMatch == null && item.bucket == BulkMatchBucket.ALREADY_ADDED && item.alreadyInVaultItemId != null) {
+                    anyChanged = true
+                    item.copy(
+                        bucket = BulkMatchBucket.AUTO_MATCHED,
+                        alreadyInVaultItemId = null
+                    )
+                } else {
+                    item
+                }
+            }
+            if (anyChanged) cur.copy(items = next) else cur
+        }
     }
 
     /**

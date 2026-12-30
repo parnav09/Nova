@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -57,9 +58,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,8 +80,15 @@ import com.example.data.local.BulkImportDraftStore
 import com.example.domain.BulkScanPhase
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkTitleParser
+import com.example.domain.FuzzySearchEngine
+import com.example.ui.components.NovaVoiceAudioCue
+import com.example.ui.components.RecognizerBeepAttenuator
 import com.example.ui.components.SmartDraftStatusChip
 import com.example.ui.design.rememberNovaHaptics
+import com.example.ui.design.rememberNovaReducedMotion
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.ChampagneGoldSoft
 import com.example.ui.theme.CompletedMint
@@ -116,33 +126,73 @@ fun BulkImportInputPanel(
     onStopScan: () -> Unit,
     onResumeDraft: () -> Unit,
     onDiscardDraft: () -> Unit,
+    biasingTitles: List<String> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
+    val reducedMotion = rememberNovaReducedMotion()
+    val voiceScope = rememberCoroutineScope()
 
     val parsedPreview = remember(scanState.rawPastedText, scanState.voiceChips) {
         BulkTitleParser.parse(scanState.rawPastedText, scanState.voiceChips)
     }
 
-    // SpeechRecognizer state with auto-pause guard against continuous beep/battery loops
+    // SpeechRecognizer state with OEM-safe beep attenuation, soft sine chime & auto-pause guard
     val speechAvailable = remember(context) { SpeechRecognizer.isRecognitionAvailable(context) }
+    val beepAttenuator = remember(context) { RecognizerBeepAttenuator(context) }
     var isListening by remember { mutableStateOf(false) }
     var partialTranscript by remember { mutableStateOf("") }
     var voiceStatusNotice by remember { mutableStateOf<String?>(null) }
+    var voiceRmsLevel by remember { mutableFloatStateOf(0f) }
     var consecutiveErrors by remember { mutableIntStateOf(0) }
     var editingChipIndex by remember { mutableStateOf<Int?>(null) }
+    var retryJob by remember { mutableStateOf<Job?>(null) }
+    val voiceCueEnabled = tier.hapticsEnabled && !reducedMotion
 
     val recognizerHolder = remember { arrayOfNulls<SpeechRecognizer>(1) }
+    val mergedBiasingCorpus = remember(biasingTitles) {
+        (biasingTitles + FuzzySearchEngine.allKnownDictionaryTitles())
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinctBy { it.lowercase() }
+            .take(100)
+    }
 
-    fun stopListeningSafely(notice: String? = null) {
+    fun stopListeningSafely(notice: String? = null, flushPartial: Boolean = true) {
+        retryJob?.cancel()
+        retryJob = null
+        val pendingPartial = partialTranscript.trim()
         isListening = false
         partialTranscript = ""
-        if (notice != null) voiceStatusNotice = notice
+        voiceRmsLevel = 0f
         runCatching { recognizerHolder[0]?.stopListening() }
         runCatching { recognizerHolder[0]?.cancel() }
+        // Always restore stream volumes BEFORE playing any capture chime!
+        beepAttenuator.restore()
+        if (flushPartial && pendingPartial.isNotEmpty()) {
+            onAddVoiceChips(listOf(pendingPartial))
+            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+            voiceScope.launch { NovaVoiceAudioCue.playCapturedChime(context, voiceCueEnabled) }
+            voiceStatusNotice = notice ?: "Captured \"$pendingPartial\" — tap chip to edit or split"
+        } else if (notice != null) {
+            voiceStatusNotice = notice
+        }
+    }
+
+    fun scheduleRetryStart(recognizer: SpeechRecognizer, intent: Intent, delayMs: Long) {
+        retryJob?.cancel()
+        retryJob = voiceScope.launch {
+            delay(delayMs)
+            if (isListening) {
+                beepAttenuator.attenuate()
+                runCatching { recognizer.startListening(intent) }.onFailure {
+                    stopListeningSafely("Could not listen right now — try keyboard dictation.", flushPartial = true)
+                }
+            }
+        }
     }
 
     fun startListeningInternal() {
@@ -163,8 +213,18 @@ fun BulkImportInputPanel(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_800L)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2_200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_800L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putExtra(RecognizerIntent.EXTRA_HIDE_PARTIAL_TRAILING_PUNCTUATION, true)
+                if (mergedBiasingCorpus.isNotEmpty()) {
+                    putStringArrayListExtra(
+                        RecognizerIntent.EXTRA_BIASING_STRINGS,
+                        ArrayList(mergedBiasingCorpus)
+                    )
+                }
+            }
         }
 
         recognizer.setRecognitionListener(object : RecognitionListener {
@@ -173,39 +233,71 @@ fun BulkImportInputPanel(
             }
 
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+
+            override fun onRmsChanged(rmsdB: Float) {
+                voiceRmsLevel = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+
+            override fun onEndOfSpeech() {
+                voiceRmsLevel = 0f
+                beepAttenuator.restore()
+            }
 
             override fun onError(error: Int) {
+                voiceRmsLevel = 0f
+                beepAttenuator.restore()
                 val isLoopable = error == SpeechRecognizer.ERROR_NO_MATCH ||
                     error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                     error == SpeechRecognizer.ERROR_AUDIO
                 if (isLoopable) {
                     consecutiveErrors++
                     if (consecutiveErrors >= MAX_CONSECUTIVE_VOICE_ERRORS) {
-                        stopListeningSafely("Voice paused after $MAX_CONSECUTIVE_VOICE_ERRORS quiet attempts — tap Voice Chips or use keyboard dictation.")
+                        stopListeningSafely(
+                            "Voice paused after $MAX_CONSECUTIVE_VOICE_ERRORS quiet attempts — tap Voice Chips or use keyboard dictation.",
+                            flushPartial = true
+                        )
                         return
                     }
                     if (isListening) {
-                        runCatching { recognizer.startListening(intent) }
+                        scheduleRetryStart(recognizer, intent, delayMs = 450L)
                     }
                 } else {
-                    stopListeningSafely("Voice paused — tap Voice Chips to try again or use keyboard dictation.")
+                    stopListeningSafely(
+                        "Voice paused — tap Voice Chips to try again or use keyboard dictation.",
+                        flushPartial = true
+                    )
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                voiceRmsLevel = 0f
+                // Restore stream volumes BEFORE playing capture confirmation chime
+                beepAttenuator.restore()
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val bestSpoken = FuzzySearchEngine.pickBestTranscript(matches, mergedBiasingCorpus)
+                    .ifBlank { partialTranscript.trim() }
                 partialTranscript = ""
-                if (spoken.isNotEmpty()) {
+                if (bestSpoken.isNotEmpty()) {
                     consecutiveErrors = 0
-                    onAddVoiceChips(listOf(spoken))
-                    voiceStatusNotice = "Added \"$spoken\" — tap chip to edit or split"
-                }
-                if (isListening) {
-                    runCatching { recognizer.startListening(intent) }
+                    onAddVoiceChips(listOf(bestSpoken))
+                    haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                    voiceStatusNotice = "Added \"$bestSpoken\" — tap chip to edit or split"
+                    voiceScope.launch {
+                        NovaVoiceAudioCue.playCapturedChime(context, voiceCueEnabled)
+                        if (isListening) {
+                            delay(160L)
+                            if (isListening) {
+                                beepAttenuator.attenuate()
+                                runCatching { recognizer.startListening(intent) }.onFailure {
+                                    stopListeningSafely("Could not listen right now — try keyboard dictation.", flushPartial = false)
+                                }
+                            }
+                        }
+                    }
+                } else if (isListening) {
+                    scheduleRetryStart(recognizer, intent, delayMs = 300L)
                 }
             }
 
@@ -222,8 +314,16 @@ fun BulkImportInputPanel(
 
         consecutiveErrors = 0
         isListening = true
-        runCatching { recognizer.startListening(intent) }.onFailure {
-            stopListeningSafely("Could not listen right now — try keyboard dictation.")
+        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+        // Strict ordering: play start chime FIRST while STREAM_MUSIC is normal, THEN attenuate beep stream!
+        voiceScope.launch {
+            NovaVoiceAudioCue.playStartChime(context, voiceCueEnabled)
+            if (isListening) {
+                beepAttenuator.attenuate()
+                runCatching { recognizer.startListening(intent) }.onFailure {
+                    stopListeningSafely("Could not listen right now — try keyboard dictation.", flushPartial = false)
+                }
+            }
         }
     }
 
@@ -239,9 +339,11 @@ fun BulkImportInputPanel(
 
     DisposableEffect(Unit) {
         onDispose {
+            retryJob?.cancel()
             runCatching { recognizerHolder[0]?.cancel() }
             runCatching { recognizerHolder[0]?.destroy() }
             recognizerHolder[0] = null
+            beepAttenuator.restore()
         }
     }
 
@@ -447,6 +549,24 @@ fun BulkImportInputPanel(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        AnimatedVisibility(visible = isListening) {
+                            Row(
+                                modifier = Modifier.padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf(0.55f, 0.9f, 1.0f, 0.72f, 0.45f).forEach { weight ->
+                                    val barHeight = (4f + (12f * voiceRmsLevel.coerceAtLeast(0.14f) * weight)).dp
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(barHeight)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(ChampagneGold.copy(alpha = 0.78f))
+                                    )
+                                }
+                            }
+                        }
                     }
                     Surface(
                         onClick = {

@@ -940,6 +940,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            // Keep Bulk Import queue rows live-synced whenever Vault items change (e.g. Add from preview, Delete, Undo)
+            launch {
+                activeItems.collect { items ->
+                    if (bulkImportScanner.state.value.items.isNotEmpty()) {
+                        bulkImportScanner.refreshVaultMatches(items)
+                    }
+                }
+            }
+
             // Schedule single unified background worker (replaces and cancels legacy workers internally)
             com.example.platform.VaultVerificationWorker.schedulePeriodic(getApplication())
             com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
@@ -3710,6 +3719,125 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun applyBulkBatchStatus(requestedStatus: String) = bulkImportScanner.applyBatchStatusToSelected(requestedStatus)
     fun switchBulkCandidate(itemId: String, candidate: com.example.domain.BulkCandidate) =
         bulkImportScanner.switchCandidate(itemId, candidate, activeItems.value)
+
+    fun applyBulkSwitchSelections(itemId: String, candidates: List<com.example.domain.BulkCandidate>) {
+        if (candidates.isEmpty()) return
+        bulkImportScanner.applySwitchSelections(itemId, candidates, activeItems.value)
+    }
+
+    fun refreshBulkVaultMatches() {
+        bulkImportScanner.refreshVaultMatches(activeItems.value)
+    }
+
+    fun addBulkSwitchSelectionsNow(
+        itemId: String,
+        candidates: List<com.example.domain.BulkCandidate>
+    ) {
+        if (candidates.isEmpty()) return
+        val distinct = candidates.distinctBy { "${it.providerKey}:${it.mediaKind.name}" }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val createdIds = mutableListOf<String>()
+            val addedViews = mutableListOf<VaultWorkView>()
+            val addedByKind = linkedMapOf<String, Int>()
+            var skippedDuplicates = 0
+            for (cand in distinct) {
+                val coreType = cand.mediaKind.coreMediaType
+                val summaryForAdd = cand.summary.copy(
+                    mediaType = coreType,
+                    originCountry = when (cand.mediaKind) {
+                        com.example.ui.components.SmartDraftMediaKind.KDRAMA,
+                        com.example.ui.components.SmartDraftMediaKind.MANHWA -> "KR"
+                        else -> cand.summary.originCountry
+                    }
+                )
+                when (val outcome = repo.addFromSummary(summaryForAdd, status = "watchlist")) {
+                    is AddItemOutcome.Added -> {
+                        createdIds += outcome.item.id
+                        addedViews += outcome.item
+                        addedByKind[cand.mediaKind.label] = (addedByKind[cand.mediaKind.label] ?: 0) + 1
+                    }
+                    is AddItemOutcome.Duplicate,
+                    is AddItemOutcome.InTrash -> skippedDuplicates++
+                }
+            }
+            if (addedViews.isNotEmpty()) {
+                runCatching {
+                    com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                        context = getApplication(),
+                        items = activeItems.value + addedViews,
+                        masterEnabled = _notifOn.value,
+                        mutedItemIds = _mutedReleaseItemIds.value
+                    )
+                }
+            }
+            // Refresh matching queue rows immediately so Switch Match / Review show In Vault & unchecked
+            bulkImportScanner.refreshVaultMatches(activeItems.value + addedViews)
+            val breakdown = addedByKind.entries.joinToString(", ") { (k, v) -> "$v $k" }
+            val msg = buildString {
+                if (createdIds.isNotEmpty()) {
+                    append("Added ${createdIds.size} ")
+                    append(if (createdIds.size == 1) "title" else "titles")
+                    if (breakdown.isNotBlank()) append(" ($breakdown)")
+                } else {
+                    append("Already in your Vault")
+                }
+                if (skippedDuplicates > 0 && createdIds.isNotEmpty()) append(" · $skippedDuplicates skipped")
+            }
+            if (createdIds.isNotEmpty()) {
+                _bulkCommitBanner.value = com.example.domain.BulkCommitBanner(
+                    message = msg,
+                    createdIds = createdIds,
+                    isUndone = false
+                )
+                showToast(msg, accent = CompletedMint)
+            } else {
+                showToast(msg, accent = WatchlistGold)
+            }
+        }
+    }
+
+    fun quickAddFromBulkPreview(summary: UnifiedMediaSummary) {
+        if (!actionMutex.tryAcquire()) return
+        val existing = CanonicalMediaMatcher.findMatch(activeItems.value, summary)
+        if (existing != null) {
+            showToast("Already in your Vault", accent = WatchlistGold)
+            bulkImportScanner.refreshVaultMatches(activeItems.value)
+            return
+        }
+        val authoritativeType = ContentClassifierAndRuntimeResolver.resolveMediaType(
+            source = summary.source,
+            rawType = summary.mediaType,
+            rawFormat = summary.providerFormat,
+            durationMin = summary.runtimeMin,
+            fallbackMediaType = summary.mediaType
+        )
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            when (val outcome = repo.addFromSummary(summary.copy(mediaType = authoritativeType), status = "watchlist")) {
+                is AddItemOutcome.Added -> {
+                    runCatching {
+                        com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
+                            context = getApplication(),
+                            items = activeItems.value + outcome.item,
+                            masterEnabled = _notifOn.value,
+                            mutedItemIds = _mutedReleaseItemIds.value
+                        )
+                    }
+                    bulkImportScanner.refreshVaultMatches(activeItems.value + outcome.item)
+                    showToast("Added ${summary.title}", accent = CompletedMint)
+                }
+                is AddItemOutcome.Duplicate -> {
+                    bulkImportScanner.refreshVaultMatches(activeItems.value)
+                    showToast("Already in your Vault", accent = WatchlistGold)
+                }
+                is AddItemOutcome.InTrash -> {
+                    showToast("Found in Trash", actionLabel = "Restore", accent = WatchlistGold) {
+                        restoreFromTrash(outcome.trashed.id)
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun loadBulkFranchiseAlternatives(
         item: com.example.domain.BulkScannedItem
     ): com.example.domain.BulkFranchiseLookupResult =
@@ -3758,6 +3886,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _bulkPreviewLoading = MutableStateFlow(false)
     val bulkPreviewLoading: StateFlow<Boolean> = _bulkPreviewLoading.asStateFlow()
 
+    private val _bulkPreviewError = MutableStateFlow<String?>(null)
+    val bulkPreviewError: StateFlow<String?> = _bulkPreviewError.asStateFlow()
+
     private var bulkPreviewFetchJob: Job? = null
     private val bulkPreviewDetailsCache = object : LinkedHashMap<String, UnifiedMediaDetails>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, UnifiedMediaDetails>?): Boolean =
@@ -3786,6 +3917,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             bulkPreviewFetchJob?.cancel()
             _bulkPreviewRemoteData.value = null
             _bulkPreviewLoading.value = false
+            _bulkPreviewError.value = null
         } else {
             loadBulkPreviewDetails(top.summary)
         }
@@ -3796,6 +3928,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _bulkPreviewStack.value = emptyList()
         _bulkPreviewRemoteData.value = null
         _bulkPreviewLoading.value = false
+        _bulkPreviewError.value = null
+    }
+
+    fun retryBulkPreview() {
+        val top = _bulkPreviewStack.value.lastOrNull()?.summary ?: return
+        loadBulkPreviewDetails(top)
     }
 
     fun useActiveBulkPreviewMatch() {
@@ -3831,6 +3969,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadBulkPreviewDetails(summary: UnifiedMediaSummary) {
         bulkPreviewFetchJob?.cancel()
+        _bulkPreviewError.value = null
         val key = CanonicalMediaMatcher.canonicalKey(summary.source, summary.providerId)
         val cached = synchronized(bulkPreviewDetailsCache) { bulkPreviewDetailsCache[key] }
         if (cached != null) {
@@ -3854,12 +3993,14 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     val stillTop = _bulkPreviewStack.value.lastOrNull()?.summary
                     if (stillTop != null && CanonicalMediaMatcher.canonicalKey(stillTop.source, stillTop.providerId) == key) {
                         _bulkPreviewRemoteData.value = res.data
+                        _bulkPreviewError.value = null
                     }
                 }
                 is ProviderResult.Error -> {
                     val stillTop = _bulkPreviewStack.value.lastOrNull()?.summary
                     if (stillTop != null && CanonicalMediaMatcher.canonicalKey(stillTop.source, stillTop.providerId) == key) {
                         _bulkPreviewRemoteData.value = null
+                        _bulkPreviewError.value = res.message.ifBlank { "Couldn't load details right now." }
                     }
                 }
             }

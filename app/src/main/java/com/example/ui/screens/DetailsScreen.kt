@@ -117,6 +117,7 @@ import com.example.ui.design.statusAccentColor
 import com.example.ui.design.tactilePressScale
 import com.example.ui.theme.AlertDotRed
 import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.ChampagneGoldSoft
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.FrostCyan
 import com.example.ui.theme.GlassBorder
@@ -168,8 +169,12 @@ fun DetailsScreen(
     spoilerShatterSoundEnabled: Boolean = true,
     onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> },
     previewMode: Boolean = false,
+    allowActionsInPreview: Boolean = false,
+    remoteError: String? = null,
+    onRetryRemote: (() -> Unit)? = null,
     onUsePreviewMatch: (() -> Unit)? = null
 ) {
+    val actionsEnabled = !previewMode || allowActionsInPreview
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
@@ -567,7 +572,7 @@ fun DetailsScreen(
                                         compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder })
                                     )
                                 }
-                                if (!previewMode && !localItem.isMovie && sortedUnits.size > 1) {
+                                if (actionsEnabled && !localItem.isMovie && sortedUnits.size > 1) {
                                     val activeUnitId = localItem.activeUnit?.unitId
                                     LazyRow(
                                         modifier = Modifier
@@ -639,16 +644,20 @@ fun DetailsScreen(
                                     val movieTotal = (localItem.runtimeMin).coerceAtLeast(1)
                                     val movieWatched = displayMovieWatched.coerceIn(0, movieTotal)
                                     val movieLeft = (movieTotal - movieWatched).coerceAtLeast(0)
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        StatMini("Watched", if (isUnreleased) "0m" else "${movieWatched}m")
-                                        StatMini("Total", if (isUnreleased || runtimeSource == "estimated") "TBA" else "${movieTotal}m")
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        StatMini("Watched", if (isUnreleased) "0m" else "${movieWatched}m", modifier = Modifier.weight(1f))
+                                        StatMini("Total", if (isUnreleased || runtimeSource == "estimated") "TBA" else "${movieTotal}m", modifier = Modifier.weight(1f))
                                         StatMini(
                                             if (isUnreleased) "Status" else "Time Left",
                                             when {
                                                 isUnreleased -> "Upcoming"
                                                 runtimeSource == "estimated" -> "—"
                                                 else -> NovaTextUtils.formatMinutes(movieLeft, false)
-                                            }
+                                            },
+                                            modifier = Modifier.weight(1f)
                                         )
                                     }
                                 } else {
@@ -671,11 +680,14 @@ fun DetailsScreen(
                                         remaining != null -> NovaTextUtils.formatMinutes(remaining * runtimeMin, runtimeSource == "estimated")
                                         else -> "—"
                                     }
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), displayProgress.toString())
-                                        StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), if (isUnreleased) "—" else airedCount?.toString() ?: "—")
-                                        StatMini("Total", resolvedPrimaryTotal?.toString() ?: if (isUnreleased) "TBA" else if (localItem.isOngoing) "Ongoing" else "TBA")
-                                        StatMini(fourthLabel, fourthValue)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        StatMini(MediaTerminology.progressStatLabel(localItem.mediaType), displayProgress.toString(), modifier = Modifier.weight(1f))
+                                        StatMini(MediaTerminology.releasedStatLabel(localItem.mediaType), if (isUnreleased) "—" else airedCount?.toString() ?: "—", modifier = Modifier.weight(1f))
+                                        StatMini("Total", resolvedPrimaryTotal?.toString() ?: if (isUnreleased) "TBA" else if (localItem.isOngoing) "Ongoing" else "TBA", modifier = Modifier.weight(1f))
+                                        StatMini(fourthLabel, fourthValue, modifier = Modifier.weight(1f))
                                     }
                                 }
                                 if (frac != null) {
@@ -836,9 +848,67 @@ fun DetailsScreen(
                         }
                     }
 
-                    // Skeleton while remote Cast & Relations load (ZERO spinners!)
+                    // Skeleton while remote Cast & Relations load, or calm obsidian error card with Retry
                     if (isLoadingRemote && activeRemote == null) {
                         SkeletonGloss(modifier = Modifier.fillMaxWidth().height(92.dp), shape = RoundedCornerShape(20.dp))
+                    } else if (activeRemote == null && !remoteError.isNullOrBlank()) {
+                        SpatialGlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("details_remote_error_card"),
+                            shape = RoundedCornerShape(20.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Could not load full details",
+                                        color = PureWhite,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = remoteError,
+                                        color = TextSecondary,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (onRetryRemote != null) {
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onRetryRemote()
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = ChampagneGoldSoft,
+                                        border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("details_remote_retry_button")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "Retry",
+                                                color = ChampagneGold,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Multi-Season Selector (shows full unified chain from S1 with unique split-cour labels)
@@ -1247,7 +1317,7 @@ fun DetailsScreen(
                                             )
                                         }
                                     }
-                                    if (!previewMode) {
+                                    if (actionsEnabled) {
                                         Surface(
                                             onClick = {
                                                 haptics.success(view, tier.hapticsEnabled, tier.activeTier)
@@ -1565,7 +1635,7 @@ fun DetailsScreen(
                                                 onShowFiller = { showSheetAddPopover = true },
                                                 onResetFilters = { onResetContentFilter(resolvedTimeline.universeKey) },
                                                 remindedKeys = remindedKeys,
-                                                onToggleRemindMe = if (previewMode) ({}) else { node -> onToggleRemindMe(node.canonicalKey, node.title) }
+                                                onToggleRemindMe = if (!actionsEnabled) ({}) else { node -> onToggleRemindMe(node.canonicalKey, node.title) }
                                             )
                                         }
                                     }
@@ -1593,8 +1663,46 @@ fun DetailsScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 18.dp)
         ) {
-            if (previewMode) {
-                if (onUsePreviewMatch != null) {
+            if (previewMode && onUsePreviewMatch != null) {
+                val targetSummary = activeRemote?.summary ?: fallbackSummary
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (allowActionsInPreview && localItem == null && targetSummary != null && !isUnreleased) {
+                        Surface(
+                            onClick = {
+                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                onAddOrOpenPlus(targetSummary)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = OnyxRaised,
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.52f)),
+                            modifier = Modifier
+                                .heightIn(min = 54.dp)
+                                .testTag("details_preview_add_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Add,
+                                    contentDescription = "Add to Vault",
+                                    tint = ChampagneGold,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Add",
+                                    color = ChampagneGold,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                    }
                     Button(
                         onClick = {
                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
@@ -1606,7 +1714,7 @@ fun DetailsScreen(
                             contentColor = VoidBlack
                         ),
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1f)
                             .heightIn(min = 54.dp)
                             .testTag("details_use_preview_match_button")
                     ) {
@@ -1624,35 +1732,35 @@ fun DetailsScreen(
                             fontSize = 15.sp
                         )
                     }
-                } else if (localItem != null) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = OnyxRaised,
-                        border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .testTag("details_preview_in_library_pill")
+                }
+            } else if (previewMode && localItem != null) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = OnyxRaised,
+                    border = BorderStroke(1.dp, CompletedMint.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .testTag("details_preview_in_library_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 20.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = CompletedMint,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Preview · Already in Library",
-                                color = CompletedMint,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp
-                            )
-                        }
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = CompletedMint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Preview · Already in Library",
+                            color = CompletedMint,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
                     }
                 }
             } else if (localItem != null) {
@@ -1862,9 +1970,9 @@ fun DetailsScreen(
 }
 
 @Composable
-private fun StatMini(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, color = TextTertiary, fontSize = 11.sp, maxLines = 1)
+private fun StatMini(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = TextTertiary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(value, color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

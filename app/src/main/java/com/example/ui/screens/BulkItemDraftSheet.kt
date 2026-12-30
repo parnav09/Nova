@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,6 +15,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -99,6 +107,7 @@ import com.example.ui.theme.WatchlistGold
  * - High-contrast obsidian text on `ChampagneGold` primary action button.
  * - Header poster + title preview tap opening read-only `DetailsScreen`.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkItemDraftSheet(
     item: BulkScannedItem,
@@ -417,20 +426,20 @@ fun BulkItemDraftSheet(
                     }
                 }
 
-                // Empty format state or decoupled controls with smooth clipped NovaMotion slide
+                // Empty format state or decoupled controls with smooth clipped fade & height animation
                 val draftReducedMotion = rememberNovaReducedMotion()
-                val draftContentKey = Triple(isViewingEmptyFormat, selectedFilterKind?.name ?: "ALL", selectedSeason)
                 AnimatedContent(
-                    targetState = draftContentKey,
+                    targetState = isViewingEmptyFormat,
                     transitionSpec = {
-                        val dir = if (targetState.third >= initialState.third) 1 else -1
-                        NovaMotion.tabSlideTransition(direction = dir, reducedMotion = draftReducedMotion)
+                        val ms = if (draftReducedMotion) NovaMotion.REDUCED_FADE_MS else 180
+                        (fadeIn(tween(ms)) togetherWith fadeOut(tween(ms))) using SizeTransform(clip = true)
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clipToBounds(),
+                        .clipToBounds()
+                        .animateContentSize(),
                     label = "bulk_draft_body_transition"
-                ) { (viewingEmpty, _, _) ->
+                ) { viewingEmpty ->
                 if (viewingEmpty) {
                     Surface(
                         shape = RoundedCornerShape(18.dp),
@@ -555,148 +564,161 @@ fun BulkItemDraftSheet(
                             }
                         }
                     }
+                }
+                } // end bulk_draft_body_transition AnimatedContent
 
-                    // Single-select radio S1 / S2 / S3 switcher with verified Upcoming locks!
-                    if (seasonOptions.size > 1 && effectiveKind != SmartDraftMediaKind.MOVIE && !effectiveKind.isReading) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                // Anchored OUTSIDE AnimatedContent so switching seasons never causes height/slide overlap!
+                if (!isViewingEmptyFormat && seasonOptions.size > 1 && effectiveKind != SmartDraftMediaKind.MOVIE && !effectiveKind.isReading) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Season",
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            currentSeasonOption?.takeIf { it.year.isNotBlank() || it.isUnreleased }?.let { opt ->
                                 Text(
-                                    text = "Season",
-                                    color = TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                currentSeasonOption?.takeIf { it.year.isNotBlank() }?.let { opt ->
-                                    Text(
-                                        text = buildString {
-                                            append(opt.year)
-                                            opt.episodeCount?.let { append(" · $it ep") }
-                                            if (opt.isUnreleased) append(" · Upcoming")
-                                        },
-                                        color = if (opt.isUnreleased) WatchlistGold else TextTertiary,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                seasonOptions.forEach { opt ->
-                                    val isActive = opt.seasonNumber == selectedSeason
-                                    val isLocked = opt.isUnreleased
-                                    val isAlready = opt.alreadyInVaultId != null
-                                    Surface(
-                                        onClick = {
-                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                            // Always reset status/progress/bounds cleanly from the chosen season!
-                                            applyCandidateReset(
-                                                cand = BulkCandidate(
-                                                    summary = opt.summary,
-                                                    mediaKind = opt.mediaKind,
-                                                    confidence = 0.96f,
-                                                    year = opt.year
-                                                ),
-                                                seasonNum = opt.seasonNumber,
-                                                vaultId = opt.alreadyInVaultId
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = when {
-                                            isActive && isLocked -> WatchlistGold.copy(alpha = 0.14f)
-                                            isActive -> ChampagneGoldSoft
-                                            else -> OnyxRaised
-                                        },
-                                        border = BorderStroke(
-                                            1.dp,
-                                            when {
-                                                isActive && isLocked -> WatchlistGold.copy(alpha = 0.65f)
-                                                isActive -> ChampagneGold.copy(alpha = 0.65f)
-                                                else -> GlassBorder
-                                            }
-                                        ),
-                                        modifier = Modifier
-                                            .heightIn(min = 48.dp)
-                                            .alpha(if (isLocked && !isActive) 0.72f else 1f)
-                                            .testTag("bulk_season_radio_${opt.seasonNumber}")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 13.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            if (isLocked) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Lock,
-                                                    contentDescription = "Upcoming locked",
-                                                    tint = WatchlistGold,
-                                                    modifier = Modifier.size(12.dp)
-                                                )
-                                            }
-                                            Text(
-                                                text = if (isLocked) "${opt.label} · Upcoming" else opt.label,
-                                                color = when {
-                                                    isLocked -> WatchlistGold
-                                                    isActive -> ChampagneGold
-                                                    isAlready -> CompletedMint
-                                                    else -> TextSecondary
-                                                },
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
-                                            )
+                                    text = buildString {
+                                        if (opt.year.isNotBlank()) append(opt.year)
+                                        opt.episodeCount?.let {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("$it ep")
                                         }
-                                    }
-                                }
+                                        if (opt.isUnreleased) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("Upcoming")
+                                        }
+                                    },
+                                    color = if (opt.isUnreleased) WatchlistGold else TextTertiary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.End
+                                )
                             }
-
-                            // Optional explicit "+ Add another season" action
-                            val otherSeason = seasonOptions.firstOrNull {
-                                it.seasonNumber != selectedSeason && it.alreadyInVaultId == null
-                            }
-                            if (otherSeason != null) {
+                        }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            seasonOptions.forEach { opt ->
+                                val isActive = opt.seasonNumber == selectedSeason
+                                val isLocked = opt.isUnreleased
+                                val isAlready = opt.alreadyInVaultId != null
                                 Surface(
                                     onClick = {
                                         haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                        onAddSiblingSeason(otherSeason)
+                                        applyCandidateReset(
+                                            cand = BulkCandidate(
+                                                summary = opt.summary,
+                                                mediaKind = opt.mediaKind,
+                                                confidence = 0.96f,
+                                                year = opt.year
+                                            ),
+                                            seasonNum = opt.seasonNumber,
+                                            vaultId = opt.alreadyInVaultId
+                                        )
                                     },
                                     shape = RoundedCornerShape(999.dp),
-                                    color = GlassFillBright,
-                                    border = BorderStroke(1.dp, GlassBorder),
+                                    color = when {
+                                        isActive && isLocked -> WatchlistGold.copy(alpha = 0.14f)
+                                        isActive -> ChampagneGoldSoft
+                                        else -> OnyxRaised
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        when {
+                                            isActive && isLocked -> WatchlistGold.copy(alpha = 0.65f)
+                                            isActive -> ChampagneGold.copy(alpha = 0.65f)
+                                            else -> GlassBorder
+                                        }
+                                    ),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)
-                                        .testTag("bulk_add_another_season_button")
+                                        .alpha(if (isLocked && !isActive) 0.72f else 1f)
+                                        .testTag("bulk_season_radio_${opt.seasonNumber}")
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        modifier = Modifier.padding(horizontal = 13.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Add,
-                                            contentDescription = null,
-                                            tint = ChampagneGold,
-                                            modifier = Modifier.size(14.dp)
-                                        )
+                                        if (isLocked) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = "Upcoming locked",
+                                                tint = WatchlistGold,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
                                         Text(
-                                            text = "Add ${otherSeason.label} as separate card",
-                                            color = PureWhite,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium
+                                            text = if (isLocked) "${opt.label} · Upcoming" else opt.label,
+                                            color = when {
+                                                isLocked -> WatchlistGold
+                                                isActive -> ChampagneGold
+                                                isAlready -> CompletedMint
+                                                else -> TextSecondary
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
                                         )
                                     }
                                 }
                             }
                         }
+
+                        val otherSeason = seasonOptions.firstOrNull {
+                            it.seasonNumber != selectedSeason && it.alreadyInVaultId == null
+                        }
+                        if (otherSeason != null) {
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onAddSiblingSeason(otherSeason)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = GlassFillBright,
+                                border = BorderStroke(1.dp, GlassBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("bulk_add_another_season_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        tint = ChampagneGold,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Add ${otherSeason.label} as separate card",
+                                        color = PureWhite,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                } // end bulk_draft_body_transition AnimatedContent
 
                 Spacer(Modifier.height(2.dp))
 

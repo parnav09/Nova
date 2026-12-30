@@ -23,7 +23,7 @@ object BulkImportDraftStore {
 
     const val SCHEMA_VERSION = 1
     const val FILE_NAME = "bulk_import_draft.json"
-    const val MAX_CANDIDATES_PER_ITEM = 5
+    const val MAX_CANDIDATES_PER_ITEM = 15
 
     data class SlimCandidateSnapshot(
         val source: String,

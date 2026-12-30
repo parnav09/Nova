@@ -22,28 +22,39 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.local.VaultWorkView
 import com.example.domain.BulkBatchLogic
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkScannedItem
+import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.TrackingEngine
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftStatusChip
@@ -53,7 +64,9 @@ import com.example.ui.design.SpatialGlassSurface
 import com.example.ui.design.rememberNovaHaptics
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.ChampagneGoldSoft
+import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.GlassFillBright
 import com.example.ui.theme.LocalNovaTier
 import com.example.ui.theme.OnyxRaised
 import com.example.ui.theme.OutfitFontFamily
@@ -64,23 +77,59 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.VoidBlack
+import com.example.ui.theme.WatchlistGold
+
+private fun BulkCandidate.switchSelectionKey(): String = "${providerKey}:${mediaKind.name}"
 
 /**
- * Dark-luxury bottom sheet showing up to top 5 fuzzy candidates with split tap zones:
- * - Left zone (poster + title): opens read-only `DetailsScreen` preview (with `"Use This Match"` bar).
- * - Right zone (radio/check pill): switches the active match directly with zero accidental switches.
+ * Dark-luxury multi-select bottom sheet showing ALL matched candidates with split tap zones:
+ * - Left zone (poster + title): opens full-parity `DetailsScreen` preview (with `"Use This Match"` bar).
+ * - Right zone (status chip + checkbox column): toggles multi-selection WITHOUT closing or jumping.
+ * - Pinned bottom bar: primary gold `Apply to Queue (N)` + secondary `Add Now (N)`.
  */
 @Composable
 fun BulkSwitchMatchSheet(
     item: BulkScannedItem,
-    onSelectCandidate: (BulkCandidate) -> Unit,
+    activeItems: List<VaultWorkView> = emptyList(),
+    onSelectCandidate: (BulkCandidate) -> Unit = {},
+    onApplySelections: ((List<BulkCandidate>) -> Unit)? = null,
+    onAddSelectionsNow: ((List<BulkCandidate>) -> Unit)? = null,
     onPreviewCandidate: ((BulkCandidate) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
     val haptics = rememberNovaHaptics()
-    val currentKey = item.selectedCandidate?.providerKey
+    val currentKey = item.selectedCandidate?.switchSelectionKey()
+
+    val vaultMatchedKeys = remember(item.candidates, activeItems) {
+        if (activeItems.isEmpty()) emptySet()
+        else item.candidates.mapNotNull { cand ->
+            val found = CanonicalMediaMatcher.findExactTypeMatch(
+                activeItems = activeItems,
+                mediaType = cand.mediaKind.coreMediaType,
+                source = cand.summary.source,
+                providerId = cand.summary.providerId,
+                title = cand.summary.title
+            )
+            if (found != null) cand.switchSelectionKey() else null
+        }.toSet()
+    }
+
+    val selectedKeys = remember(item.id) {
+        mutableStateListOf<String>().apply {
+            if (currentKey != null && currentKey !in vaultMatchedKeys) {
+                add(currentKey)
+            }
+        }
+    }
+
+    val selectedCandidates = remember(selectedKeys.toList(), item.candidates, vaultMatchedKeys) {
+        item.candidates.filter { cand ->
+            val k = cand.switchSelectionKey()
+            k in selectedKeys && k !in vaultMatchedKeys
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -110,8 +159,8 @@ fun BulkSwitchMatchSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
-                    .padding(top = 10.dp, bottom = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(top = 10.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Box(
@@ -137,11 +186,20 @@ fun BulkSwitchMatchSheet(
                             color = PureWhite
                         )
                         Text(
-                            text = "Tap poster/title to preview · check to switch",
+                            text = "Tap poster/title to preview · check one or more",
                             color = TextTertiary,
                             fontSize = 11.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (item.candidates.isNotEmpty()) {
+                        Text(
+                            text = "${item.candidates.size} found",
+                            color = TextMeta,
+                            fontSize = 11.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            modifier = Modifier.padding(end = 4.dp)
                         )
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.testTag("bulk_switch_close")) {
@@ -163,8 +221,10 @@ fun BulkSwitchMatchSheet(
                             .fillMaxWidth()
                             .heightIn(max = 420.dp)
                     ) {
-                        items(item.candidates.take(5), key = { "${it.providerKey}:${it.mediaKind.name}" }) { cand ->
-                            val isSelected = cand.providerKey == currentKey && cand.mediaKind == item.mediaKind
+                        items(item.candidates, key = { it.switchSelectionKey() }) { cand ->
+                            val candKey = cand.switchSelectionKey()
+                            val isInVault = candKey in vaultMatchedKeys
+                            val isChecked = !isInVault && candKey in selectedKeys
                             val isUpcoming = TrackingEngine.isUnreleased(
                                 airingStatus = cand.summary.airingStatus,
                                 isOngoing = if (cand.mediaKind == SmartDraftMediaKind.MOVIE) false else cand.summary.isOngoing,
@@ -196,14 +256,22 @@ fun BulkSwitchMatchSheet(
 
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = if (isSelected) ChampagneGoldSoft else OnyxRaised,
+                                color = when {
+                                    isChecked -> ChampagneGoldSoft
+                                    else -> OnyxRaised
+                                },
                                 border = BorderStroke(
                                     1.dp,
-                                    if (isSelected) ChampagneGold.copy(alpha = 0.65f) else GlassBorder
+                                    when {
+                                        isChecked -> ChampagneGold.copy(alpha = 0.65f)
+                                        isInVault -> CompletedMint.copy(alpha = 0.28f)
+                                        else -> GlassBorder
+                                    }
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 68.dp)
+                                    .alpha(if (isInVault) 0.56f else 1f)
                                     .testTag("bulk_switch_option_${cand.summary.providerId}")
                             ) {
                                 Row(
@@ -211,7 +279,7 @@ fun BulkSwitchMatchSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    // LEFT TAP ZONE: Poster + Title -> read-only DetailsScreen preview
+                                    // LEFT TAP ZONE: Poster + Title -> full-parity DetailsScreen preview
                                     Row(
                                         modifier = Modifier
                                             .weight(1f)
@@ -220,9 +288,9 @@ fun BulkSwitchMatchSheet(
                                                 haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
                                                 if (onPreviewCandidate != null) {
                                                     onPreviewCandidate(cand)
-                                                } else {
-                                                    onSelectCandidate(cand)
-                                                    onDismiss()
+                                                } else if (!isInVault) {
+                                                    if (candKey in selectedKeys) selectedKeys.remove(candKey)
+                                                    else selectedKeys.add(candKey)
                                                 }
                                             }
                                             .padding(end = 4.dp)
@@ -248,7 +316,7 @@ fun BulkSwitchMatchSheet(
                                         ) {
                                             Text(
                                                 text = cand.summary.title,
-                                                color = if (isSelected) PureWhite else TextPrimary,
+                                                color = if (isChecked) PureWhite else TextPrimary,
                                                 fontSize = 13.5.sp,
                                                 lineHeight = 17.sp,
                                                 fontWeight = FontWeight.SemiBold,
@@ -262,19 +330,41 @@ fun BulkSwitchMatchSheet(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            if (isUpcoming && !isInVault) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Lock,
+                                                        contentDescription = "Locked to Plan",
+                                                        tint = WatchlistGold,
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Plan",
+                                                        color = WatchlistGold,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
-                                    // RIGHT TAP ZONE: Status chip + radio/check selector -> direct switch
+                                    // RIGHT TAP ZONE: Checkbox + status chip (never dismisses or jumps!)
                                     Column(
                                         horizontalAlignment = Alignment.End,
-                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(10.dp))
-                                            .clickable {
+                                            .clickable(enabled = !isInVault) {
                                                 haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                                onSelectCandidate(cand)
-                                                onDismiss()
+                                                if (candKey in selectedKeys) {
+                                                    selectedKeys.remove(candKey)
+                                                } else {
+                                                    selectedKeys.add(candKey)
+                                                }
                                             }
                                             .padding(start = 4.dp)
                                             .testTag("bulk_switch_select_${cand.summary.providerId}")
@@ -284,16 +374,26 @@ fun BulkSwitchMatchSheet(
                                                 .minimumInteractiveComponentSize()
                                                 .size(24.dp)
                                                 .clip(CircleShape)
-                                                .background(if (isSelected) ChampagneGold else Color.Transparent)
+                                                .background(if (isChecked) ChampagneGold else Color.Transparent)
                                                 .border(
                                                     1.5.dp,
-                                                    if (isSelected) ChampagneGold else TextSecondary.copy(alpha = 0.65f),
+                                                    when {
+                                                        isInVault -> CompletedMint.copy(alpha = 0.55f)
+                                                        isChecked -> ChampagneGold
+                                                        else -> TextSecondary.copy(alpha = 0.65f)
+                                                    },
                                                     CircleShape
                                                 ),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            if (isSelected) {
-                                                Icon(
+                                            when {
+                                                isInVault -> Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "In Vault",
+                                                    tint = CompletedMint,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                isChecked -> Icon(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = "Selected match",
                                                     tint = VoidBlack,
@@ -301,12 +401,97 @@ fun BulkSwitchMatchSheet(
                                                 )
                                             }
                                         }
-                                        if (chipLabel.isNotBlank()) {
+                                        if (isInVault) {
+                                            SmartDraftStatusChip(label = "In Vault", tone = CompletedMint)
+                                        } else if (chipLabel.isNotBlank()) {
                                             SmartDraftStatusChip(label = chipLabel, tone = chipTone)
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    HorizontalDivider(color = GlassBorder, thickness = 0.75.dp)
+
+                    val selCount = selectedCandidates.size
+                    val canAct = selCount > 0
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (!canAct) return@OutlinedButton
+                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                if (onAddSelectionsNow != null) {
+                                    onAddSelectionsNow(selectedCandidates)
+                                } else {
+                                    selectedCandidates.firstOrNull()?.let(onSelectCandidate)
+                                }
+                                onDismiss()
+                            },
+                            enabled = canAct,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (canAct) ChampagneGold.copy(alpha = 0.52f) else GlassBorder
+                            ),
+                            modifier = Modifier
+                                .weight(0.44f)
+                                .heightIn(min = 50.dp)
+                                .testTag("bulk_switch_add_now_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = if (canAct) ChampagneGold else TextTertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (canAct) "Add Now ($selCount)" else "Add Now",
+                                color = if (canAct) ChampagneGold else TextTertiary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                if (!canAct) return@Button
+                                haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                                if (onApplySelections != null) {
+                                    onApplySelections(selectedCandidates)
+                                } else {
+                                    selectedCandidates.firstOrNull()?.let(onSelectCandidate)
+                                }
+                                onDismiss()
+                            },
+                            enabled = canAct,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ChampagneGold,
+                                contentColor = VoidBlack,
+                                disabledContainerColor = GlassFillBright,
+                                disabledContentColor = TextTertiary
+                            ),
+                            modifier = Modifier
+                                .weight(0.56f)
+                                .heightIn(min = 50.dp)
+                                .testTag("bulk_switch_apply_queue_button")
+                        ) {
+                            Text(
+                                text = if (canAct) "Apply to Queue ($selCount)" else "Select Match",
+                                color = if (canAct) VoidBlack else TextTertiary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

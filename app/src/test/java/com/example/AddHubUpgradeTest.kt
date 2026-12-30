@@ -1,12 +1,18 @@
 package com.example
 
+import com.example.data.local.BulkImportDraftStore
+import com.example.data.local.VaultWorkView
+import com.example.data.remote.AniListClient
+import com.example.data.remote.TmdbClient
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BulkBatchLogic
 import com.example.domain.BulkCandidate
 import com.example.domain.BulkFranchiseLookupResult
+import com.example.domain.BulkImportScanner
 import com.example.domain.BulkMatchBucket
 import com.example.domain.BulkScannedItem
 import com.example.domain.BulkTitleParser
+import com.example.domain.FuzzySearchEngine
 import com.example.domain.buildSmartDraftStateFor
 import com.example.ui.NovaViewModel
 import com.example.ui.components.DraftBounds
@@ -14,6 +20,9 @@ import com.example.ui.components.DraftChangeOrigin
 import com.example.ui.components.SmartDraftMediaKind
 import com.example.ui.components.SmartDraftReducer
 import com.example.ui.components.SmartDraftState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -698,5 +707,289 @@ class AddHubUpgradeTest {
         // Back pops B -> returns cleanly to A
         val poppedBackToA = stackAfterPushB.dropLast(1)
         assertEquals("1001", poppedBackToA.last().summary.providerId)
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Plan Regressions: Switch Match Multi-Select, Live Vault Sync,
+    // Clear Queue, FuzzySearchEngine Parity, Movie Runtime Isolation, Integrity
+    // -------------------------------------------------------------------------
+
+    private fun makeScanner(): BulkImportScanner = BulkImportScanner(
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        aniList = AniListClient(),
+        tmdb = TmdbClient()
+    )
+
+    private fun BulkCandidate.toSlimSnapshot(): BulkImportDraftStore.SlimCandidateSnapshot =
+        BulkImportDraftStore.SlimCandidateSnapshot(
+            source = summary.source,
+            providerId = summary.providerId,
+            mediaType = summary.mediaType,
+            title = summary.title,
+            posterUrl = summary.posterUrl,
+            year = year,
+            airingStatus = summary.airingStatus,
+            isOngoing = summary.isOngoing,
+            originCountry = summary.originCountry.orEmpty(),
+            providerFormat = summary.providerFormat,
+            totalEpisodes = summary.totalEpisodes,
+            totalChapters = summary.totalChapters,
+            runtimeMin = summary.runtimeMin,
+            releaseDate = summary.releaseDate,
+            seasonCount = summary.seasonCount,
+            confidence = confidence
+        )
+
+    @Test
+    fun applySwitchSelections_clearsStaleSeasonBadge_andHandlesMultiSelectReplacePlusAppend() {
+        val scanner = makeScanner()
+        val mashleS1 = makeCandidate("anilist", "151801", "MASHLE: MAGIC AND MUSCLES", SmartDraftMediaKind.ANIME, airingStatus = "finished", totalEpisodes = 12, releaseDate = "2023-04-08")
+        val mashleS2 = makeCandidate("anilist", "166610", "MASHLE: MAGIC AND MUSCLES Season 2", SmartDraftMediaKind.ANIME, airingStatus = "finished", totalEpisodes = 12, releaseDate = "2024-01-06")
+        val mashleS3Upcoming = makeCandidate("anilist", "177777", "MASHLE: MAGIC AND MUSCLES Season 3", SmartDraftMediaKind.ANIME, airingStatus = "upcoming", totalEpisodes = null, releaseDate = "2028-04-01")
+        val mashleManga = makeCandidate("anilist", "114960", "Mashle: Magic and Muscles", SmartDraftMediaKind.MANGA, airingStatus = "finished", totalEpisodes = null, releaseDate = "2020-01-27")
+
+        val snap = BulkImportDraftStore.SlimDraftItemSnapshot(
+            id = "mashle_row",
+            rawLine = "Mashle",
+            cleanTitle = "Mashle",
+            bucket = BulkMatchBucket.AUTO_MATCHED.name,
+            selectedProviderKey = mashleS2.providerKey,
+            mediaKindName = SmartDraftMediaKind.ANIME.name,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(2),
+            hintBadge = "S2",
+            candidates = listOf(mashleS1, mashleManga, mashleS2, mashleS3Upcoming).map { it.toSlimSnapshot() }
+        )
+        scanner.restoreDraftPayload(
+            payload = BulkImportDraftStore.BulkDraftPayload(
+                updatedAtMs = 1L,
+                rawPastedText = "Mashle",
+                voiceChips = emptyList(),
+                items = listOf(snap)
+            ),
+            activeItems = emptyList()
+        )
+
+        // Switching S2 -> S1 must clear stale S2 badge and derive season 1 cleanly
+        scanner.applySwitchSelections(
+            itemId = "mashle_row",
+            selectedCandidates = listOf(mashleS1),
+            activeItems = emptyList()
+        )
+        val replacedOnly = scanner.state.value.items.single()
+        assertEquals("151801", replacedOnly.selectedCandidate?.summary?.providerId)
+        assertEquals(listOf(1), replacedOnly.selectedSeasons)
+        assertNull(replacedOnly.hintBadge)
+
+        // Multi-select S1 + Manga + upcoming S3 replaces first & appends others (upcoming stays Plan & unchecked)
+        scanner.applySwitchSelections(
+            itemId = "mashle_row",
+            selectedCandidates = listOf(mashleS1, mashleManga, mashleS3Upcoming),
+            activeItems = emptyList()
+        )
+        val rows = scanner.state.value.items
+        assertEquals(3, rows.size)
+        assertEquals("151801", rows[0].selectedCandidate?.summary?.providerId)
+        assertTrue(rows[0].selected)
+        assertEquals("114960", rows[1].selectedCandidate?.summary?.providerId)
+        assertEquals(SmartDraftMediaKind.MANGA, rows[1].mediaKind)
+        assertTrue(rows[1].selected)
+        assertEquals("177777", rows[2].selectedCandidate?.summary?.providerId)
+        assertEquals("watchlist", rows[2].status)
+        assertEquals(0, rows[2].progress)
+        assertFalse(rows[2].selected)
+    }
+
+    @Test
+    fun refreshVaultMatches_immediatelyMarksAddedItemsAlreadyAddedAndUnchecked() {
+        val scanner = makeScanner()
+        val s1 = makeCandidate("anilist", "4242", "Frieren: Beyond Journey's End", SmartDraftMediaKind.ANIME, airingStatus = "finished", totalEpisodes = 28)
+        val snap = BulkImportDraftStore.SlimDraftItemSnapshot(
+            id = "frieren_row",
+            rawLine = "Frieren",
+            cleanTitle = "Frieren",
+            bucket = BulkMatchBucket.AUTO_MATCHED.name,
+            selectedProviderKey = s1.providerKey,
+            mediaKindName = SmartDraftMediaKind.ANIME.name,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = null,
+            candidates = listOf(s1.toSlimSnapshot())
+        )
+        scanner.restoreDraftPayload(
+            payload = BulkImportDraftStore.BulkDraftPayload(
+                updatedAtMs = 1L,
+                rawPastedText = "Frieren",
+                voiceChips = emptyList(),
+                items = listOf(snap)
+            ),
+            activeItems = emptyList()
+        )
+
+        val addedVaultWork = VaultWorkView.create(
+            id = "vault_frieren",
+            source = "anilist",
+            providerId = "4242",
+            mediaType = "anime",
+            title = "Frieren: Beyond Journey's End",
+            status = "watchlist",
+            totalEpisodes = 28
+        )
+        scanner.refreshVaultMatches(listOf(addedVaultWork))
+        val afterAdd = scanner.state.value.items.single()
+        assertEquals(BulkMatchBucket.ALREADY_ADDED, afterAdd.bucket)
+        assertEquals("vault_frieren", afterAdd.alreadyInVaultItemId)
+        assertFalse(afterAdd.selected)
+
+        // Removing from Vault reverts ALREADY_ADDED cleanly
+        scanner.refreshVaultMatches(emptyList())
+        val afterRemove = scanner.state.value.items.single()
+        assertEquals(BulkMatchBucket.AUTO_MATCHED, afterRemove.bucket)
+        assertNull(afterRemove.alreadyInVaultItemId)
+    }
+
+    @Test
+    fun clearAllInput_wipesQueuedItemsTextAndChips() {
+        val scanner = makeScanner()
+        val cand = makeCandidate("anilist", "55", "One Punch Man", SmartDraftMediaKind.ANIME)
+        val snap = BulkImportDraftStore.SlimDraftItemSnapshot(
+            id = "opm",
+            rawLine = "One Punch Man",
+            cleanTitle = "One Punch Man",
+            bucket = BulkMatchBucket.AUTO_MATCHED.name,
+            selectedProviderKey = cand.providerKey,
+            mediaKindName = SmartDraftMediaKind.ANIME.name,
+            status = "watchlist",
+            progress = 0,
+            volume = 0,
+            selectedSeasons = listOf(1),
+            hintBadge = null,
+            candidates = listOf(cand.toSlimSnapshot())
+        )
+        scanner.restoreDraftPayload(
+            payload = BulkImportDraftStore.BulkDraftPayload(
+                updatedAtMs = 10L,
+                rawPastedText = "One Punch Man",
+                voiceChips = listOf("Mob Psycho 100"),
+                items = listOf(snap)
+            ),
+            activeItems = emptyList()
+        )
+        assertEquals(1, scanner.state.value.items.size)
+        scanner.clearAllInput()
+        assertTrue(scanner.state.value.items.isEmpty())
+        assertEquals("", scanner.state.value.rawPastedText)
+        assertTrue(scanner.state.value.voiceChips.isEmpty())
+    }
+
+    @Test
+    fun fuzzySearchEngine_handlesCrossSymbolsTranspositionTokensPhoneticCapAndTranscriptSelection() {
+        // Cross-symbol equivalence
+        val crossScore = FuzzySearchEngine.score("Spy x Family", "Spy × Family")
+        assertTrue("Expected near-exact cross-symbol score, got $crossScore", crossScore >= 95)
+
+        // Damerau-Levenshtein transposition (1 edit)
+        assertEquals(1, FuzzySearchEngine.damerauLevenshtein("mashle", "msahle"))
+
+        // Jaro-Winkler favors shared prefix
+        val jwClose = FuzzySearchEngine.jaroWinkler("frieren", "freiren")
+        assertTrue("Expected high Jaro-Winkler similarity, got $jwClose", jwClose >= 0.90f)
+
+        // Token-set / order-independent overlap
+        val tokenScore = FuzzySearchEngine.score("family spy", "Spy x Family")
+        assertTrue("Expected strong token-set overlap, got $tokenScore", tokenScore >= 70)
+
+        // Conservative phonetic matching works for homophones (capped reasonably)
+        val phoneticScore = FuzzySearchEngine.score("phrieren", "Frieren")
+        assertTrue("Expected moderate phonetic match, got $phoneticScore", phoneticScore in 60..85)
+
+        // pickBestTranscript prefers real known title over homophone distortion
+        val best = FuzzySearchEngine.pickBestTranscript(
+            alternatives = listOf("free eren", "frieren"),
+            knownTitles = listOf("Frieren", "Jujutsu Kaisen")
+        )
+        assertEquals("frieren", best)
+    }
+
+    @Test
+    fun buildSmartDraftStateFor_neverLeaksAnimeEpisodeRuntimeIntoMovieBounds() {
+        val animeSeries = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "888",
+            mediaType = "anime",
+            title = "Mashle: Magic and Muscles",
+            providerFormat = "TV",
+            totalEpisodes = 12,
+            runtimeMin = 24,
+            airingStatus = "finished"
+        )
+        val movieDraftFromAnime = buildSmartDraftStateFor(
+            summary = animeSeries,
+            mediaKind = SmartDraftMediaKind.MOVIE,
+            status = "watchlist",
+            progress = 0,
+            volume = 0
+        )
+        assertTrue(movieDraftFromAnime.effectiveBounds is DraftBounds.Movie)
+        assertNull((movieDraftFromAnime.effectiveBounds as DraftBounds.Movie).durationMinutes)
+        assertFalse(movieDraftFromAnime.hasKnownMovieRuntime)
+    }
+
+    @Test
+    fun releaseIntegrity_hiatusAndOngoingStayCaughtUp_unreleasedLockedToPlan_finishedCompletes() {
+        val hiatus = UnifiedMediaSummary(
+            source = "anilist",
+            providerId = "777",
+            mediaType = "anime",
+            title = "Hiatus Show",
+            providerFormat = "TV",
+            airingStatus = "hiatus",
+            isOngoing = false,
+            nextAiringEp = 7,
+            totalEpisodes = 12
+        )
+        val hiatusDraft = buildSmartDraftStateFor(hiatus, SmartDraftMediaKind.ANIME, "watchlist", 0, 0)
+        assertTrue(hiatusDraft.isHiatus)
+        val hiatusDoneAttempt = SmartDraftReducer.applyManualStatus(hiatusDraft, "completed").state
+        assertEquals("watching", hiatusDoneAttempt.status)
+        assertEquals(6, hiatusDoneAttempt.progress)
+        assertTrue(hiatusDoneAttempt.isCaughtUp)
+
+        val upcomingS2 = UnifiedMediaSummary(
+            source = "tmdb",
+            providerId = "999",
+            mediaType = "series",
+            title = "Upcoming S2",
+            providerFormat = "TV",
+            airingStatus = "upcoming",
+            isOngoing = false,
+            totalEpisodes = 10,
+            releaseDate = "2029-10-01"
+        )
+        val upcomingDraft = buildSmartDraftStateFor(upcomingS2, SmartDraftMediaKind.SERIES, "completed", 10, 0)
+        assertTrue(upcomingDraft.effectiveIsUnreleased)
+        assertEquals("watchlist", upcomingDraft.status)
+        assertEquals(0, upcomingDraft.progress)
+
+        val finished = UnifiedMediaSummary(
+            source = "tmdb",
+            providerId = "998",
+            mediaType = "series",
+            title = "Finished S1",
+            providerFormat = "TV",
+            airingStatus = "finished",
+            isOngoing = false,
+            totalEpisodes = 10,
+            releaseDate = "2023-05-01"
+        )
+        val finDraft = buildSmartDraftStateFor(finished, SmartDraftMediaKind.SERIES, "watching", 9, 0)
+        val completed = SmartDraftReducer.applyProgress(finDraft, 10).state
+        assertEquals("completed", completed.status)
+        assertEquals(10, completed.progress)
+        assertFalse(completed.isCaughtUp)
     }
 }
