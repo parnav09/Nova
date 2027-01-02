@@ -63,6 +63,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -75,6 +76,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1340,6 +1342,7 @@ fun NovaPosterImage(
 
     val tier = LocalNovaTier.current
     val imagePolicy = LocalNovaImagePolicy.current
+    val loaderEpoch by NovaImagePipeline.loaderEpoch.collectAsStateWithLifecycle()
     val effectiveImageTier = imagePolicy.effectiveTier
     val isBackdropSlotCheck = aspectRatioValue >= 1.0f
     val isHeroFullFrameCheck = portraitHeroFallbackAlignment != null
@@ -1348,8 +1351,10 @@ fun NovaPosterImage(
         isHeroSlot = isHeroFullFrameCheck || isBackdropSlotCheck
     )
 
-    // Track retries (up to 2) + fallback promotion when primary fails or is missing
+    // Track retries, raw-URL fallback, ephemeral-loader fallback & parent promotion
     var retryAttempt by remember(posterUrlOrPath) { mutableIntStateOf(0) }
+    var useRawOriginalUrl by remember(posterUrlOrPath, effectiveImageTier) { mutableStateOf(false) }
+    var useEphemeralLoaderFallback by remember(posterUrlOrPath, isVaultPersistent) { mutableStateOf(false) }
     var primaryExhausted by remember(posterUrlOrPath) { mutableStateOf(posterUrlOrPath.isNullOrBlank()) }
     var fallbackFailed by remember(fallbackPosterUrl) { mutableStateOf(fallbackPosterUrl.isNullOrBlank()) }
     var crossApiTriggered by remember(posterUrlOrPath, title) { mutableStateOf(false) }
@@ -1394,8 +1399,10 @@ fun NovaPosterImage(
         } else {
             com.example.data.media.AssetSlotKind.POSTER
         }
-        val upgradedUrl = remember(activeRawUrl, decodeW, resolvedSlotKind, effectiveImageTier) {
-            if (activeRawUrl != null && (activeRawUrl.startsWith("http://") || activeRawUrl.startsWith("https://"))) {
+        val upgradedUrl = remember(activeRawUrl, decodeW, resolvedSlotKind, effectiveImageTier, useRawOriginalUrl) {
+            if (useRawOriginalUrl) {
+                activeRawUrl
+            } else if (activeRawUrl != null && (activeRawUrl.startsWith("http://") || activeRawUrl.startsWith("https://"))) {
                 PosterUrlUpgrader.resolveForTier(
                     url = activeRawUrl,
                     tier = effectiveImageTier,
@@ -1423,8 +1430,14 @@ fun NovaPosterImage(
             else File(upgradedUrl).takeIf { it.exists() }
         }
 
-        val activeImageLoader = remember(context, isVaultPersistent, imagePolicy.diskCacheCap) {
-            if (isVaultPersistent) {
+        val activeImageLoader = remember(
+            context,
+            isVaultPersistent,
+            imagePolicy.diskCacheCap,
+            loaderEpoch,
+            useEphemeralLoaderFallback
+        ) {
+            if (isVaultPersistent && !useEphemeralLoaderFallback) {
                 NovaImagePipeline.vaultImageLoader(context)
             } else {
                 NovaImagePipeline.ephemeralImageLoader(context)
@@ -1564,9 +1577,24 @@ fun NovaPosterImage(
                         )
                     }
                     is AsyncImagePainter.State.Error -> {
-                        LaunchedEffect(upgradedUrl, retryAttempt, usingParentFallback) {
+                        val errorState = painter.state as AsyncImagePainter.State.Error
+                        val errorThrowable = errorState.result.throwable
+                        LaunchedEffect(upgradedUrl, retryAttempt, usingParentFallback, useRawOriginalUrl, useEphemeralLoaderFallback, errorThrowable) {
+                            Log.w(
+                                "NOVA_IMG",
+                                "Poster load failed [vault=$isVaultPersistent, ephFallback=$useEphemeralLoaderFallback, rawFallback=$useRawOriginalUrl, parentFallback=$usingParentFallback, retry=$retryAttempt] title='$title' url=$upgradedUrl cause=${errorThrowable.javaClass.simpleName}: ${errorThrowable.message}"
+                            )
+                            if (errorThrowable is kotlinx.coroutines.CancellationException) {
+                                return@LaunchedEffect
+                            }
                             val recentlyFailed = NovaImageCache.isRecentlyFailed(upgradedUrl)
-                            if (!usingParentFallback && !recentlyFailed && retryAttempt < 1) {
+                            if (!usingParentFallback && !useRawOriginalUrl && upgradedUrl != activeRawUrl && !activeRawUrl.isNullOrBlank()) {
+                                // Rewritten CDN URL failed (e.g., missing size token) — retry raw original URL immediately.
+                                useRawOriginalUrl = true
+                            } else if (!usingParentFallback && isVaultPersistent && !useEphemeralLoaderFallback) {
+                                // Persistent vault loader failed — fall back to ephemeral loader before giving up.
+                                useEphemeralLoaderFallback = true
+                            } else if (!usingParentFallback && !recentlyFailed && retryAttempt < 1) {
                                 delay(600L)
                                 retryAttempt += 1
                             } else if (!usingParentFallback) {

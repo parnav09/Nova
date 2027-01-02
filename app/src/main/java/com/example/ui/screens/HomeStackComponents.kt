@@ -329,15 +329,16 @@ fun StackedVaultBentoCard(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = metricLine,
-                            style = TabularCounterStyle.copy(fontSize = 14.sp),
+                            style = TabularCounterStyle.copy(fontSize = 13.sp),
                             color = TextPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -354,7 +355,8 @@ fun StackedVaultBentoCard(
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

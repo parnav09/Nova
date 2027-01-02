@@ -578,11 +578,9 @@ object PosterUrlUpgrader {
         if (url.isNullOrBlank()) return url
 
         if (url.contains("anilistcdn/")) {
-            val withCover = if (preferExtraLarge && targetWidthPx >= 620) {
-                url.replace(aniListCoverLargeRegex, "/cover/extraLarge/")
-            } else {
-                url.replace(aniListCoverLowRegex, "/cover/large/")
-            }
+            val withCover = url
+                .replace("/cover/extraLarge/", "/cover/large/")
+                .replace(aniListCoverLowRegex, "/cover/large/")
             return withCover.replace(aniListCharLowRegex, "/character/large/")
         }
 
@@ -642,9 +640,10 @@ object PosterUrlUpgrader {
         if (url.isNullOrBlank()) return url
         val trimmed = url.trim()
         if (trimmed.contains("anilistcdn/")) {
+            // AniList CDN hosts covers under /cover/large/, /cover/medium/, /cover/small/
+            // (GraphQL `extraLarge` itself points to /cover/large/bx...). Never invent /cover/extraLarge/ (404).
             val coverTarget = when (tier) {
-                com.example.data.media.EffectiveImageTier.HIGH_4K ->
-                    if (targetWidthPx >= 260) "/cover/extraLarge/" else "/cover/large/"
+                com.example.data.media.EffectiveImageTier.HIGH_4K -> "/cover/large/"
                 com.example.data.media.EffectiveImageTier.BALANCED_HD -> "/cover/large/"
                 com.example.data.media.EffectiveImageTier.SAVER -> "/cover/medium/"
             }

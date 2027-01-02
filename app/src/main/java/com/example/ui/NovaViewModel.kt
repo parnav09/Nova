@@ -981,6 +981,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             repo.getSetting(com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB, "300")
         )
         _diskCacheCap.value = savedCap
+        getApplication<Application>()
+            .getSharedPreferences("nova_media_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putInt(com.example.data.media.AdaptiveImagePolicy.SETTING_DISK_CACHE_MB, savedCap.mb)
+            .apply()
         com.example.ui.design.NovaImagePipeline.updateDiskCacheCap(getApplication(), savedCap)
         refreshDiskCacheUsage()
         refreshGeminiKeyState()

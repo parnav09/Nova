@@ -147,7 +147,9 @@ class MediaAndTimelineUpgradeTest {
     fun `resolveForTier upgrades and downgrades AniList covers and characters`() {
         val aniMedium = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/medium/bx1.png"
         val aniExtraLarge = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/extraLarge/bx1.png"
-        assertTrue(PosterUrlUpgrader.resolveForTier(aniMedium, EffectiveImageTier.HIGH_4K, targetWidthPx = 520)!!.contains("/cover/extraLarge/"))
+        assertTrue(PosterUrlUpgrader.resolveForTier(aniMedium, EffectiveImageTier.HIGH_4K, targetWidthPx = 520)!!.contains("/cover/large/"))
+        assertFalse(PosterUrlUpgrader.resolveForTier(aniExtraLarge, EffectiveImageTier.HIGH_4K, targetWidthPx = 520)!!.contains("/cover/extraLarge/"))
+        assertTrue(PosterUrlUpgrader.resolveForTier(aniExtraLarge, EffectiveImageTier.HIGH_4K, targetWidthPx = 520)!!.contains("/cover/large/"))
         assertTrue(PosterUrlUpgrader.resolveForTier(aniExtraLarge, EffectiveImageTier.BALANCED_HD)!!.contains("/cover/large/"))
         assertTrue(PosterUrlUpgrader.resolveForTier(aniExtraLarge, EffectiveImageTier.SAVER)!!.contains("/cover/medium/"))
 

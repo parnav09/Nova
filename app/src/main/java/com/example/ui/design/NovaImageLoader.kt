@@ -148,6 +148,10 @@ object NovaImagePipeline {
     @Volatile
     private var activeVaultLoader: ImageLoader? = null
     @Volatile
+    private var activeVaultDiskCache: DiskCache? = null
+    @Volatile
+    private var activeEphemeralDiskCache: DiskCache? = null
+    @Volatile
     private var sharedMemoryCache: MemoryCache? = null
 
     @Volatile
@@ -158,6 +162,14 @@ object NovaImagePipeline {
 
     private val _cacheBytesVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val cacheBytesVersion: kotlinx.coroutines.flow.StateFlow<Long> = _cacheBytesVersion
+
+    private val _loaderEpoch = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val loaderEpoch: kotlinx.coroutines.flow.StateFlow<Long> = _loaderEpoch
+
+    internal fun currentConfiguredCapMb(): Int = currentCapMb
+    internal fun currentVaultDiskCacheRef(): DiskCache? = activeVaultDiskCache
+    internal fun currentEphemeralDiskCacheRef(): DiskCache? = activeEphemeralDiskCache
+    internal fun isInstalled(): Boolean = installed
 
     private fun notifyCacheBytesChanged(force: Boolean = false) {
         val now = System.currentTimeMillis()
@@ -170,11 +182,24 @@ object NovaImagePipeline {
         context: Context,
         diskCacheCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.MB_300
     ) {
-        if (installed && currentCapMb == diskCacheCap.mb) return
+        if (installed) {
+            if (currentCapMb != diskCacheCap.mb) {
+                updateDiskCacheCap(context, diskCacheCap)
+            }
+            return
+        }
         synchronized(this) {
-            if (installed && currentCapMb == diskCacheCap.mb) return
+            if (installed) {
+                if (currentCapMb != diskCacheCap.mb) {
+                    currentCapMb = diskCacheCap.mb
+                    _loaderEpoch.value = _loaderEpoch.value + 1L
+                    notifyCacheBytesChanged(force = true)
+                }
+                return
+            }
             val appCtx = context.applicationContext
             // Shares NovaHttpPool's dispatcher, HTTP/2 connection pool, and TLS session cache.
+            // Never call shutdown() on this derived client or its parent pool.
             val okHttp = com.example.data.remote.NovaHttpPool.baseClient.newBuilder()
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
@@ -195,9 +220,23 @@ object NovaImagePipeline {
 
             val vaultDir = com.example.data.media.VaultArtworkStore.vaultDir(appCtx)
             val ephemeralDir = com.example.data.media.VaultArtworkStore.ephemeralDir(appCtx)
-            // Trim existing directories immediately when lowering the disk cap
+            // Safe to trim here because NO Coil DiskCache instance has been opened on these dirs yet.
             com.example.data.media.VaultArtworkStore.trimDirectoryToLimit(vaultDir, split.vaultBytes)
             com.example.data.media.VaultArtworkStore.trimDirectoryToLimit(ephemeralDir, split.ephemeralBytes)
+
+            // Exactly ONE singleton DiskCache per directory per process — avoids Coil 2.7.0
+            // DiskLruCache journal collisions (Coil DiskCache exposes no public close() method).
+            val ephemeralCache = activeEphemeralDiskCache ?: DiskCache.Builder()
+                .directory(ephemeralDir)
+                .maxSizeBytes(split.ephemeralBytes)
+                .build()
+                .also { activeEphemeralDiskCache = it }
+
+            val vaultCache = activeVaultDiskCache ?: DiskCache.Builder()
+                .directory(vaultDir)
+                .maxSizeBytes(split.vaultBytes)
+                .build()
+                .also { activeVaultDiskCache = it }
 
             val diskRefreshListener = object : coil.EventListener {
                 override fun onSuccess(request: coil.request.ImageRequest, result: coil.request.SuccessResult) {
@@ -213,12 +252,7 @@ object NovaImagePipeline {
                     add(NonBlockingImageRetryInterceptor(maxRetries = 2))
                 }
                 .memoryCache { memCache }
-                .diskCache {
-                    DiskCache.Builder()
-                        .directory(ephemeralDir)
-                        .maxSizeBytes(split.ephemeralBytes)
-                        .build()
-                }
+                .diskCache { ephemeralCache }
                 .eventListener(diskRefreshListener)
                 .respectCacheHeaders(true)
                 .allowHardware(true)
@@ -230,32 +264,19 @@ object NovaImagePipeline {
                     add(NonBlockingImageRetryInterceptor(maxRetries = 2))
                 }
                 .memoryCache { memCache }
-                .diskCache {
-                    DiskCache.Builder()
-                        .directory(vaultDir)
-                        .maxSizeBytes(split.vaultBytes)
-                        .build()
-                }
+                .diskCache { vaultCache }
                 .eventListener(diskRefreshListener)
                 // Persistent owned Vault artwork ignores short CDN max-age once stored locally
                 .respectCacheHeaders(false)
                 .allowHardware(true)
                 .build()
 
-            val prevEphemeral = activeEphemeralLoader
-            val prevVault = activeVaultLoader
             Coil.setImageLoader(ephemeralLoader)
             activeEphemeralLoader = ephemeralLoader
             activeVaultLoader = vaultLoader
             currentCapMb = diskCacheCap.mb
             installed = true
-
-            if (prevEphemeral != null) {
-                runCatching { prevEphemeral.shutdown() }
-            }
-            if (prevVault != null) {
-                runCatching { prevVault.shutdown() }
-            }
+            _loaderEpoch.value = _loaderEpoch.value + 1L
             notifyCacheBytesChanged(force = true)
         }
     }
@@ -272,13 +293,24 @@ object NovaImagePipeline {
         return activeEphemeralLoader ?: Coil.imageLoader(context.applicationContext)
     }
 
-    /** Rebuilds both dual-tier Coil ImageLoaders with a newly selected LRU disk cache cap without wiping DB metadata refs. */
+    /**
+     * Atomically updates the configured disk cache cap without opening a second colliding
+     * Coil `DiskCache` on `filesDir/vault_art/`, without shutting down `NovaHttpPool`, and
+     * without clearing `sharedMemoryCache` or cancelling in-flight Home requests.
+     * The tightened `maxSizeBytes` budget is trimmed & applied cleanly on the next cold start
+     * before Coil opens the directory.
+     */
     fun updateDiskCacheCap(context: Context, cap: com.example.data.media.DiskCacheCap) {
-        if (currentCapMb == cap.mb && installed) return
         synchronized(this) {
-            installed = false
+            if (!installed) {
+                install(context, cap)
+                return
+            }
+            if (currentCapMb == cap.mb) return
+            currentCapMb = cap.mb
+            _loaderEpoch.value = _loaderEpoch.value + 1L
+            notifyCacheBytesChanged(force = true)
         }
-        install(context, cap)
     }
 
     /** Returns combined disk cache size (persistent Vault + ephemeral Discovery) in bytes. */

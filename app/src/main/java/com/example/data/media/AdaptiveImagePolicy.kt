@@ -262,7 +262,8 @@ object AdaptiveImagePolicy {
         if (url.isEmpty() || url == "null") return null
         if (!url.contains("anilistcdn/")) return url
         val coverTarget = when (tier) {
-            EffectiveImageTier.HIGH_4K -> "/cover/extraLarge/"
+            // AniList GraphQL extraLarge maps to /cover/large/ on s4.anilist.co; /cover/extraLarge/ 404s.
+            EffectiveImageTier.HIGH_4K -> "/cover/large/"
             EffectiveImageTier.BALANCED_HD -> "/cover/large/"
             EffectiveImageTier.SAVER -> "/cover/medium/"
         }
