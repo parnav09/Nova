@@ -152,6 +152,8 @@ fun HomeScreen(
     onOpenStack: (HomeStackEntry.Stacked) -> Unit,
     onResolveMissingArtwork: (VaultWorkView) -> Unit = {},
     blueprintCatalog: com.example.domain.StoryBlueprintCatalog? = null,
+    franchiseItemIds: Set<String> = emptySet(),
+    onScopeChange: (String) -> Unit = {},
     onOpenUpcomingReleases: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -167,9 +169,17 @@ fun HomeScreen(
     val context = LocalContext.current
     val haptics = remember(context) { NovaHaptics(context) }
 
-    // Filter media type first so status counts update honestly
-    val mediaFiltered = remember(allItems, filter.mediaType) {
-        if (filter.mediaType == "all") allItems else allItems.filter { it.mediaType == filter.mediaType }
+    // Carry Profile scope ("all", "personal", "franchise") into Home so counts align 1:1
+    val scopeFiltered = remember(allItems, filter.scope, franchiseItemIds) {
+        when (filter.scope) {
+            "personal" -> allItems.filter { it.id !in franchiseItemIds }
+            "franchise" -> allItems.filter { it.id in franchiseItemIds }
+            else -> allItems
+        }
+    }
+    // Filter media type next so status counts update honestly
+    val mediaFiltered = remember(scopeFiltered, filter.mediaType) {
+        if (filter.mediaType == "all") scopeFiltered else scopeFiltered.filter { it.mediaType == filter.mediaType }
     }
     val statusOrder = listOf("watching", "watchlist", "completed", "onhold", "dropped")
     val statusCounts = remember(mediaFiltered) {
@@ -594,6 +604,52 @@ fun HomeScreen(
                             )
                         }
 
+                        // Dismissible scope chip carrying exact Profile item count (prevents stacked-card confusion)
+                        if (filter.scope != "all") {
+                            item(contentType = "scope_filter_chip") {
+                                val scopeLabel = if (filter.scope == "franchise") "Franchises" else "Personal"
+                                val activeCount = statusCounts[filter.status] ?: displayedItems.size
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        onClick = {
+                                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                            onScopeChange("all")
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = com.example.ui.theme.ChampagneGold.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, com.example.ui.theme.ChampagneGold.copy(alpha = 0.48f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("home_scope_dismiss_chip")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "$scopeLabel · $activeCount",
+                                                color = com.example.ui.theme.ChampagneGold,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Icon(
+                                                imageVector = androidx.compose.material.icons.Icons.Rounded.Close,
+                                                contentDescription = "Clear $scopeLabel filter",
+                                                tint = com.example.ui.theme.ChampagneGold,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // One-line section summary + Sort / Reorder toggle
                         item(contentType = "section_header") {
                             Row(
@@ -951,6 +1007,7 @@ private fun CrownHeroCard(
             shape = RoundedCornerShape(24.dp),
             targetWidthPx = 1080,
             targetHeightPx = 608,
+            isVaultPersistent = true,
             onPrimaryLoadFailed = onResolveMissingArtwork,
             modifier = Modifier.matchParentSize()
         )
@@ -1124,6 +1181,7 @@ private fun VaultBentoCard(
                     shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
                     targetWidthPx = 520,
                     targetHeightPx = 780,
+                    isVaultPersistent = true,
                     onPrimaryLoadFailed = onResolveMissingArtwork,
                     modifier = Modifier.fillMaxSize()
                 )

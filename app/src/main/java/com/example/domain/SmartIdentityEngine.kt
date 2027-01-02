@@ -627,6 +627,66 @@ object PosterUrlUpgrader {
         return url.replaceFirst(match.value, "$targetBase/$finalSize/")
     }
 
+    /**
+     * Bi-directional resolution selector honoring the user's [EffectiveImageTier] across TMDB
+     * and AniList CDNs: upgrades lower-res tokens on `HIGH_4K` AND downgrades high-res tokens
+     * on `SAVER` / `BALANCED_HD` while respecting TMDB's valid `still_sizes` tokens.
+     */
+    fun resolveForTier(
+        url: String?,
+        tier: com.example.data.media.EffectiveImageTier,
+        slotKind: com.example.data.media.AssetSlotKind = com.example.data.media.AssetSlotKind.POSTER,
+        targetWidthPx: Int = 520,
+        imageBaseUrl: String = TmdbEndpoints.imageBaseUrl
+    ): String? {
+        if (url.isNullOrBlank()) return url
+        val trimmed = url.trim()
+        if (trimmed.contains("anilistcdn/")) {
+            val coverTarget = when (tier) {
+                com.example.data.media.EffectiveImageTier.HIGH_4K ->
+                    if (targetWidthPx >= 260) "/cover/extraLarge/" else "/cover/large/"
+                com.example.data.media.EffectiveImageTier.BALANCED_HD -> "/cover/large/"
+                com.example.data.media.EffectiveImageTier.SAVER -> "/cover/medium/"
+            }
+            val charTarget = when (tier) {
+                com.example.data.media.EffectiveImageTier.SAVER -> "/character/medium/"
+                else -> "/character/large/"
+            }
+            return trimmed
+                .replace(Regex("/cover/(small|medium|large|extraLarge)/"), coverTarget)
+                .replace(Regex("/character/(small|medium|large)/"), charTarget)
+        }
+        val match = tmdbSizeRegex.find(trimmed) ?: return trimmed
+        val existingBase = match.groupValues.getOrNull(1) ?: return trimmed
+        val existing = match.groupValues.getOrNull(2) ?: return trimmed
+        val targetBase = TmdbEndpoints.sanitizeBaseUrl(imageBaseUrl, TmdbEndpoints.DEFAULT_IMAGE_BASE_URL)
+        val desired = when (slotKind) {
+            com.example.data.media.AssetSlotKind.EP_STILL -> when (tier) {
+                // TMDB still_sizes strictly support w92, w185, w300, original
+                com.example.data.media.EffectiveImageTier.HIGH_4K -> if (targetWidthPx >= 480) "original" else "w300"
+                com.example.data.media.EffectiveImageTier.BALANCED_HD -> "w300"
+                com.example.data.media.EffectiveImageTier.SAVER -> "w300"
+            }
+            com.example.data.media.AssetSlotKind.BACKDROP -> when (tier) {
+                com.example.data.media.EffectiveImageTier.HIGH_4K -> "original"
+                com.example.data.media.EffectiveImageTier.BALANCED_HD -> "w1280"
+                com.example.data.media.EffectiveImageTier.SAVER -> "w780"
+            }
+            com.example.data.media.AssetSlotKind.POSTER -> when (tier) {
+                com.example.data.media.EffectiveImageTier.HIGH_4K ->
+                    if (targetWidthPx >= 900) "original" else "w780"
+                com.example.data.media.EffectiveImageTier.BALANCED_HD -> "w500"
+                com.example.data.media.EffectiveImageTier.SAVER -> "w342"
+            }
+            com.example.data.media.AssetSlotKind.CAST_PROFILE -> when (tier) {
+                com.example.data.media.EffectiveImageTier.SAVER -> "w185"
+                else -> "w342"
+            }
+        }
+        if (existingBase == targetBase && desired == existing) return trimmed
+        return trimmed.replaceFirst(match.value, "$targetBase/$desired/")
+    }
+
     fun cacheSizeBucket(targetWidthPx: Int): String = when {
         targetWidthPx <= 260 -> "sm"
         targetWidthPx <= 620 -> "md"

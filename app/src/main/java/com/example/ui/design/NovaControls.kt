@@ -65,6 +65,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -1280,6 +1281,17 @@ fun NovaCompactPosterThumb(
     }
 }
 
+/** Global reactive image policy supplied at the app root so Media & Artwork controls apply everywhere live. */
+data class NovaImagePolicyState(
+    val qualityMode: com.example.data.media.ImageQualityMode = com.example.data.media.ImageQualityMode.AUTO_ADAPTIVE,
+    val effectiveTier: com.example.data.media.EffectiveImageTier = com.example.data.media.EffectiveImageTier.BALANCED_HD,
+    val diskCacheCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.MB_300,
+    val isDataSaver: Boolean = false,
+    val isMetered: Boolean = false
+)
+
+val LocalNovaImagePolicy = compositionLocalOf { NovaImagePolicyState() }
+
 @Composable
 fun NovaPosterImage(
     title: String,
@@ -1298,6 +1310,8 @@ fun NovaPosterImage(
     franchiseMonogram: String? = null,
     contentAlignment: Alignment = Alignment.Center,
     portraitHeroFallbackAlignment: Alignment? = null,
+    isVaultPersistent: Boolean = false,
+    slotKind: com.example.data.media.AssetSlotKind? = null,
     onPrimaryLoadFailed: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -1325,11 +1339,14 @@ fun NovaPosterImage(
     }
 
     val tier = LocalNovaTier.current
-    val maxTierDecodeW = when (tier.activeTier) {
-        com.example.ui.theme.PerformanceTier.APEX -> 1280
-        com.example.ui.theme.PerformanceTier.ADAPTIVE -> 840
-        com.example.ui.theme.PerformanceTier.ECO_VAULT -> 520
-    }
+    val imagePolicy = LocalNovaImagePolicy.current
+    val effectiveImageTier = imagePolicy.effectiveTier
+    val isBackdropSlotCheck = aspectRatioValue >= 1.0f
+    val isHeroFullFrameCheck = portraitHeroFallbackAlignment != null
+    val maxTierDecodeW = com.example.data.media.AdaptiveImagePolicy.maxDecodeWidthFor(
+        tier = effectiveImageTier,
+        isHeroSlot = isHeroFullFrameCheck || isBackdropSlotCheck
+    )
 
     // Track retries (up to 2) + fallback promotion when primary fails or is missing
     var retryAttempt by remember(posterUrlOrPath) { mutableIntStateOf(0) }
@@ -1372,20 +1389,31 @@ fun NovaPosterImage(
             else -> null
         }
 
-        val upgradedUrl = remember(activeRawUrl, decodeW, isBackdropSlot) {
+        val resolvedSlotKind = slotKind ?: if (isBackdropSlot) {
+            com.example.data.media.AssetSlotKind.BACKDROP
+        } else {
+            com.example.data.media.AssetSlotKind.POSTER
+        }
+        val upgradedUrl = remember(activeRawUrl, decodeW, resolvedSlotKind, effectiveImageTier) {
             if (activeRawUrl != null && (activeRawUrl.startsWith("http://") || activeRawUrl.startsWith("https://"))) {
-                PosterUrlUpgrader.upgradeForWidth(activeRawUrl, decodeW, isBackdrop = isBackdropSlot)
+                PosterUrlUpgrader.resolveForTier(
+                    url = activeRawUrl,
+                    tier = effectiveImageTier,
+                    slotKind = resolvedSlotKind,
+                    targetWidthPx = decodeW
+                )
             } else {
                 activeRawUrl
             }
         }
         val isHeroFullFrame = portraitHeroFallbackAlignment != null
         val sizeBucket = PosterUrlUpgrader.cacheSizeBucket(decodeW)
-        val memCacheKey = remember(upgradedUrl, sizeBucket, isHeroFullFrame) {
+        val tierTag = effectiveImageTier.name.take(1)
+        val memCacheKey = remember(upgradedUrl, sizeBucket, isHeroFullFrame, tierTag) {
             when {
                 upgradedUrl.isNullOrBlank() -> null
-                isHeroFullFrame -> "${upgradedUrl}@${sizeBucket}@hero_full"
-                else -> "${upgradedUrl}@$sizeBucket"
+                isHeroFullFrame -> "${upgradedUrl}@${sizeBucket}@${tierTag}@hero_full"
+                else -> "${upgradedUrl}@${sizeBucket}@$tierTag"
             }
         }
 
@@ -1395,10 +1423,18 @@ fun NovaPosterImage(
             else File(upgradedUrl).takeIf { it.exists() }
         }
 
+        val activeImageLoader = remember(context, isVaultPersistent, imagePolicy.diskCacheCap) {
+            if (isVaultPersistent) {
+                NovaImagePipeline.vaultImageLoader(context)
+            } else {
+                NovaImagePipeline.ephemeralImageLoader(context)
+            }
+        }
+
         // O(1) cache check: hero slots strictly verify the un-cropped @hero_full memory key
         // so they never accidentally snap to a pre-center-cropped card/grid bitmap.
         val isCached = memCacheKey != null && (
-            context.imageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null ||
+            activeImageLoader.memoryCache?.get(MemoryCache.Key(memCacheKey)) != null ||
                 (!isHeroFullFrame && NovaImageCache.isLoaded(upgradedUrl))
             )
         val shouldLoadImage = modelData != null && (allowNetworkLoad || isCached)
@@ -1411,7 +1447,18 @@ fun NovaPosterImage(
             }
         }
 
-        val imageRequest = remember(modelData, tier.activeTier, shouldLoadImage, decodeW, decodeH, memCacheKey, retryAttempt, isCached, isHeroFullFrame) {
+        val imageRequest = remember(
+            modelData,
+            effectiveImageTier,
+            isVaultPersistent,
+            shouldLoadImage,
+            decodeW,
+            decodeH,
+            memCacheKey,
+            retryAttempt,
+            isCached,
+            isHeroFullFrame
+        ) {
             if (!shouldLoadImage) null
             else ImageRequest.Builder(context)
                 .data(modelData)
@@ -1431,7 +1478,7 @@ fun NovaPosterImage(
                 }
                 // Instant snap on cache hits so fast scroll up/down never flashes blank
                 .crossfade(if (isCached) 0 else tier.posterCrossfadeMs)
-                .allowRgb565(tier.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT)
+                .allowRgb565(effectiveImageTier == com.example.data.media.EffectiveImageTier.SAVER)
                 .setParameter("retryAttempt", retryAttempt, memoryCacheKey = null)
                 .build()
         }
@@ -1439,11 +1486,12 @@ fun NovaPosterImage(
         if (imageRequest != null) {
             SubcomposeAsyncImage(
                 model = imageRequest,
+                imageLoader = activeImageLoader,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
                 alignment = contentAlignment,
                 filterQuality = FilterQuality.High,
-                colorFilter = if (tier.activeTier != com.example.ui.theme.PerformanceTier.ECO_VAULT) {
+                colorFilter = if (effectiveImageTier != com.example.data.media.EffectiveImageTier.SAVER) {
                     PosterCrispnessColorFilter
                 } else null,
                 modifier = Modifier

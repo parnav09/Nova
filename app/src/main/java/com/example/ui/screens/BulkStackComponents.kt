@@ -84,7 +84,7 @@ fun BulkStackCard(
     val allSelected = stack.isAllEligibleSelected
     val partialSelected = stack.isPartialEligibleSelected
 
-    Box(modifier = modifier.fillMaxWidth()) {
+    Box(modifier = modifier.fillMaxWidth().padding(bottom = 4.dp)) {
         // Subtle second stacked layer lip
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -487,7 +487,7 @@ fun BulkFranchiseDrawer(
                                 text = if (stack.isAllEligibleSelected) {
                                     "Clear (${stack.eligibleIds.size})"
                                 } else {
-                                    "Select (${stack.eligibleIds.size})"
+                                    "Select All (${stack.eligibleIds.size})"
                                 },
                                 color = BulkObsidianTokens.AccentIvory,
                                 fontSize = 11.5.sp,

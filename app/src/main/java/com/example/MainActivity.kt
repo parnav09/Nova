@@ -293,8 +293,38 @@ fun NovaApp(viewModel: NovaViewModel) {
     }
 
     val homePortalScale = remember { mutableFloatStateOf(if (showSplash) 0.985f else 1f) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current
+    val imageQualityMode by viewModel.imageQualityMode.collectAsStateWithLifecycle()
+    val diskCacheCap by viewModel.diskCacheCap.collectAsStateWithLifecycle()
+    val isDataSaver = remember(tierConfig.activeTier, imageQualityMode, currentTab) {
+        com.example.data.media.AdaptiveImagePolicy.isDataSaverEnabled(appContext)
+    }
+    val isMetered = remember(tierConfig.activeTier, imageQualityMode, currentTab) {
+        com.example.data.media.AdaptiveImagePolicy.isMeteredConnection(appContext)
+    }
+    val effectiveImageTier = remember(imageQualityMode, tierConfig.activeTier, isDataSaver, isMetered) {
+        com.example.data.media.AdaptiveImagePolicy.resolveTierPolicy(
+            mode = imageQualityMode,
+            isEcoVault = tierConfig.activeTier == com.example.ui.theme.PerformanceTier.ECO_VAULT,
+            isDataSaver = isDataSaver,
+            isHighRam = com.example.data.media.AdaptiveImagePolicy.isHighRamDevice(appContext),
+            isMetered = isMetered
+        )
+    }
+    val globalImagePolicy = remember(imageQualityMode, effectiveImageTier, diskCacheCap, isDataSaver, isMetered) {
+        com.example.ui.design.NovaImagePolicyState(
+            qualityMode = imageQualityMode,
+            effectiveTier = effectiveImageTier,
+            diskCacheCap = diskCacheCap,
+            isDataSaver = isDataSaver,
+            isMetered = isMetered
+        )
+    }
 
     NovaTheme(tierConfig = tierConfig) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            com.example.ui.design.LocalNovaImagePolicy provides globalImagePolicy
+        ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -543,6 +573,7 @@ fun NovaApp(viewModel: NovaViewModel) {
                 )
             }
         }
+        }
     }
 }
 
@@ -763,6 +794,7 @@ private fun HomeTabHost(viewModel: NovaViewModel) {
     val remindersOn by viewModel.remindersOn.collectAsStateWithLifecycle()
     val dismissedReminders by viewModel.dismissedReminders.collectAsStateWithLifecycle()
     val blueprintCatalog by viewModel.blueprintCatalog.collectAsStateWithLifecycle()
+    val tagsScreenModel by viewModel.tagsScreenModel.collectAsStateWithLifecycle()
 
     HomeScreen(
         allItems = activeItems,
@@ -790,6 +822,8 @@ private fun HomeTabHost(viewModel: NovaViewModel) {
         onOpenStack = viewModel::openStackDrawer,
         onResolveMissingArtwork = viewModel::resolveMissingArtwork,
         blueprintCatalog = blueprintCatalog,
+        franchiseItemIds = tagsScreenModel.franchiseItemIds,
+        onScopeChange = viewModel::setHomeScope,
         onOpenUpcomingReleases = { viewModel.pushRoute(SubRoute.UpcomingReleases) }
     )
 }
@@ -849,6 +883,8 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val userCreatedTagNamesLower by viewModel.userCreatedTagNamesLower.collectAsStateWithLifecycle()
     val remindMeKeys by viewModel.remindMeKeys.collectAsStateWithLifecycle()
     val timelineEnrichmentState by viewModel.timelineEnrichmentState.collectAsStateWithLifecycle()
+    val resolvedTimelinePosters by viewModel.resolvedTimelinePosters.collectAsStateWithLifecycle()
+    val inFlightTimelineKeys by viewModel.inFlightTimelineKeys.collectAsStateWithLifecycle()
 
     TimelinesTagsScreen(
         allItems = activeItems,
@@ -867,6 +903,8 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onOpenDetails = viewModel::openDetailsForItem,
         onOpenTimelineNode = viewModel::openTimelineNodeDetails,
         onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+        onAddTimelineNodeToVault = viewModel::addTimelineNodeToVault,
+        onMarkTimelineNodeComplete = viewModel::markTimelineNodeComplete,
         onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
         onOpenSuperTag = { id -> viewModel.pushRoute(SubRoute.SuperTag(id)) },
         onOpenTimelineByKey = viewModel::openTimelineByKey,
@@ -879,6 +917,9 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onDeleteTag = viewModel::deleteTagCompletely,
         remindedKeys = remindMeKeys,
         onToggleRemindMe = { node -> viewModel.toggleRemindMe(node.canonicalKey, node.title) },
+        resolvedTimelinePosters = resolvedTimelinePosters,
+        onRequestPosterHydration = viewModel::requestTimelinePosterHydration,
+        inFlightTimelineKeys = inFlightTimelineKeys,
         enrichmentState = timelineEnrichmentState
     )
 }
@@ -920,6 +961,7 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val imageQualityMode by viewModel.imageQualityMode.collectAsStateWithLifecycle()
     val diskCacheCap by viewModel.diskCacheCap.collectAsStateWithLifecycle()
     val diskCacheUsageBytes by viewModel.diskCacheUsageBytes.collectAsStateWithLifecycle()
+    val diskCacheBreakdown by viewModel.diskCacheBreakdown.collectAsStateWithLifecycle()
 
     ProfileScreen(
         displayName = displayName,
@@ -986,9 +1028,12 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         imageQualityMode = imageQualityMode,
         diskCacheCap = diskCacheCap,
         diskCacheUsageBytes = diskCacheUsageBytes,
+        diskCacheBreakdown = diskCacheBreakdown,
         onImageQualityModeChange = viewModel::setImageQualityMode,
         onDiskCacheCapChange = viewModel::setDiskCacheCap,
-        onClearImageCache = viewModel::clearImageCacheOnly
+        onClearImageCache = viewModel::clearImageCacheOnly,
+        onRefreshDiskCache = viewModel::refreshDiskCacheUsage,
+        onJumpToHomeStatus = viewModel::jumpToHomeStatus
     )
 }
 
@@ -1118,6 +1163,8 @@ private fun SubRouteOverlayHost(
                     val highestExisting = maxManualPageIndex?.plus(1) ?: 0
                     maxOf(computed, highestExisting)
                 }
+                val resolvedTimelinePosters by viewModel.resolvedTimelinePosters.collectAsStateWithLifecycle()
+                val inFlightTimelineKeys by viewModel.inFlightTimelineKeys.collectAsStateWithLifecycle()
                 DetailsScreen(
                     localItem = resolvedLocalItem,
                     fallbackSummary = route.summary,
@@ -1135,6 +1182,8 @@ private fun SubRouteOverlayHost(
                     onLoadSpoilerTeaser = viewModel::loadSpoilerTeaser,
                     onOpenTimelineNode = viewModel::openTimelineNodeDetails,
                     onMarkTimelineNodeWatched = viewModel::markTimelineNodeWatched,
+                    onAddTimelineNodeToVault = viewModel::addTimelineNodeToVault,
+                    onMarkTimelineNodeComplete = viewModel::markTimelineNodeComplete,
                     onJumpToTimelineEpisode = viewModel::jumpToTimelineEpisode,
                     onBack = { viewModel.handleBack() },
                     onAddOrOpenPlus = { summary -> viewModel.quickAddFromUniverse(summary) },
@@ -1146,6 +1195,9 @@ private fun SubRouteOverlayHost(
                     castChangeKindByKey = detailCastChanges,
                     remindedKeys = remindMeKeys,
                     onToggleRemindMe = viewModel::toggleRemindMe,
+                    resolvedTimelinePosters = resolvedTimelinePosters,
+                    onRequestPosterHydration = viewModel::requestTimelinePosterHydration,
+                    inFlightTimelineKeys = inFlightTimelineKeys,
                     spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
                     onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit
                 )
@@ -1256,9 +1308,8 @@ private fun SubRouteOverlayHost(
                         runCatching { viewModel.repo.getCachedCast(src, pid) }.getOrDefault(emptyList())
                     } else emptyList()
                 }
-                val imageQualityMode by viewModel.imageQualityMode.collectAsStateWithLifecycle()
                 val rehydrationSummary by viewModel.mediaRehydrationSummary.collectAsStateWithLifecycle()
-                val imageTier = remember(imageQualityMode) { viewModel.resolveEffectiveImageTier() }
+                val imageTier = com.example.ui.design.LocalNovaImagePolicy.current.effectiveTier
                 SecretNotesScreen(
                     title = route.title,
                     pageLimit = route.pageLimit,
@@ -1600,6 +1651,9 @@ private fun PlusSheetHost(
         onBulkSelectAllInShows = viewModel::selectAllBulkInShows,
         onBulkSelectVerifiedInShows = viewModel::selectVerifiedBulkInShows,
         onBulkDismissDeltaToast = viewModel::dismissBulkDeltaToast,
+        onBulkParseFileUri = viewModel::parseBulkFileUri,
+        onBulkApplyFileImport = viewModel::applyBulkFileImport,
+        onBulkRetryFailed = viewModel::retryFailedBulkItems,
         sheetModifier = sheetModifier
     )
 }

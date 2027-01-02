@@ -143,6 +143,8 @@ fun TimelinesTagsScreen(
     onOpenDetails: (String) -> Unit,
     onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
+    onAddTimelineNodeToVault: (StoryTimelineNode) -> Unit = onMarkTimelineNodeWatched,
+    onMarkTimelineNodeComplete: (StoryTimelineNode) -> Unit = onMarkTimelineNodeWatched,
     onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
     onOpenSuperTag: (String) -> Unit,
     onOpenTimelineByKey: (String) -> Unit = {},
@@ -155,6 +157,9 @@ fun TimelinesTagsScreen(
     onDeleteTag: (String, String) -> Unit = { _, _ -> },
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: ((StoryTimelineNode) -> Unit)? = null,
+    resolvedTimelinePosters: Map<String, String> = emptyMap(),
+    onRequestPosterHydration: ((List<StoryTimelineNode>) -> Unit)? = null,
+    inFlightTimelineKeys: Set<String> = emptySet(),
     enrichmentState: com.example.domain.TimelineEnrichmentState = com.example.domain.TimelineEnrichmentState(),
     modifier: Modifier = Modifier
 ) {
@@ -975,12 +980,17 @@ fun TimelinesTagsScreen(
                                                 accentColor = accent,
                                                 onOpenNodeDetails = onOpenTimelineNode,
                                                 onMarkNodeWatched = onMarkTimelineNodeWatched,
+                                                onAddNodeToVault = onAddTimelineNodeToVault,
+                                                onMarkNodeComplete = onMarkTimelineNodeComplete,
                                                 onJumpToEpisode = onJumpToTimelineEpisode,
                                                 onShowFiller = { showAddPopover = true },
                                                 onResetFilters = { onResetContentFilter(hub.franchiseKey) },
                                                 stepFilter = currentStepFilter,
                                                 remindedKeys = remindedKeys,
-                                                onToggleRemindMe = onToggleRemindMe
+                                                onToggleRemindMe = onToggleRemindMe,
+                                                resolvedPosterUrls = resolvedTimelinePosters,
+                                                onRequestPosterHydration = onRequestPosterHydration,
+                                                inFlightKeys = inFlightTimelineKeys
                                             )
                                         }
                                     }

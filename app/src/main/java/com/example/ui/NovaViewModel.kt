@@ -64,6 +64,7 @@ import com.example.ui.design.ActionMutex
 import com.example.ui.splash.SplashColdStartGate
 import com.example.ui.design.ChameleonColor
 import com.example.ui.design.NovaToastState
+import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CompletedMint
 import com.example.ui.theme.DroppedSoftRed
 import com.example.ui.theme.FrostCyan
@@ -77,6 +78,7 @@ import com.example.platform.PhantomProfiler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -91,6 +93,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -178,7 +181,8 @@ data class HomeFilterState(
     val status: String = "watching", // watching, watchlist, completed, onhold, dropped
     val sortMode: String = "updated", // updated, az, added, progress
     val searchQuery: String = "",
-    val reorderMode: Boolean = false
+    val reorderMode: Boolean = false,
+    val scope: String = "all" // all, personal, franchise (carried from Profile status jumps)
 )
 
 data class MiniPadTarget(
@@ -276,6 +280,22 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _diskCacheUsageBytes = MutableStateFlow(0L)
     val diskCacheUsageBytes: StateFlow<Long> = _diskCacheUsageBytes.asStateFlow()
+
+    private val _diskCacheBreakdown = MutableStateFlow(com.example.data.media.VaultArtworkStore.StorageBreakdown())
+    val diskCacheBreakdown: StateFlow<com.example.data.media.VaultArtworkStore.StorageBreakdown> = _diskCacheBreakdown.asStateFlow()
+
+    // --- Persistent Clear-Cache-safe Timeline Poster Hydration & 0ms Optimistic 2-Step State ---
+    private val timelinePosterCacheStore = com.example.data.local.TimelinePosterCacheStore(application)
+    private val _resolvedTimelinePosters = MutableStateFlow<Map<String, String>>(emptyMap())
+    val resolvedTimelinePosters: StateFlow<Map<String, String>> = _resolvedTimelinePosters.asStateFlow()
+
+    private val _optimisticTimelineStates = MutableStateFlow<Map<String, com.example.domain.TimelineOptimisticOverlay.OptimisticTimelineState>>(emptyMap())
+    private val _inFlightTimelineKeys = MutableStateFlow<Set<String>>(emptySet())
+    val inFlightTimelineKeys: StateFlow<Set<String>> = _inFlightTimelineKeys.asStateFlow()
+
+    private val hydratingPosterKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private var timelinePosterHydrationJob: Job? = null
+    private var vaultArtworkPrefetchJob: Job? = null
 
     val mediaRehydrationSummary: StateFlow<com.example.data.media.MediaRehydrationSummary> =
         com.example.data.media.MediaRehydrationCoordinator.summary
@@ -431,13 +451,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Reactive Room Data ---
     val activeItems: StateFlow<List<VaultWorkView>> = repo.activeItems
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val trashItems: StateFlow<List<VaultWorkView>> = repo.trashItems
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
     val tags: StateFlow<List<TagEntity>> = repo.tags
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 120_000L, replayExpirationMillis = Long.MAX_VALUE), emptyList())
     val itemTags: StateFlow<List<ItemTagEntity>> = repo.itemTags
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 120_000L, replayExpirationMillis = Long.MAX_VALUE), emptyList())
     val links: StateFlow<List<ItemLinkEntity>> = repo.links
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val progressLogs: StateFlow<List<ProgressLogEntity>> = repo.progressLogs
@@ -650,8 +670,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         },
         combine(_timelineSkipFiller, _timelineFillerOverrides, _discoveredUpcomingByUniverse, _timelineContentFilters) { skip, overrides, discovered, contentFilters ->
             listOf(skip, overrides, discovered, contentFilters)
+        },
+        combine(_optimisticTimelineStates, _resolvedTimelinePosters) { optimistic, posters ->
+            optimistic to posters
         }
-    ) { (items, catalog, orderMode), packed ->
+    ) { (items, catalog, orderMode), packed, (optimistic, posters) ->
         @Suppress("UNCHECKED_CAST")
         val skipFiller = packed[0] as Boolean
         @Suppress("UNCHECKED_CAST")
@@ -660,7 +683,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         val discovered = packed[2] as Map<String, List<UnifiedMediaSummary>>
         @Suppress("UNCHECKED_CAST")
         val contentFilters = packed[3] as Map<String, com.example.domain.TimelineContentFilter>
-        com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+        val baseHubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
             allItems = items,
             catalog = catalog,
             orderMode = orderMode,
@@ -669,6 +692,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             extraDiscoveredByUniverse = discovered,
             perFranchiseContentFilters = contentFilters
         )
+        com.example.domain.TimelineOptimisticOverlay.apply(baseHubs, optimistic, posters)
     }
         .flowOn(Dispatchers.Default)
         .stateIn(
@@ -1019,12 +1043,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 mutedItemIds = _mutedReleaseItemIds.value
             )
 
-            // Immediately load bundled watch-order blueprints (0ms network wait), then silently sync edge updates
+            // Immediately hydrate Clear-Cache-safe Timeline poster URL map from filesDir JSON
+            launch(Dispatchers.IO) {
+                timelinePosterCacheStore.load()
+                val cachedPosters = timelinePosterCacheStore.getAllUrls()
+                if (cachedPosters.isNotEmpty()) {
+                    _resolvedTimelinePosters.value = cachedPosters
+                }
+            }
+
+            // Live disk-cache meter updates whenever images download, cap changes, or cache clears
+            launch {
+                com.example.ui.design.NovaImagePipeline.cacheBytesVersion.collect {
+                    refreshDiskCacheUsage()
+                }
+            }
+
+            // Immediately load bundled watch-order blueprints (0ms network wait), then defer heavy sweeps off first frame
             launch(Dispatchers.IO) {
                 val bundled = blueprintLoader.loadBundled()
                 if (bundled.blueprints.isNotEmpty()) {
                     _blueprintCatalog.value = bundled
                 }
+                // Let Home / Profile / Timeline paint immediately from Room before background sweeps run
+                delay(900L)
                 val synced = repo.loadBlueprintCatalog(blueprintLoader, allowRemoteSync = true)
                 val effectiveCatalog = if (synced.blueprints.isNotEmpty()) synced else bundled
                 if (effectiveCatalog.blueprints.isNotEmpty()) {
@@ -1044,8 +1086,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { repo.syncSavedTimelinesFromCatalog(effectiveCatalog) }
                     runCatching { repo.normalizeLegacyTagsIfNeeded(effectiveCatalog) }
                     runCatching { repo.runInactivityLifecycleSweep() }
+                    // Gentle rate-limit-safe prefetch so already-owned Vault posters persist in filesDir/vault_art/
+                    scheduleOwnedVaultArtworkPrefetch()
                     // Defer non-visible franchise logo fetching off the initial Home cold-start window
-                    delay(1_200L)
+                    delay(900L)
                     if (_currentTab.value == NovaTab.TIMELINES || _franchiseLogos.value.isEmpty()) {
                         ensureFranchiseLogosLoaded(effectiveCatalog)
                     }
@@ -1349,6 +1393,29 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setHomeStatus(status: String) {
         _homeFilter.value = _homeFilter.value.copy(status = status, reorderMode = false)
+    }
+
+    fun setHomeScope(scope: String) {
+        val clean = when (scope.trim().lowercase()) {
+            "personal", "franchise" -> scope.trim().lowercase()
+            else -> "all"
+        }
+        _homeFilter.value = _homeFilter.value.copy(scope = clean, reorderMode = false)
+    }
+
+    /** Atomically switches Home to the requested status + Profile scope (All / Personal / Franchises). */
+    fun jumpToHomeStatus(status: String, scope: String = "all") {
+        val cleanScope = when (scope.trim().lowercase()) {
+            "personal", "franchise" -> scope.trim().lowercase()
+            else -> "all"
+        }
+        _homeFilter.value = _homeFilter.value.copy(
+            status = status,
+            scope = cleanScope,
+            searchQuery = "",
+            reorderMode = false
+        )
+        selectTab(NovaTab.HOME)
     }
 
     fun setHomeSort(sort: String) {
@@ -3816,6 +3883,51 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopBulkScan() = bulkImportScanner.stopScan()
 
+    /** Reads & parses a user-selected TXT/CSV/MAL XML/AniList JSON file strictly off the UI thread. */
+    suspend fun parseBulkFileUri(uri: android.net.Uri): com.example.domain.BulkFileImporter.ImportResult =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val resolver = getApplication<android.app.Application>().contentResolver
+            val displayName = runCatching {
+                resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+            val stream = runCatching { resolver.openInputStream(uri) }.getOrNull()
+                ?: return@withContext com.example.domain.BulkFileImporter.ImportResult.Error(
+                    "Couldn't open that file. Please try again."
+                )
+            stream.use { input ->
+                com.example.domain.BulkFileImporter.parseStream(
+                    inputStream = input,
+                    fileName = displayName,
+                    mimeType = mimeType,
+                    activeVaultItems = activeItems.value,
+                    trashedVaultItems = trashItems.value
+                )
+            }
+        }
+
+    fun applyBulkFileImport(
+        result: com.example.domain.BulkFileImporter.ImportResult.Success,
+        replaceExisting: Boolean
+    ) {
+        bulkImportScanner.applyImportedFileLines(
+            formattedLines = result.formattedLines,
+            richEntries = result.entries,
+            replaceExisting = replaceExisting,
+            summaryMessage = result.summaryMessage,
+            cappedOutCount = result.cappedOutCount
+        )
+    }
+
+    fun retryFailedBulkItems() {
+        bulkImportScanner.retryFailedItems(
+            activeItems = activeItems.value,
+            localCachePool = _plusCandidatePool.value
+        )
+    }
+
     fun resumeBulkDraft() {
         val draft = _bulkAvailableDraft.value ?: return
         bulkImportScanner.restoreDraftPayload(draft, activeItems.value)
@@ -3928,12 +4040,21 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 if (skippedDuplicates > 0 && createdIds.isNotEmpty()) append(" · $skippedDuplicates skipped")
             }
             if (createdIds.isNotEmpty()) {
+                val snapshot = com.example.domain.BulkCommitUndoSnapshot(
+                    createdVaultIds = createdIds.toList(),
+                    enqueuedTimelineKeys = emptySet(),
+                    restoredDraftItems = emptyList(),
+                    skippedDuplicates = skippedDuplicates
+                )
                 _bulkCommitBanner.value = com.example.domain.BulkCommitBanner(
                     message = msg,
                     createdIds = createdIds,
-                    isUndone = false
+                    isUndone = false,
+                    undoSnapshot = snapshot
                 )
-                showToast(msg, accent = CompletedMint)
+                showToast(msg, actionLabel = "Undo", isUndo = true, accent = CompletedMint) {
+                    undoLastBulkCommit()
+                }
             } else {
                 showToast(msg, accent = WatchlistGold)
             }
@@ -4323,6 +4444,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            // Compute ONLY the timeline enrichment keys that were NOT already queued before this commit
+            val newlyEnqueuedTimelineKeys: Set<String> = if (addedViews.isNotEmpty()) {
+                val catalog = _blueprintCatalog.value
+                val existingKeys = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                    repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+                ).map { it.franchiseKey.trim().lowercase() }.toSet()
+                addedViews
+                    .filter { it.source.lowercase() in setOf("anilist", "tmdb") && it.providerId.isNotBlank() }
+                    .map { SmartIdentityEngine.resolveForItem(it, catalog).franchiseKey.trim().lowercase() }
+                    .filter { it.isNotBlank() && it !in existingKeys }
+                    .toSet()
+            } else emptySet()
+
             // ONE coalesced release-alert sync + deduplicated sequential timeline enrichment enqueue after batch commit
             if (addedViews.isNotEmpty()) {
                 runCatching {
@@ -4335,6 +4469,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 enqueueTimelineEnrichmentForViews(addedViews)
             }
+
+            // Snapshot exact committed review entries (matches, stacks, season picks, selections intact)
+            // Rollback snapshot is intentionally in-memory for the active session (cleared on dismiss, new commit, or process death).
+            val committedDraftSnapshot = targets.filter { it.id in committedDraftIds }
 
             // Keep Remaining in queue (deletes bulk_import_draft.json automatically when emptied!)
             bulkImportScanner.removeCommittedItems(committedDraftIds)
@@ -4351,46 +4489,97 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 if (skippedDuplicates > 0) append(" · $skippedDuplicates skipped")
             }
             if (createdIds.isNotEmpty()) {
+                val undoSnapshot = com.example.domain.BulkCommitUndoSnapshot(
+                    createdVaultIds = createdIds.toList(),
+                    enqueuedTimelineKeys = newlyEnqueuedTimelineKeys,
+                    restoredDraftItems = committedDraftSnapshot,
+                    skippedDuplicates = skippedDuplicates
+                )
                 _bulkCommitBanner.value = com.example.domain.BulkCommitBanner(
                     message = summaryMsg,
                     createdIds = createdIds,
-                    isUndone = false
+                    isUndone = false,
+                    undoSnapshot = undoSnapshot
                 )
+                // Keep Undo visible and tappable even if the user closes the Bulk sheet or commits all items
+                showToast(summaryMsg, actionLabel = "Undo", isUndo = true, accent = CompletedMint) {
+                    undoLastBulkCommit()
+                }
             } else {
                 showToast(summaryMsg, accent = WatchlistGold)
             }
         }
     }
 
-    /** Soft-delete every ID created by the last bulk commit (zero Auto-Recap calls). */
+    /**
+     * True rollback for the last Bulk commit (in-memory session snapshot, cleared on dismiss,
+     * new commit, or process death):
+     * - Permanently deletes ONLY the brand-new IDs inserted by that exact commit via `repo.deleteForever`
+     *   (zero Trash clutter, zero `trashedKeys` / Ghost Memory entries, pre-existing Vault items untouched).
+     * - Cancels scheduled `ReleaseDropAlertScheduler` alerts/alarms for those rolled-back IDs.
+     * - Strips ONLY the timeline enrichment keys newly queued by that commit from `KEY_QUEUE`.
+     * - Restores the committed `BulkScannedItem` entries straight back into Bulk Review with matches,
+     *   stacks, season picks, and selections intact (zero API quota spent).
+     */
     fun undoLastBulkCommit() {
         val banner = _bulkCommitBanner.value ?: return
-        if (banner.isUndone || banner.createdIds.isEmpty()) return
+        val snapshot = banner.undoSnapshot
+        val idsToDelete = snapshot?.createdVaultIds?.ifEmpty { null } ?: banner.createdIds
+        if (banner.isUndone || idsToDelete.isEmpty()) return
+        // Immediately lock banner state to prevent double-taps during IO rollback
+        _bulkCommitBanner.value = banner.copy(
+            message = "Undoing ${idsToDelete.size} added ${if (idsToDelete.size == 1) "title" else "titles"}…",
+            isUndone = true,
+            undoSnapshot = null
+        )
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            banner.createdIds.forEach { id ->
-                runCatching { repo.softDelete(id) }
+            val rolledBackIdSet = idsToDelete.toSet()
+            idsToDelete.forEach { id ->
+                runCatching {
+                    com.example.platform.ReleaseDropAlertScheduler.cancelForItem(getApplication(), id)
+                }
+                runCatching { repo.deleteForever(id) }
             }
-            _bulkCommitBanner.value = banner.copy(
-                message = "Undid ${banner.createdIds.size} added items",
-                isUndone = true
+            if (snapshot != null && snapshot.enqueuedTimelineKeys.isNotEmpty()) {
+                runCatching {
+                    val existingQueue = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                        repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+                    )
+                    val remaining = existingQueue.filterNot {
+                        it.franchiseKey.trim().lowercase() in snapshot.enqueuedTimelineKeys
+                    }
+                    if (remaining.size != existingQueue.size) {
+                        repo.setSetting(
+                            com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE,
+                            com.example.domain.TimelineEnrichmentQueue.encodeQueue(remaining)
+                        )
+                    }
+                }
+            }
+            val liveWithoutRolledBack = activeItems.value.filterNot { it.id in rolledBackIdSet }
+            if (snapshot != null && snapshot.restoredDraftItems.isNotEmpty()) {
+                bulkImportScanner.restoreCommittedItems(snapshot.restoredDraftItems, liveWithoutRolledBack)
+            } else {
+                bulkImportScanner.refreshVaultMatches(liveWithoutRolledBack)
+            }
+            val restoredCount = snapshot?.restoredDraftItems?.size ?: 0
+            val msg = buildString {
+                append("Rolled back ${idsToDelete.size} ")
+                append(if (idsToDelete.size == 1) "title" else "titles")
+                if (restoredCount > 0) append(" · returned to review")
+            }
+            _bulkCommitBanner.value = com.example.domain.BulkCommitBanner(
+                message = msg,
+                createdIds = emptyList(),
+                isUndone = true,
+                undoSnapshot = null
             )
+            showToast(msg, accent = WatchlistGold)
         }
     }
 
-    /** Restore soft-deleted items from the undone bulk batch (zero Auto-Recap calls). */
-    fun redoLastBulkCommit() {
-        val banner = _bulkCommitBanner.value ?: return
-        if (!banner.isUndone || banner.createdIds.isEmpty()) return
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            banner.createdIds.forEach { id ->
-                runCatching { repo.restoreFromTrash(id) }
-            }
-            _bulkCommitBanner.value = banner.copy(
-                message = "Restored ${banner.createdIds.size} items",
-                isUndone = false
-            )
-        }
-    }
+    /** Kept as safe no-op alias for binary/signature compatibility; Undo is a single-direction rollback. */
+    fun redoLastBulkCommit() = Unit
 
     fun closePlusSheet() {
         plusSearchJob?.cancel()
@@ -6004,16 +6193,49 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshDiskCacheUsage() {
         viewModelScope.launch(Dispatchers.IO) {
-            _diskCacheUsageBytes.value = com.example.ui.design.NovaImagePipeline.currentDiskCacheBytes(getApplication())
+            val breakdown = com.example.ui.design.NovaImagePipeline.currentStorageBreakdown(
+                getApplication(),
+                _diskCacheCap.value
+            )
+            _diskCacheBreakdown.value = breakdown
+            _diskCacheUsageBytes.value = breakdown.totalArtworkBytes
         }
     }
 
     fun clearImageCacheOnly() {
         viewModelScope.launch(Dispatchers.IO) {
             com.example.ui.design.NovaImagePipeline.clearCachesSafely(getApplication())
-            _diskCacheUsageBytes.value = com.example.ui.design.NovaImagePipeline.currentDiskCacheBytes(getApplication())
+            val breakdown = com.example.ui.design.NovaImagePipeline.currentStorageBreakdown(
+                getApplication(),
+                _diskCacheCap.value
+            )
+            _diskCacheBreakdown.value = breakdown
+            _diskCacheUsageBytes.value = breakdown.totalArtworkBytes
             withContext(Dispatchers.Main) {
-                showToast("Image cache cleared (metadata refs kept)", accent = CompletedMint)
+                showToast("Artwork cache cleared (Vault data kept)", accent = CompletedMint)
+            }
+        }
+    }
+
+    private fun scheduleOwnedVaultArtworkPrefetch() {
+        if (vaultArtworkPrefetchJob?.isActive == true) return
+        val ctx = getApplication<Application>()
+        if (com.example.data.media.AdaptiveImagePolicy.isDataSaverEnabled(ctx)) return
+        val ownedUrls = activeItems.value.mapNotNull { it.posterUrl?.takeIf { u -> u.isNotBlank() } }
+        val timelineUrls = _resolvedTimelinePosters.value.values.toList()
+        val combined = (ownedUrls + timelineUrls).distinct()
+        if (combined.isEmpty()) return
+        vaultArtworkPrefetchJob = viewModelScope.launch(Dispatchers.IO) {
+            val fetched = com.example.data.media.VaultArtworkStore.prefetchOwnedVaultArtwork(
+                context = ctx,
+                vaultLoader = com.example.ui.design.NovaImagePipeline.vaultImageLoader(ctx),
+                posterUrls = combined,
+                tier = resolveEffectiveImageTier(),
+                requestedCap = _diskCacheCap.value,
+                maxItems = 36
+            )
+            if (fetched > 0) {
+                refreshDiskCacheUsage()
             }
         }
     }
@@ -6367,7 +6589,91 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun markTimelineNodeWatched(node: StoryTimelineNode) {
+    /**
+     * Viewport-first Timeline poster hydration backed by Clear-Cache-safe `timeline_poster_cache.json`
+     * with a 24h negative-cache cooldown for confirmed missing posters / 404s.
+     */
+    fun requestTimelinePosterHydration(nodes: List<StoryTimelineNode>) {
+        if (nodes.isEmpty()) return
+        val ctx = getApplication<Application>()
+        if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(ctx)) return
+        val nowMs = System.currentTimeMillis()
+        val currentResolved = _resolvedTimelinePosters.value
+        val candidates = nodes.filter { node ->
+            val key = node.canonicalKey
+            node.posterUrl.isNullOrBlank() &&
+                currentResolved[key].isNullOrBlank() &&
+                node.source.lowercase() in setOf("tmdb", "anilist") &&
+                node.providerId.isNotBlank() &&
+                !com.example.domain.SeasonPartConsolidator.isSymbolicPlaceholderId(node.providerId) &&
+                !timelinePosterCacheStore.isInNegativeCooldown(key, nowMs) &&
+                hydratingPosterKeys.add(key)
+        }
+        if (candidates.isEmpty()) return
+
+        timelinePosterHydrationJob = viewModelScope.launch(Dispatchers.IO) {
+            val found = mutableMapOf<String, String>()
+            val notFound = mutableListOf<String>()
+            val sem = kotlinx.coroutines.sync.Semaphore(permits = 2)
+            kotlinx.coroutines.coroutineScope {
+                candidates.take(24).map { node ->
+                    async {
+                        sem.withPermit {
+                            val key = node.canonicalKey
+                            val cachedUrl = timelinePosterCacheStore.getUrl(key)
+                            if (!cachedUrl.isNullOrBlank()) {
+                                synchronized(found) { found[key] = cachedUrl }
+                                return@withPermit
+                            }
+                            val res = runCatching {
+                                repo.loadDetailsWithCache(
+                                    source = node.source.lowercase(),
+                                    providerId = node.providerId,
+                                    mediaType = node.mediaType,
+                                    width = 500
+                                )
+                            }.getOrNull()
+                            val url = (res as? ProviderResult.Success)?.data?.summary?.posterUrl?.takeIf { it.isNotBlank() }
+                            if (url != null) {
+                                synchronized(found) { found[key] = url }
+                            } else if (res is ProviderResult.Success) {
+                                synchronized(notFound) { notFound.add(key) }
+                            } else {
+                                // Transient network failure: allow retry later, skip 24h negative stamp
+                                hydratingPosterKeys.remove(key)
+                            }
+                            delay(if (node.source.equals("anilist", true)) 280L else 140L)
+                        }
+                    }
+                }.awaitAll()
+            }
+            if (found.isNotEmpty()) {
+                timelinePosterCacheStore.putBatchUrls(found, System.currentTimeMillis())
+                _resolvedTimelinePosters.value = _resolvedTimelinePosters.value + found
+                // Gently prefetch newly resolved Timeline posters into persistent vault_art/
+                runCatching {
+                    com.example.data.media.VaultArtworkStore.prefetchOwnedVaultArtwork(
+                        context = ctx,
+                        vaultLoader = com.example.ui.design.NovaImagePipeline.vaultImageLoader(ctx),
+                        posterUrls = found.values.toList(),
+                        tier = resolveEffectiveImageTier(),
+                        requestedCap = _diskCacheCap.value,
+                        maxItems = found.size
+                    )
+                }
+            }
+            if (notFound.isNotEmpty()) {
+                timelinePosterCacheStore.markBatchNotFound(notFound, System.currentTimeMillis())
+            }
+        }
+    }
+
+    /**
+     * Step 1 of the 2-step Timeline action flow: instantaneously adds the title to the Vault
+     * as Plan (`watchlist`, progress 0), then runs metadata-only enrichment asynchronously
+     * WITHOUT ever clobbering user `status` or `watchCount` if the user taps Step 2 right away.
+     */
+    fun addTimelineNodeToVault(node: StoryTimelineNode) {
         if (node.isUpcoming) {
             val isReminded = node.canonicalKey in _remindMeKeys.value
             showToast(
@@ -6381,36 +6687,38 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
-        val local = node.localItemId?.let { id -> activeItems.value.firstOrNull { it.id == id } }
-        if (local != null) {
-            val localTotalEp = local.totalEpisodes
-            when {
-                node.isMovieOrSpecial -> setItemStatus(local.id, "completed")
-                node.episodeEnd != null && (localTotalEp == null || node.episodeEnd < localTotalEp) -> {
-                    if (local.episode >= node.episodeEnd) {
-                        showToast(
-                            "Already past Ep ${node.episodeEnd}",
-                            accent = FrostCyan,
-                            coalescingKey = "already_past_${node.nodeId}"
-                        )
-                    } else {
-                        applyItemProgress(local, node.episodeEnd, fromManualInput = false)
-                    }
-                }
-                else -> setItemStatus(local.id, "completed")
-            }
-            if (local.posterUrl.isNullOrBlank()) {
-                resolveMissingArtwork(local)
-            }
+        val key = node.canonicalKey
+        if (!_inFlightTimelineKeys.value.contains(key)) {
+            _inFlightTimelineKeys.value = _inFlightTimelineKeys.value + key
+        } else {
             return
         }
-        // Not yet in Vault: add directly as Completed (respecting unreleased guard above)
+        val existingLocal = node.localItemId?.let { id -> activeItems.value.firstOrNull { it.id == id } }
+            ?: activeItems.value.firstOrNull {
+                it.source.equals(node.source, true) && it.providerId == node.providerId
+            }
+        if (existingLocal != null) {
+            _inFlightTimelineKeys.value = _inFlightTimelineKeys.value - key
+            showToast("Already in your Vault", accent = WatchlistGold, coalescingKey = "in_vault_$key")
+            return
+        }
+
+        val hydratedPoster = node.posterUrl?.takeIf { it.isNotBlank() } ?: _resolvedTimelinePosters.value[key]
+        // 0ms optimistic flip to IN_VAULT_UNWATCHED (button immediately flips to "Mark Watched" / "Mark Read")
+        _optimisticTimelineStates.value = _optimisticTimelineStates.value + (
+            key to com.example.domain.TimelineOptimisticOverlay.OptimisticTimelineState(
+                kind = com.example.domain.TimelineOptimisticOverlay.ActionKind.IN_VAULT_UNWATCHED,
+                targetProgress = 0,
+                targetRuntimeMin = node.runtimeMin
+            )
+        )
+
         val summary = UnifiedMediaSummary(
             source = node.source,
             providerId = node.providerId,
             mediaType = node.mediaType,
             title = node.title,
-            posterUrl = node.posterUrl,
+            posterUrl = hydratedPoster,
             accentHex = node.accentHex,
             totalEpisodes = node.totalEpisodes,
             runtimeMin = node.runtimeMin,
@@ -6420,18 +6728,139 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             releaseDate = node.releaseDate
         )
         viewModelScope.launch {
-            when (val outcome = repo.addFromSummary(summary, status = "completed")) {
-                is AddItemOutcome.Added -> {
-                    showToast("Marked ${node.title} watched", accent = CompletedMint)
-                    if (outcome.item.posterUrl.isNullOrBlank()) {
-                        resolveMissingArtwork(outcome.item)
+            try {
+                when (val outcome = repo.addFromSummary(summary, status = "watchlist", initialProgress = 0)) {
+                    is AddItemOutcome.Added -> {
+                        val addedId = outcome.item.id
+                        // Only clear optimistic state if user hasn't already escalated this key to COMPLETED
+                        val cur = _optimisticTimelineStates.value[key]
+                        if (cur?.kind == com.example.domain.TimelineOptimisticOverlay.ActionKind.IN_VAULT_UNWATCHED) {
+                            _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                        } else if (cur != null) {
+                            _optimisticTimelineStates.value = _optimisticTimelineStates.value + (key to cur.copy(localItemId = addedId))
+                        }
+                        showToast("Added ${node.title} to Plan", accent = ChampagneGold, coalescingKey = "added_$key")
+                        // Async metadata-only enrichment (Guard #4): never overwrites status/watchCount & reconciles completed progress
+                        launch(Dispatchers.IO) {
+                            runCatching {
+                                val res = repo.loadDetailsWithCache(
+                                    source = node.source.lowercase(),
+                                    providerId = node.providerId,
+                                    mediaType = node.mediaType,
+                                    width = 780
+                                )
+                                if (res is ProviderResult.Success) {
+                                    repo.syncItemFromProviderSummaryWithOutcome(
+                                        itemId = addedId,
+                                        summary = res.data.summary,
+                                        explicitAiredCount = res.data.airedCount,
+                                        remoteDetails = res.data,
+                                        preserveUserStatusAndReconcileCompleted = true
+                                    )
+                                    val poster = res.data.summary.posterUrl?.takeIf { it.isNotBlank() }
+                                    if (poster != null) {
+                                        timelinePosterCacheStore.putUrl(key, poster)
+                                        _resolvedTimelinePosters.value = _resolvedTimelinePosters.value + (key to poster)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is AddItemOutcome.Duplicate -> {
+                        _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                        showToast("Already in your Vault", accent = WatchlistGold)
+                    }
+                    is AddItemOutcome.InTrash -> {
+                        _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                        showToast("Found in Trash", actionLabel = "Restore", accent = WatchlistGold) {
+                            restoreFromTrash(outcome.trashed.id)
+                        }
                     }
                 }
-                is AddItemOutcome.Duplicate -> showToast("Already in your Vault", accent = WatchlistGold)
-                is AddItemOutcome.InTrash -> showToast("Found in Trash", actionLabel = "Restore", accent = WatchlistGold) {
-                    restoreFromTrash(outcome.trashed.id)
-                }
+            } catch (t: Throwable) {
+                _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                showToast("Could not add ${node.title}", accent = DroppedSoftRed)
+            } finally {
+                _inFlightTimelineKeys.value = _inFlightTimelineKeys.value - key
             }
+        }
+    }
+
+    /**
+     * Step 2 of the 2-step Timeline action flow: instantaneously marks an owned title Completed
+     * with full runtime/episode/chapter progress across all 6 media types, persisting atomically
+     * with clean rollback on failure.
+     */
+    fun markTimelineNodeComplete(node: StoryTimelineNode) {
+        if (node.isUpcoming) {
+            addTimelineNodeToVault(node)
+            return
+        }
+        val key = node.canonicalKey
+        val local = node.localItemId?.let { id -> activeItems.value.firstOrNull { it.id == id } }
+            ?: activeItems.value.firstOrNull {
+                it.source.equals(node.source, true) && it.providerId == node.providerId
+            }
+        if (local == null) {
+            addTimelineNodeToVault(node)
+            return
+        }
+        val localTotalEp = local.totalEpisodes
+        if (node.episodeEnd != null && localTotalEp != null && node.episodeEnd < localTotalEp && !node.isMovieOrSpecial) {
+            if (local.episode >= node.episodeEnd) {
+                showToast(
+                    "Already past Ep ${node.episodeEnd}",
+                    accent = FrostCyan,
+                    coalescingKey = "already_past_${node.nodeId}"
+                )
+            } else {
+                applyItemProgress(local, node.episodeEnd, fromManualInput = false)
+            }
+            return
+        }
+        if (key in _inFlightTimelineKeys.value) return
+        _inFlightTimelineKeys.value = _inFlightTimelineKeys.value + key
+
+        val targetProgress = com.example.domain.TimelineOptimisticOverlay.resolveCompletedTargetProgress(
+            mediaType = local.mediaType,
+            totalEpisodes = local.totalEpisodes ?: node.totalEpisodes,
+            totalChapters = local.totalChapters,
+            runtimeMin = local.runtimeMin.takeIf { it > 0 } ?: node.runtimeMin,
+            episodeEnd = node.episodeEnd
+        )
+        // 0ms optimistic flip to COMPLETED across Timeline header, bar, Next Up, and counts
+        _optimisticTimelineStates.value = _optimisticTimelineStates.value + (
+            key to com.example.domain.TimelineOptimisticOverlay.OptimisticTimelineState(
+                kind = com.example.domain.TimelineOptimisticOverlay.ActionKind.COMPLETED,
+                targetProgress = targetProgress,
+                targetRuntimeMin = local.runtimeMin.takeIf { it > 0 } ?: node.runtimeMin,
+                localItemId = local.id
+            )
+        )
+        viewModelScope.launch {
+            try {
+                setItemStatus(local.id, "completed")
+                // Keep optimistic overlay briefly until Room Flow delivers the committed completed row
+                delay(180L)
+                _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                if (local.posterUrl.isNullOrBlank()) {
+                    resolveMissingArtwork(local)
+                }
+            } catch (t: Throwable) {
+                _optimisticTimelineStates.value = _optimisticTimelineStates.value - key
+                showToast("Could not mark ${node.title} complete", accent = DroppedSoftRed)
+            } finally {
+                _inFlightTimelineKeys.value = _inFlightTimelineKeys.value - key
+            }
+        }
+    }
+
+    /** Backwards-compatible router strictly preserving the 2-step flow (never auto-completes unowned titles). */
+    fun markTimelineNodeWatched(node: StoryTimelineNode) {
+        if (!node.isInVault && node.localItemId == null) {
+            addTimelineNodeToVault(node)
+        } else {
+            markTimelineNodeComplete(node)
         }
     }
 

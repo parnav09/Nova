@@ -204,6 +204,7 @@ fun StackedVaultBentoCard(
                         fallbackPosterUrl = entry.items.firstOrNull { !it.posterUrl.isNullOrBlank() && it.id != cover.id }?.posterUrl,
                         franchiseEmblem = entry.emblem,
                         franchiseMonogram = entry.monogram,
+                        isVaultPersistent = true,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -831,6 +832,7 @@ private fun StackDrawerItemRow(
                     fallbackPosterUrl = fallbackPosterUrl,
                     franchiseEmblem = franchiseEmblem,
                     franchiseMonogram = franchiseMonogram,
+                    isVaultPersistent = true,
                     onPrimaryLoadFailed = onPrimaryLoadFailed,
                     modifier = Modifier
                         .width(54.dp)

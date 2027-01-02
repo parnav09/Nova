@@ -152,6 +152,8 @@ fun DetailsScreen(
     onLoadSpoilerTeaser: suspend (String) -> com.example.domain.SpoilerTeaserResult? = { null },
     onOpenTimelineNode: (StoryTimelineNode) -> Unit = {},
     onMarkTimelineNodeWatched: (StoryTimelineNode) -> Unit = {},
+    onAddTimelineNodeToVault: (StoryTimelineNode) -> Unit = onMarkTimelineNodeWatched,
+    onMarkTimelineNodeComplete: (StoryTimelineNode) -> Unit = onMarkTimelineNodeWatched,
     onJumpToTimelineEpisode: (String, Int) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onAddOrOpenPlus: (UnifiedMediaSummary) -> Unit,
@@ -163,6 +165,9 @@ fun DetailsScreen(
     castChangeKindByKey: Map<String, com.example.domain.CastChangeKind> = emptyMap(),
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: (String, String) -> Unit = { _, _ -> },
+    resolvedTimelinePosters: Map<String, String> = emptyMap(),
+    onRequestPosterHydration: ((List<StoryTimelineNode>) -> Unit)? = null,
+    inFlightTimelineKeys: Set<String> = emptySet(),
     spoilerShatterSoundEnabled: Boolean = true,
     onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> },
     previewMode: Boolean = false
@@ -347,6 +352,7 @@ fun DetailsScreen(
                             androidx.compose.ui.BiasAlignment(0f, -0.88f)
                         },
                         portraitHeroFallbackAlignment = androidx.compose.ui.BiasAlignment(0f, -0.88f),
+                        isVaultPersistent = localItem != null,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer { translationY = parallaxOffset }
@@ -1587,10 +1593,17 @@ fun DetailsScreen(
                                             ) {
                                                 NovaPosterImage(
                                                     title = node.title,
-                                                    posterUrlOrPath = node.posterUrl,
+                                                    posterUrlOrPath = node.posterUrl?.takeIf { it.isNotBlank() }
+                                                        ?: resolvedTimelinePosters[node.canonicalKey],
                                                     accentHexA = node.accentHex,
                                                     accentHexB = null,
                                                     shape = RoundedCornerShape(12.dp),
+                                                    isVaultPersistent = true,
+                                                    onPrimaryLoadFailed = {
+                                                        if (node.posterUrl.isNullOrBlank()) {
+                                                            onRequestPosterHydration?.invoke(listOf(node))
+                                                        }
+                                                    },
                                                     modifier = Modifier.fillMaxWidth()
                                                 )
                                                 val overlayLabel = when {
@@ -1771,11 +1784,16 @@ fun DetailsScreen(
                                                     if (!node.isCurrentDetail) onOpenTimelineNode(node)
                                                 },
                                                 onMarkNodeWatched = if (previewMode) null else onMarkTimelineNodeWatched,
+                                                onAddNodeToVault = if (previewMode) null else onAddTimelineNodeToVault,
+                                                onMarkNodeComplete = if (previewMode) null else onMarkTimelineNodeComplete,
                                                 onJumpToEpisode = if (previewMode) null else onJumpToTimelineEpisode,
                                                 onShowFiller = { showSheetAddPopover = true },
                                                 onResetFilters = { onResetContentFilter(resolvedTimeline.universeKey) },
                                                 remindedKeys = remindedKeys,
-                                                onToggleRemindMe = { node -> onToggleRemindMe(node.canonicalKey, node.title) }
+                                                onToggleRemindMe = { node -> onToggleRemindMe(node.canonicalKey, node.title) },
+                                                resolvedPosterUrls = resolvedTimelinePosters,
+                                                onRequestPosterHydration = onRequestPosterHydration,
+                                                inFlightKeys = inFlightTimelineKeys
                                             )
                                         }
                                     }

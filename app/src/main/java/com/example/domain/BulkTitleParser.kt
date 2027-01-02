@@ -39,7 +39,8 @@ object BulkTitleParser {
         val hintYear: String? = null,
         val searchQuery: String = cleanTitle,
         val requestedSeasons: List<Int> = emptyList(),
-        val hintFormatTag: String? = null   // "anime" | "manga" | "manhwa" | "movie" | "series" | "kdrama"
+        val hintFormatTag: String? = null,  // "anime" | "manga" | "manhwa" | "movie" | "series" | "kdrama"
+        val hintScore: Int? = null          // Optional 1..10 score imported from CSV / MAL XML / AniList JSON
     ) {
         val hintRichness: Int
             get() = listOfNotNull(
@@ -49,7 +50,8 @@ object BulkTitleParser {
                 hintChapter,
                 hintVolume,
                 hintStatus,
-                hintFormatTag
+                hintFormatTag,
+                hintScore
             ).size + requestedSeasons.size + if (hintOngoing) 1 else 0
 
         val effectiveSeasons: List<Int>
@@ -80,6 +82,7 @@ object BulkTitleParser {
                     "watching" -> parts += if (hintChapter != null) "Reading" else "Watching"
                     "watchlist" -> parts += "Plan"
                 }
+                if (hintScore != null && hintScore in 1..10) parts += "★$hintScore"
                 if (hintOngoing) parts += "Ongoing"
                 return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
             }
@@ -113,12 +116,17 @@ object BulkTitleParser {
     private val TRAILING_SEASON_LIST = Regex(
         """(?i)(?:^|[\s,;\-|–—/]+)(?:seasons?|s\.?)\s*(\d{1,2}(?:\s*(?:,|&|and|_|[-–—]|to)\s*s?(?:eason)?\.?\s*\d{1,2})+)\s*$"""
     )
+    private val TRAILING_BARE_COMPACT_RANGE = Regex(
+        """(?i)(?:[\s,;]+)(\d{1,2})\s*(?:[-–—_])\s*(\d{1,2})\s*$"""
+    )
     private val TRAILING_SEASON_SINGLE = Regex(
         """(?i)(?:^|[\s,;\-|–—/]+)(?:s(?:eason)?\.?\s*(\d{1,2}))\s*$"""
     )
     private val TRAILING_STATUS = Regex(
         """(?i)(?:^|[\s,;\-|–—/]+)(done|watched|finished|completed|complete|plan(?:\s+to\s+(?:watch|read))?|watchlist|ptw|ptr|watching|reading|ongoing|airing)\s*$"""
     )
+    private val TRAILING_PROTECTED_ABBREV = Regex("""(?i)\b(?:vol|ch|ep|st|mr|mrs|ms|dr|jr|sr|no|vs)\.$""")
+    private val TRAILING_RANGE_FORBIDDEN_HEAD = Regex("""(?i)\b(?:part|cour|ep|episode|ch|chapter|vol|volume)\s*$""")
 
     private val PAREN_FORMAT_TAG = Regex(
         """(?i)^(anime|manga|manhwa|manhua|movie|film|series|tv|k-?drama|kdrama|ova|ona|special|dub|sub|jp|kr|cn|en|remake)$"""
@@ -216,13 +224,21 @@ object BulkTitleParser {
                 dupCount++
                 val mergedSeasons = (existing.effectiveSeasons + entry.effectiveSeasons).distinct().sorted()
                 val winner = if (entry.hintRichness > existing.hintRichness) entry else existing
+                val other = if (winner === entry) existing else entry
                 deduped[entry.normalizedKey] = winner.copy(
                     id = existing.id,
                     fromVoiceChip = existing.fromVoiceChip || entry.fromVoiceChip,
                     requestedSeasons = if (mergedSeasons.size > 1) mergedSeasons else winner.requestedSeasons,
                     hintSeasonStart = mergedSeasons.firstOrNull() ?: winner.hintSeasonStart,
                     hintSeasonEnd = mergedSeasons.lastOrNull()?.takeIf { it > (mergedSeasons.firstOrNull() ?: 0) }
-                        ?: winner.hintSeasonEnd
+                        ?: winner.hintSeasonEnd,
+                    hintEpisode = winner.hintEpisode ?: other.hintEpisode,
+                    hintChapter = winner.hintChapter ?: other.hintChapter,
+                    hintVolume = winner.hintVolume ?: other.hintVolume,
+                    hintStatus = winner.hintStatus ?: other.hintStatus,
+                    hintFormatTag = winner.hintFormatTag ?: other.hintFormatTag,
+                    hintYear = winner.hintYear ?: other.hintYear,
+                    hintScore = winner.hintScore ?: other.hintScore
                 )
             }
         }
@@ -432,6 +448,24 @@ object BulkTitleParser {
                         }
                     }
                 }
+                val bareRange = TRAILING_BARE_COMPACT_RANGE.find(remaining)
+                if (bareRange != null && bareRange.range.last == remaining.lastIndex && requestedSeasons.isEmpty()) {
+                    val a = bareRange.groupValues[1].toIntOrNull()
+                    val b = bareRange.groupValues[2].toIntOrNull()
+                    val candidateBase = remaining.substring(0, bareRange.range.first).trim()
+                    val hasLetter = candidateBase.any { it.isLetter() }
+                    val notForbiddenHead = !TRAILING_RANGE_FORBIDDEN_HEAD.containsMatchIn(candidateBase)
+                    if (a != null && b != null && a in 1..15 && b in 1..20 && a != b &&
+                        maxOf(a, b) - minOf(a, b) <= 15 && hasLetter && notForbiddenHead
+                    ) {
+                        val lo = minOf(a, b)
+                        val hi = maxOf(a, b)
+                        recordSeasons((lo..hi).toList())
+                        remaining = candidateBase
+                        changedAny = true
+                        continue
+                    }
+                }
                 val ss = TRAILING_SEASON_SINGLE.find(remaining)
                 if (ss != null && ss.range.last == remaining.lastIndex) {
                     val a = ss.groupValues[1].toIntOrNull()
@@ -551,10 +585,18 @@ object BulkTitleParser {
             }
         }
 
-        val cleanBase = working
+        val strippedTail = working
             .replace(TRAILING_SEPARATOR, "")
             .replace(Regex("""\s+"""), " ")
             .trim()
+        val cleanBase = if (strippedTail.endsWith(".") &&
+            !strippedTail.endsWith("...") &&
+            !TRAILING_PROTECTED_ABBREV.containsMatchIn(strippedTail)
+        ) {
+            strippedTail.trimEnd('.', ' ')
+        } else {
+            strippedTail
+        }.replace(TRAILING_SEPARATOR, "").trim()
         if (cleanBase.isEmpty()) return null
 
         val cleanTitle = buildString {

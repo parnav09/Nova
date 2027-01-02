@@ -133,14 +133,38 @@ private class ArtworkCacheControlInterceptor : Interceptor {
     }
 }
 
-/** Installs the shared adaptive Coil ImageLoader with non-blocking retry, raw disk master retention, and configurable LRU cap. */
+/**
+ * Installs the dual-tier adaptive Coil ImageLoader architecture sharing:
+ * - ONE process-wide [MemoryCache] (no duplicate RAM overhead)
+ * - ONE shared `NovaHttpPool` OkHttp connection/dispatcher pool
+ * - Persistent Vault disk cache (`filesDir/vault_art/`, 75% budget) surviving OS Clear Cache
+ * - Ephemeral Discovery disk cache (`cacheDir/nova_image_cache/`, 25% budget) for Universe/Search
+ */
 object NovaImagePipeline {
     @Volatile
     private var installed = false
-    private var activeLoader: ImageLoader? = null
+    @Volatile
+    private var activeEphemeralLoader: ImageLoader? = null
+    @Volatile
+    private var activeVaultLoader: ImageLoader? = null
+    @Volatile
+    private var sharedMemoryCache: MemoryCache? = null
 
     @Volatile
     private var currentCapMb: Int = com.example.data.media.DiskCacheCap.MB_300.mb
+
+    @Volatile
+    private var lastNotifyMs: Long = 0L
+
+    private val _cacheBytesVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val cacheBytesVersion: kotlinx.coroutines.flow.StateFlow<Long> = _cacheBytesVersion
+
+    private fun notifyCacheBytesChanged(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotifyMs) < 1500L) return
+        lastNotifyMs = now
+        _cacheBytesVersion.value = _cacheBytesVersion.value + 1L
+    }
 
     fun install(
         context: Context,
@@ -160,42 +184,95 @@ object NovaImagePipeline {
                 .build()
 
             val memPercent = com.example.data.media.AdaptiveImagePolicy.recommendedMemoryCachePercent(appCtx)
-            val diskBytes = com.example.data.media.AdaptiveImagePolicy.safeDiskCacheBytes(appCtx, diskCacheCap)
+            val memCache = sharedMemoryCache ?: MemoryCache.Builder(appCtx)
+                .maxSizePercent(memPercent)
+                .strongReferencesEnabled(true)
+                .build()
+                .also { sharedMemoryCache = it }
 
-            val loader = ImageLoader.Builder(appCtx)
+            val budget = com.example.data.media.AdaptiveImagePolicy.safeDiskCacheInfo(appCtx, diskCacheCap)
+            val split = com.example.data.media.VaultArtworkStore.splitBudget(budget.effectiveBytes)
+
+            val vaultDir = com.example.data.media.VaultArtworkStore.vaultDir(appCtx)
+            val ephemeralDir = com.example.data.media.VaultArtworkStore.ephemeralDir(appCtx)
+            // Trim existing directories immediately when lowering the disk cap
+            com.example.data.media.VaultArtworkStore.trimDirectoryToLimit(vaultDir, split.vaultBytes)
+            com.example.data.media.VaultArtworkStore.trimDirectoryToLimit(ephemeralDir, split.ephemeralBytes)
+
+            val diskRefreshListener = object : coil.EventListener {
+                override fun onSuccess(request: coil.request.ImageRequest, result: coil.request.SuccessResult) {
+                    if (result.dataSource == coil.decode.DataSource.NETWORK) {
+                        notifyCacheBytesChanged(force = false)
+                    }
+                }
+            }
+
+            val ephemeralLoader = ImageLoader.Builder(appCtx)
                 .okHttpClient(okHttp)
                 .components {
                     add(NonBlockingImageRetryInterceptor(maxRetries = 2))
                 }
-                .memoryCache {
-                    MemoryCache.Builder(appCtx)
-                        .maxSizePercent(memPercent)
-                        .strongReferencesEnabled(true)
-                        .build()
-                }
+                .memoryCache { memCache }
                 .diskCache {
                     DiskCache.Builder()
-                        .directory(File(appCtx.cacheDir, "nova_image_cache"))
-                        .maxSizeBytes(diskBytes)
+                        .directory(ephemeralDir)
+                        .maxSizeBytes(split.ephemeralBytes)
                         .build()
                 }
+                .eventListener(diskRefreshListener)
                 .respectCacheHeaders(true)
                 .allowHardware(true)
                 .build()
 
-            val previousLoader = activeLoader
-            Coil.setImageLoader(loader)
-            activeLoader = loader
+            val vaultLoader = ImageLoader.Builder(appCtx)
+                .okHttpClient(okHttp)
+                .components {
+                    add(NonBlockingImageRetryInterceptor(maxRetries = 2))
+                }
+                .memoryCache { memCache }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(vaultDir)
+                        .maxSizeBytes(split.vaultBytes)
+                        .build()
+                }
+                .eventListener(diskRefreshListener)
+                // Persistent owned Vault artwork ignores short CDN max-age once stored locally
+                .respectCacheHeaders(false)
+                .allowHardware(true)
+                .build()
+
+            val prevEphemeral = activeEphemeralLoader
+            val prevVault = activeVaultLoader
+            Coil.setImageLoader(ephemeralLoader)
+            activeEphemeralLoader = ephemeralLoader
+            activeVaultLoader = vaultLoader
             currentCapMb = diskCacheCap.mb
             installed = true
 
-            if (previousLoader != null) {
-                runCatching { previousLoader.shutdown() }
+            if (prevEphemeral != null) {
+                runCatching { prevEphemeral.shutdown() }
             }
+            if (prevVault != null) {
+                runCatching { prevVault.shutdown() }
+            }
+            notifyCacheBytesChanged(force = true)
         }
     }
 
-    /** Rebuilds the Coil ImageLoader with a newly selected LRU disk cache cap without wiping DB metadata refs. */
+    /** Returns the persistent Vault [ImageLoader] backed by `filesDir/vault_art/`. */
+    fun vaultImageLoader(context: Context): ImageLoader {
+        if (!installed) install(context.applicationContext, com.example.data.media.DiskCacheCap.fromMb(currentCapMb))
+        return activeVaultLoader ?: Coil.imageLoader(context.applicationContext)
+    }
+
+    /** Returns the ephemeral Discovery [ImageLoader] backed by `cacheDir/nova_image_cache/`. */
+    fun ephemeralImageLoader(context: Context): ImageLoader {
+        if (!installed) install(context.applicationContext, com.example.data.media.DiskCacheCap.fromMb(currentCapMb))
+        return activeEphemeralLoader ?: Coil.imageLoader(context.applicationContext)
+    }
+
+    /** Rebuilds both dual-tier Coil ImageLoaders with a newly selected LRU disk cache cap without wiping DB metadata refs. */
     fun updateDiskCacheCap(context: Context, cap: com.example.data.media.DiskCacheCap) {
         if (currentCapMb == cap.mb && installed) return
         synchronized(this) {
@@ -204,38 +281,63 @@ object NovaImagePipeline {
         install(context, cap)
     }
 
-    /** Returns approximate current size of Coil's disposable disk cache in bytes. */
-    @OptIn(coil.annotation.ExperimentalCoilApi::class)
+    /** Returns combined disk cache size (persistent Vault + ephemeral Discovery) in bytes. */
     fun currentDiskCacheBytes(context: Context): Long = runCatching {
-        Coil.imageLoader(context.applicationContext).diskCache?.size ?: 0L
+        val appCtx = context.applicationContext
+        val vBytes = com.example.data.media.VaultArtworkStore.directorySizeBytes(
+            com.example.data.media.VaultArtworkStore.vaultDir(appCtx)
+        )
+        val eBytes = com.example.data.media.VaultArtworkStore.directorySizeBytes(
+            com.example.data.media.VaultArtworkStore.ephemeralDir(appCtx)
+        )
+        vBytes + eBytes
     }.getOrDefault(0L)
+
+    /** Returns full local storage breakdown (Vault artwork, ephemeral cache, Room DB size, clamp status). */
+    fun currentStorageBreakdown(
+        context: Context,
+        requestedCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.fromMb(currentCapMb)
+    ): com.example.data.media.VaultArtworkStore.StorageBreakdown =
+        com.example.data.media.VaultArtworkStore.measureBreakdown(context.applicationContext, requestedCap)
 
     /**
      * Safely reads the untouched raw disk-cached master image file for high-res zoom or
-     * Shareable Episode Glass Card exports (returns null if not yet cached offline).
+     * Shareable Episode Glass Card exports (checks persistent Vault cache first, then ephemeral).
      */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun openCachedMasterFile(context: Context, diskKeyOrUrl: String?): File? {
         val key = diskKeyOrUrl?.trim().orEmpty()
         if (key.isEmpty()) return null
+        val appCtx = context.applicationContext
         return runCatching {
-            val disk = Coil.imageLoader(context.applicationContext).diskCache ?: return null
-            disk.openSnapshot(key)?.use { snapshot ->
+            val vaultFile = activeVaultLoader?.diskCache?.openSnapshot(key)?.use { snapshot ->
+                val f = snapshot.data.toFile()
+                if (f.exists() && f.length() > 0L) f else null
+            }
+            if (vaultFile != null) return@runCatching vaultFile
+            Coil.imageLoader(appCtx).diskCache?.openSnapshot(key)?.use { snapshot ->
                 val f = snapshot.data.toFile()
                 if (f.exists() && f.length() > 0L) f else null
             }
         }.getOrNull()
     }
 
-    /** Safely clears Coil memory + disk cache without deleting DB metadata refs or backups/. */
+    /**
+     * Clears shared memory cache + BOTH ephemeral (`cacheDir/nova_image_cache/`) and
+     * persistent Vault (`filesDir/vault_art/`) artwork caches while preserving Room DB records,
+     * metadata URL refs, `timeline_poster_cache.json`, and `backups/`.
+     */
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun clearCachesSafely(context: Context) {
+        val appCtx = context.applicationContext
         NovaImageCache.clear()
-        runCatching {
-            val loader = Coil.imageLoader(context.applicationContext)
-            loader.memoryCache?.clear()
-            loader.diskCache?.clear()
-        }
+        runCatching { sharedMemoryCache?.clear() }
+        runCatching { activeVaultLoader?.diskCache?.clear() }
+        runCatching { activeEphemeralLoader?.diskCache?.clear() }
+        runCatching { Coil.imageLoader(appCtx).diskCache?.clear() }
+        com.example.data.media.VaultArtworkStore.clearAllArtworkDirs(appCtx)
+        notifyCacheBytesChanged(force = true)
     }
 }
+
 

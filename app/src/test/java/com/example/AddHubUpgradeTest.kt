@@ -470,7 +470,8 @@ class AddHubUpgradeTest {
         assertEquals("Mashle", result.entries[4].searchQuery)
         assertEquals(listOf(1, 2), result.entries[4].effectiveSeasons)
 
-        assertEquals("Haikyuu 1_2", result.entries[5].searchQuery)
+        assertEquals("Haikyuu", result.entries[5].searchQuery)
+        assertEquals(listOf(1, 2), result.entries[5].effectiveSeasons)
 
         assertEquals("Frieren", result.entries[6].searchQuery)
         assertEquals("anime", result.entries[6].hintFormatTag)
@@ -523,8 +524,8 @@ class AddHubUpgradeTest {
             activeItems = emptyList()
         )
         assertEquals(3, options.size)
-        // Note: BulkImportScanner is isolated/frozen; "Spy x Family" matches Roman numeral X (10) in current parser.
-        assertEquals(listOf(10, 10, 11), options.map { it.seasonNumber })
+        // Connector "x" in "Spy x Family" is neutralized so S1, S1 Part 2, and S2 resolve cleanly.
+        assertEquals(listOf(1, 1, 2), options.map { it.seasonNumber })
     }
 
     @Test

@@ -171,9 +171,12 @@ fun ProfileScreen(
     imageQualityMode: com.example.data.media.ImageQualityMode = com.example.data.media.ImageQualityMode.AUTO_ADAPTIVE,
     diskCacheCap: com.example.data.media.DiskCacheCap = com.example.data.media.DiskCacheCap.MB_300,
     diskCacheUsageBytes: Long = 0L,
+    diskCacheBreakdown: com.example.data.media.VaultArtworkStore.StorageBreakdown = com.example.data.media.VaultArtworkStore.StorageBreakdown(),
     onImageQualityModeChange: (com.example.data.media.ImageQualityMode) -> Unit = {},
     onDiskCacheCapChange: (com.example.data.media.DiskCacheCap) -> Unit = {},
     onClearImageCache: () -> Unit = {},
+    onRefreshDiskCache: () -> Unit = {},
+    onJumpToHomeStatus: (status: String, scope: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -189,6 +192,10 @@ fun ProfileScreen(
     var includeNotesInBackup by remember { mutableStateOf(true) }
     var backupBusy by remember { mutableStateOf(false) }
     var statsScope by remember { mutableStateOf("all") } // "all", "personal", "franchise"
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        onRefreshDiskCache()
+    }
 
     val usedBytes = remember { PhantomProfiler.getUsedAppStorageBytes(context) }
     val availBytes = remember { PhantomProfiler.getAvailableStorageBytes(context) }
@@ -327,12 +334,54 @@ fun ProfileScreen(
                                 .clickable { showExactHours = !showExactHours }
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Watching ${scopedItems.count { it.status == "watching" }}", color = FrostCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Plan ${scopedItems.count { it.status == "watchlist" }}", color = WatchlistGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Done ${scopedItems.count { it.status == "completed" }}", color = CompletedMint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Hold ${scopedItems.count { it.status == "onhold" }}", color = OnHoldAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Drop ${scopedItems.count { it.status == "dropped" }}", color = DroppedSoftRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val statusEntries = listOf(
+                            Triple("watching", "Watching", FrostCyan),
+                            Triple("watchlist", "Plan", WatchlistGold),
+                            Triple("completed", "Done", CompletedMint),
+                            Triple("onhold", "Hold", OnHoldAmber),
+                            Triple("dropped", "Drop", DroppedSoftRed)
+                        )
+                        statusEntries.forEach { (statusKey, label, accent) ->
+                            val count = scopedItems.count { it.status == statusKey }
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, hapticsEnabled, activeTier)
+                                    onJumpToHomeStatus(statusKey, statsScope)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = accent.copy(alpha = 0.08f),
+                                border = BorderStroke(0.75.dp, accent.copy(alpha = 0.24f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("profile_status_jump_$statusKey")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = "$count",
+                                        color = accent,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = label,
+                                        color = accent.copy(alpha = 0.9f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -793,6 +842,16 @@ fun ProfileScreen(
                         }
                     }
 
+                    val effectiveCapMb = diskCacheBreakdown.effectiveCapBytes / (1024f * 1024f)
+                    val vaultArtMb = diskCacheBreakdown.vaultArtworkBytes / (1024f * 1024f)
+                    val ephArtMb = diskCacheBreakdown.ephemeralCacheBytes / (1024f * 1024f)
+                    val dbKb = diskCacheBreakdown.vaultDbBytes / 1024f
+                    val dbLabel = if (dbKb >= 1024f) "${String.format("%.1f", dbKb / 1024f)} MB" else "${dbKb.toInt()} KB"
+                    val capDisplay = if (diskCacheBreakdown.wasClamped) {
+                        "${effectiveCapMb.toInt()} MB cap"
+                    } else {
+                        diskCacheCap.label
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -800,11 +859,21 @@ fun ProfileScreen(
                     ) {
                         Text("Disk Cache Cap", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Text(
-                            text = "${String.format("%.1f", cacheUsedMb)} / ${diskCacheCap.label}",
+                            text = "${String.format("%.1f", cacheUsedMb)} / $capDisplay",
                             color = TextSecondary,
                             fontSize = 11.5.sp
                         )
                     }
+                    Text(
+                        text = buildString {
+                            append("Vault data: $dbLabel · Saved art: ${String.format("%.1f", vaultArtMb)} MB · Discovery: ${String.format("%.1f", ephArtMb)} MB")
+                            if (diskCacheBreakdown.wasClamped) {
+                                append(" · Clamped to 25% of free space")
+                            }
+                        },
+                        color = TextTertiary,
+                        fontSize = 10.5.sp
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -817,10 +886,10 @@ fun ProfileScreen(
                                     onDiskCacheCapChange(cap)
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                color = if (selected) ChampagneGold.copy(alpha = 0.16f) else GlassFillBright,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (selected) FrostCyan.copy(alpha = 0.5f) else GlassBorder
+                                    if (selected) ChampagneGold.copy(alpha = 0.55f) else GlassBorder
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
@@ -830,7 +899,7 @@ fun ProfileScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = cap.label,
-                                        color = if (selected) FrostCyan else TextSecondary,
+                                        color = if (selected) ChampagneGold else TextSecondary,
                                         fontSize = 11.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                                     )
@@ -855,7 +924,7 @@ fun ProfileScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = "Clear Image Cache (keeps metadata refs)",
+                                text = "Clear All Artwork Cache (keeps Vault data)",
                                 color = TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold

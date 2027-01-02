@@ -52,10 +52,18 @@ enum class BulkReviewTab(val label: String) {
     ALREADY_ADDED("Already Added")
 }
 
+data class BulkCommitUndoSnapshot(
+    val createdVaultIds: List<String>,
+    val enqueuedTimelineKeys: Set<String>,
+    val restoredDraftItems: List<BulkScannedItem>,
+    val skippedDuplicates: Int = 0
+)
+
 data class BulkCommitBanner(
     val message: String,
     val createdIds: List<String>,
-    val isUndone: Boolean = false
+    val isUndone: Boolean = false,
+    val undoSnapshot: BulkCommitUndoSnapshot? = null
 )
 
 data class BulkCandidate(
@@ -113,7 +121,8 @@ data class BulkScannedItem(
     val fromCachePrePass: Boolean = false,
     val needsReason: String? = null,
     val selected: Boolean = false,
-    val contentRuleTag: String? = null
+    val contentRuleTag: String? = null,
+    val hintScore: Int? = null
 ) {
     val isSelectable: Boolean get() = bucket != BulkMatchBucket.ALREADY_ADDED && selectedCandidate != null
 
@@ -267,6 +276,9 @@ data class BulkScanUiState(
     val alreadyAddedCount: Int get() = items.count { it.bucket == BulkMatchBucket.ALREADY_ADDED }
     val notFoundCount: Int get() = items.count { it.bucket == BulkMatchBucket.NOT_FOUND }
     val failedCount: Int get() = items.count { it.bucket == BulkMatchBucket.FAILED }
+    val retryFailedCount: Int get() = items.count {
+        it.bucket == BulkMatchBucket.FAILED || it.bucket == BulkMatchBucket.NOT_FOUND
+    }
     val selectedCount: Int get() = items.count { it.selected && it.isSelectable }
     val verifiedSelectableCount: Int get() = items.count {
         it.bucket == BulkMatchBucket.AUTO_MATCHED && it.selectedCandidate != null && !it.toSmartDraftState().effectiveIsUnreleased
@@ -294,6 +306,18 @@ object BulkBatchLogic {
     private val ROMAN_SEASON_SUFFIX = Regex(
         """(?i)(?:\s|^)(ii|iii|iv|v|vi)\s*$"""
     )
+    private val CONNECTOR_MULTIPLY_GLYPH = Regex("""(?<=[A-Za-z0-9])\s*[×✕✖]\s*(?=[A-Za-z0-9])""")
+    private val CONNECTOR_ASCII_X = Regex("""(?<=[A-Za-z0-9])\s+[xX]\s+(?=[A-Za-z0-9])""")
+
+    /**
+     * Neutralizes mid-title connector `x`/`×`/`✕`/`✖` (both spaced like `"Spy x Family"`
+     * and unspaced like `"Spy×Family"`) strictly for season-number probing so shared
+     * Roman-numeral regexes never misread `x` as Season 10. Original display titles stay intact.
+     */
+    fun sanitizeConnectorXForSeasonProbe(raw: String): String =
+        raw
+            .replace(CONNECTOR_MULTIPLY_GLYPH, " ")
+            .replace(CONNECTOR_ASCII_X, " ")
 
     /** Strict badge test — avoids false positives like `"Special".contains("S")`. */
     fun isSeasonBadge(badge: String?): Boolean =
@@ -386,14 +410,16 @@ object BulkBatchLogic {
         if (!isMainNumberedSeasonWork(summary)) return null
         if (summary.seasonNumber == 0) return null
         summary.seasonNumber?.takeIf { it in 1..40 }?.let { return it }
-        val alts = buildList {
+        val rawAlts = buildList {
             summary.englishTitle?.let(::add)
             summary.romajiTitle?.let(::add)
             addAll(summary.altTitles)
         }
-        val fromEngine = FranchiseSeasonEngine.extractSeasonNumberFromAny(summary.title, alts)
+        val probedTitle = sanitizeConnectorXForSeasonProbe(summary.title)
+        val probedAlts = rawAlts.map(::sanitizeConnectorXForSeasonProbe)
+        val fromEngine = FranchiseSeasonEngine.extractSeasonNumberFromAny(probedTitle, probedAlts)
         if (fromEngine != null && fromEngine in 1..40) return fromEngine
-        val names = listOf(summary.title) + alts
+        val names = listOf(probedTitle) + probedAlts
         for (n in names) {
             val m = EXPLICIT_SEASON_NUM_REGEX.find(n)
             if (m != null) {
@@ -595,8 +621,81 @@ class BulkImportScanner(
     // Lazy in-memory cache per normalized base franchise head (never populated eagerly!)
     private val franchiseLookupCache = ConcurrentHashMap<String, List<UnifiedMediaSummary>>()
 
+    // Rich imported metadata (score, status, progress, format) preserved across file import -> scan
+    private val importedHintsByKey = LinkedHashMap<String, BulkTitleParser.ParsedBulkEntry>()
+
     fun updateInputText(text: String) {
         _state.update { it.copy(rawPastedText = text) }
+        emitDraftSnapshot()
+    }
+
+    /**
+     * Loads parsed entries from a TXT/CSV/MAL XML/AniList JSON file into the draft text box
+     * while preserving rich parsed metadata (`hintStatus`, `hintEpisode`/`Chapter`/`Volume`,
+     * `hintScore`, `requestedSeasons`, `hintFormatTag`) for the upcoming scan.
+     */
+    fun applyImportedFileLines(
+        formattedLines: List<String>,
+        richEntries: List<BulkTitleParser.ParsedBulkEntry>,
+        replaceExisting: Boolean,
+        summaryMessage: String?,
+        cappedOutCount: Int = 0
+    ) {
+        if (replaceExisting) {
+            importedHintsByKey.clear()
+        }
+        richEntries.forEach { entry ->
+            val prev = importedHintsByKey[entry.normalizedKey]
+            importedHintsByKey[entry.normalizedKey] = if (prev == null) {
+                entry
+            } else {
+                val mergedSeasons = (prev.effectiveSeasons + entry.effectiveSeasons).distinct().sorted()
+                entry.copy(
+                    id = prev.id,
+                    requestedSeasons = if (mergedSeasons.size > 1) mergedSeasons else entry.requestedSeasons,
+                    hintSeasonStart = mergedSeasons.firstOrNull() ?: entry.hintSeasonStart ?: prev.hintSeasonStart,
+                    hintSeasonEnd = mergedSeasons.lastOrNull()?.takeIf { it > (mergedSeasons.firstOrNull() ?: 0) }
+                        ?: entry.hintSeasonEnd ?: prev.hintSeasonEnd,
+                    hintEpisode = entry.hintEpisode ?: prev.hintEpisode,
+                    hintChapter = entry.hintChapter ?: prev.hintChapter,
+                    hintVolume = entry.hintVolume ?: prev.hintVolume,
+                    hintStatus = entry.hintStatus ?: prev.hintStatus,
+                    hintFormatTag = entry.hintFormatTag ?: prev.hintFormatTag,
+                    hintYear = entry.hintYear ?: prev.hintYear,
+                    hintScore = entry.hintScore ?: prev.hintScore
+                )
+            }
+        }
+        _state.update { cur ->
+            val nextText = if (replaceExisting) {
+                formattedLines.joinToString("\n")
+            } else {
+                val existingLines = cur.rawPastedText
+                    .replace("\r\n", "\n")
+                    .replace('\r', '\n')
+                    .split('\n')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                val seenKeys = mutableSetOf<String>()
+                existingLines.forEach { line ->
+                    BulkTitleParser.parseSingleLine(line, "k")?.normalizedKey?.let { seenKeys.add(it) }
+                }
+                cur.voiceChips.forEach { chip ->
+                    BulkTitleParser.parseSingleLine(chip, "v")?.normalizedKey?.let { seenKeys.add(it) }
+                }
+                val novelLines = formattedLines.filter { line ->
+                    val key = BulkTitleParser.parseSingleLine(line, "f")?.normalizedKey ?: return@filter false
+                    seenKeys.add(key)
+                }
+                (existingLines + novelLines).joinToString("\n")
+            }
+            cur.copy(
+                rawPastedText = nextText,
+                voiceChips = if (replaceExisting) emptyList() else cur.voiceChips,
+                statusMessage = summaryMessage,
+                cappedOutCount = cappedOutCount
+            )
+        }
         emitDraftSnapshot()
     }
 
@@ -648,6 +747,7 @@ class BulkImportScanner(
         currentEntries = emptyList()
         nextIndexToScan = 0
         durationWindowMs.clear()
+        importedHintsByKey.clear()
         _state.value = BulkScanUiState()
         onQueueEmptied()
     }
@@ -1299,6 +1399,185 @@ class BulkImportScanner(
         }
     }
 
+    /** Restores committed review items back into the Bulk Review queue on true-rollback Undo (zero API calls). */
+    fun restoreCommittedItems(
+        itemsToRestore: List<BulkScannedItem>,
+        activeItems: List<VaultWorkView>
+    ) {
+        if (itemsToRestore.isEmpty()) return
+        cachedVaultSnapshot = activeItems
+        _state.update { cur ->
+            val existingIds = cur.items.map { it.id }.toSet()
+            val cleaned = itemsToRestore
+                .filter { it.id !in existingIds }
+                .map { item ->
+                    val cand = item.selectedCandidate
+                    val stillInVault = if (cand != null) {
+                        CanonicalMediaMatcher.findExactTypeMatch(
+                            activeItems = activeItems,
+                            mediaType = cand.mediaKind.coreMediaType,
+                            source = cand.summary.source,
+                            providerId = cand.summary.providerId,
+                            title = cand.summary.title
+                        )
+                    } else null
+                    val draft = buildSmartDraftStateFor(
+                        summary = cand?.summary,
+                        mediaKind = item.mediaKind,
+                        status = item.status,
+                        progress = item.progress,
+                        volume = item.volume
+                    )
+                    val restoredBucket = when {
+                        stillInVault != null -> BulkMatchBucket.ALREADY_ADDED
+                        cand == null -> item.bucket
+                        item.bucket == BulkMatchBucket.ALREADY_ADDED ->
+                            if (cand.confidence >= AUTO_MATCH_THRESHOLD) BulkMatchBucket.AUTO_MATCHED else BulkMatchBucket.NEEDS_CHECK
+                        else -> item.bucket
+                    }
+                    item.copy(
+                        bucket = restoredBucket,
+                        alreadyInVaultItemId = stillInVault?.id,
+                        selected = restoredBucket != BulkMatchBucket.ALREADY_ADDED &&
+                            cand != null &&
+                            !draft.effectiveIsUnreleased &&
+                            (item.selected || restoredBucket == BulkMatchBucket.AUTO_MATCHED)
+                    )
+                }
+            val merged = cleaned + cur.items
+            cur.copy(
+                phase = if (merged.isNotEmpty() && !cur.isActiveOrPaused) BulkScanPhase.DONE else cur.phase,
+                items = merged,
+                totalCount = max(cur.totalCount, merged.size),
+                scannedCount = max(cur.scannedCount, merged.size),
+                statusMessage = "Restored ${cleaned.size} ${if (cleaned.size == 1) "item" else "items"} to review"
+            )
+        }
+        emitDraftSnapshot()
+    }
+
+    /**
+     * Re-scans ONLY items currently in `FAILED` or `NOT_FOUND` buckets through the existing
+     * rate-limit-safe Stage 1 scanner, updating those slots in place without touching any
+     * verified items, franchise stacks, selections, or draft edits.
+     */
+    fun retryFailedItems(
+        activeItems: List<VaultWorkView> = cachedVaultSnapshot,
+        localCachePool: List<UnifiedMediaSummary> = cachedPoolSnapshot
+    ) {
+        val cur = _state.value
+        if (cur.phase == BulkScanPhase.SCANNING || cur.phase == BulkScanPhase.RATE_LIMITED) return
+        val failedTargets = cur.items.filter {
+            it.bucket == BulkMatchBucket.FAILED || it.bucket == BulkMatchBucket.NOT_FOUND
+        }
+        if (failedTargets.isEmpty()) return
+
+        pausedFlag = false
+        cachedVaultSnapshot = activeItems
+        cachedPoolSnapshot = localCachePool
+        val retryEntries = failedTargets.map { failed ->
+            val reparsed = BulkTitleParser.parseSingleLine(failed.rawLine, failed.id)
+                ?: BulkTitleParser.ParsedBulkEntry(
+                    id = failed.id,
+                    rawLine = failed.rawLine,
+                    cleanTitle = failed.cleanTitle,
+                    normalizedKey = BulkTitleParser.normalizeForSearch(failed.cleanTitle),
+                    searchQuery = failed.cleanTitle
+                )
+            val rich = importedHintsByKey[reparsed.normalizedKey]
+            reparsed.copy(
+                id = failed.id,
+                hintSeasonStart = failed.selectedSeasons.firstOrNull()?.takeIf { it > 1 }
+                    ?: reparsed.hintSeasonStart ?: rich?.hintSeasonStart,
+                requestedSeasons = if (failed.selectedSeasons.any { it > 1 }) failed.selectedSeasons
+                    else reparsed.requestedSeasons.ifEmpty { rich?.requestedSeasons.orEmpty() },
+                hintStatus = reparsed.hintStatus ?: failed.status.takeIf { it != "watchlist" } ?: rich?.hintStatus,
+                hintEpisode = if (!failed.mediaKind.isReading && failed.progress > 0) failed.progress
+                    else reparsed.hintEpisode ?: rich?.hintEpisode,
+                hintChapter = if (failed.mediaKind.isReading && failed.progress > 0) failed.progress
+                    else reparsed.hintChapter ?: rich?.hintChapter,
+                hintVolume = if (failed.volume > 0) failed.volume else reparsed.hintVolume ?: rich?.hintVolume,
+                hintScore = failed.hintScore ?: reparsed.hintScore ?: rich?.hintScore,
+                hintFormatTag = reparsed.hintFormatTag ?: rich?.hintFormatTag
+            )
+        }
+
+        _state.update {
+            it.copy(
+                phase = BulkScanPhase.SCANNING,
+                cooldownRemainingSec = 0,
+                etaLabel = "Retrying ${retryEntries.size}…",
+                statusMessage = "Retrying ${retryEntries.size} unresolved ${if (retryEntries.size == 1) "item" else "items"}"
+            )
+        }
+
+        scanJob?.cancel()
+        scanJob = scope.launch {
+            try {
+                for ((pos, entry) in retryEntries.withIndex()) {
+                    if (pausedFlag) return@launch
+                    val (resolved, hitRateLimit) = resolveSingleEntry(entry)
+                    val finalResolved = if (hitRateLimit) {
+                        for (sec in RATE_LIMIT_BACKOFF_SEC downTo 1) {
+                            if (pausedFlag) return@launch
+                            _state.update {
+                                it.copy(
+                                    phase = BulkScanPhase.RATE_LIMITED,
+                                    cooldownRemainingSec = sec,
+                                    statusMessage = "Rate limit reached · cooling down ${sec}s"
+                                )
+                            }
+                            delay(1_000L)
+                        }
+                        _state.update {
+                            it.copy(
+                                phase = BulkScanPhase.SCANNING,
+                                cooldownRemainingSec = 0,
+                                statusMessage = "Retrying ${entry.cleanTitle}…"
+                            )
+                        }
+                        resolveSingleEntry(entry).first
+                    } else {
+                        resolved
+                    }
+
+                    // Replace ONLY the targeted row in place (preserving all verified rows & edits)
+                    _state.update { stateNow ->
+                        val updatedItems = stateNow.items.map { existing ->
+                            if (existing.id == entry.id) finalResolved else existing
+                        }
+                        stateNow.copy(
+                            items = updatedItems,
+                            etaLabel = if (pos == retryEntries.lastIndex) "Done" else "Retrying ${retryEntries.size - pos - 1} left…"
+                        )
+                    }
+                    emitDraftSnapshot()
+                }
+                _state.update {
+                    it.copy(
+                        phase = BulkScanPhase.DONE,
+                        cooldownRemainingSec = 0,
+                        etaLabel = "Done",
+                        statusMessage = if (it.cappedOutCount > 0) it.statusMessage else null
+                    )
+                }
+                emitDraftSnapshot()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _state.update {
+                    it.copy(
+                        phase = BulkScanPhase.DONE,
+                        cooldownRemainingSec = 0,
+                        etaLabel = "Done",
+                        statusMessage = "Retry interrupted — unresolved items remain ready to retry."
+                    )
+                }
+                emitDraftSnapshot()
+            }
+        }
+    }
+
     // --- Scanning Engine ---
 
     fun startScan(
@@ -1314,9 +1593,23 @@ class BulkImportScanner(
             return
         }
 
+        // Merge any rich imported metadata (status, progress, volume, score, format) back onto parsed entries
+        val enrichedEntries = parsed.entries.map { entry ->
+            val rich = importedHintsByKey[entry.normalizedKey] ?: return@map entry
+            entry.copy(
+                hintStatus = entry.hintStatus ?: rich.hintStatus,
+                hintEpisode = entry.hintEpisode ?: rich.hintEpisode,
+                hintChapter = entry.hintChapter ?: rich.hintChapter,
+                hintVolume = entry.hintVolume ?: rich.hintVolume,
+                hintScore = entry.hintScore ?: rich.hintScore,
+                hintFormatTag = entry.hintFormatTag ?: rich.hintFormatTag,
+                hintYear = entry.hintYear ?: rich.hintYear
+            )
+        }
+
         // Expand explicit multi-season lines cleanly BEFORE applying the 400-entry soft cap
         val expandedAll = mutableListOf<BulkTitleParser.ParsedBulkEntry>()
-        for (entry in parsed.entries) {
+        for (entry in enrichedEntries) {
             val seasons = entry.effectiveSeasons
             if (seasons.size > 1 && entry.hintChapter == null && entry.hintVolume == null && entry.hintFormatTag != "movie") {
                 for (sNum in seasons) {
@@ -1369,7 +1662,8 @@ class BulkImportScanner(
                     hintBadge = entry.hintBadgeLabel,
                     alreadyInVaultItemId = vaultMatch.id,
                     fromCachePrePass = true,
-                    selected = false
+                    selected = false,
+                    hintScore = entry.hintScore
                 )
             } else {
                 val localCandidates = scoreAndRankCandidates(entry, localCachePool)
@@ -1554,7 +1848,8 @@ class BulkImportScanner(
                 alreadyInVaultItemId = snap.alreadyInVaultItemId,
                 fromCachePrePass = false,
                 selected = bucket == BulkMatchBucket.AUTO_MATCHED && selected != null && !safeDraft.effectiveIsUnreleased,
-                contentRuleTag = snap.contentRuleTag
+                contentRuleTag = snap.contentRuleTag,
+                hintScore = snap.hintScore
             )
         }
         val restoredOverrides = refreshed.ruleOverrides.mapNotNull { (k, v) ->
@@ -1592,6 +1887,7 @@ class BulkImportScanner(
                 hintBadge = item.hintBadge,
                 alreadyInVaultItemId = item.alreadyInVaultItemId,
                 contentRuleTag = item.contentRuleTag,
+                hintScore = item.hintScore,
                 candidates = item.candidates.take(MAX_CANDIDATES).map { c ->
                     BulkImportDraftStore.SlimCandidateSnapshot(
                         source = c.summary.source,
@@ -2054,7 +2350,8 @@ class BulkImportScanner(
             alreadyInVaultItemId = alreadyVaultId,
             fromCachePrePass = fromCache,
             needsReason = needsReason,
-            selected = autoSelect
+            selected = autoSelect,
+            hintScore = entry.hintScore
         )
     }
 
@@ -2083,7 +2380,8 @@ class BulkImportScanner(
         selectedSeasons = buildSelectedSeasons(entry),
         hintBadge = entry.hintBadgeLabel,
         needsReason = reason,
-        selected = false
+        selected = false,
+        hintScore = entry.hintScore
     )
 
     private fun buildSelectedSeasons(entry: BulkTitleParser.ParsedBulkEntry): List<Int> =

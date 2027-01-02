@@ -742,7 +742,8 @@ class NovaRepository(
         itemId: String,
         summary: UnifiedMediaSummary,
         explicitAiredCount: Int? = null,
-        remoteDetails: UnifiedMediaDetails? = null
+        remoteDetails: UnifiedMediaDetails? = null,
+        preserveUserStatusAndReconcileCompleted: Boolean = false
     ): SyncSummaryOutcome {
         val existing = getViewById(itemId) ?: return SyncSummaryOutcome(null)
         val existingAltsForCheck = parseJsonStringList(existing.altTitlesJson)
@@ -937,15 +938,30 @@ class NovaRepository(
 
         val now = NovaTextUtils.utcNowMs()
         val updated = if (authoritativeType == "movie") {
+            val isUserCompleted = existing.status.equals("completed", ignoreCase = true)
+            val rawMovieMinutes = when {
+                syncUnreleased -> 0
+                preserveUserStatusAndReconcileCompleted && isUserCompleted && resolved.runtimeMin > 0 -> resolved.runtimeMin
+                typeChanged && isUserCompleted -> resolved.runtimeMin
+                else -> existing.episode
+            }
             val clampedMinutes = if (syncUnreleased) 0 else ContentClassifierAndRuntimeResolver.clampMovieWatchedMinutes(
-                if (typeChanged && existing.status == "completed") resolved.runtimeMin else existing.episode,
+                rawMovieMinutes,
                 resolved.runtimeMin
             )
             val nextStatus = when {
+                preserveUserStatusAndReconcileCompleted -> existing.status
                 syncUnreleased -> "watchlist"
                 resolved.runtimeMin > 0 && clampedMinutes >= resolved.runtimeMin -> "completed"
                 clampedMinutes > 0 && existing.status == "watchlist" -> "watching"
                 else -> existing.status
+            }
+            val nextWatchCount = when {
+                preserveUserStatusAndReconcileCompleted ->
+                    if (isUserCompleted) existing.watchCount.coerceAtLeast(1) else existing.watchCount
+                syncUnreleased -> 0
+                nextStatus == "completed" -> existing.watchCount.coerceAtLeast(1)
+                else -> existing.watchCount
             }
             existing.withFields(
                 mediaType = "movie",
@@ -958,7 +974,7 @@ class NovaRepository(
                 volume = 0,
                 totalChapters = null,
                 status = nextStatus,
-                watchCount = if (syncUnreleased) 0 else if (nextStatus == "completed") existing.watchCount.coerceAtLeast(1) else existing.watchCount,
+                watchCount = nextWatchCount,
                 airingStatus = effectiveAiringStatus,
                 isOngoing = false,
                 originCountry = summary.originCountry?.takeIf { it.isNotBlank() } ?: existing.originCountry,
@@ -971,6 +987,14 @@ class NovaRepository(
                 updatedAt = now
             )
         } else {
+            val isUserCompleted = existing.status.equals("completed", ignoreCase = true)
+            val reconciledEp = if (preserveUserStatusAndReconcileCompleted && isUserCompleted && authoritativeType != "manga" && !syncUnreleased && !isOngoingOrHiatus) {
+                authoritativeTotalEpisodes?.takeIf { it > 0 } ?: safeClampedEpisode
+            } else safeClampedEpisode
+            val reconciledCh = if (preserveUserStatusAndReconcileCompleted && isUserCompleted && authoritativeType == "manga" && !syncUnreleased && !isOngoingOrHiatus) {
+                summary.totalChapters?.takeIf { it > 0 } ?: safeClampedChapter
+            } else safeClampedChapter
+            val finalStatus = if (preserveUserStatusAndReconcileCompleted) existing.status else healedNonMovieStatus
             existing.withFields(
                 title = nextTitle,
                 titleNorm = if (titleChanged) NovaTextUtils.normalizeTitle(nextTitle) else existing.titleNorm,
@@ -979,9 +1003,9 @@ class NovaRepository(
                 subtype = resolved.subtype,
                 runtimeMin = resolved.runtimeMin,
                 runtimeSource = resolved.runtimeSource,
-                status = healedNonMovieStatus,
-                episode = safeClampedEpisode,
-                chapter = safeClampedChapter,
+                status = finalStatus,
+                episode = reconciledEp,
+                chapter = reconciledCh,
                 totalEpisodes = authoritativeTotalEpisodes,
                 totalSeasons = nextTotalSeasons,
                 seasonCountsJson = nextSeasonCountsJson,

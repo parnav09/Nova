@@ -67,7 +67,8 @@ object BulkImportDraftStore {
         val hintBadge: String?,
         val candidates: List<SlimCandidateSnapshot>,
         val alreadyInVaultItemId: String? = null,
-        val contentRuleTag: String? = null
+        val contentRuleTag: String? = null,
+        val hintScore: Int? = null
     )
 
     data class BulkDraftPayload(
@@ -207,6 +208,9 @@ object BulkImportDraftStore {
                     if (!item.contentRuleTag.isNullOrBlank()) {
                         put("contentRuleTag", item.contentRuleTag)
                     }
+                    if (item.hintScore != null && item.hintScore in 1..10) {
+                        put("hintScore", item.hintScore)
+                    }
                     put("candidates", JSONArray().apply {
                         item.candidates.take(MAX_CANDIDATES_PER_ITEM).forEach { c ->
                             put(JSONObject().apply {
@@ -327,7 +331,8 @@ object BulkImportDraftStore {
                     hintBadge = obj.optString("hintBadge").takeIf { it.isNotBlank() && it != "null" },
                     candidates = cands,
                     alreadyInVaultItemId = obj.optString("alreadyInVaultItemId").takeIf { it.isNotBlank() && it != "null" },
-                    contentRuleTag = obj.optString("contentRuleTag").takeIf { it.isNotBlank() && it != "null" }
+                    contentRuleTag = obj.optString("contentRuleTag").takeIf { it.isNotBlank() && it != "null" },
+                    hintScore = obj.optInt("hintScore", -1).takeIf { it in 1..10 && !obj.isNull("hintScore") }
                 )
             }
             val ruleOverrides = buildMap<String, Boolean> {

@@ -18,6 +18,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
@@ -111,6 +114,7 @@ private enum class BulkViewMode { COMPACT_LIST, POSTER_GRID }
  * context-aware Content Rules sheet, always-visible muted rosewood Clear pill,
  * and hitbox-safe directional tab transitions.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkReviewPanel(
     scanState: BulkScanUiState,
@@ -142,6 +146,7 @@ fun BulkReviewPanel(
     onToggleStackSelected: ((Set<String>) -> Unit)? = null,
     onRequestOpenRules: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
     onRequestOpenFranchiseDrawer: ((String, BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
+    onRetryFailed: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -193,6 +198,7 @@ fun BulkReviewPanel(
                 commitBanner?.let { banner ->
                     val bannerTint = if (banner.isUndone) BulkObsidianTokens.StatusLinen else BulkObsidianTokens.StatusSage
                     val bannerBg = if (banner.isUndone) BulkObsidianTokens.StatusLinenSoft else BulkObsidianTokens.StatusSageSoft
+                    val canUndo = !banner.isUndone && banner.createdIds.isNotEmpty()
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = bannerBg,
@@ -216,25 +222,27 @@ fun BulkReviewPanel(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Surface(
-                                onClick = {
-                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
-                                    if (banner.isUndone) onRedoCommit() else onUndoCommit()
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                color = BulkObsidianTokens.SurfaceElevated,
-                                border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("bulk_banner_undo_button")
-                            ) {
-                                Text(
-                                    text = if (banner.isUndone) "Restore" else "Undo",
-                                    color = BulkObsidianTokens.AccentIvory,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
+                            if (canUndo) {
+                                Surface(
+                                    onClick = {
+                                        haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                        onUndoCommit()
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = BulkObsidianTokens.SurfaceElevated,
+                                    border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("bulk_banner_undo_button")
+                                ) {
+                                    Text(
+                                        text = "Undo",
+                                        color = BulkObsidianTokens.AccentIvory,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
                             }
                             IconButton(onClick = onDismissBanner) {
                                 Icon(
@@ -496,15 +504,17 @@ fun BulkReviewPanel(
                     }
                 }
 
-                // Row 2: Selection pills (left) + Clear queue action (right, never pushed off-screen)
-                Row(
+                // Row 2: Flow-wrapping Selection, Retry Failed (N), and Clear pills (safe at 360dp & 1.3x font scale)
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         ToolbarPill(
                             label = "Select All",
@@ -534,6 +544,41 @@ fun BulkReviewPanel(
                                 }
                             }
                         )
+                        if (onRetryFailed != null && scanState.retryFailedCount > 0 && !scanState.isActiveOrPaused) {
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onRetryFailed()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = BulkObsidianTokens.StatusLinenSoft,
+                                border = BorderStroke(1.dp, BulkObsidianTokens.StatusLinen.copy(alpha = 0.42f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("bulk_retry_failed_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Retry failed items",
+                                        tint = BulkObsidianTokens.StatusLinen,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Retry Failed (${scanState.retryFailedCount})",
+                                        color = BulkObsidianTokens.StatusLinen,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
                     if (onClearQueue != null && scanState.items.isNotEmpty()) {
                         ToolbarPill(
@@ -1308,8 +1353,8 @@ internal fun BulkCompactRow(
                     Surface(
                         onClick = onOpenSwitch,
                         shape = RoundedCornerShape(999.dp),
-                        color = BulkObsidianTokens.SurfaceElevated,
-                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairlineSubtle),
+                        color = BulkObsidianTokens.SurfaceSubtle,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Row(

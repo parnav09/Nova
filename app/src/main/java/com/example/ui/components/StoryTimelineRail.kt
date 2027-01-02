@@ -99,12 +99,17 @@ fun StoryTimelineRail(
     accentColor: Color,
     onOpenNodeDetails: (StoryTimelineNode) -> Unit,
     onMarkNodeWatched: ((StoryTimelineNode) -> Unit)? = null,
+    onAddNodeToVault: ((StoryTimelineNode) -> Unit)? = null,
+    onMarkNodeComplete: ((StoryTimelineNode) -> Unit)? = null,
     onJumpToEpisode: ((String, Int) -> Unit)? = null,
     onShowFiller: (() -> Unit)? = null,
     onResetFilters: (() -> Unit)? = null,
     stepFilter: TimelineStepFilter = TimelineStepFilter.ALL,
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: ((StoryTimelineNode) -> Unit)? = null,
+    resolvedPosterUrls: Map<String, String> = emptyMap(),
+    onRequestPosterHydration: ((List<StoryTimelineNode>) -> Unit)? = null,
+    inFlightKeys: Set<String> = emptySet(),
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -115,6 +120,25 @@ fun StoryTimelineRail(
             TimelineStepFilter.ALL -> timeline.nodes
             TimelineStepFilter.UNWATCHED -> timeline.nodes.filter { !it.segmentCompleted }
             TimelineStepFilter.COMPLETED -> timeline.nodes.filter { it.segmentCompleted }
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(timeline.universeKey, filteredNodes.size, resolvedPosterUrls.size) {
+        if (onRequestPosterHydration != null) {
+            val missing = filteredNodes.filter {
+                it.posterUrl.isNullOrBlank() && resolvedPosterUrls[it.canonicalKey].isNullOrBlank()
+            }
+            if (missing.isNotEmpty()) {
+                // Viewport-first: prioritize UP NEXT and top visible nodes before deeper timeline steps
+                val prioritized = missing.sortedBy { node ->
+                    when {
+                        node.isUpNext -> 0
+                        node.isCurrentDetail -> 1
+                        !node.isUpcoming -> 2
+                        else -> 3
+                    }
+                }
+                onRequestPosterHydration(prioritized)
+            }
         }
     }
     val shouldPulse = filteredNodes.any { it.isUpNext } &&
@@ -317,25 +341,38 @@ fun StoryTimelineRail(
                 val displayTitle = remember(node.nodeId, node.title, node.segmentCompleted, node.isUpcoming, timeline.nodes.size) {
                     com.example.domain.SeasonPartConsolidator.displayTitleForNode(node, timeline.nodes)
                 }
+                val effectivePosterUrl = node.posterUrl?.takeIf { it.isNotBlank() }
+                    ?: resolvedPosterUrls[node.canonicalKey]
+                val effectiveAddToVault = onAddNodeToVault ?: onMarkNodeWatched
+                val effectiveMarkComplete = onMarkNodeComplete ?: onMarkNodeWatched
+                val isNodeInFlight = node.canonicalKey in inFlightKeys
                 StoryNodeCard(
                     node = node,
                     displayTitle = displayTitle,
+                    posterUrlOverride = effectivePosterUrl,
                     accentColor = accentColor,
                     isIndentedBreakpoint = isBreakpoint,
                     isClickable = !isSymbolicUpcoming,
+                    isBusy = isNodeInFlight,
                     onClick = {
                         if (!isSymbolicUpcoming) {
                             haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
                             onOpenNodeDetails(node)
                         }
                     },
-                    onMarkWatched = if (node.isUpcoming) null else onMarkNodeWatched?.let { cb ->
+                    onAddToVault = if (node.isUpcoming || isNodeInFlight) null else effectiveAddToVault?.let { cb ->
+                        {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            cb(node)
+                        }
+                    },
+                    onMarkWatched = if (node.isUpcoming || isNodeInFlight) null else effectiveMarkComplete?.let { cb ->
                         {
                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                             cb(node)
                         }
                     },
-                    onJumpToEnd = if (onJumpToEpisode != null && node.localItemId != null && node.episodeEnd != null && !node.isUpcoming && !node.segmentCompleted) {
+                    onJumpToEnd = if (onJumpToEpisode != null && node.localItemId != null && node.episodeEnd != null && !node.isUpcoming && !node.segmentCompleted && !isNodeInFlight) {
                         {
                             haptics.success(view, tier.hapticsEnabled, tier.activeTier)
                             onJumpToEpisode(node.localItemId, node.episodeEnd)
@@ -348,6 +385,9 @@ fun StoryTimelineRail(
                             onToggleRemindMe(node)
                         }
                     } else null,
+                    onPosterMissing = onRequestPosterHydration?.let { cb ->
+                        { cb(listOf(node)) }
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -425,14 +465,18 @@ fun StoryTimelineRail(
 private fun StoryNodeCard(
     node: StoryTimelineNode,
     displayTitle: String,
+    posterUrlOverride: String?,
     accentColor: Color,
     isIndentedBreakpoint: Boolean,
     isClickable: Boolean,
+    isBusy: Boolean = false,
     onClick: () -> Unit,
+    onAddToVault: (() -> Unit)?,
     onMarkWatched: (() -> Unit)?,
     onJumpToEnd: (() -> Unit)?,
     isReminded: Boolean = false,
     onToggleRemindMe: (() -> Unit)? = null,
+    onPosterMissing: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val cardShape = RoundedCornerShape(12.dp)
@@ -497,16 +541,17 @@ private fun StoryNodeCard(
                 ) {
                     NovaPosterImage(
                         title = node.title,
-                        posterUrlOrPath = node.posterUrl,
+                        posterUrlOrPath = posterUrlOverride,
                         accentHexA = node.accentHex,
                         accentHexB = null,
                         aspectRatioValue = 2f / 3f,
                         shape = RoundedCornerShape(8.dp),
                         targetWidthPx = 180,
                         targetHeightPx = 270,
+                        isVaultPersistent = true,
                         onPrimaryLoadFailed = {
-                            if (node.posterUrl.isNullOrBlank()) {
-                                // Node poster missing: surface recovery handled by parent backfill
+                            if (posterUrlOverride.isNullOrBlank()) {
+                                onPosterMissing?.invoke()
                             }
                         },
                         modifier = Modifier.fillMaxSize()
@@ -782,28 +827,47 @@ private fun StoryNodeCard(
                         }
                     }
                 }
-            } else if (!node.segmentCompleted && (onJumpToEnd != null || onMarkWatched != null)) {
+            } else if (!node.segmentCompleted && (onJumpToEnd != null || onAddToVault != null || onMarkWatched != null || isBusy)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (onJumpToEnd != null && node.episodeEnd != null) {
-                        CompactNodeActionChip(
-                            label = "Mark to Ep ${node.episodeEnd}",
-                            accent = FrostCyan,
-                            showPlayIcon = true,
-                            testTagValue = "timeline_jump_${node.providerId}",
-                            onClick = onJumpToEnd
-                        )
-                    } else if (onMarkWatched != null) {
-                        CompactNodeActionChip(
-                            label = if (node.isInVault) "Mark Watched" else "Add to Vault",
-                            accent = if (node.isInVault) CompletedMint else ChampagneGold,
-                            showPlayIcon = false,
-                            testTagValue = "timeline_action_${node.providerId}",
-                            onClick = onMarkWatched
-                        )
+                    val normType = node.mediaType.trim().lowercase()
+                    val isPrintMedia = com.example.domain.ReleaseEligibilityResolver.isPrintMedia(normType) ||
+                        normType == "light_novel" || normType == "novel"
+                    when {
+                        !node.isInVault && (onAddToVault != null || isBusy) -> {
+                            CompactNodeActionChip(
+                                label = if (isBusy) "Adding..." else "Add to Vault",
+                                accent = ChampagneGold,
+                                showPlayIcon = false,
+                                testTagValue = "timeline_add_${node.providerId}",
+                                onClick = { onAddToVault?.invoke() }
+                            )
+                        }
+                        onJumpToEnd != null && node.episodeEnd != null -> {
+                            CompactNodeActionChip(
+                                label = "Mark to Ep ${node.episodeEnd}",
+                                accent = FrostCyan,
+                                showPlayIcon = true,
+                                testTagValue = "timeline_jump_${node.providerId}",
+                                onClick = onJumpToEnd
+                            )
+                        }
+                        onMarkWatched != null || isBusy -> {
+                            CompactNodeActionChip(
+                                label = when {
+                                    isBusy -> "Saving..."
+                                    isPrintMedia -> "Mark Read"
+                                    else -> "Mark Watched"
+                                },
+                                accent = CompletedMint,
+                                showPlayIcon = false,
+                                testTagValue = "timeline_action_${node.providerId}",
+                                onClick = { onMarkWatched?.invoke() }
+                            )
+                        }
                     }
                 }
             }

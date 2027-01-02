@@ -8,4 +8,5 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="nova_private_api_keys.xml" />
     <exclude domain="sharedpref" path="com.google.firebase.appcheck.debug.store." />
+    <exclude domain="file" path="vault_art/" />
 </full-backup-content>

@@ -88,24 +88,57 @@ object AdaptiveImagePolicy {
     const val SETTING_QUALITY_MODE = "image_quality_mode"
     const val SETTING_DISK_CACHE_MB = "image_disk_cache_mb"
     const val HIGH_RAM_THRESHOLD_BYTES = 5_800_000_000L // ~6 GB physical RAM (accounts for reserved kernel memory)
+    const val MIN_SAFE_DISK_CACHE_BYTES = 64L * 1024L * 1024L
 
-    fun resolveTier(
-        context: Context,
+    data class DiskCacheBudgetInfo(
+        val requestedBytes: Long,
+        val effectiveBytes: Long,
+        val wasClamped: Boolean,
+        val availableBytes: Long
+    )
+
+    /**
+     * Explicit user choices (`ORIGINAL_4K`, `BALANCED_HD`, `DATA_SAVER`) strictly override
+     * Eco-Vault and Data Saver caps. Only `AUTO_ADAPTIVE` adapts to device tier and network.
+     */
+    fun resolveTierPolicy(
         mode: ImageQualityMode,
-        isEcoVault: Boolean
+        isEcoVault: Boolean,
+        isDataSaver: Boolean,
+        isHighRam: Boolean,
+        isMetered: Boolean = false
     ): EffectiveImageTier = when (mode) {
         ImageQualityMode.ORIGINAL_4K -> EffectiveImageTier.HIGH_4K
         ImageQualityMode.BALANCED_HD -> EffectiveImageTier.BALANCED_HD
         ImageQualityMode.DATA_SAVER -> EffectiveImageTier.SAVER
         ImageQualityMode.AUTO_ADAPTIVE -> {
-            if (isEcoVault || isDataSaverEnabled(context)) {
+            if (isDataSaver) {
+                EffectiveImageTier.SAVER
+            } else if (isEcoVault || isMetered || !isHighRam) {
                 EffectiveImageTier.BALANCED_HD
-            } else if (isHighRamDevice(context)) {
-                EffectiveImageTier.HIGH_4K
             } else {
-                EffectiveImageTier.BALANCED_HD
+                EffectiveImageTier.HIGH_4K
             }
         }
+    }
+
+    fun resolveTier(
+        context: Context,
+        mode: ImageQualityMode,
+        isEcoVault: Boolean
+    ): EffectiveImageTier = resolveTierPolicy(
+        mode = mode,
+        isEcoVault = isEcoVault,
+        isDataSaver = isDataSaverEnabled(context),
+        isHighRam = isHighRamDevice(context),
+        isMetered = isMeteredConnection(context)
+    )
+
+    /** Viewport-safe decode cap per quality tier to prevent OOM even under explicit 4K Original. */
+    fun maxDecodeWidthFor(tier: EffectiveImageTier, isHeroSlot: Boolean = false): Int = when (tier) {
+        EffectiveImageTier.HIGH_4K -> if (isHeroSlot) 1440 else 1080
+        EffectiveImageTier.BALANCED_HD -> if (isHeroSlot) 1080 else 760
+        EffectiveImageTier.SAVER -> if (isHeroSlot) 680 else 440
     }
 
     fun isHighRamDevice(context: Context): Boolean {
@@ -116,11 +149,18 @@ object AdaptiveImagePolicy {
         return info.totalMem >= HIGH_RAM_THRESHOLD_BYTES
     }
 
+    fun isMeteredConnection(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
+    }
+
     fun isDataSaverEnabled(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        return cm.isActiveNetworkMetered &&
-            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        return runCatching {
+            cm.isActiveNetworkMetered &&
+                cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        }.getOrDefault(false)
     }
 
     /** Recommends a safe memory cache percentage of app heap (15–20% for 4K anti-OOM safety). */
@@ -129,17 +169,31 @@ object AdaptiveImagePolicy {
         return if (am.isLowRamDevice || !isHighRamDevice(context)) 0.15 else 0.20
     }
 
-    /** Caps disk cache safely against available storage on small devices. */
-    fun safeDiskCacheBytes(context: Context, requested: DiskCacheCap): Long {
+    /** Pure storage clamp calculation (never consumes >25% of free space, floor 64 MB). */
+    fun computeDiskCacheBudget(requestedBytes: Long, availableBytes: Long): DiskCacheBudgetInfo {
+        val safeMax = (availableBytes / 4L).coerceAtLeast(MIN_SAFE_DISK_CACHE_BYTES)
+        val effective = requestedBytes.coerceAtMost(safeMax)
+        return DiskCacheBudgetInfo(
+            requestedBytes = requestedBytes,
+            effectiveBytes = effective,
+            wasClamped = effective < requestedBytes,
+            availableBytes = availableBytes
+        )
+    }
+
+    /** Caps disk cache safely against available storage on small devices with clamp transparency. */
+    fun safeDiskCacheInfo(context: Context, requested: DiskCacheCap): DiskCacheBudgetInfo {
         val requestedBytes = requested.bytes
         val availBytes = runCatching {
-            val stat = StatFs(context.cacheDir.absolutePath)
+            val stat = StatFs(context.filesDir.absolutePath)
             stat.availableBytes
         }.getOrDefault(requestedBytes * 4L)
-        // Never consume more than 25% of remaining free space on tiny devices, floor 64 MB
-        val safeMax = (availBytes / 4L).coerceAtLeast(64L * 1024L * 1024L)
-        return requestedBytes.coerceAtMost(safeMax)
+        return computeDiskCacheBudget(requestedBytes, availBytes)
     }
+
+    /** Caps disk cache safely against available storage on small devices. */
+    fun safeDiskCacheBytes(context: Context, requested: DiskCacheCap): Long =
+        safeDiskCacheInfo(context, requested).effectiveBytes
 
     /**
      * Resolves a TMDB image path/URL using strictly valid size tokens for the target [AssetSlotKind].

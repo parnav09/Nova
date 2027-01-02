@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -44,9 +45,11 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -55,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -77,6 +81,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.data.local.BulkImportDraftStore
+import com.example.domain.BulkCommitBanner
+import com.example.domain.BulkFileImporter
 import com.example.domain.BulkScanPhase
 import com.example.domain.BulkScanUiState
 import com.example.domain.BulkTitleParser
@@ -119,6 +125,11 @@ fun BulkImportInputPanel(
     onStopScan: () -> Unit,
     onResumeDraft: () -> Unit,
     onDiscardDraft: () -> Unit,
+    commitBanner: BulkCommitBanner? = null,
+    onUndoCommit: () -> Unit = {},
+    onDismissBanner: () -> Unit = {},
+    onParseFileUri: (suspend (Uri) -> BulkFileImporter.ImportResult)? = null,
+    onApplyFileImport: ((BulkFileImporter.ImportResult.Success, Boolean) -> Unit)? = null,
     biasingTitles: List<String> = emptyList(),
     modifier: Modifier = Modifier
 ) {
@@ -143,6 +154,9 @@ fun BulkImportInputPanel(
     var consecutiveErrors by remember { mutableIntStateOf(0) }
     var editingChipIndex by remember { mutableStateOf<Int?>(null) }
     var retryJob by remember { mutableStateOf<Job?>(null) }
+    var isImportingFile by remember { mutableStateOf(false) }
+    var fileImportNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
+    var pendingFileImport by remember { mutableStateOf<BulkFileImporter.ImportResult.Success?>(null) }
     val voiceCueEnabled = tier.hapticsEnabled && !reducedMotion
 
     val recognizerHolder = remember { arrayOfNulls<SpeechRecognizer>(1) }
@@ -330,6 +344,41 @@ fun BulkImportInputPanel(
         }
     }
 
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val parser = onParseFileUri
+        val apply = onApplyFileImport
+        if (uri == null || parser == null || apply == null) return@rememberLauncherForActivityResult
+        isImportingFile = true
+        fileImportNotice = null
+        voiceScope.launch {
+            val result = runCatching { parser(uri) }.getOrElse { err ->
+                BulkFileImporter.ImportResult.Error(
+                    err.message?.takeIf { it.isNotBlank() } ?: "Could not read that file."
+                )
+            }
+            isImportingFile = false
+            when (result) {
+                is BulkFileImporter.ImportResult.Error -> {
+                    haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                    fileImportNotice = result.message to true
+                }
+                is BulkFileImporter.ImportResult.Success -> {
+                    val hasExistingDraft = scanState.rawPastedText.isNotBlank() || scanState.voiceChips.isNotEmpty()
+                    if (!hasExistingDraft) {
+                        haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                        apply(result, true)
+                        fileImportNotice = result.summaryMessage to false
+                    } else {
+                        haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                        pendingFileImport = result
+                    }
+                }
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             retryJob?.cancel()
@@ -354,6 +403,69 @@ fun BulkImportInputPanel(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Commit / Rollback Undo Banner (stays visible after committing all items)
+        AnimatedVisibility(visible = commitBanner != null) {
+            commitBanner?.let { banner ->
+                val bannerTint = if (banner.isUndone) BulkObsidianTokens.StatusLinen else BulkObsidianTokens.StatusSage
+                val bannerBg = if (banner.isUndone) BulkObsidianTokens.StatusLinenSoft else BulkObsidianTokens.StatusSageSoft
+                val canUndo = !banner.isUndone && banner.createdIds.isNotEmpty()
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = bannerBg,
+                    border = BorderStroke(1.dp, bannerTint.copy(alpha = 0.42f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bulk_input_commit_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = banner.message,
+                            color = bannerTint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (canUndo) {
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    onUndoCommit()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = BulkObsidianTokens.SurfaceElevated,
+                                border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("bulk_input_banner_undo_button")
+                            ) {
+                                Text(
+                                    text = "Undo",
+                                    color = BulkObsidianTokens.AccentIvory,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        IconButton(onClick = onDismissBanner) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss",
+                                tint = BulkObsidianTokens.TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Resume Draft Banner
         if (availableDraft != null && availableDraft.hasMeaningfulContent && !scanState.isActiveOrPaused) {
             Surface(
@@ -444,27 +556,130 @@ fun BulkImportInputPanel(
 
         // Multi-line Paste Box
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "One title per line",
                     color = BulkObsidianTokens.TextSecondary,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(end = 8.dp)
                 )
-                if (scanState.rawPastedText.isNotBlank() || scanState.voiceChips.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
-                            stopListeningSafely()
-                            onClearAll()
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onParseFileUri != null && onApplyFileImport != null) {
+                        Surface(
+                            onClick = {
+                                if (!isImportingFile) {
+                                    haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                                    stopListeningSafely()
+                                    filePickerLauncher.launch(
+                                        arrayOf(
+                                            "text/*",
+                                            "application/json",
+                                            "application/xml",
+                                            "text/xml",
+                                            "text/csv",
+                                            "application/octet-stream",
+                                            "*/*"
+                                        )
+                                    )
+                                }
+                            },
+                            enabled = !isImportingFile,
+                            shape = RoundedCornerShape(999.dp),
+                            color = BulkObsidianTokens.SurfaceElevated,
+                            border = BorderStroke(1.dp, BulkObsidianTokens.BorderActiveSoft),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("bulk_import_file_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isImportingFile) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = BulkObsidianTokens.AccentIvory,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.UploadFile,
+                                        contentDescription = "Import file",
+                                        tint = BulkObsidianTokens.AccentIvory,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (isImportingFile) "Reading…" else "Import File",
+                                    color = BulkObsidianTokens.AccentIvory,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    if (scanState.rawPastedText.isNotBlank() || scanState.voiceChips.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                haptics.warning(view, tier.hapticsEnabled, tier.activeTier)
+                                stopListeningSafely()
+                                fileImportNotice = null
+                                onClearAll()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Clear", color = BulkObsidianTokens.StatusRosewood, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = fileImportNotice != null) {
+                fileImportNotice?.let { (noticeMsg, isError) ->
+                    val tone = if (isError) BulkObsidianTokens.StatusRosewood else BulkObsidianTokens.StatusLinen
+                    val bg = if (isError) BulkObsidianTokens.StatusRosewoodSoft else BulkObsidianTokens.StatusLinenSoft
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = bg,
+                        border = BorderStroke(1.dp, tone.copy(alpha = 0.38f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("bulk_file_import_notice")
                     ) {
-                        Text("Clear", color = BulkObsidianTokens.StatusRosewood, fontSize = 12.sp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = noticeMsg,
+                                color = tone,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            IconButton(onClick = { fileImportNotice = null }) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Dismiss file notice",
+                                    tint = tone.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -768,6 +983,94 @@ fun BulkImportInputPanel(
             },
             dismissButton = {
                 TextButton(onClick = { editingChipIndex = null }) {
+                    Text("Cancel", color = BulkObsidianTokens.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Quiet obsidian File Import merge prompt (shown only when draft already has text or chips)
+    val stagedImport = pendingFileImport
+    if (stagedImport != null && onApplyFileImport != null) {
+        AlertDialog(
+            onDismissRequest = { pendingFileImport = null },
+            containerColor = BulkObsidianTokens.SurfaceElevated,
+            title = {
+                Text(
+                    text = "Import ${stagedImport.format.label} list?",
+                    fontFamily = OutfitFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = BulkObsidianTokens.TextPrimary,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = buildString {
+                            append(stagedImport.summaryMessage)
+                            append(". Your current draft already has titles — choose how to combine them.")
+                        },
+                        color = BulkObsidianTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                    Button(
+                        onClick = {
+                            haptics.success(view, tier.hapticsEnabled, tier.activeTier)
+                            onApplyFileImport(stagedImport, false)
+                            fileImportNotice = stagedImport.summaryMessage to false
+                            pendingFileImport = null
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BulkObsidianTokens.AccentIvory,
+                            contentColor = BulkObsidianTokens.OnAccentInk
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("bulk_file_merge_append_button")
+                    ) {
+                        Text(
+                            text = "Append & Dedupe",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            haptics.selection(view, tier.hapticsEnabled, tier.activeTier)
+                            onApplyFileImport(stagedImport, true)
+                            fileImportNotice = stagedImport.summaryMessage to false
+                            pendingFileImport = null
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = BulkObsidianTokens.SurfaceSubtle,
+                        border = BorderStroke(1.dp, BulkObsidianTokens.BorderHairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("bulk_file_merge_replace_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
+                            Text(
+                                text = "Replace Draft",
+                                color = BulkObsidianTokens.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { pendingFileImport = null },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("bulk_file_merge_cancel_button")
+                ) {
                     Text("Cancel", color = BulkObsidianTokens.TextSecondary)
                 }
             }

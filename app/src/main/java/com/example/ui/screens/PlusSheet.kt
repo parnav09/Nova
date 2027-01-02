@@ -89,6 +89,7 @@ import com.example.domain.BulkCandidate
 import com.example.domain.BulkCommitBanner
 import com.example.domain.BulkContentCategory
 import com.example.domain.BulkContentRules
+import com.example.domain.BulkFileImporter
 import com.example.domain.BulkFranchiseLookupResult
 import com.example.domain.BulkReviewTab
 import com.example.domain.BulkScanUiState
@@ -251,7 +252,10 @@ fun PlusBottomSheet(
     onBulkResetContentRules: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
     onBulkSelectAllInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
     onBulkSelectVerifiedInShows: ((BulkReviewTab, BulkShowsSubChip) -> Unit)? = null,
-    onBulkDismissDeltaToast: (() -> Unit)? = null
+    onBulkDismissDeltaToast: (() -> Unit)? = null,
+    onBulkParseFileUri: (suspend (Uri) -> BulkFileImporter.ImportResult)? = null,
+    onBulkApplyFileImport: ((BulkFileImporter.ImportResult.Success, Boolean) -> Unit)? = null,
+    onBulkRetryFailed: (() -> Unit)? = null
 ) {
     val prefill = state.prefilledSummary
     val scope = rememberCoroutineScope()
@@ -993,7 +997,12 @@ fun PlusBottomSheet(
                                     showBulkInput = false
                                     onBulkResumeDraft()
                                 },
-                                onDiscardDraft = onBulkDiscardDraft
+                                onDiscardDraft = onBulkDiscardDraft,
+                                commitBanner = bulkCommitBanner,
+                                onUndoCommit = onBulkUndoCommit,
+                                onDismissBanner = onBulkDismissBanner,
+                                onParseFileUri = onBulkParseFileUri,
+                                onApplyFileImport = onBulkApplyFileImport
                             )
                             Spacer(Modifier.height(16.dp))
                         }
@@ -1038,6 +1047,7 @@ fun PlusBottomSheet(
                                 bulkDrawerTabContext = tab to chip
                                 bulkDrawerFranchiseKey = fKey
                             },
+                            onRetryFailed = onBulkRetryFailed,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
