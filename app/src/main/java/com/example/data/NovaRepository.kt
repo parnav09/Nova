@@ -108,6 +108,13 @@ class NovaRepository(
     val tmdb: TmdbClient = TmdbClient(),
     val mangaDex: MangaDexClient = MangaDexClient()
 ) {
+    init {
+        com.example.data.media.MediaRehydrationCoordinator.registerSharedClients(
+            tmdbClient = tmdb,
+            aniListClient = aniList,
+            mangaDexClient = mangaDex
+        )
+    }
     val franchiseGroups: Flow<List<FranchiseGroupEntity>> = dao.observeFranchiseGroups()
     val activeItems: Flow<List<VaultWorkView>> = combine(
         dao.observeActiveWorksWithUnits(),
@@ -148,6 +155,48 @@ class NovaRepository(
     private suspend fun getAllWorksSnapshotIncludingDeleted(): List<VaultWorkView> {
         val groupMap = dao.getAllFranchiseGroups().associateBy { it.groupId }
         return dao.getAllWorksWithUnitsIncludingDeleted().map { it.toView(groupMap) }
+    }
+
+    /** Canonical keys (`source:providerId`) currently in Trash so background alerts never fire on deleted items. */
+    suspend fun getTrashedCanonicalKeys(): Set<String> = runCatching {
+        getAllWorksSnapshotIncludingDeleted()
+            .filter { it.deletedAt != null && it.providerId.isNotBlank() }
+            .map { CanonicalMediaMatcher.canonicalKey(it.source, it.providerId) }
+            .toSet()
+    }.getOrDefault(emptySet())
+
+    suspend fun getTimelineRecheckRecords(franchiseKeys: Collection<String>): Map<String, com.example.domain.TimelineRecheckRecord> {
+        if (franchiseKeys.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, com.example.domain.TimelineRecheckRecord>()
+        for (k in franchiseKeys) {
+            val raw = dao.getSetting(com.example.domain.TimelineRecheckScheduler.settingsKeyFor(k))
+            val rec = com.example.domain.TimelineRecheckRecord.fromJson(raw)
+            if (rec != null) out[k] = rec
+        }
+        return out
+    }
+
+    suspend fun saveTimelineRecheckRecord(record: com.example.domain.TimelineRecheckRecord) {
+        dao.upsertSetting(
+            SettingEntity(
+                com.example.domain.TimelineRecheckScheduler.settingsKeyFor(record.franchiseKey),
+                record.toJson()
+            )
+        )
+    }
+
+    suspend fun getTimelineRecheckNotifiedIds(): Set<String> =
+        com.example.domain.TimelineRecheckScheduler.parseNotifiedIds(
+            dao.getSetting(com.example.domain.TimelineRecheckScheduler.KEY_NOTIFIED_IDS)
+        )
+
+    suspend fun saveTimelineRecheckNotifiedIds(ids: Set<String>) {
+        dao.upsertSetting(
+            SettingEntity(
+                com.example.domain.TimelineRecheckScheduler.KEY_NOTIFIED_IDS,
+                com.example.domain.TimelineRecheckScheduler.encodeNotifiedIds(ids)
+            )
+        )
     }
 
     private suspend fun persistView(view: VaultWorkView) {
@@ -290,8 +339,11 @@ class NovaRepository(
         }.take(maxItems)
         if (ungrouped.isEmpty() || "tmdb" in rateLimitedSources || !tmdb.isConfigured) return 0
         var linked = 0
-        for (item in ungrouped) {
-            if ("tmdb" in rateLimitedSources) break
+        ungrouped.forEachIndexed { idx, item ->
+            if ("tmdb" in rateLimitedSources) return@forEachIndexed
+            if (idx > 0) {
+                kotlinx.coroutines.delay(320L + kotlin.random.Random.nextLong(80L, 260L))
+            }
             when (val res = loadDetailsWithCache("tmdb", item.providerId, "movie", width = 780)) {
                 is ProviderResult.Success -> {
                     val colId = res.data.belongsToCollectionId?.takeIf { it.isNotBlank() }
@@ -331,6 +383,7 @@ class NovaRepository(
     }
     fun observeNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeNotesForItem(itemId)
     fun observeManualNotes(itemId: String): Flow<List<NotePageEntity>> = dao.observeManualNotesForItem(itemId)
+    fun observeMaxManualNotePageIndex(itemId: String): Flow<Int?> = dao.observeMaxManualNotePageIndex(itemId)
     fun observeAiNotes(itemId: String, language: String): Flow<List<NotePageEntity>> =
         dao.observeAiNotesForItemAndLanguage(itemId, language)
     suspend fun getAiNotes(itemId: String, language: String): List<NotePageEntity> =
@@ -1004,7 +1057,7 @@ class NovaRepository(
         return SyncSummaryOutcome(finalView)
     }
 
-    /** Builds or merges [SeasonUnitEntity] rows from provider season lists with split-cour `episodeOffset` and release-eligibility guards. */
+    /** Builds or merges [SeasonUnitEntity] rows from provider season lists via [com.example.domain.SeasonUnitMerger]. */
     private fun mergeRemoteSeasonUnits(
         parentWorkId: String,
         existingUnits: List<SeasonUnitEntity>,
@@ -1015,146 +1068,25 @@ class NovaRepository(
         defaultRuntimeMin: Int,
         nowMs: Long
     ): List<SeasonUnitEntity> {
-        val valid = remoteSeasons.filter { it.seasonNumber > 0 }
-            .sortedBy { it.seasonNumber }
-        if (valid.isEmpty()) return existingUnits
-        val existingByKey = existingUnits.associateBy { "${it.seasonNumber}:${it.partNumber}" }.toMutableMap()
-        val hasActive = existingUnits.any { it.isActive }
-        var runningOffset = 0
-        val out = mutableListOf<SeasonUnitEntity>()
-        valid.forEachIndexed { idx, s ->
-            val partMatch = Regex("(?i)(?:part|cour)\\s*(\\d+)").find(s.title)
-            val partNum = s.partNumber ?: partMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            val isCour = partNum >= 2
-            val unitType = if (isCour) SeasonUnitType.COUR_PART else SeasonUnitType.fromLegacy(mediaType, subtype, partNum)
-            val epOffset = if (isCour) runningOffset else 0
-            val key = "${s.seasonNumber}:$partNum"
-            val prev = existingByKey.remove(key)
-            val seasonStatusLow = s.airingStatus.trim().lowercase()
-            val seasonIsOngoing = s.summary?.isOngoing == true || seasonStatusLow in setOf("airing", "releasing", "ongoing")
-            val resolved = com.example.domain.ReleaseEligibilityResolver.resolveFromProvider(
-                mediaType = mediaType,
-                seasonNumber = s.seasonNumber,
-                title = s.title,
-                rawEpisodeCount = s.episodeCount,
-                rawAiredCount = s.verifiedAiredCount,
-                airingStatus = if (s.isUpcoming) "upcoming" else s.airingStatus,
-                isOngoing = seasonIsOngoing,
-                airDateIso = s.airDate.ifBlank { s.summary?.releaseDate }.orEmpty().ifBlank { null },
-                nextAiringAtUtcMs = s.nextAiringAtUtcMs ?: s.summary?.nextAiringAtUtcMs,
-                releaseStatusLabel = s.summary?.releaseStatusLabel,
-                synopsis = s.summary?.synopsis.orEmpty(),
-                nowUtcMs = nowMs
-            )
-            val epCount = resolved.safeTotalEpisodes
-            val nextAiringStatus = when {
-                resolved.isUpcoming -> "upcoming"
-                s.airingStatus != "unknown" -> s.airingStatus
-                prev != null && prev.airingStatus != "unknown" -> prev.airingStatus
-                else -> "unknown"
-            }
-            val nextIsOngoing = !resolved.isUpcoming && (seasonIsOngoing || nextAiringStatus.equals("airing", true))
-            val nextIsHiatus = !resolved.isUpcoming && nextAiringStatus.equals("hiatus", true)
-            val effectiveCountStatus = com.example.domain.EpisodeCountStatus.normalizeWire(s.episodeCountStatus)
-                ?: resolved.episodeCountStatus.wireValue
-            val effectiveEligState = com.example.domain.ReleaseEligibilityState.normalizeWire(s.releaseEligibilityState)
-                ?: resolved.releaseEligibilityState.wireValue
-            val unit = if (prev != null) {
-                val confirmedUnreleased = resolved.isUpcoming && (resolved.verifiedAiredCount == null || resolved.verifiedAiredCount == 0)
-                val safeTotalEp = when {
-                    confirmedUnreleased -> null // Clear phantom 0/10 on confirmed unreleased seasons
-                    else -> epCount ?: prev.totalEpisodes
-                }
-                // Always prefer freshly verified provider airedCount over stale persisted values
-                val nextAired = resolved.verifiedAiredCount ?: prev.verifiedAiredCount
-                val healedWatched = when {
-                    confirmedUnreleased -> 0
-                    (nextIsOngoing || nextIsHiatus) && nextAired != null && nextAired > 0 && prev.watchedCount > nextAired -> nextAired
-                    else -> prev.watchedCount
-                }
-                val healedUnitStatus = when {
-                    confirmedUnreleased -> "watchlist"
-                    (nextIsOngoing || nextIsHiatus) && prev.unitStatus.equals("completed", true) -> "watching"
-                    else -> prev.unitStatus
-                }
-                prev.copy(
-                    unitType = unitType,
-                    title = s.title.ifBlank { prev.title },
-                    episodeOffset = if (prev.episodeOffset > 0) prev.episodeOffset else epOffset,
-                    watchedCount = healedWatched,
-                    totalEpisodes = safeTotalEp,
-                    airedCount = VaultRollupEngine.guardAiredCount(nextAired, safeTotalEp, nextIsOngoing, nextAiringStatus),
-                    airingStatus = nextAiringStatus,
-                    isOngoing = nextIsOngoing,
-                    unitStatus = healedUnitStatus,
-                    watchCount = if (confirmedUnreleased) 0 else prev.watchCount,
-                    releaseDate = s.airDate.ifBlank { prev.releaseDate },
-                    nextAiringAt = s.nextAiringAtUtcMs ?: prev.nextAiringAt,
-                    sortOrder = idx,
-                    updatedAt = nowMs,
-                    courNumber = s.courNumber ?: resolved.courNumber ?: prev.courNumber,
-                    episodeCountStatus = if (confirmedUnreleased) {
-                        com.example.domain.EpisodeCountStatus.TBA_UNKNOWN.wireValue
-                    } else effectiveCountStatus,
-                    announcedTotalCours = s.announcedTotalCours ?: resolved.announcedTotalCours ?: prev.announcedTotalCours,
-                    plannedReleaseLabel = if (resolved.isUpcoming) {
-                        s.plannedReleaseLabel ?: resolved.plannedReleaseLabel ?: prev.plannedReleaseLabel ?: "Announced · TBA"
-                    } else null,
-                    verifiedAiredCount = nextAired,
-                    scheduledUpcomingCount = s.scheduledUpcomingCount ?: resolved.scheduledUpcomingCount,
-                    releaseEligibilityState = if (confirmedUnreleased) {
-                        com.example.domain.ReleaseEligibilityState.UPCOMING_UNRELEASED.wireValue
-                    } else effectiveEligState
-                ).also {
-                    if (nextAired != null && nextAired > (prev.verifiedAiredCount ?: 0)) {
-                        com.example.ai.RecapQueueCoordinator.invalidateVerifiedContextCache(parentWorkId)
-                    }
-                }
-            } else {
-                SeasonUnitEntity(
-                    unitId = VaultRollupEngine.unitIdFor(parentWorkId, primaryProviderId, s.seasonNumber, partNum),
-                    parentWorkId = parentWorkId,
-                    providerId = primaryProviderId,
-                    unitType = unitType,
-                    seasonNumber = s.seasonNumber,
-                    partNumber = partNum,
-                    title = s.title.ifBlank { "Season ${s.seasonNumber}" },
-                    episodeOffset = epOffset,
-                    watchedCount = 0,
-                    totalEpisodes = epCount,
-                    airedCount = VaultRollupEngine.guardAiredCount(resolved.verifiedAiredCount, epCount, nextIsOngoing, nextAiringStatus),
-                    runtimeMin = defaultRuntimeMin,
-                    airingStatus = nextAiringStatus,
-                    isOngoing = nextIsOngoing,
-                    nextAiringAt = s.nextAiringAtUtcMs,
-                    releaseDate = s.airDate,
-                    unitStatus = "watchlist",
-                    watchCount = 0,
-                    isActive = !hasActive && !resolved.isUpcoming && idx == 0,
-                    sortOrder = idx,
-                    updatedAt = nowMs,
-                    courNumber = s.courNumber ?: resolved.courNumber,
-                    episodeCountStatus = effectiveCountStatus,
-                    announcedTotalCours = s.announcedTotalCours ?: resolved.announcedTotalCours,
-                    plannedReleaseLabel = s.plannedReleaseLabel ?: resolved.plannedReleaseLabel,
-                    verifiedAiredCount = resolved.verifiedAiredCount,
-                    scheduledUpcomingCount = s.scheduledUpcomingCount ?: resolved.scheduledUpcomingCount,
-                    releaseEligibilityState = effectiveEligState
-                )
-            }
-            out.add(unit)
-            if (epCount != null && epCount > 0) runningOffset = epCount
+        val prevMaxAiredByUnit = existingUnits.associate { it.unitId to (it.verifiedAiredCount ?: 0) }
+        val merged = com.example.domain.SeasonUnitMerger.merge(
+            parentWorkId = parentWorkId,
+            existingUnits = existingUnits,
+            primaryProviderId = primaryProviderId,
+            remoteSeasons = remoteSeasons,
+            mediaType = mediaType,
+            subtype = subtype,
+            defaultRuntimeMin = defaultRuntimeMin,
+            nowMs = nowMs
+        )
+        val anyNewAired = merged.any { u ->
+            val next = u.verifiedAiredCount ?: 0
+            next > (prevMaxAiredByUnit[u.unitId] ?: 0)
         }
-        // Keep any existing user-tracked unit that wasn't returned in remoteSeasons
-        existingByKey.values.forEach { leftover -> out.add(leftover) }
-        // Guarantee at least one active unit when non-upcoming units exist
-        val hasAnyActive = out.any { it.isActive }
-        val finalOut = if (!hasAnyActive) {
-            val firstEligibleIdx = out.indexOfFirst { com.example.domain.ReleaseEligibilityResolver.isUnitActiveForSwitcher(it, nowMs) }
-                .takeIf { it >= 0 } ?: 0
-            out.mapIndexed { idx, u -> if (idx == firstEligibleIdx) u.copy(isActive = true) else u }
-        } else out
-        return finalOut.sortedWith(compareBy({ it.seasonNumber }, { it.partNumber }, { it.sortOrder }))
+        if (anyNewAired) {
+            com.example.ai.RecapQueueCoordinator.invalidateVerifiedContextCache(parentWorkId)
+        }
+        return merged
     }
 
     private suspend fun applyAutoPauseIfEnabled(now: Long) {
@@ -2291,6 +2223,11 @@ class NovaRepository(
     }
 
     fun observeAllMediaAssetRefs(): Flow<List<MediaAssetRefEntity>> = dao.observeAllMediaAssetRefs()
+    fun observeMediaAssetRefsForWork(
+        workId: String,
+        provider: String,
+        providerWorkId: String
+    ): Flow<List<MediaAssetRefEntity>> = dao.observeMediaAssetRefsForWork(workId, provider, providerWorkId)
     suspend fun getMediaAssetRef(refId: String): MediaAssetRefEntity? = dao.getMediaAssetRef(refId)
     suspend fun upsertMediaAssetRef(ref: MediaAssetRefEntity) = dao.upsertMediaAssetRef(ref)
     suspend fun upsertMediaAssetRefs(refs: List<MediaAssetRefEntity>) {

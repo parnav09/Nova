@@ -156,8 +156,10 @@ fun ProfileScreen(
     reviewFixesBeforeApply: Boolean = true,
     pendingFixCount: Int = 0,
     verificationLastRunAt: Long? = null,
+    verificationIntervalHours: Long = 12L,
     onReviewFixesChange: (Boolean) -> Unit = {},
     onVerifyVaultNow: () -> Unit = {},
+    onVerificationIntervalChange: (Long) -> Unit = {},
     autoRecapOnPlusOne: Boolean = true,
     autoRecapAllFourStreams: Boolean = false,
     hasGeminiKey: Boolean = false,
@@ -924,6 +926,52 @@ fun ProfileScreen(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Check interval",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(6L, 12L, 24L).forEach { hrs ->
+                            val selected = verificationIntervalHours == hrs
+                            Surface(
+                                onClick = {
+                                    haptics.selection(view, hapticsEnabled, activeTier)
+                                    onVerificationIntervalChange(hrs)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) FrostCyan.copy(alpha = 0.16f) else GlassFillBright,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) FrostCyan.copy(alpha = 0.65f) else GlassBorder
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("verify_interval_${hrs}h")
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "${hrs}h",
+                                        color = if (selected) FrostCyan else TextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
                         }
                     }
                 }

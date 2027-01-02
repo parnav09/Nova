@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.NovaRepository
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.NovaDatabase
 import com.example.domain.ActiveStackKey
 import com.example.domain.HomeStackEngine
@@ -229,28 +229,28 @@ class HomeVaultStackingAndLifecycleTest {
             val repo = NovaRepository(db, dao)
             val now = 1_800_000_000_000L
 
-            dao.upsertItem(
-                item("ongoing_keep", source = "tmdb", providerId = "202555", mediaType = "series", title = "Daredevil: Born Again",
-                    status = "watchlist", isOngoing = true, airingStatus = "airing", createdAt = now - 180L * dayMs, lastProgressAt = now - 180L * dayMs)
-            )
-            dao.upsertItem(
-                item("movie_hold", source = "tmdb", providerId = "497698", mediaType = "movie", title = "Black Widow",
-                    status = "watchlist", isOngoing = false, airingStatus = "finished", runtimeMin = 134, createdAt = now - 95L * dayMs, lastProgressAt = now - 95L * dayMs)
-            )
-            dao.upsertItem(
-                item("movie_drop", source = "tmdb", providerId = "822119", mediaType = "movie", title = "Captain America: Brave New World",
-                    status = "watchlist", isOngoing = false, airingStatus = "finished", runtimeMin = 119, createdAt = now - 155L * dayMs, lastProgressAt = now - 155L * dayMs)
-            )
+            val ongoing = item("ongoing_keep", source = "tmdb", providerId = "202555", mediaType = "series", title = "Daredevil: Born Again",
+                status = "watchlist", isOngoing = true, airingStatus = "airing", createdAt = now - 180L * dayMs, lastProgressAt = now - 180L * dayMs)
+            val movieHold = item("movie_hold", source = "tmdb", providerId = "497698", mediaType = "movie", title = "Black Widow",
+                status = "watchlist", isOngoing = false, airingStatus = "finished", runtimeMin = 134, createdAt = now - 95L * dayMs, lastProgressAt = now - 95L * dayMs)
+            val movieDrop = item("movie_drop", source = "tmdb", providerId = "822119", mediaType = "movie", title = "Captain America: Brave New World",
+                status = "watchlist", isOngoing = false, airingStatus = "finished", runtimeMin = 119, createdAt = now - 155L * dayMs, lastProgressAt = now - 155L * dayMs)
+            listOf(ongoing, movieHold, movieDrop).forEach {
+                dao.upsertWork(it.work)
+                it.units.forEach { u -> dao.upsertSeasonUnit(u) }
+            }
 
             val stamped = repo.backfillMissingFranchiseIds(mcuCatalog())
             assertEquals(3, stamped)
-            assertEquals("mcu", dao.getItemById("movie_hold")?.franchiseId)
+            val stampedGroupId = dao.getWorkById("movie_hold")?.franchiseGroupId
+            assertNotNull(stampedGroupId)
+            assertEquals("mcu", dao.getFranchiseGroupById(stampedGroupId!!)?.groupKey)
 
             val moved = repo.runInactivityLifecycleSweep(now)
             assertEquals(2, moved)
-            assertEquals("watchlist", dao.getItemById("ongoing_keep")?.status)
-            assertEquals("onhold", dao.getItemById("movie_hold")?.status)
-            assertEquals("dropped", dao.getItemById("movie_drop")?.status)
+            assertEquals("watchlist", dao.getWorkById("ongoing_keep")?.status)
+            assertEquals("onhold", dao.getWorkById("movie_hold")?.status)
+            assertEquals("dropped", dao.getWorkById("movie_drop")?.status)
         } finally {
             db.close()
         }
@@ -274,7 +274,7 @@ class HomeVaultStackingAndLifecycleTest {
         franchiseId: String? = null,
         createdAt: Long = 1_000L,
         lastProgressAt: Long = 1_000L
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

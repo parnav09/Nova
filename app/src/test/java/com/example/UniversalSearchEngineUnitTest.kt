@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.SearchMemoryCache
 import com.example.domain.UniversalSearchEngine
@@ -48,7 +48,7 @@ class UniversalSearchEngineUnitTest {
         providerId: String,
         title: String,
         mediaType: String = "anime"
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = "$source:$providerId",
         source = source,
         providerId = providerId,

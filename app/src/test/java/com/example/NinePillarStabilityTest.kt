@@ -4,15 +4,14 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.NovaRepository
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.NovaDatabase
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.ProviderRateLimiter
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.NovaTextUtils
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.StoryTimelineNode
-import com.example.platform.OngoingEpisodeTrackerWorker
-import com.example.platform.ReleaseRadarWorker
+import com.example.platform.VaultVerificationWorker
 import com.example.ui.components.SpoilerShieldState
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -144,29 +143,18 @@ class NinePillarStabilityTest {
     }
 
     @Test
-    fun `ongoing episode tracker is decoupled from franchise release radar`() {
-        assertNotEquals(
-            ReleaseRadarWorker.UNIQUE_PERIODIC_NAME,
-            OngoingEpisodeTrackerWorker.UNIQUE_PERIODIC_NAME
-        )
-        assertEquals(6L, OngoingEpisodeTrackerWorker.INTERVAL_HOURS)
+    fun `unified vault verification worker replaces retired radar and ongoing workers`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals("nova_vault_verification_periodic", VaultVerificationWorker.UNIQUE_PERIODIC)
+        assertEquals("nova_vault_verification_now", VaultVerificationWorker.UNIQUE_NOW)
+        assertNotEquals(VaultVerificationWorker.UNIQUE_PERIODIC, VaultVerificationWorker.UNIQUE_NOW)
+        assertEquals(12L, VaultVerificationWorker.DEFAULT_INTERVAL_HOURS)
+        assertEquals(listOf(6L, 12L, 24L), VaultVerificationWorker.ALLOWED_INTERVAL_HOURS)
 
-        val now = 1_750_000_000_000L
-        val items = listOf(
-            testItem(id = "a1", providerId = "101", isOngoing = true, airingStatus = "airing"),
-            testItem(id = "a2", providerId = "102", status = "dropped", isOngoing = true, airingStatus = "airing"),
-            testItem(id = "a3", providerId = "103", isOngoing = false, airingStatus = "finished"),
-            testItem(id = "a4", providerId = "", isOngoing = true, airingStatus = "airing"),
-            testItem(id = "a5", providerId = "105", source = "custom", isOngoing = true, airingStatus = "airing"),
-            testItem(id = "a6", providerId = "106", isOngoing = false, airingStatus = "finished", deletedAt = now)
-        )
-        val candidates = OngoingEpisodeTrackerWorker.selectOngoingCandidates(items, now)
-        assertEquals(listOf("a1"), candidates.map { it.id })
-
-        val keyUtc = OngoingEpisodeTrackerWorker.buildEpisodeDedupKey("a1", 5, now, TimeZone.getTimeZone("UTC"))
-        val keyRepeat = OngoingEpisodeTrackerWorker.buildEpisodeDedupKey("a1", 5, now, TimeZone.getTimeZone("UTC"))
-        assertEquals(keyUtc, keyRepeat)
-        assertTrue(keyUtc.startsWith("ongoing_alert:a1:e5:"))
+        val jitterA = VaultVerificationWorker.computeDeviceJitterMinutes(context)
+        val jitterB = VaultVerificationWorker.computeDeviceJitterMinutes(context)
+        assertEquals(jitterA, jitterB)
+        assertTrue(jitterA in 0L..89L)
     }
 
     // --- Pillar 4: One Piece live episode bounds ---
@@ -288,11 +276,12 @@ class NinePillarStabilityTest {
                 title = "Precious Vault Item",
                 franchiseId = "test_franchise"
             )
-            dao.upsertItem(activeItem)
+            dao.upsertWork(activeItem.work)
+            dao.upsertSeasonUnits(activeItem.units)
 
             repo.reconcileAndHealTimelinesFromCatalog(StoryBlueprintCatalog(version = 1, blueprints = emptyList(), aliases = emptyList()))
 
-            val stillThere = dao.getItemById("vault_item_1")
+            val stillThere = dao.getWorkById("vault_item_1")
             assertNotNull("Vault item must never be silently deleted", stillThere)
             assertNull(stillThere?.deletedAt)
         } finally {
@@ -310,7 +299,7 @@ class NinePillarStabilityTest {
         airingStatus: String = "unknown",
         franchiseId: String? = null,
         deletedAt: Long? = null
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

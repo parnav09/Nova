@@ -157,16 +157,35 @@ object MediaRehydrationCoordinator {
         syncSingleGroupedHealthCard(dao, next)
     }
 
+    @Volatile private var sharedTmdb: TmdbClient? = null
+    @Volatile private var sharedAniList: AniListClient? = null
+    @Volatile private var sharedMangaDex: com.example.data.remote.MangaDexClient? = null
+    private val fallbackTmdb by lazy { TmdbClient() }
+    private val fallbackAniList by lazy { AniListClient() }
+    private val fallbackTvMaze by lazy { com.example.data.remote.TvMazeClient() }
+    private val fallbackMangaDex by lazy { com.example.data.remote.MangaDexClient() }
+
+    /** Allows [com.example.data.NovaRepository] to share its active provider clients and OkHttp pools. */
+    fun registerSharedClients(
+        tmdbClient: TmdbClient,
+        aniListClient: AniListClient,
+        mangaDexClient: com.example.data.remote.MangaDexClient
+    ) {
+        sharedTmdb = tmdbClient
+        sharedAniList = aniListClient
+        sharedMangaDex = mangaDexClient
+    }
+
     /**
      * Drains up to [maxBatch] queued artwork refs safely with jitter & 429 cooldown protection.
      * Safe to invoke from both foreground restore and [com.example.platform.MediaRehydrationWorker].
      */
     suspend fun processQueueBatch(
         context: Context,
-        tmdbClient: TmdbClient = TmdbClient(),
-        aniListClient: AniListClient = AniListClient(),
-        tvMazeClient: com.example.data.remote.TvMazeClient = com.example.data.remote.TvMazeClient(),
-        mangaDexClient: com.example.data.remote.MangaDexClient = com.example.data.remote.MangaDexClient(),
+        tmdbClient: TmdbClient = sharedTmdb ?: fallbackTmdb,
+        aniListClient: AniListClient = sharedAniList ?: fallbackAniList,
+        tvMazeClient: com.example.data.remote.TvMazeClient = fallbackTvMaze,
+        mangaDexClient: com.example.data.remote.MangaDexClient = sharedMangaDex ?: fallbackMangaDex,
         maxBatch: Int = 20
     ): Int = withContext(Dispatchers.IO) {
         if (!mutex.tryLock()) return@withContext 0

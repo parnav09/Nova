@@ -3,11 +3,11 @@ package com.example
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
 import com.example.data.local.DraftEntity
-import com.example.data.local.FranchiseEntity
+import com.example.data.local.FranchiseGroupEntity
 import com.example.data.local.GhostMemoryEntity
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.RadarStateEntity
 import com.example.data.local.SettingEntity
+import com.example.data.local.VaultWorkView
 import com.example.platform.PhantomProfiler
 import com.example.ui.theme.NovaTierConfig
 import com.example.ui.theme.PerformanceTier
@@ -164,7 +164,7 @@ class PerformanceAndBackupV2UnitTest {
 
     @Test
     fun backupV2_roundTripsAllFieldsTablesAndPrettyPrintedChecksum() {
-        val item = MediaItemEntity(
+        val item = VaultWorkView.create(
             id = "u-1",
             source = "tmdb",
             providerId = "213375",
@@ -176,13 +176,13 @@ class PerformanceAndBackupV2UnitTest {
             userRating = 9.5f,
             providerSyncedAt = 1734000000000L,
             providerMissing = true,
-            schemaVer = 2,
             createdAt = 1000L,
             updatedAt = 2000L,
             lastProgressAt = 2000L
         )
-        val franchise = FranchiseEntity(
-            id = "mcu",
+        val franchise = FranchiseGroupEntity(
+            groupId = "mcu",
+            groupKey = "mcu",
             name = "Marvel Cinematic Universe",
             bannerUrl = "https://image.tmdb.org/t/p/w780/mcu.jpg",
             createdAt = 500L
@@ -220,7 +220,9 @@ class PerformanceAndBackupV2UnitTest {
         )
 
         val serialized = BackupEngine.serialize(
-            items = listOf(item),
+            vaultWorks = listOf(item.work),
+            seasonUnits = item.units,
+            franchiseGroups = listOf(franchise),
             tags = emptyList(),
             itemTags = emptyList(),
             links = emptyList(),
@@ -228,7 +230,6 @@ class PerformanceAndBackupV2UnitTest {
             progressLogs = emptyList(),
             ghostMemory = listOf(GhostMemoryEntity("tmdb:100", "completed", 1, 10, 0, 0, 999L)),
             settings = settings,
-            franchises = listOf(franchise),
             radarStates = listOf(radar),
             drafts = listOf(draft)
         )
@@ -237,7 +238,7 @@ class PerformanceAndBackupV2UnitTest {
         assertEquals(BackupEngine.FORMAT_SIGNATURE, root.getString("formatSignature"))
         assertEquals(BackupEngine.APP_IDENTITY, root.getString("appIdentity"))
         assertEquals(BackupEngine.APP_PACKAGE_ID, root.getString("appPackageId"))
-        assertEquals(2, root.getInt("schemaVersion"))
+        assertEquals(BackupEngine.CURRENT_SCHEMA_VERSION, root.getInt("schemaVersion"))
         assertEquals("SHA-256", root.getString("integrityAlgo"))
         assertEquals(64, root.getString("checksum").length)
         assertTrue(root.getString("backupId").isNotBlank())
@@ -245,18 +246,19 @@ class PerformanceAndBackupV2UnitTest {
         // Pretty-printing must keep canonical SHA-256 valid
         val pretty = root.toString(2)
         val parsed = BackupEngine.parseAndValidate(pretty)
-        assertTrue("Expected valid parsed v2 backup, got $parsed", parsed is BackupParseResult.Valid)
+        assertTrue("Expected valid parsed v4 backup, got $parsed", parsed is BackupParseResult.Valid)
         val payload = (parsed as BackupParseResult.Valid).payload
         assertFalse(payload.isLegacyV1)
-        assertEquals(2, payload.schemaVersion)
-        assertEquals(1, payload.items.size)
-        val restoredItem = payload.items.first()
-        assertEquals(9.5f, restoredItem.userRating)
-        assertEquals(1734000000000L, restoredItem.providerSyncedAt)
-        assertTrue(restoredItem.providerMissing)
-        assertEquals(2, restoredItem.schemaVer)
-        assertEquals(1, payload.franchises.size)
-        assertEquals("Marvel Cinematic Universe", payload.franchises.first().name)
+        assertEquals(BackupEngine.CURRENT_SCHEMA_VERSION, payload.schemaVersion)
+        assertEquals(1, payload.vaultWorks.size)
+        val restoredWork = payload.vaultWorks.first()
+        assertEquals(9.5f, restoredWork.userRating)
+        assertEquals(1734000000000L, restoredWork.providerSyncedAt)
+        assertTrue(restoredWork.providerMissing)
+        assertEquals(BackupEngine.CURRENT_SCHEMA_VERSION, restoredWork.schemaVer)
+        assertEquals(1, payload.seasonUnits.size)
+        assertEquals(1, payload.franchiseGroups.size)
+        assertEquals("Marvel Cinematic Universe", payload.franchiseGroups.first().name)
         assertEquals(1, payload.radarStates.size)
         assertEquals(8, payload.radarStates.first().lastKnownEpisodeCount)
         assertEquals(1, payload.drafts.size)
@@ -271,7 +273,6 @@ class PerformanceAndBackupV2UnitTest {
         assertFalse("quarantine_213305" in keys)
         assertFalse("radar_fp:u-1" in keys)
         assertFalse("timeline_blueprints_etag" in keys)
-        assertFalse("radar_last_run_at" in keys)
         assertFalse("tag_schema_ver" in keys)
         assertFalse("first_launch_done" in keys)
         assertFalse("reminder_dismissals" in keys)
@@ -286,22 +287,23 @@ class PerformanceAndBackupV2UnitTest {
 
     @Test
     fun backupV2_rejectsTamperedChecksumAndFabricatedForeignJson() {
+        val sample = VaultWorkView.create(
+            id = "i-1",
+            source = "anilist",
+            providerId = "21",
+            mediaType = "anime",
+            title = "One Piece",
+            titleNorm = "one piece",
+            status = "watching",
+            episode = 1000,
+            createdAt = 1000L,
+            updatedAt = 2000L,
+            lastProgressAt = 2000L
+        )
         val validJson = BackupEngine.serialize(
-            items = listOf(
-                MediaItemEntity(
-                    id = "i-1",
-                    source = "anilist",
-                    providerId = "21",
-                    mediaType = "anime",
-                    title = "One Piece",
-                    titleNorm = "one piece",
-                    status = "watching",
-                    episode = 1000,
-                    createdAt = 1000L,
-                    updatedAt = 2000L,
-                    lastProgressAt = 2000L
-                )
-            ),
+            vaultWorks = listOf(sample.work),
+            seasonUnits = sample.units,
+            franchiseGroups = emptyList(),
             tags = emptyList(),
             itemTags = emptyList(),
             links = emptyList(),
@@ -311,9 +313,9 @@ class PerformanceAndBackupV2UnitTest {
             settings = emptyList()
         )
 
-        // Tamper with episode count without updating SHA-256
+        // Tamper with rolledProgress without updating SHA-256
         val tamperedRoot = JSONObject(validJson)
-        tamperedRoot.getJSONObject("payload").getJSONArray("items").getJSONObject(0).put("episode", 1122)
+        tamperedRoot.getJSONObject("payload").getJSONArray("vaultWorks").getJSONObject(0).put("rolledProgress", 1122)
         val tamperedRes = BackupEngine.parseAndValidate(tamperedRoot.toString())
         assertTrue(tamperedRes is BackupParseResult.Invalid)
         assertEquals("tampered", (tamperedRes as BackupParseResult.Invalid).code)
@@ -367,8 +369,8 @@ class PerformanceAndBackupV2UnitTest {
         assertTrue(parsed is BackupParseResult.Valid)
         val payload = (parsed as BackupParseResult.Valid).payload
         assertTrue(payload.isLegacyV1)
-        assertEquals(1, payload.schemaVersion)
-        assertEquals("Attack on Titan", payload.items.first().title)
+        assertEquals(BackupEngine.CURRENT_SCHEMA_VERSION, payload.schemaVersion)
+        assertEquals("Attack on Titan", payload.vaultWorks.first().title)
         assertEquals(listOf("display_name"), payload.settings.map { it.key })
 
         assertNotNull(BackupEngine.canonicalProviderKey("tmdb", "213375"))

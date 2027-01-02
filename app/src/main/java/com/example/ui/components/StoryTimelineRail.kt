@@ -579,11 +579,9 @@ private fun StoryNodeCard(
                             val badgeColor = when (exactExtra.uppercase()) {
                                 "FILLER" -> WatchlistGold
                                 "ANIME CANON" -> CompletedMint
-                                "OVA", "OAD" -> FrostCyan
-                                "ONA" -> Color(0xFF9FB8FF)
-                                "SPECIAL", "RECAP" -> ChampagneGold
-                                "SHORT" -> Color(0xFFC9D1DC)
-                                "ONE-SHOT", "SIDE STORY", "SPIN-OFF" -> Color(0xFFCDB4FF)
+                                "OVA", "OAD", "ONA" -> FrostCyan
+                                "SPECIAL", "RECAP", "VARIETY" -> ChampagneGold
+                                "SHORT", "ONE-SHOT", "SIDE STORY", "SPIN-OFF" -> TextSecondary
                                 else -> TextSecondary
                             }
                             TinyTagPill(label = exactExtra.uppercase(), color = badgeColor, filled = false)

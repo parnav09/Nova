@@ -290,7 +290,8 @@ class ReleaseDropReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         val appCtx = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        val receiverJob = SupervisorJob()
+        CoroutineScope(receiverJob + Dispatchers.IO).launch {
             try {
                 ReleaseDropAlertScheduler.fireIfStillValid(
                     context = appCtx,
@@ -302,6 +303,7 @@ class ReleaseDropReceiver : BroadcastReceiver() {
                 )
             } finally {
                 pendingResult.finish()
+                receiverJob.cancel()
             }
         }
     }

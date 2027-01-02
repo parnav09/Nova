@@ -2,8 +2,8 @@ package com.example
 
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
-import com.example.data.local.MediaItemEntity
 import com.example.data.local.SettingEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.TrackingEngine
 import com.example.domain.TrendingLoopBuffer
@@ -24,8 +24,8 @@ class V2AuditFixesTest {
 
     @Test
     fun backupEngine_excludesTransientAndDedupSettingKeys() {
-        assertFalse(BackupEngine.isExportableSettingKey("ongoing_alert:abc:e5:2026-12-20"))
-        assertFalse(BackupEngine.isExportableSettingKey("ongoing_tracker_last_run_at"))
+        assertFalse(BackupEngine.isExportableSettingKey("radar_fp:abc"))
+        assertFalse(BackupEngine.isExportableSettingKey("timeline_recheck:mcu"))
         assertFalse(BackupEngine.isExportableSettingKey("pending_offline_sync_flag"))
         assertFalse(BackupEngine.isExportableSettingKey("last_auto_sweep_at"))
         assertFalse(BackupEngine.isExportableSettingKey("smart_tag_backfill_ver"))
@@ -35,7 +35,7 @@ class V2AuditFixesTest {
 
     @Test
     fun backupEngine_exposesExportTimeUtcAndRejectsForeignJson() {
-        val sampleItem = MediaItemEntity(
+        val sampleItem = VaultWorkView.create(
             id = "id_1",
             source = "anilist",
             providerId = "21",
@@ -49,7 +49,9 @@ class V2AuditFixesTest {
         )
         val ts = 1_766_500_000_000L
         val json = BackupEngine.serialize(
-            items = listOf(sampleItem),
+            vaultWorks = listOf(sampleItem.work),
+            seasonUnits = sampleItem.units,
+            franchiseGroups = emptyList(),
             tags = emptyList(),
             itemTags = emptyList(),
             links = emptyList(),
@@ -58,7 +60,7 @@ class V2AuditFixesTest {
             ghostMemory = emptyList(),
             settings = listOf(
                 SettingEntity("display_name", "Captain"),
-                SettingEntity("ongoing_alert:id_1:e1000:2026-12-01", "1"),
+                SettingEntity("radar_fp:id_1", "abc"),
                 SettingEntity("pending_offline_sync_flag", "true")
             ),
             nowUtcMs = ts

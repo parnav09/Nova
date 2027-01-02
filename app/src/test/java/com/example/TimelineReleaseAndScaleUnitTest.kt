@@ -1,7 +1,7 @@
 package com.example
 
 import com.example.data.TimelineBlueprintLoader
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.EdgeQueryNormalizer
 import com.example.domain.BlueprintNode
 import com.example.domain.CanonMode
@@ -113,7 +113,7 @@ class TimelineReleaseAndScaleUnitTest {
 
         val now = 1_766_400_000_000L
         val vault = listOf(
-            MediaItemEntity(
+            VaultWorkView.create(
                 id = "v1",
                 source = "tmdb",
                 providerId = "1003596",
@@ -129,7 +129,7 @@ class TimelineReleaseAndScaleUnitTest {
                 updatedAt = now,
                 lastProgressAt = now
             ),
-            MediaItemEntity(
+            VaultWorkView.create(
                 id = "v2",
                 source = "tmdb",
                 providerId = "999001",
@@ -145,7 +145,7 @@ class TimelineReleaseAndScaleUnitTest {
                 updatedAt = now,
                 lastProgressAt = now
             ),
-            MediaItemEntity(
+            VaultWorkView.create(
                 id = "v3",
                 source = "tmdb",
                 providerId = "999002",

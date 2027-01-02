@@ -198,6 +198,13 @@ interface NovaDao {
     @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 0 ORDER BY page_index ASC")
     fun observeManualNotesForItem(itemId: String): Flow<List<NotePageEntity>>
 
+    @Query(
+        "SELECT MAX(page_index) FROM notes " +
+            "WHERE item_id = :itemId AND is_auto_generated = 0 AND page_index >= 0 " +
+            "AND (language IS NULL OR language NOT LIKE '__nova_%')"
+    )
+    fun observeMaxManualNotePageIndex(itemId: String): Flow<Int?>
+
     @Query("SELECT * FROM notes WHERE item_id = :itemId AND is_auto_generated = 1 AND language = :language ORDER BY covered_from_ep ASC, page_index DESC")
     fun observeAiNotesForItemAndLanguage(itemId: String, language: String): Flow<List<NotePageEntity>>
 
@@ -516,6 +523,22 @@ interface NovaDao {
     // --- Media Asset Refs (Normalized Deduplicated Metadata, Room v7) ---
     @Query("SELECT * FROM media_asset_refs")
     fun observeAllMediaAssetRefs(): Flow<List<MediaAssetRefEntity>>
+
+    @Query(
+        "SELECT * FROM media_asset_refs " +
+            "WHERE ref_id IN (" +
+            "  SELECT DISTINCT media_ref_id FROM episode_recap_pages " +
+            "  WHERE work_id = :workId AND media_ref_id IS NOT NULL" +
+            ") OR (" +
+            "  :provider != '' AND :providerWorkId != '' " +
+            "  AND provider = :provider AND provider_work_id = :providerWorkId" +
+            ")"
+    )
+    fun observeMediaAssetRefsForWork(
+        workId: String,
+        provider: String,
+        providerWorkId: String
+    ): Flow<List<MediaAssetRefEntity>>
 
     @Query("SELECT * FROM media_asset_refs")
     suspend fun getAllMediaAssetRefs(): List<MediaAssetRefEntity>

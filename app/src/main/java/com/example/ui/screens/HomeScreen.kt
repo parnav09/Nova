@@ -410,7 +410,7 @@ fun HomeScreen(
                     ) {
                         // 2. Hero Card ("The Crown")
                         if (heroItem != null && filter.searchQuery.isBlank()) {
-                            item {
+                            item(contentType = "crown_hero") {
                                 CrownHeroCard(
                                     item = heroItem,
                                     onResume = { onOpenDetails(heroItem.id) },
@@ -422,7 +422,7 @@ fun HomeScreen(
 
                         // 3. Inline 7-day Inactivity Reminder Slot (Blueprint D-13)
                         if (dueReminder != null && filter.searchQuery.isBlank()) {
-                            item {
+                            item(contentType = "reminder_banner") {
                                 SpatialGlassSurface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -471,7 +471,7 @@ fun HomeScreen(
 
                         // 4. Bento Row: Wide Timeline preview + Square Stats box
                         if (filter.searchQuery.isBlank()) {
-                            item {
+                            item(contentType = "bento_stats_row") {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -569,7 +569,7 @@ fun HomeScreen(
                         }
 
                         // 5. Media Chips
-                        item {
+                        item(contentType = "media_filter_chips") {
                             MediaFilterChipRow(
                                 options = listOf(
                                     "all" to "All",
@@ -584,7 +584,7 @@ fun HomeScreen(
                         }
 
                         // 6. Expanding Status Chips with active count
-                        item {
+                        item(contentType = "status_filter_chips") {
                             ExpandingStatusChipRow(
                                 statuses = statusOrder,
                                 counts = statusCounts,
@@ -595,7 +595,7 @@ fun HomeScreen(
                         }
 
                         // One-line section summary + Sort / Reorder toggle
-                        item {
+                        item(contentType = "section_header") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -669,7 +669,7 @@ fun HomeScreen(
 
                         // 7. Virtualized Responsive Bento Grid (2 cols compact, 3-4 expanded)
                         if (stackedEntries.isEmpty()) {
-                            item {
+                            item(contentType = "empty_state") {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -694,7 +694,11 @@ fun HomeScreen(
                             }
                         } else {
                             val rows = stackedEntries.chunked(columnCount)
-                            items(rows.size, key = { idx -> rows[idx].firstOrNull()?.entryKey ?: "row_$idx" }) { rowIdx ->
+                            items(
+                                count = rows.size,
+                                key = { idx -> rows[idx].firstOrNull()?.entryKey ?: "row_$idx" },
+                                contentType = { idx -> if (rows[idx].any { it is HomeStackEntry.Stacked }) "grid_row_stacked" else "grid_row_single" }
+                            ) { rowIdx ->
                                 val row = rows[rowIdx]
                                 val hasStackInRow = row.any { it is HomeStackEntry.Stacked }
                                 Row(

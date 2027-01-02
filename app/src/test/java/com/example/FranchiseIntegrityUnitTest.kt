@@ -4,7 +4,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.NovaRepository
 import com.example.data.local.ItemLinkEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.NovaDatabase
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BlueprintCatalogParser
@@ -224,35 +224,37 @@ class FranchiseIntegrityUnitTest {
             val repo = NovaRepository(db, dao)
             val catalog = loadBundledCatalog()
 
-            val prev = MediaItemEntity(
+            val prev = VaultWorkView.create(
                 id = "item_bnd", source = "tmdb", providerId = "969681", mediaType = "movie",
                 title = "Spider-Man: Brand New Day", titleNorm = "spider man brand new day",
                 status = "watchlist", franchiseId = "mcu", releaseDate = "2026-07-31",
                 createdAt = 1L, updatedAt = 1L, lastProgressAt = 1L
             )
-            val wrongLibby = MediaItemEntity(
+            val wrongLibby = VaultWorkView.create(
                 id = "item_libby", source = "tmdb", providerId = "213305", mediaType = "series",
                 title = "Libby, Are You Home Yet?", titleNorm = "libby are you home yet",
                 status = "watching", episode = 2, franchiseId = "mcu", releaseDate = "2022-11-17",
                 createdAt = 2L, updatedAt = 2L, lastProgressAt = 2L
             )
-            val next = MediaItemEntity(
+            val next = VaultWorkView.create(
                 id = "item_doomsday", source = "tmdb", providerId = "1003596", mediaType = "movie",
                 title = "Avengers: Doomsday", titleNorm = "avengers doomsday",
                 status = "watchlist", franchiseId = "mcu", releaseDate = "2026-12-18",
                 createdAt = 3L, updatedAt = 3L, lastProgressAt = 3L
             )
-            dao.upsertItems(listOf(prev, wrongLibby, next))
+            dao.upsertWorks(listOf(prev.work, wrongLibby.work, next.work))
+            (prev.units + wrongLibby.units + next.units).forEach { dao.upsertSeasonUnit(it) }
             dao.upsertLink(ItemLinkEntity(id = "l1", fromItemId = prev.id, toItemId = wrongLibby.id, relation = "suggested_path", createdAt = 1L))
             dao.upsertLink(ItemLinkEntity(id = "l2", fromItemId = wrongLibby.id, toItemId = next.id, relation = "suggested_path", createdAt = 2L))
 
             // First heal replaces Libby -> VisionQuest and re-links chain
             val healedIds = repo.reconcileAndHealTimelinesFromCatalog(catalog)
             assertEquals(1, healedIds.size)
-            assertNull(dao.findActiveByProvider("tmdb", "213305"))
-            val visionQuest = dao.findActiveByProvider("tmdb", "213375")
-            assertNotNull(visionQuest)
-            assertEquals("VisionQuest", visionQuest!!.title)
+            assertNull(dao.findActiveWorkByProvider("tmdb", "213305"))
+            val visionQuestRow = dao.findActiveWorkByProvider("tmdb", "213375")
+            assertNotNull(visionQuestRow)
+            val visionQuest = VaultWorkView(visionQuestRow!!.work, visionQuestRow.units)
+            assertEquals("VisionQuest", visionQuest.title)
             assertEquals("watchlist", visionQuest.status)
 
             val links = dao.getAllLinks()

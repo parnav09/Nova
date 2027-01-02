@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedRelation
@@ -44,7 +44,7 @@ class StoryTimelineUnitTest {
         totalEpisodes: Int? = null,
         releaseDate: String = "2002-10-03",
         airingStatus: String = "finished"
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

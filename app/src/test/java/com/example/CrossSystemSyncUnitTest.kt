@@ -5,11 +5,11 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.NovaRepository
 import com.example.data.RestoreOutcome
 import com.example.data.local.DraftEntity
-import com.example.data.local.FranchiseEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.FranchiseGroupEntity
 import com.example.data.local.NovaDatabase
 import com.example.data.local.ProgressLogEntity
 import com.example.data.local.SettingEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.BlueprintNode
 import com.example.domain.StoryBlueprintCatalog
 import com.example.domain.StoryOrderBlueprint
@@ -67,7 +67,7 @@ class CrossSystemSyncUnitTest {
         airingStatus: String = "finished",
         releaseDate: String = "2023-01-01",
         createdAt: Long = 1_000L
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,
@@ -108,11 +108,13 @@ class CrossSystemSyncUnitTest {
         ).allowMainThreadQueries().build()
         val backupRepo = NovaRepository(backupDb)
         val backupDao = backupDb.novaDao()
-        backupDao.upsertItem(makeItem(id = "extra", title = "Extra Imported Show", episode = 6))
+        val extraItem = makeItem(id = "extra", title = "Extra Imported Show", episode = 6)
+        backupDao.upsertWork(extraItem.work)
+        extraItem.units.forEach { backupDao.upsertSeasonUnit(it) }
         backupDao.insertProgressLog(
             ProgressLogEntity("log_extra", "extra", "anime", 6, 24, "live", 2_000L)
         )
-        backupDao.upsertFranchise(FranchiseEntity("fr_extra", "Extra Franchise", "#00D1FF", 2_000L))
+        backupDao.upsertFranchiseGroup(FranchiseGroupEntity("fr_extra", "fr_extra", "Extra Franchise", bannerUrl = null, createdAt = 2_000L))
         backupDao.upsertDraft(DraftEntity("draft_extra", "{}", imagePath = null, updatedAt = 2_000L))
         backupDao.upsertSetting(SettingEntity(NovaRepository.KEY_DISPLAY_NAME, "Restored Name"))
         val backupJson = backupRepo.exportBackupJson()
@@ -120,16 +122,16 @@ class CrossSystemSyncUnitTest {
 
         val restoreOutcome = repo.restoreFromBackupJson(backupJson)
         assertTrue(restoreOutcome is RestoreOutcome.Restored)
-        assertTrue(dao.getAllItemsIncludingDeleted().any { it.id == "extra" })
-        assertTrue(dao.getAllFranchises().any { it.id == "fr_extra" })
+        assertTrue(dao.getAllWorksWithUnitsIncludingDeleted().any { it.work.workId == "extra" })
+        assertTrue(dao.getAllFranchiseGroups().any { it.groupId == "fr_extra" })
         assertTrue(dao.getAllDrafts().any { it.key == "draft_extra" })
         assertEquals("Restored Name", dao.getSetting(NovaRepository.KEY_DISPLAY_NAME))
 
         // Undo should wipe phantom rows introduced by the restore
         val undoOutcome = repo.undoLastRestore()
         assertTrue(undoOutcome is RestoreOutcome.Restored)
-        assertEquals(listOf("orig"), dao.getAllItemsIncludingDeleted().map { it.id })
-        assertTrue(dao.getAllFranchises().isEmpty())
+        assertEquals(listOf("orig"), dao.getAllWorksWithUnitsIncludingDeleted().map { it.work.workId })
+        assertTrue(dao.getAllFranchiseGroups().isEmpty())
         assertTrue(dao.getAllDrafts().isEmpty())
         assertEquals(null, dao.getSetting(NovaRepository.KEY_DISPLAY_NAME))
         assertEquals(1, dao.getAllProgressLogs().size)
@@ -163,7 +165,8 @@ class CrossSystemSyncUnitTest {
         )
         repo.addItem(movie)
         repo.setStatus("mov_demote", "watchlist")
-        val updated = dao.getItemById("mov_demote")!!
+        val updatedRow = dao.getWorkWithUnitsById("mov_demote")!!
+        val updated = VaultWorkView(updatedRow.work, updatedRow.units)
         assertEquals("watchlist", updated.status)
         assertEquals(0, updated.episode)
         assertEquals(0, updated.watchCount)
@@ -177,7 +180,7 @@ class CrossSystemSyncUnitTest {
         repo.addItem(series)
         val logsBefore = dao.getAllProgressLogs().size
 
-        repo.updateItemAndTags(series.copy(season = 2, episode = 0, status = "watching"))
+        repo.updateItemAndTags(series.withFields(season = 2, episode = 0, status = "watching"))
         val logsAfter = dao.getAllProgressLogs().size
         assertEquals("Switching S1->S2 should not emit negative correction log", logsBefore, logsAfter)
 
@@ -193,8 +196,9 @@ class CrossSystemSyncUnitTest {
             status = "watching"
         )
         repo.addItem(manga)
-        repo.updateItemAndTags(manga.copy(chapter = 99))
-        assertEquals(50, dao.getItemById("mg1")!!.chapter)
+        repo.updateItemAndTags(manga.withFields(chapter = 99))
+        val mgRow = dao.getWorkWithUnitsById("mg1")!!
+        assertEquals(50, VaultWorkView(mgRow.work, mgRow.units).chapter)
     }
 
     @Test

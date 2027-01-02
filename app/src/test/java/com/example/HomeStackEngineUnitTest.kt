@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.ActiveStackKey
 import com.example.domain.EmblemKind
 import com.example.domain.HomeStackEngine
@@ -26,7 +26,7 @@ class HomeStackEngineUnitTest {
         createdAt: Long = 500L,
         sortOrder: Int = 0,
         pinned: Boolean = false
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = "anilist",
         providerId = id,

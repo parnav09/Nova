@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -282,8 +283,12 @@ fun NovaApp(viewModel: NovaViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Exact Blueprint 3.1 Back Policy: preview stack -> stack drawer -> sub-pages -> tab root -> Home -> native exit
-    BackHandler(enabled = bulkPreviewStack.isNotEmpty() || activeStackKey != null || backStack.isNotEmpty() || plusSheet.isOpen || miniPad != null || currentTab != NovaTab.HOME) {
+    val topOverlayActive = bulkPreviewStack.isNotEmpty() || activeStackKey != null || plusSheet.isOpen || miniPad != null
+    val motionProfile = com.example.ui.design.rememberNovaMotionProfile()
+
+    // Back priority: overlays (Bulk preview, stack drawer, Plus sheet, MiniPad) ALWAYS handle Back first.
+    // SubRouteOverlayHost PredictiveBackHandler handles sub-routes only when no overlay is open.
+    BackHandler(enabled = topOverlayActive || (backStack.isEmpty() && currentTab != NovaTab.HOME)) {
         viewModel.handleBack()
     }
 
@@ -295,32 +300,33 @@ fun NovaApp(viewModel: NovaViewModel) {
                 .fillMaxSize()
                 .background(VoidBlack)
         ) {
-            // Root GPU modal blur strictly limited to Apex Mode (API 31+); Adaptive & Eco-Vault stay cool & crisp
-            val modalBackdropBlur by animateDpAsState(
-                targetValue = if (
-                    plusSheet.isOpen &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    tierConfig.allowModalBackdropBlur
-                ) 12.dp else 0.dp,
-                animationSpec = tween(180),
-                label = "plus_modal_backdrop_blur"
+            // GPU-composited scrim + subtle 0.97f depth scale replaces expensive full-tree animated blur
+            val modalDepthScale by animateFloatAsState(
+                targetValue = if (plusSheet.isOpen && motionProfile.enableScale) 0.97f else 1f,
+                animationSpec = tween(if (motionProfile.reducedMotion) 90 else 190),
+                label = "plus_modal_depth_scale"
+            )
+            val modalScrimAlpha by animateFloatAsState(
+                targetValue = if (plusSheet.isOpen) 0.56f else 0f,
+                animationSpec = tween(if (motionProfile.reducedMotion) 90 else 180),
+                label = "plus_modal_scrim_alpha"
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        val s = if (showSplash) homePortalScale.floatValue else 1f
+                        val splashScale = if (showSplash) homePortalScale.floatValue else 1f
+                        val s = splashScale * modalDepthScale
                         scaleX = s
                         scaleY = s
                     }
-                    .then(if (modalBackdropBlur > 0.dp) Modifier.blur(modalBackdropBlur) else Modifier)
             ) {
             // Root tab content — each tab host collects ONLY its own state slices for zero cross-tab recomposition
             AnimatedContent(
                 targetState = currentTab,
                 transitionSpec = {
-                    fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
-                        fadeOut(tween(NovaTabExitMs))
+                    val dir = NovaTab.entries.indexOf(targetState) - NovaTab.entries.indexOf(initialState)
+                    com.example.ui.design.NovaMotion.tabSlideTransition(direction = dir, profile = motionProfile)
                 },
                 modifier = Modifier.clipToBounds(),
                 label = "tab_content"
@@ -336,7 +342,11 @@ fun NovaApp(viewModel: NovaViewModel) {
             }
 
             // Sub-route Stack Overlay (Details, Notes, SuperTag, Trash, System Health, etc.)
-            SubRouteOverlayHost(viewModel = viewModel, backStack = backStack)
+            SubRouteOverlayHost(
+                viewModel = viewModel,
+                backStack = backStack,
+                topOverlayActive = topOverlayActive
+            )
 
             // Floating Onyx Island Bottom Navigation (5 items, Blueprint 3.1, hides on keyboard, sub-screens & open stack drawer)
             AnimatedVisibility(
@@ -377,6 +387,14 @@ fun NovaApp(viewModel: NovaViewModel) {
                         onActionClick = viewModel::invokeToastAction
                     )
                 }
+            }
+
+            if (modalScrimAlpha > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VoidBlack.copy(alpha = modalScrimAlpha))
+                )
             }
 
             // Plus Sheet Overlay (isolated state host)
@@ -830,6 +848,7 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
     val timelineHubs by viewModel.timelineHubs.collectAsStateWithLifecycle()
     val userCreatedTagNamesLower by viewModel.userCreatedTagNamesLower.collectAsStateWithLifecycle()
     val remindMeKeys by viewModel.remindMeKeys.collectAsStateWithLifecycle()
+    val timelineEnrichmentState by viewModel.timelineEnrichmentState.collectAsStateWithLifecycle()
 
     TimelinesTagsScreen(
         allItems = activeItems,
@@ -859,7 +878,8 @@ private fun TimelinesTabHost(viewModel: NovaViewModel) {
         onMergeTag = viewModel::mergeTagInto,
         onDeleteTag = viewModel::deleteTagCompletely,
         remindedKeys = remindMeKeys,
-        onToggleRemindMe = { node -> viewModel.toggleRemindMe(node.canonicalKey, node.title) }
+        onToggleRemindMe = { node -> viewModel.toggleRemindMe(node.canonicalKey, node.title) },
+        enrichmentState = timelineEnrichmentState
     )
 }
 
@@ -891,6 +911,7 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     val reviewFixesBeforeApply by viewModel.reviewFixesBeforeApply.collectAsStateWithLifecycle()
     val pendingFixCount by viewModel.pendingFixCount.collectAsStateWithLifecycle()
     val verificationLastRunAt by viewModel.verificationLastRunAt.collectAsStateWithLifecycle()
+    val verificationIntervalHours by viewModel.verificationIntervalHours.collectAsStateWithLifecycle()
     val autoRecapOnPlusOne by viewModel.autoRecapOnPlusOne.collectAsStateWithLifecycle()
     val autoRecapAllFourStreams by viewModel.autoRecapAllFourStreams.collectAsStateWithLifecycle()
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
@@ -950,8 +971,10 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
         reviewFixesBeforeApply = reviewFixesBeforeApply,
         pendingFixCount = pendingFixCount,
         verificationLastRunAt = verificationLastRunAt,
+        verificationIntervalHours = verificationIntervalHours,
         onReviewFixesChange = viewModel::setReviewFixesBeforeApply,
         onVerifyVaultNow = viewModel::runVaultVerificationNow,
+        onVerificationIntervalChange = viewModel::setVerificationIntervalHours,
         autoRecapOnPlusOne = autoRecapOnPlusOne,
         autoRecapAllFourStreams = autoRecapAllFourStreams,
         hasGeminiKey = hasGeminiKey,
@@ -969,19 +992,91 @@ private fun ProfileTabHost(viewModel: NovaViewModel, unreadHealthCount: Int) {
     )
 }
 
+private fun subRouteSaveKey(depth: Int, route: SubRoute): String {
+    val body = when (route) {
+        is SubRoute.Details -> "details_${route.itemId ?: route.summary?.let { "${it.source}_${it.providerId}" } ?: "anon"}"
+        is SubRoute.SuperTag -> "supertag_${route.tagId}"
+        is SubRoute.Notes -> "notes_${route.itemId}"
+        SubRoute.Trash -> "trash"
+        SubRoute.SystemHealth -> "system_health"
+        SubRoute.DataSources -> "data_sources"
+        SubRoute.DevLogs -> "dev_logs"
+        SubRoute.DesignLab -> "design_lab"
+        SubRoute.UpcomingReleases -> "upcoming_releases"
+    }
+    return "sr_${depth}_$body"
+}
+
 @Composable
-private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRoute>) {
+private fun SubRouteOverlayHost(
+    viewModel: NovaViewModel,
+    backStack: List<SubRoute>,
+    topOverlayActive: Boolean
+) {
+    val motionProfile = com.example.ui.design.rememberNovaMotionProfile()
+    val routeStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    var predictiveProgress by remember { mutableFloatStateOf(0f) }
+
+    // Never steal Back ahead of PlusSheet, BulkPreviewOverlayHost, BulkFranchiseDrawer, or MiniPad.
+    PredictiveBackHandler(enabled = backStack.isNotEmpty() && !topOverlayActive) { progressFlow ->
+        try {
+            progressFlow.collect { backEvent ->
+                predictiveProgress = backEvent.progress.coerceIn(0f, 1f)
+            }
+            predictiveProgress = 0f
+            viewModel.handleBack()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            predictiveProgress = 0f
+        }
+    }
+
+    val topEntry: Pair<String, SubRoute>? = backStack.lastOrNull()?.let { route ->
+        subRouteSaveKey(backStack.size - 1, route) to route
+    }
+
+    // Track stack depth transitions so Details A -> Details B slides forward while pop slides back.
+    var prevKeys by remember { mutableStateOf(emptySet<String>()) }
+    val currentKeys = remember(backStack) {
+        backStack.mapIndexed { idx, r -> subRouteSaveKey(idx, r) }.toSet()
+    }
+    LaunchedEffect(currentKeys) {
+        val removed = prevKeys - currentKeys
+        removed.forEach { routeStateHolder.removeState(it) }
+        prevKeys = currentKeys
+    }
+
     AnimatedContent(
-        targetState = backStack.lastOrNull(),
+        targetState = topEntry,
         transitionSpec = {
-            fadeIn(tween(NovaTabEnterMs, easing = NovaTabEase)) togetherWith
-                fadeOut(tween(NovaTabExitMs))
+            val initDepth = initialState?.first?.substringAfter("sr_")?.substringBefore("_")?.toIntOrNull() ?: -1
+            val targetDepth = targetState?.first?.substringAfter("sr_")?.substringBefore("_")?.toIntOrNull() ?: -1
+            val opening = targetState != null && targetDepth >= initDepth
+            val dir = if (targetDepth >= initDepth) 1 else -1
+            com.example.ui.design.NovaMotion.detailOverlayTransition(
+                opening = opening,
+                profile = motionProfile,
+                direction = dir
+            )
         },
-        modifier = Modifier.clipToBounds(),
+        modifier = Modifier
+            .clipToBounds()
+            .graphicsLayer {
+                if (predictiveProgress > 0f && !motionProfile.reducedMotion) {
+                    translationX = size.width * 0.14f * predictiveProgress
+                    val s = 1f - 0.03f * predictiveProgress
+                    scaleX = s
+                    scaleY = s
+                    alpha = 1f - 0.12f * predictiveProgress
+                }
+            },
         label = "subroute_overlay"
-    ) { route ->
+    ) { entry ->
+        if (entry == null) {
+            // empty
+        } else {
+        val (saveKey, route) = entry
+        routeStateHolder.SaveableStateProvider(saveKey) {
         when (route) {
-            null -> {}
             is SubRoute.Details -> {
                 val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
                 val detailRemote by viewModel.detailRemoteData.collectAsStateWithLifecycle()
@@ -1010,19 +1105,17 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     activeItems = activeItems,
                     summary = route.summary ?: matchingRemoteSummary
                 )
-                val existingNotesForItem by remember(resolvedLocalItem?.id) {
-                    resolvedLocalItem?.id?.let { viewModel.repo.observeNotes(it) }
-                        ?: kotlinx.coroutines.flow.flowOf(emptyList())
-                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val maxManualPageIndex by remember(resolvedLocalItem?.id) {
+                    resolvedLocalItem?.id?.let { viewModel.observeMaxManualNotePageIndex(it) }
+                        ?: kotlinx.coroutines.flow.flowOf(null)
+                }.collectAsStateWithLifecycle(initialValue = null)
                 val effectiveNotesLimit = resolvedLocalItem?.let { item ->
                     val computed = viewModel.repo.computeSmartNoteCapacity(
                         mediaType = item.mediaType,
                         totalEpisodes = item.totalEpisodes,
                         mode = notesCapacityMode
                     )
-                    val highestExisting = (existingNotesForItem
-                        .filter { !it.isAutoGenerated && it.pageIndex >= 0 }
-                        .maxOfOrNull { it.pageIndex }?.plus(1)) ?: 0
+                    val highestExisting = maxManualPageIndex?.plus(1) ?: 0
                     maxOf(computed, highestExisting)
                 }
                 DetailsScreen(
@@ -1143,10 +1236,12 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 val episodeMemories by remember(route.itemId, effectiveUnitId) {
                     viewModel.observeEpisodeMemoriesForUnit(route.itemId, effectiveUnitId)
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
-                val allMediaRefs by remember {
-                    viewModel.observeAllMediaAssetRefs()
+                val targetSource = targetItem?.source.orEmpty()
+                val targetProviderId = targetItem?.providerId.orEmpty()
+                val scopedMediaRefs by remember(route.itemId, targetSource, targetProviderId) {
+                    viewModel.observeMediaAssetRefsForWork(route.itemId, targetSource, targetProviderId)
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
-                val mediaRefMap = remember(allMediaRefs) { allMediaRefs.associateBy { it.refId } }
+                val mediaRefMap = remember(scopedMediaRefs) { scopedMediaRefs.associateBy { it.refId } }
                 val progressLogsForWork by remember(route.itemId) {
                     viewModel.observeProgressLogsForWork(route.itemId)
                 }.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -1321,12 +1416,20 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                 val searchDebugSnapshot by viewModel.searchDebugSnapshot.collectAsStateWithLifecycle()
                 DevLogsScreen(
                     logs = systemLogs,
-                    onOpenDesignLab = { viewModel.pushRoute(SubRoute.DesignLab) },
+                    onOpenDesignLab = {
+                        if (BuildConfig.DEBUG) viewModel.pushRoute(SubRoute.DesignLab)
+                    },
                     onBack = { viewModel.handleBack() },
                     searchDebug = searchDebugSnapshot
                 )
             }
-            SubRoute.DesignLab -> DesignLabScreen(onBack = { viewModel.handleBack() })
+            SubRoute.DesignLab -> {
+                if (BuildConfig.DEBUG) {
+                    DesignLabScreen(onBack = { viewModel.handleBack() })
+                } else {
+                    LaunchedEffect(Unit) { viewModel.handleBack() }
+                }
+            }
             SubRoute.UpcomingReleases -> {
                 val activeItems by viewModel.activeItems.collectAsStateWithLifecycle()
                 val notifOn by viewModel.notifOn.collectAsStateWithLifecycle()
@@ -1343,6 +1446,8 @@ private fun SubRouteOverlayHost(viewModel: NovaViewModel, backStack: List<SubRou
                     onBack = { viewModel.handleBack() }
                 )
             }
+        }
+        }
         }
     }
 }
@@ -1594,7 +1699,8 @@ private fun BulkPreviewOverlayHost(
                     remindedKeys = remindMeKeys,
                     onToggleRemindMe = viewModel::toggleRemindMe,
                     spoilerShatterSoundEnabled = spoilerShatterSoundEnabled,
-                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit
+                    onSwitchSeasonUnit = viewModel::switchActiveSeasonUnit,
+                    previewMode = true
                 )
 
                 // Bulk-only remote error banner with Retry

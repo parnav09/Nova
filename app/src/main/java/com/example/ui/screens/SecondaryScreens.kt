@@ -1687,15 +1687,17 @@ fun DevLogsScreen(
                             Text("Copy Error Report", color = VoidBlack, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
                     }
-                    Surface(
-                        onClick = onOpenDesignLab,
-                        shape = RoundedCornerShape(999.dp),
-                        color = GlassFillBright,
-                        border = BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text("Design Lab", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    if (com.example.BuildConfig.DEBUG) {
+                        Surface(
+                            onClick = onOpenDesignLab,
+                            shape = RoundedCornerShape(999.dp),
+                            color = GlassFillBright,
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("Design Lab", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
                         }
                     }
                 }

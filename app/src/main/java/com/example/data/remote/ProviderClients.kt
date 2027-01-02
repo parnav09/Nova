@@ -11,11 +11,16 @@ import com.example.domain.NovaTextUtils
 import com.example.domain.TmdbEndpoints
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
@@ -139,8 +144,25 @@ class SingleFlightCoalescer<T> {
         @Volatile var ownerJob: kotlinx.coroutines.Job? = null
     }
 
-    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private val supervisor = kotlinx.coroutines.SupervisorJob()
+    private val scope = kotlinx.coroutines.CoroutineScope(supervisor + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Flight<T>>()
+
+    fun activeCount(): Int = inFlight.size
+
+    fun cancelAll() {
+        val snapshot = inFlight.values.toList()
+        inFlight.clear()
+        snapshot.forEach { flight ->
+            flight.ownerJob?.cancel()
+            flight.deferred.cancel()
+        }
+    }
+
+    fun close() {
+        cancelAll()
+        supervisor.cancel()
+    }
 
     suspend fun run(key: String, block: suspend () -> T): T {
         while (true) {
@@ -221,6 +243,14 @@ class AniListClient(
 
     fun clearCooldown() {
         cooldownUntilMs = 0L
+    }
+
+    fun cancelInFlight() {
+        searchCoalescer.cancelAll()
+    }
+
+    fun close() {
+        searchCoalescer.close()
     }
 
     suspend fun fetchDiscovery(
@@ -508,18 +538,40 @@ class AniListClient(
         if (payload.summary.mediaType == "anime" ||
             (payload.summary.mediaType == "movie" && payload.summary.source == "anilist")
         ) {
-            val maxNodes = 48
-            val maxDepth = 10
+            // Preserve the entire main PREQUEL/SEQUEL spine (never dropping main seasons, parts,
+            // or Upcoming entries for Naruto / JJK / AoT / Tokyo Revengers), while capping
+            // secondary non-spine branches to direct neighbors so cold-open stays fast.
+            val maxSpineNodes = 32
+            val maxSpineDepth = 16
+            val maxBranchNodes = 6
+            val maxTotalNodes = maxSpineNodes + maxBranchNodes
+            val spineIds = mutableSetOf(idInt)
+            val branchIds = mutableSetOf<Int>()
             val discoveredIds = mutableSetOf(idInt)
-            val pendingBfsNodes = ArrayDeque<Pair<Int, Int>>()
+            val directSpineIds = payload.rootNode.edges
+                .filter { it.relationType == "PREQUEL" || it.relationType == "SEQUEL" }
+                .mapNotNull { it.targetSummary?.providerId?.toIntOrNull() }
+                .toSet()
+
+            // Pair<nodeId, Pair<depth, isSpine>>
+            val pendingBfsNodes = ArrayDeque<Pair<Int, Pair<Int, Boolean>>>()
             payload.initialFrontier.forEach { targetId ->
-                if (discoveredIds.add(targetId)) pendingBfsNodes.addLast(targetId to 1)
+                if (discoveredIds.add(targetId)) {
+                    val isSpine = targetId in directSpineIds
+                    if (isSpine) {
+                        spineIds.add(targetId)
+                        pendingBfsNodes.addFirst(targetId to (1 to true))
+                    } else if (branchIds.size < maxBranchNodes) {
+                        branchIds.add(targetId)
+                        pendingBfsNodes.addLast(targetId to (1 to false))
+                    }
+                }
             }
 
-            while (pendingBfsNodes.isNotEmpty() && graph.size < maxNodes) {
-                val batch = mutableListOf<Pair<Int, Int>>()
+            while (pendingBfsNodes.isNotEmpty() && graph.size < maxTotalNodes) {
+                val batch = mutableListOf<Pair<Int, Pair<Int, Boolean>>>()
                 val uncachedIds = mutableListOf<Int>()
-                while (pendingBfsNodes.isNotEmpty() && batch.size < 6 && (graph.size + batch.size) <= maxNodes) {
+                while (pendingBfsNodes.isNotEmpty() && batch.size < 6 && (graph.size + batch.size) <= maxTotalNodes) {
                     val item = pendingBfsNodes.removeFirst()
                     batch.add(item)
                     if (!franchiseNodeCache.containsKey(item.first)) {
@@ -531,25 +583,32 @@ class AniListClient(
                     fetched.forEach { (id, node) -> franchiseNodeCache[id] = node }
                 }
 
-                for ((nodeId, depth) in batch) {
+                for ((nodeId, meta) in batch) {
+                    val (depth, isSpine) = meta
                     val cachedNode = franchiseNodeCache[nodeId] ?: continue
                     val nodeKey = CanonicalMediaMatcher.canonicalKey(cachedNode.summary.source, cachedNode.summary.providerId)
                     graph[nodeKey] = cachedNode
 
-                    if (depth >= maxDepth) continue
                     for (edge in cachedNode.edges) {
                         val target = edge.targetSummary ?: continue
                         val nextId = target.providerId.toIntOrNull() ?: continue
-                        if (edge.relationType in FranchiseTimelineResolver.TRAVERSED_RELATIONS &&
-                            FranchiseTimelineResolver.isValidTimelineEntry(target) &&
-                            discoveredIds.add(nextId) &&
-                            discoveredIds.size <= maxNodes
+                        if (edge.relationType !in FranchiseTimelineResolver.TRAVERSED_RELATIONS ||
+                            !FranchiseTimelineResolver.isValidTimelineEntry(target)
                         ) {
-                            // Always traverse PREQUEL/SEQUEL spine first so S1 is never starved by side stories
-                            if (edge.relationType == "PREQUEL" || edge.relationType == "SEQUEL") {
-                                pendingBfsNodes.addFirst(nextId to (depth + 1))
-                            } else {
-                                pendingBfsNodes.addLast(nextId to (depth + 1))
+                            continue
+                        }
+                        val nextIsSpine = edge.relationType == "PREQUEL" || edge.relationType == "SEQUEL"
+                        if (nextIsSpine) {
+                            if (depth >= maxSpineDepth || spineIds.size >= maxSpineNodes) continue
+                            if (discoveredIds.add(nextId)) {
+                                spineIds.add(nextId)
+                                pendingBfsNodes.addFirst(nextId to ((depth + 1) to true))
+                            }
+                        } else if (isSpine && branchIds.size < maxBranchNodes) {
+                            // Only follow direct 1-hop secondary branches off the main spine during cold open.
+                            if (discoveredIds.add(nextId)) {
+                                branchIds.add(nextId)
+                                pendingBfsNodes.addLast(nextId to (1 to false))
                             }
                         }
                     }
@@ -598,7 +657,7 @@ class AniListClient(
     ): ProviderResult<LightweightAiringSchedule> {
         val idInt = providerId.toIntOrNull()
             ?: return ProviderResult.Error("anomaly", "Invalid AniList ID: $providerId")
-        val type = if (mediaType.equals("manga", ignoreCase = true)) "MANGA" else "ANIME"
+        val type = if (mediaType.lowercase() in setOf("manga", "manhwa", "manhua", "webtoon", "comic", "novel", "light_novel")) "MANGA" else "ANIME"
         val query = """
             query (${'$'}id: Int, ${'$'}type: MediaType) {
               Media(id: ${'$'}id, type: ${'$'}type) {
@@ -1146,12 +1205,12 @@ class AniListClient(
     }
 
     companion object {
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = NovaHttpPool.derive(
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 10L,
+            writeTimeoutSec = 8L,
+            retryOnConnectionFailure = true
+        )
 
         private val EXPLICIT_EP_LABEL_REGEX = Regex(
             """\b(?:episode|ep\.?)\s*(?<!\d)(\d+)(?!\d)(?:\s*[-–:.]\s*(.*))?$""",
@@ -1227,7 +1286,13 @@ class TmdbClient(
     private val apiConfig: ApiConfigProvider = ApiConfigRegistry.current
 ) {
     @Volatile private var cooldownUntilMs: Long = 0L
-    private val listEtagCache = ConcurrentHashMap<String, Pair<String, List<UnifiedMediaSummary>>>()
+    private val listEtagCache = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, Pair<String, List<UnifiedMediaSummary>>>(128, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Pair<String, List<UnifiedMediaSummary>>>?
+            ): Boolean = size > 120
+        }
+    )
     private val listNegativeCache = ConcurrentHashMap<String, Long>()
     private val listCoalescer = SingleFlightCoalescer<ProviderResult<List<UnifiedMediaSummary>>>()
 
@@ -1238,6 +1303,14 @@ class TmdbClient(
 
     fun clearCooldown() {
         cooldownUntilMs = 0L
+    }
+
+    fun cancelInFlight() {
+        listCoalescer.cancelAll()
+    }
+
+    fun close() {
+        listCoalescer.close()
     }
 
     private val rawCredential: String
@@ -1941,7 +2014,7 @@ class TmdbClient(
             logMisconfigured("/search/multi?query=$query")
             return ProviderResult.Error("auth", "TMDB key not configured")
         }
-        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         return fetchList(
             "/search/multi?language=en-US&include_adult=false&page=$page&query=$encoded",
             null,
@@ -1959,7 +2032,7 @@ class TmdbClient(
             logMisconfigured("/search/movie?query=$query")
             return ProviderResult.Error("auth", "TMDB key not configured")
         }
-        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         return fetchList(
             "/search/movie?language=en-US&include_adult=false&page=$page&query=$encoded",
             "movie",
@@ -1978,7 +2051,7 @@ class TmdbClient(
             logMisconfigured("/search/tv?query=$query")
             return ProviderResult.Error("auth", "TMDB key not configured")
         }
-        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
         return fetchList(
             "/search/tv?language=en-US&include_adult=false&page=$page&query=$encoded",
             "series",
@@ -2013,7 +2086,7 @@ class TmdbClient(
                 try {
                     val appendParam = if (pathType == "movie") "credits,alternative_titles" else "credits,aggregate_credits,alternative_titles,episode_groups"
                     val request = buildRequest("/$pathType/$baseProviderId?language=en-US&append_to_response=$appendParam")
-                    httpClient.newCall(request).awaitResponse().use { res ->
+                    val rawBody = httpClient.newCall(request).awaitResponse().use { res ->
                         if (res.code == 401 || res.code == 403) {
                             return@withContext ProviderResult.Error("auth", "TMDB rejected API key (${res.code})", res.code)
                         }
@@ -2024,9 +2097,12 @@ class TmdbClient(
                         }
                         if (!res.isSuccessful) {
                             lastError = ProviderResult.Error("sync", "TMDB HTTP ${res.code}", res.code)
-                            return@use
+                            return@use null
                         }
-                        val o = JSONObject(res.body?.string().orEmpty())
+                        res.body?.string().orEmpty()
+                    } ?: continue
+                    run {
+                        val o = JSONObject(rawBody)
                         val isMovie = pathType == "movie"
                         val title = if (isMovie) o.optString("title") else o.optString("name")
                         val fullSynopsis = NovaTextUtils.sanitizePlainText(o.optString("overview", ""))
@@ -2173,6 +2249,37 @@ class TmdbClient(
                                     }
                                 }
                             }.maxOrNull() ?: 1
+                            val seasonsToVerify = mutableListOf<Int>()
+                            rawArr?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val s = arr.optJSONObject(i) ?: continue
+                                    val sNum = s.optInt("season_number", 0)
+                                    val airDate = s.optString("air_date", "").takeIf { it != "null" }.orEmpty()
+                                    val releasedByClock = com.example.domain.ReleaseEligibilityResolver.isReleasedUtc(
+                                        airingAtUtcMs = null,
+                                        airDateIso = airDate.ifBlank { null }
+                                    )
+                                    val shouldVerifySeason = sNum > 0 && releasedByClock != false && (
+                                        (isShowReturning && sNum == lastRegularSeasonNum) ||
+                                            sNum == nextEpSeason ||
+                                            sNum == lastEpSeason ||
+                                            sNum == effectiveSeasonNumber
+                                        )
+                                    if (shouldVerifySeason) seasonsToVerify.add(sNum)
+                                }
+                            }
+                            val prefetchedStats: Map<Int, Pair<Int, Int>> = if (seasonsToVerify.isNotEmpty()) {
+                                val sem = Semaphore(4)
+                                coroutineScope {
+                                    seasonsToVerify.distinct().map { sn ->
+                                        async {
+                                            sem.withPermit {
+                                                fetchSeasonAiredStats(baseProviderId, sn, todayUtcIso)?.let { sn to it }
+                                            }
+                                        }
+                                    }.awaitAll().filterNotNull().toMap()
+                                }
+                            } else emptyMap()
                             rawArr?.let { arr ->
                                 for (i in 0 until arr.length()) {
                                     val s = arr.optJSONObject(i) ?: continue
@@ -2185,15 +2292,7 @@ class TmdbClient(
                                         airingAtUtcMs = null,
                                         airDateIso = airDate.ifBlank { null }
                                     )
-                                    val shouldVerifySeason = sNum > 0 && releasedByClock != false && (
-                                        (isShowReturning && sNum == lastRegularSeasonNum) ||
-                                            sNum == nextEpSeason ||
-                                            sNum == lastEpSeason ||
-                                            sNum == effectiveSeasonNumber
-                                        )
-                                    val verifiedStats = if (shouldVerifySeason) {
-                                        fetchSeasonAiredStats(baseProviderId, sNum, todayUtcIso)
-                                    } else null
+                                    val verifiedStats = prefetchedStats[sNum]
                                     val effectiveAnnouncedTotal = verifiedStats?.second?.takeIf { it > 0 } ?: rawEpCount
                                     val verifiedAiredForSeason = when {
                                         verifiedStats != null -> verifiedStats.first
@@ -2381,7 +2480,7 @@ class TmdbClient(
                             mediaType = resolvedMediaType,
                             title = effectiveTitle,
                             altTitles = distinctAltTitles,
-                            posterUrl = activeSeasonInfo?.posterUrl ?: imageUrl(o.optString("poster_path"), maxOf(posterWidth, 1200)),
+                            posterUrl = activeSeasonInfo?.posterUrl ?: imageUrl(o.optString("poster_path"), posterWidth),
                             backdropUrl = imageUrl(o.optString("backdrop_path"), 1400, isBackdrop = true),
                             publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
                             totalEpisodes = when {
@@ -2569,7 +2668,7 @@ class TmdbClient(
                                     mediaType = "movie",
                                     title = title,
                                     englishTitle = title,
-                                    posterUrl = imageUrl(p.optString("poster_path"), maxOf(posterWidth, 780)),
+                                    posterUrl = imageUrl(p.optString("poster_path"), posterWidth),
                                     backdropUrl = imageUrl(p.optString("backdrop_path"), 1280, isBackdrop = true),
                                     publicRating = p.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
                                     totalEpisodes = 1,
@@ -2666,7 +2765,7 @@ class TmdbClient(
                                     mediaType = if (isMovie) "movie" else "series",
                                     title = title,
                                     englishTitle = title,
-                                    posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 780)),
+                                    posterUrl = imageUrl(o.optString("poster_path"), posterWidth),
                                     backdropUrl = imageUrl(o.optString("backdrop_path"), 1280, isBackdrop = true),
                                     publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
                                     totalEpisodes = if (isMovie) 1 else null,
@@ -2794,7 +2893,7 @@ class TmdbClient(
                                 mediaType = resolvedType,
                                 title = NovaTextUtils.sanitizePlainText(title),
                                 altTitles = alts,
-                                posterUrl = imageUrl(o.optString("poster_path"), maxOf(posterWidth, 780)),
+                                posterUrl = imageUrl(o.optString("poster_path"), posterWidth),
                                 backdropUrl = imageUrl(o.optString("backdrop_path"), 1280, isBackdrop = true),
                                 publicRating = o.optDouble("vote_average", 0.0).toFloat().takeIf { it > 0f },
                                 providerFormat = if (isMovie) "MOVIE" else "TV",
@@ -2810,7 +2909,6 @@ class TmdbClient(
                         )
                     }
                     if (responseEtag != null) {
-                        if (listEtagCache.size > 120) listEtagCache.clear()
                         listEtagCache[cacheKey] = responseEtag to list
                     }
                     Log.d(logTag, "TMDB OK ${list.size} items from $pathWithQuery")

@@ -1,7 +1,7 @@
 package com.example
 
 import com.example.data.local.BackupEngine
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedCastMember
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.CastChangeKind
@@ -39,7 +39,7 @@ class FranchiseIntelligenceAndCastTest {
         status: String = "watching",
         releaseDate: String = "2020-01-01",
         franchiseId: String? = null
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

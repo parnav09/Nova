@@ -83,6 +83,7 @@ class VaultVerificationWorker(
             )
 
             // 1. Optional compact edge radar digest & blueprint reconciliation
+            var loadedCatalog = com.example.domain.StoryBlueprintCatalog()
             runCatching {
                 val loader = TimelineBlueprintLoader(applicationContext)
                 val digestEtag = dao.getSetting(TimelineBlueprintLoader.CACHE_KEY_DIGEST_ETAG)
@@ -104,11 +105,24 @@ class VaultVerificationWorker(
                     }
                 }
                 val catalog = repo.loadBlueprintCatalog(loader, allowRemoteSync = true)
+                loadedCatalog = catalog
                 repo.reconcileAndHealTimelinesFromCatalog(catalog)
                 val appliedPlans = repo.syncSavedTimelinesFromCatalog(catalog)
                 if (masterNotifOn && timelineSagaNotifOn && appliedPlans.isNotEmpty()) {
+                    val trashedKeys = repo.getTrashedCanonicalKeys()
+                    val notifiedIds = repo.getTimelineRecheckNotifiedIds().toMutableSet()
+                    var notifiedChanged = false
                     appliedPlans.forEach { plan ->
-                        NotificationHelper.postTimelineUpdateAlert(applicationContext, plan)
+                        val mainNewNodes = plan.newNodes.filter { it.canonicalKey !in trashedKeys }
+                        val fp = "catalog:${plan.blueprintKey}:${mainNewNodes.joinToString(",") { it.canonicalKey }}"
+                        if (mainNewNodes.isNotEmpty() && fp !in notifiedIds) {
+                            NotificationHelper.postTimelineUpdateAlert(applicationContext, plan)
+                            notifiedIds.add(fp)
+                            notifiedChanged = true
+                        }
+                    }
+                    if (notifiedChanged) {
+                        repo.saveTimelineRecheckNotifiedIds(notifiedIds)
                     }
                 }
             }
@@ -242,6 +256,66 @@ class VaultVerificationWorker(
                 delay(baseDelay + Random.nextLong(80L, 260L))
             }
 
+            // 2b. Staggered Timeline recheck (max 2 hubs per run, reusing VaultSyncLock + 429 guard + trashedKeys + dedup set)
+            runCatching {
+                val activeForTimelines = repo.getActiveWorksSnapshot()
+                if (activeForTimelines.isNotEmpty()) {
+                    val trashedKeys = repo.getTrashedCanonicalKeys()
+                    val remindedKeys = repo.getRemindMeKeys()
+                    val notifiedIds = repo.getTimelineRecheckNotifiedIds().toMutableSet()
+                    var notifiedChanged = false
+                    val hubs = com.example.domain.StoryTimelineEngine.groupVaultItemsForTimelines(
+                        allItems = activeForTimelines,
+                        catalog = loadedCatalog,
+                        orderMode = com.example.domain.TimelineOrderMode.MY_ORDER,
+                        globalSkipFiller = true,
+                        nowUtcMs = now
+                    )
+                    val recordsByKey = repo.getTimelineRecheckRecords(hubs.map { it.franchiseKey })
+                    val dueHubs = com.example.domain.TimelineRecheckScheduler.pickStaggeredBatch(
+                        hubs = hubs,
+                        recordsByKey = recordsByKey,
+                        nowMs = now,
+                        maxBatch = 2,
+                        forceCheck = forceCheckAll
+                    )
+                    val jitterSeed = getDeviceJitterSeed(applicationContext)
+                    for (hub in dueHubs) {
+                        val hubSources = hub.vaultItems.map { it.source.trim().lowercase() }.toSet()
+                        if (hubSources.isNotEmpty() && hubSources.all { it in rateLimitedSources }) {
+                            continue
+                        }
+                        val prevRec = recordsByKey[hub.franchiseKey]
+                        val (updatedRec, alert) = com.example.domain.TimelineRecheckScheduler.evaluateTimelineChangeAlert(
+                            hub = hub,
+                            previous = prevRec,
+                            nowMs = now,
+                            deviceJitterSeed = jitterSeed,
+                            remindedKeys = remindedKeys,
+                            trashedKeys = trashedKeys,
+                            notifiedIds = notifiedIds
+                        )
+                        repo.saveTimelineRecheckRecord(updatedRec)
+                        if (alert != null && masterNotifOn && timelineSagaNotifOn) {
+                            val fp = updatedRec.lastNotifiedFingerprint
+                            if (fp.isNotBlank() && fp !in notifiedIds) {
+                                NotificationHelper.postTimelineUpdateAlert(applicationContext, alert)
+                                notifiedIds.add(fp)
+                                notifiedChanged = true
+                            }
+                        }
+                        if ("anilist" in hubSources) {
+                            delay(1_350L + Random.nextLong(60L, 180L))
+                        }
+                    }
+                    if (notifiedChanged) {
+                        repo.saveTimelineRecheckNotifiedIds(notifiedIds)
+                    }
+                }
+            }.onFailure { t ->
+                Log.w(TAG, "Timeline recheck step skipped: ${t.message}")
+            }
+
             // 3. Gradual background FranchiseGroup linking (max 2 ungrouped works per run, rate-limit safe)
             if (rateLimitedSources.isEmpty()) {
                 runCatching {
@@ -334,17 +408,37 @@ class VaultVerificationWorker(
             return (seed.hashCode().toLong() and 0x7FFFFFFFL) % 90L
         }
 
+        const val KEY_VERIFICATION_INTERVAL_HOURS = "verification_interval_hours"
+        const val DEFAULT_INTERVAL_HOURS = 12L
+        val ALLOWED_INTERVAL_HOURS = listOf(6L, 12L, 24L)
+
+        fun getVerificationIntervalHours(context: Context): Long {
+            val prefs = context.getSharedPreferences("nova_sync_meta", Context.MODE_PRIVATE)
+            val saved = prefs.getLong(KEY_VERIFICATION_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS)
+            return if (saved in ALLOWED_INTERVAL_HOURS) saved else DEFAULT_INTERVAL_HOURS
+        }
+
+        fun setVerificationIntervalHours(context: Context, hours: Long): Long {
+            val safeHours = if (hours in ALLOWED_INTERVAL_HOURS) hours else DEFAULT_INTERVAL_HOURS
+            val prefs = context.getSharedPreferences("nova_sync_meta", Context.MODE_PRIVATE)
+            prefs.edit().putLong(KEY_VERIFICATION_INTERVAL_HOURS, safeHours).apply()
+            schedulePeriodic(context)
+            return safeHours
+        }
+
         fun schedulePeriodic(context: Context) {
             cancelLegacyWorkers(context)
+            val intervalHours = getVerificationIntervalHours(context)
+            val flexHours = (intervalHours / 6L).coerceAtLeast(1L)
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .setRequiresBatteryNotLow(true)
                 .build()
             val jitterMinutes = computeDeviceJitterMinutes(context)
             val request = PeriodicWorkRequestBuilder<VaultVerificationWorker>(
-                repeatInterval = 12L,
+                repeatInterval = intervalHours,
                 repeatIntervalTimeUnit = TimeUnit.HOURS,
-                flexTimeInterval = 2L,
+                flexTimeInterval = flexHours,
                 flexTimeIntervalUnit = TimeUnit.HOURS
             )
                 .setConstraints(constraints)

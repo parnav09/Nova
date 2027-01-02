@@ -54,10 +54,11 @@ class SingleFlightCoordinator {
  */
 class TimelineBlueprintLoader(
     private val context: Context,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = com.example.data.remote.NovaHttpPool.derive(
+        connectTimeoutSec = 5L,
+        readTimeoutSec = 6L,
+        writeTimeoutSec = 6L
+    )
 ) {
     @Volatile
     private var memoryCatalog: StoryBlueprintCatalog? = null

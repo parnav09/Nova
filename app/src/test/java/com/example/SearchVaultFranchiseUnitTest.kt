@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.CanonicalMediaMatcher
 import com.example.domain.FranchiseGraphEdge
@@ -68,7 +68,7 @@ class SearchVaultFranchiseUnitTest {
     // -------------------------------------------------------------------------
     @Test
     fun canonicalMatcher_normalizesKeysAndMatchesReactively() {
-        val tracked = MediaItemEntity(
+        val tracked = VaultWorkView.create(
             id = "local-1",
             source = "AniList",
             providerId = " 113415 ",
@@ -291,7 +291,7 @@ class SearchVaultFranchiseUnitTest {
             )
         )
 
-        val expectedLabels = listOf("S1", "S2", "S3", "S3 P2")
+        val expectedLabels = listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2")
         val expectedIds = listOf("113415", "145064", "172463", "185000")
 
         for (opened in listOf(s1, s2, s3p1, s3p2Upcoming)) {
@@ -319,7 +319,7 @@ class SearchVaultFranchiseUnitTest {
         )
 
         val resolved = FranchiseTimelineResolver.resolve(s3b, graph)
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolved.seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2"), resolved.seasons.map { it.label })
 
         // Verify Part N is NOT misparsed as Season N
         assertNull(com.example.domain.FranchiseSeasonEngine.extractSeasonNumber("Show: Arc Name Part 2"))
@@ -336,7 +336,7 @@ class SearchVaultFranchiseUnitTest {
             "anilist:30" to FranchiseGraphNode(dup3a, listOf(FranchiseGraphEdge("PREQUEL", "anilist:2", s2), FranchiseGraphEdge("SEQUEL", "anilist:31", dup3b))),
             "anilist:31" to FranchiseGraphNode(dup3b, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", dup3a)))
         )
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(dup3a, dupGraph).seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2"), FranchiseTimelineResolver.resolve(dup3a, dupGraph).seasons.map { it.label })
         assertEquals(
             listOf("SEASON 1", "SEASON 2", "SEASON 3", "SEASON 3 P2"),
             FranchiseTimelineResolver.resolve(dup3a, dupGraph).timeline.map { it.relationType }
@@ -361,7 +361,7 @@ class SearchVaultFranchiseUnitTest {
             "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:40", s3AltPart2))),
             "anilist:40" to FranchiseGraphNode(s3AltPart2, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
         )
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), FranchiseTimelineResolver.resolve(s3, altGraph).seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2"), FranchiseTimelineResolver.resolve(s3, altGraph).seasons.map { it.label })
 
         // Case 2: Sequel airing 6 months after a 12-ep S3 cour without explicit Part/Cour/arc markers
         // must NOT invent a fake P2 label from release-date proximity alone.
@@ -375,7 +375,7 @@ class SearchVaultFranchiseUnitTest {
             "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:41", s3ShortGap))),
             "anilist:41" to FranchiseGraphNode(s3ShortGap, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
         )
-        assertEquals(listOf("S1", "S2", "S3", "S4"), FranchiseTimelineResolver.resolve(s3, shortGapGraph).seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3", "Season 4"), FranchiseTimelineResolver.resolve(s3, shortGapGraph).seasons.map { it.label })
 
         // Case 3: Brand-new upcoming season ("Season 4") strictly increments to S4
         val s4 = UnifiedMediaSummary(
@@ -388,7 +388,7 @@ class SearchVaultFranchiseUnitTest {
             "anilist:30" to FranchiseGraphNode(s3, listOf(FranchiseGraphEdge("PREQUEL", "anilist:20", s2), FranchiseGraphEdge("SEQUEL", "anilist:42", s4))),
             "anilist:42" to FranchiseGraphNode(s4, listOf(FranchiseGraphEdge("PREQUEL", "anilist:30", s3)))
         )
-        assertEquals(listOf("S1", "S2", "S3", "S4"), FranchiseTimelineResolver.resolve(s3, s4Graph).seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3", "Season 4"), FranchiseTimelineResolver.resolve(s3, s4Graph).seasons.map { it.label })
 
         // Verify word/hyphen part forms
         assertEquals(2, com.example.domain.FranchiseSeasonEngine.extractPartNumber("Show Part Two"))

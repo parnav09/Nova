@@ -443,7 +443,7 @@ class GeminiRestClient(
 
         /** Shared singleton client preserving HTTP/2 + TLS connection pool across worker runs. */
         val sharedHttpClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            com.example.data.remote.NovaHttpPool.baseClient.newBuilder()
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(RecapPromptConfig.PRIMARY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .writeTimeout(25, TimeUnit.SECONDS)

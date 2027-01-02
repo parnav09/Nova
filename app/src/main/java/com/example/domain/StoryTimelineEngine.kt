@@ -390,6 +390,7 @@ object StoryTimelineEngine {
                                 item.runtimeSource.equals("user", ignoreCase = true)
                         },
                         providerFormat = inferredFmt,
+                        originCountry = item.originCountry.takeIf { it.isNotBlank() },
                         airingStatus = item.airingStatus,
                         releaseDate = item.releaseDate,
                         nextAiringAtUtcMs = item.nextAiringAt,

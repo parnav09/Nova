@@ -6,6 +6,10 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import coil.network.HttpException
+import coil.request.ErrorResult
+import coil.request.ImageResult
+import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -68,56 +72,72 @@ object NovaImageCache {
 }
 
 /**
- * OkHttp interceptor performing lightweight automatic retries (up to 2 retries)
- * on transient image CDN failures (HTTP 429 rate limits, 5xx errors, and timeouts/IO glitches).
+ * Non-blocking, cancellation-aware Coil interceptor retrying transient image failures
+ * (HTTP 429, 5xx, IO glitches) with coroutine `delay()` instead of parking OkHttp threads
+ * via `Thread.sleep()`.
  */
-private class ImageRetryInterceptor(
+private class NonBlockingImageRetryInterceptor(
     private val maxRetries: Int = 2
-) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        var lastException: IOException? = null
+) : coil.intercept.Interceptor {
+    override suspend fun intercept(chain: coil.intercept.Interceptor.Chain): ImageResult {
         var attempt = 0
+        var lastResult: ImageResult? = null
         while (attempt <= maxRetries) {
-            try {
-                val response = chain.proceed(request)
-                if (response.isSuccessful) {
-                    return response
-                }
-                val code = response.code
-                val retryable = code == 429 || code in 500..504
-                if (!retryable || attempt == maxRetries) {
-                    return response
-                }
-                val retryAfterSec = response.header("Retry-After")?.toLongOrNull()
-                val sleepMs = if (code == 429 && retryAfterSec != null) {
-                    (retryAfterSec * 1000L).coerceIn(200L, 1200L)
-                } else {
-                    if (attempt == 0) 250L else 600L
-                }
-                response.close()
-                Log.w("NOVA_IMG", "Retrying image (${code}) attempt=${attempt + 1}/$maxRetries: ${request.url}")
-                Thread.sleep(sleepMs)
-            } catch (io: IOException) {
-                lastException = io
-                if (attempt == maxRetries) {
-                    Log.w("NOVA_IMG", "Image load failed after $maxRetries retries: ${request.url} (${io.message})")
-                    throw io
-                }
-                val sleepMs = if (attempt == 0) 220L else 550L
-                Log.w("NOVA_IMG", "Retrying image (IO: ${io.message}) attempt=${attempt + 1}/$maxRetries: ${request.url}")
-                Thread.sleep(sleepMs)
+            val result = chain.proceed(chain.request)
+            if (result !is ErrorResult) return result
+            lastResult = result
+            val t = result.throwable
+            val httpCode = (t as? HttpException)?.response?.code
+            val retryable = when {
+                httpCode != null -> httpCode == 429 || httpCode in 500..504
+                t is IOException -> true
+                else -> false
             }
+            if (!retryable || attempt == maxRetries) return result
+            val retryAfterSec = (t as? HttpException)?.response?.header("Retry-After")?.toLongOrNull()
+            val delayMs = if (httpCode == 429 && retryAfterSec != null) {
+                (retryAfterSec * 1000L).coerceIn(200L, 1200L)
+            } else {
+                if (attempt == 0) 240L else 580L
+            }
+            Log.w("NOVA_IMG", "Retrying image (${httpCode ?: t.javaClass.simpleName}) attempt=${attempt + 1}/$maxRetries: ${chain.request.data}")
+            delay(delayMs)
             attempt++
         }
-        throw lastException ?: IOException("Image request failed")
+        return lastResult ?: chain.proceed(chain.request)
     }
 }
 
-/** Installs the shared adaptive Coil ImageLoader with automatic retry, raw disk master retention, and configurable LRU cap. */
+/**
+ * Preserves origin `Cache-Control` / `ETag` / `no-store` directives while providing a safe
+ * 24-hour fallback TTL only when known immutable artwork CDNs omit caching headers on 2xx responses.
+ */
+private class ArtworkCacheControlInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        if (!response.isSuccessful) return response
+        val existingCacheControl = response.header("Cache-Control")
+        val existingExpires = response.header("Expires")
+        if (!existingCacheControl.isNullOrBlank() || !existingExpires.isNullOrBlank()) {
+            return response
+        }
+        val host = chain.request().url.host.lowercase()
+        val isKnownArtworkCdn = host.endsWith("image.tmdb.org") ||
+            host.endsWith("anilist.co") ||
+            host.endsWith("mangadex.org") ||
+            host.endsWith("tvmaze.com")
+        if (!isKnownArtworkCdn) return response
+        return response.newBuilder()
+            .header("Cache-Control", "public, max-age=86400")
+            .build()
+    }
+}
+
+/** Installs the shared adaptive Coil ImageLoader with non-blocking retry, raw disk master retention, and configurable LRU cap. */
 object NovaImagePipeline {
     @Volatile
     private var installed = false
+    private var activeLoader: ImageLoader? = null
 
     @Volatile
     private var currentCapMb: Int = com.example.data.media.DiskCacheCap.MB_300.mb
@@ -130,12 +150,13 @@ object NovaImagePipeline {
         synchronized(this) {
             if (installed && currentCapMb == diskCacheCap.mb) return
             val appCtx = context.applicationContext
-            val okHttp = OkHttpClient.Builder()
+            // Shares NovaHttpPool's dispatcher, HTTP/2 connection pool, and TLS session cache.
+            val okHttp = com.example.data.remote.NovaHttpPool.baseClient.newBuilder()
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(8, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
-                .addInterceptor(ImageRetryInterceptor(maxRetries = 2))
+                .addNetworkInterceptor(ArtworkCacheControlInterceptor())
                 .build()
 
             val memPercent = com.example.data.media.AdaptiveImagePolicy.recommendedMemoryCachePercent(appCtx)
@@ -143,6 +164,9 @@ object NovaImagePipeline {
 
             val loader = ImageLoader.Builder(appCtx)
                 .okHttpClient(okHttp)
+                .components {
+                    add(NonBlockingImageRetryInterceptor(maxRetries = 2))
+                }
                 .memoryCache {
                     MemoryCache.Builder(appCtx)
                         .maxSizePercent(memPercent)
@@ -155,13 +179,19 @@ object NovaImagePipeline {
                         .maxSizeBytes(diskBytes)
                         .build()
                 }
-                .respectCacheHeaders(false)
+                .respectCacheHeaders(true)
                 .allowHardware(true)
                 .build()
 
+            val previousLoader = activeLoader
             Coil.setImageLoader(loader)
+            activeLoader = loader
             currentCapMb = diskCacheCap.mb
             installed = true
+
+            if (previousLoader != null) {
+                runCatching { previousLoader.shutdown() }
+            }
         }
     }
 

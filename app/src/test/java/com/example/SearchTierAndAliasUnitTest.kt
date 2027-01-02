@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.BlueprintCatalogParser
 import com.example.domain.SearchTierGrouper
@@ -28,7 +28,7 @@ class SearchTierAndAliasUnitTest {
         return BlueprintCatalogParser.parseCatalog(file.readText())
     }
 
-    private fun sampleVaultItem(source: String, providerId: String, title: String) = MediaItemEntity(
+    private fun sampleVaultItem(source: String, providerId: String, title: String) = VaultWorkView.create(
         id = "${source}_$providerId",
         source = source,
         providerId = providerId,

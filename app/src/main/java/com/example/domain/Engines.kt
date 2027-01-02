@@ -878,6 +878,7 @@ object ContentClassifierAndRuntimeResolver {
         "anime_ona" to 20,
         "anime_ova_special" to 30,
         "anime_movie" to 100,
+        "kdrama" to 60,
         "drama_asian" to 60,
         "drama_western" to 45,
         "sitcom_comedy" to 22,
@@ -1096,7 +1097,7 @@ object ContentClassifierAndRuntimeResolver {
             network.isNullOrBlank() -> 0
             network.contains("tvN", ignoreCase = true) ||
                 network.contains("JTBC", ignoreCase = true) ||
-                network.contains("Netflix", ignoreCase = true) && subtype == "drama_asian" -> 5
+                network.contains("Netflix", ignoreCase = true) && (subtype == "kdrama" || subtype == "drama_asian") -> 5
             network.contains("HBO", ignoreCase = true) && subtype == "drama_western" -> 10
             network.contains("Disney", ignoreCase = true) && subtype == "drama_western" -> -5
             else -> 0

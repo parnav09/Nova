@@ -26,8 +26,11 @@ data class RadarDiffEvent(
 )
 
 /**
- * Pure, unit-testable Release Radar diffing, batching, and per-status notification filter engine.
+ * Legacy Release Radar diffing, batching, and per-status notification filter engine.
+ * Currently unused by runtime workers (superseded by VaultVerificationWorker + TimelineRecheckScheduler).
+ * Retained temporarily so NotificationHelper.postRadarEvents and legacy SeasonAndRadarUnitTest keep compiling.
  */
+@Deprecated("Superseded by VaultVerificationWorker + TimelineRecheckScheduler; retained for NotificationHelper/legacy tests.")
 object ReleaseRadarDiffEngine {
     const val MIN_RECHECK_INTERVAL_MS = 10L * 60L * 60_000L // 10h guard against wasted calls
     const val DEFAULT_BATCH_LIMIT = 40

@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.EmblemKind
 import com.example.domain.PosterUrlUpgrader
 import com.example.domain.SmartIdentityEngine
@@ -20,7 +20,7 @@ class SmartIdentityAndTimelineUnitTest {
         nextAiringAt: Long? = null,
         studio: String = "",
         genresJson: String = "[]"
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = "anilist",
         providerId = id,

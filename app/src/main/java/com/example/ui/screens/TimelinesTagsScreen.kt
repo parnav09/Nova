@@ -155,6 +155,7 @@ fun TimelinesTagsScreen(
     onDeleteTag: (String, String) -> Unit = { _, _ -> },
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: ((StoryTimelineNode) -> Unit)? = null,
+    enrichmentState: com.example.domain.TimelineEnrichmentState = com.example.domain.TimelineEnrichmentState(),
     modifier: Modifier = Modifier
 ) {
     val tier = LocalNovaTier.current
@@ -458,14 +459,15 @@ fun TimelinesTagsScreen(
                             DropdownMenu(
                                 expanded = orderMenuExpanded,
                                 onDismissRequest = { orderMenuExpanded = false },
-                                containerColor = Color(0xF511141D),
+                                containerColor = Color(0xFF101218),
                                 shape = orderMenuShape,
                                 tonalElevation = 0.dp,
-                                shadowElevation = 0.dp,
-                                border = BorderStroke(0.85.dp, Color(0x28C9D1DC)),
+                                shadowElevation = 12.dp,
+                                border = BorderStroke(1.dp, Color(0x33C9D1DC)),
                                 modifier = Modifier
                                     .widthIn(min = 160.dp)
                                     .clip(orderMenuShape)
+                                    .background(Color(0xFF101218))
                             ) {
                                 listOf(TimelineOrderMode.MY_ORDER, TimelineOrderMode.RELEASE_ORDER).forEach { opt ->
                                     val selected = orderMode == opt
@@ -554,6 +556,48 @@ fun TimelinesTagsScreen(
                                         )
                                     )
                             )
+                        }
+                    }
+
+                    if (enrichmentState.isRunning) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = HubSurface,
+                            border = BorderStroke(0.75.dp, HubBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .testTag("timeline_enrichment_status_strip")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = enrichmentState.label,
+                                    color = TextSecondary,
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (enrichmentState.activeTitle.isNotBlank()) {
+                                    Text(
+                                        text = enrichmentState.activeTitle,
+                                        color = TextTertiary,
+                                        fontFamily = InterFontFamily,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(start = 10.dp).widthIn(max = 140.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -1253,17 +1297,36 @@ internal fun TimelineAddContentPopover(
     onReset: () -> Unit
 ) {
     val popoverShape = RoundedCornerShape(14.dp)
+    if (expanded) {
+        androidx.compose.ui.window.Popup(
+            alignment = Alignment.TopStart,
+            properties = androidx.compose.ui.window.PopupProperties(focusable = false),
+            onDismissRequest = onDismiss
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+            )
+        }
+    }
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
-        containerColor = Color(0xF511141D),
+        containerColor = Color(0xFF101218),
         shape = popoverShape,
         tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(0.85.dp, Color(0x28C9D1DC)),
+        shadowElevation = 16.dp,
+        border = BorderStroke(1.dp, Color(0x33C9D1DC)),
         modifier = Modifier
             .width(238.dp)
             .clip(popoverShape)
+            .background(Color(0xFF101218))
     ) {
         Column(
             modifier = Modifier
@@ -1347,13 +1410,12 @@ internal fun TimelineAddContentPopover(
                 optionalCategories.forEach { cat ->
                     val accent = when (cat) {
                         com.example.domain.TimelineContentCategory.FILLERS -> WatchlistGold
-                        com.example.domain.TimelineContentCategory.OVA -> FrostCyan
-                        com.example.domain.TimelineContentCategory.ONA -> Color(0xFF9FB8FF)
-                        com.example.domain.TimelineContentCategory.SPECIALS -> com.example.ui.theme.ChampagneGold
-                        com.example.domain.TimelineContentCategory.ONE_SHOTS,
-                        com.example.domain.TimelineContentCategory.SIDE_STORIES,
-                        com.example.domain.TimelineContentCategory.SPINOFFS -> Color(0xFFCDB4FF)
-                        else -> Color(0xFFC9D1DC)
+                        com.example.domain.TimelineContentCategory.OVA,
+                        com.example.domain.TimelineContentCategory.ONA -> FrostCyan
+                        com.example.domain.TimelineContentCategory.SPECIALS,
+                        com.example.domain.TimelineContentCategory.RECAPS,
+                        com.example.domain.TimelineContentCategory.VARIETY -> com.example.ui.theme.ChampagneGold
+                        else -> TextSecondary
                     }
                     PopoverToggleRow(
                         label = cat.label,

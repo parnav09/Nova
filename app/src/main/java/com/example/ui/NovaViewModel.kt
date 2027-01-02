@@ -289,8 +289,11 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val _showByokDialog = MutableStateFlow(false)
     val showByokDialog: StateFlow<Boolean> = _showByokDialog.asStateFlow()
 
-    // --- Navigation ---
-    private val _currentTab = MutableStateFlow(NovaTab.UNIVERSE)
+    // --- Navigation (first launch -> UNIVERSE; returning users with vault items -> HOME synchronously) ---
+    private val launchPrefs = application.getSharedPreferences("nova_media_prefs", android.content.Context.MODE_PRIVATE)
+    private val _currentTab = MutableStateFlow(
+        if (launchPrefs.getBoolean("last_known_vault_non_empty", false)) NovaTab.HOME else NovaTab.UNIVERSE
+    )
     val currentTab: StateFlow<NovaTab> = _currentTab.asStateFlow()
 
     private val _backStack = MutableStateFlow<List<SubRoute>>(emptyList())
@@ -349,6 +352,17 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _verificationLastRunAt = MutableStateFlow<Long?>(null)
     val verificationLastRunAt: StateFlow<Long?> = _verificationLastRunAt.asStateFlow()
+
+    private val _verificationIntervalHours = MutableStateFlow(
+        com.example.platform.VaultVerificationWorker.getVerificationIntervalHours(application)
+    )
+    val verificationIntervalHours: StateFlow<Long> = _verificationIntervalHours.asStateFlow()
+
+    private val _timelineEnrichmentState = MutableStateFlow(com.example.domain.TimelineEnrichmentState())
+    val timelineEnrichmentState: StateFlow<com.example.domain.TimelineEnrichmentState> = _timelineEnrichmentState.asStateFlow()
+    private var timelineEnrichmentJob: Job? = null
+    private val artworkCooldownLock = Any()
+    private var artworkCooldownsCache: Map<String, Long> = emptyMap()
 
     private val _timelineSagaNotifOn = MutableStateFlow(true)
     val timelineSagaNotifOn: StateFlow<Boolean> = _timelineSagaNotifOn.asStateFlow()
@@ -708,11 +722,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Silently hydrates missing posters and season counts for a batch of Timeline items with gentle per-provider pacing. */
+    /** Silently hydrates missing posters and season counts with disk-backed failure cooldowns and gentle per-provider pacing. */
     private fun hydrateItemsArtworkAndSeasons(itemIds: List<String>) {
         if (itemIds.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
+            val nowMs = NovaTextUtils.utcNowMs()
+            val storedCooldowns = com.example.domain.TimelineEnrichmentQueue.decodeCooldowns(
+                repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_ARTWORK_COOLDOWN, "")
+            )
+            var updatedCooldowns = com.example.domain.TimelineEnrichmentQueue.pruneExpired(storedCooldowns, nowMs)
+            synchronized(artworkCooldownLock) { artworkCooldownsCache = updatedCooldowns }
+            var cooldownsChanged = false
+
             val targets = itemIds.distinct()
+                .filter { !com.example.domain.TimelineEnrichmentQueue.isInCooldown(updatedCooldowns, it, nowMs) }
                 .mapNotNull { id -> repo.getItemById(id) }
                 .filter { item ->
                     item.source.lowercase() in setOf("tmdb", "anilist") &&
@@ -721,35 +744,50 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             val aniTargets = targets.filter { it.source.equals("anilist", ignoreCase = true) }
             val tmdbTargets = targets.filterNot { it.source.equals("anilist", ignoreCase = true) }
-            // Pace AniList strictly sequentially to stay under 30 req/min; TMDB can do gentle pairs
+
             for (target in aniTargets) {
                 checkedArtworkIds.add(target.id)
-                runCatching { repo.hydrateArtworkAndSeasons(target) }
+                val ok = runCatching { repo.hydrateArtworkAndSeasons(target) }
                     .onFailure { Log.w("NOVA_ANILIST", "Timeline hydration skipped for '${target.title}': ${it.message}") }
-                delay(220L)
-            }
-            for (chunk in tmdbTargets.chunked(2)) {
-                coroutineScope {
-                    chunk.map { target ->
-                        async {
-                            checkedArtworkIds.add(target.id)
-                            runCatching { repo.hydrateArtworkAndSeasons(target) }
-                                .onFailure { Log.w("NOVA_TMDB", "Timeline hydration skipped for '${target.title}': ${it.message}") }
-                        }
-                    }.forEach { it.await() }
+                    .isSuccess
+                if (!ok) {
+                    updatedCooldowns = com.example.domain.TimelineEnrichmentQueue.recordFailure(updatedCooldowns, target.id, NovaTextUtils.utcNowMs())
+                    cooldownsChanged = true
                 }
+                delay(com.example.domain.TimelineEnrichmentQueue.ANILIST_SPACING_MS)
+            }
+            for (target in tmdbTargets) {
+                checkedArtworkIds.add(target.id)
+                val ok = runCatching { repo.hydrateArtworkAndSeasons(target) }
+                    .onFailure { Log.w("NOVA_TMDB", "Timeline hydration skipped for '${target.title}': ${it.message}") }
+                    .isSuccess
+                if (!ok) {
+                    updatedCooldowns = com.example.domain.TimelineEnrichmentQueue.recordFailure(updatedCooldowns, target.id, NovaTextUtils.utcNowMs())
+                    cooldownsChanged = true
+                }
+                delay(com.example.domain.TimelineEnrichmentQueue.TMDB_SPACING_MS + (Math.random() * 140.0).toLong())
+            }
+            if (cooldownsChanged) {
+                synchronized(artworkCooldownLock) { artworkCooldownsCache = updatedCooldowns }
+                repo.setSetting(
+                    com.example.domain.TimelineEnrichmentQueue.KEY_ARTWORK_COOLDOWN,
+                    com.example.domain.TimelineEnrichmentQueue.encodeCooldowns(updatedCooldowns)
+                )
             }
         }
     }
 
-    /** Backfills missing posters after the tab transition frame settles (skipped in Eco-Vault / metered). */
+    /** Backfills missing posters after the tab transition frame settles (skipped in Eco-Vault / metered or on cooldown). */
     fun backfillMissingTimelineArtwork() {
         if (!tierConfig.value.allowIdleBackfill) return
+        val nowMs = NovaTextUtils.utcNowMs()
+        val cooldowns = synchronized(artworkCooldownLock) { artworkCooldownsCache }
         val missingIds = activeItems.value
             .filter {
                 it.source.lowercase() in setOf("tmdb", "anilist") &&
                     it.providerId.isNotBlank() &&
                     it.posterUrl.isNullOrBlank() &&
+                    !com.example.domain.TimelineEnrichmentQueue.isInCooldown(cooldowns, it.id, nowMs) &&
                     checkedArtworkIds.add(it.id)
             }
             .take(if (tierConfig.value.activeTier == PerformanceTier.APEX) 12 else 6)
@@ -790,6 +828,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private var universeSearchJob: Job? = null
     private var universeLocalFilterJob: Job? = null
     private var universeDiscoveryJob: Job? = null
+    private var universeColdWave2Job: Job? = null
     private var detailFetchJob: Job? = null
     private var artworkBackfillJob: Job? = null
     private var plusSearchJob: Job? = null
@@ -867,6 +906,24 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         _ongoingLastRunAt.value = repo.getSetting(NovaRepository.KEY_ONGOING_LAST_RUN_AT, "").toLongOrNull()
         _reviewFixesBeforeApply.value = repo.getSetting(NovaRepository.KEY_REVIEW_FIXES_BEFORE_APPLY, "true").toBooleanStrictOrNull() ?: true
         _verificationLastRunAt.value = repo.getSetting(NovaRepository.KEY_VERIFICATION_LAST_RUN_AT, "").toLongOrNull()
+        _verificationIntervalHours.value = com.example.platform.VaultVerificationWorker.getVerificationIntervalHours(getApplication())
+        val savedCooldownRaw = repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_ARTWORK_COOLDOWN, "")
+        val prunedCooldowns = com.example.domain.TimelineEnrichmentQueue.pruneExpired(
+            com.example.domain.TimelineEnrichmentQueue.decodeCooldowns(savedCooldownRaw),
+            NovaTextUtils.utcNowMs()
+        )
+        synchronized(artworkCooldownLock) {
+            artworkCooldownsCache = prunedCooldowns
+        }
+        // Resume any pending sequential mass-add timeline enrichment queue cleanly after restart
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedQueue = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+            )
+            if (savedQueue.isNotEmpty()) {
+                startTimelineEnrichmentWorker()
+            }
+        }
         _showBacklog.value = repo.getSetting(NovaRepository.KEY_SHOW_BACKLOG, "true").toBooleanStrictOrNull() ?: true
         _notesCapacityMode.value = repo.getSetting(NovaRepository.KEY_NOTES_CAPACITY, "auto")
         _displayName.value = repo.getSetting(NovaRepository.KEY_DISPLAY_NAME, "Vault Explorer")
@@ -943,6 +1000,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             // Keep Bulk Import queue rows live-synced whenever Vault items change (e.g. Add from preview, Delete, Undo)
             launch {
                 activeItems.collect { items ->
+                    val nonEmpty = items.isNotEmpty()
+                    if (launchPrefs.getBoolean("last_known_vault_non_empty", false) != nonEmpty) {
+                        launchPrefs.edit().putBoolean("last_known_vault_non_empty", nonEmpty).apply()
+                    }
                     if (bulkImportScanner.state.value.items.isNotEmpty()) {
                         bulkImportScanner.refreshVaultMatches(items)
                     }
@@ -1065,6 +1126,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 universeSearchJob?.cancel()
                 universeLocalFilterJob?.cancel()
                 universeDiscoveryJob?.cancel()
+                universeColdWave2Job?.cancel()
                 universeDiscoverySeq.incrementAndGet()
                 universeWaveJob?.cancel()
                 bentoPaginationJob?.cancel()
@@ -1809,6 +1871,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun evictEphemeralUniverseCacheOnOffline() {
         universeDiscoveryJob?.cancel()
+        universeColdWave2Job?.cancel()
         universeWaveJob?.cancel()
         bentoPaginationJob?.cancel()
         val current = _universeState.value
@@ -1939,6 +2002,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         universeDiscoveryJob?.cancel()
+        if (resetPage) universeColdWave2Job?.cancel()
         universeDiscoveryJob = viewModelScope.launch {
             try {
             val todayKey = com.example.domain.MediaTerminology.todayIsoDate()
@@ -1953,13 +2017,52 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 if (diskValid && diskPage != null) {
                     val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(normalizedCategory, diskPage.items)
                     val heroPool = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(pure)
-                    val sectionsRestored = listOf(
-                        UnifiedSection("${normalizedCategory}_daily_trending", "Trending Today", "Refreshed daily · $todayKey", pure.take(20))
-                    )
+                    val (sectionsRestored, upcomingRestored) = withContext(Dispatchers.IO) {
+                        val metaRaw = repo.getSetting("universe_secs_meta_${normalizedCategory}_$todayKey", "")
+                        val restoredSecs = mutableListOf<UnifiedSection>()
+                        if (metaRaw.isNotBlank()) {
+                            runCatching {
+                                val arr = org.json.JSONArray(metaRaw)
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val secId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                                    val secTitle = obj.optString("title").ifBlank { "Trending Today" }
+                                    val secMeta = obj.optString("meta")
+                                    val secItems = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(
+                                        normalizedCategory,
+                                        repo.loadCachedSummaries("universe_sec_$secId")
+                                    )
+                                    if (secItems.isNotEmpty()) {
+                                        restoredSecs.add(UnifiedSection(secId, secTitle, secMeta, secItems))
+                                    }
+                                }
+                            }
+                        }
+                        val upItems = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory(
+                            normalizedCategory,
+                            repo.loadCachedSummaries("universe_${normalizedCategory}_up")
+                        )
+                        val finalSecs = restoredSecs.ifEmpty {
+                            listOf(
+                                UnifiedSection("${normalizedCategory}_daily_trending", "Trending Today", "Refreshed daily · $todayKey", pure.take(20))
+                            )
+                        }
+                        finalSecs to upItems
+                    }
+                    val wave2Complete = if (normalizedCategory == "all") {
+                        val flag = withContext(Dispatchers.IO) {
+                            repo.getSetting("universe_secs_complete_all_$todayKey", "") == "true"
+                        }
+                        val hasAllDeepRails = sectionsRestored.any { it.id == "all_action_thriller" } &&
+                            sectionsRestored.any { it.id == "all_scifi_fantasy" } &&
+                            sectionsRestored.any { it.id == "all_top_worldwide" }
+                        flag && hasAllDeepRails
+                    } else true
+                    if (universeDiscoverySeq.get() != seq) return@launch
                     universeSessionCache[normalizedCategory] = CachedUniverseTab(
                         fetchedAtMs = diskPage.fetchedAtMs,
                         trending = pure,
-                        upcoming = emptyList(),
+                        upcoming = upcomingRestored,
                         sections = sectionsRestored,
                         tmdbAuthNotice = null,
                         sectionWave = 1,
@@ -1968,6 +2071,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     _universeState.value = _universeState.value.copy(
                         selectedCategory = normalizedCategory,
                         trending = heroPool,
+                        upcoming = upcomingRestored,
                         bentoItems = pure,
                         bentoPage = 1,
                         hasMoreBento = diskPage.hasMore,
@@ -1983,6 +2087,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         tmdbConfigured = tmdbReady,
                         tmdbAuthNotice = null
                     )
+                    if (normalizedCategory == "all" && !wave2Complete) {
+                        val mangaSeed = pure.filter { it.mediaType == "manga" || it.mediaType == "manhwa" || it.mediaType == "novel" }
+                        scheduleAllTabWave2(
+                            seq = seq,
+                            todaySaveKey = todayKey,
+                            width = tierConfig.value.posterCardWidth,
+                            tmdbReady = tmdbReady,
+                            mangaTrendSeed = mangaSeed
+                        )
+                    }
                     return@launch
                 }
             }
@@ -2274,7 +2388,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     else -> {
-                        // "all": Strict 35% Movies · 30% Series · 25% Anime · 10% Manga
+                        // "all" cold-open Wave 1 (above-the-fold): 5 TMDB + 3 AniList = 8 calls
+                        // (down from 11 TMDB + 7 AniList = 18 calls upfront).
                         val tmdbMovieDef = if (tmdbReady) async { repo.tmdb.fetchTrending("movie", width, page = page, excludeJpAnimation = true) } else null
                         val tmdbTvDef = if (tmdbReady) async { repo.tmdb.fetchTrending("tv", width, page = page, excludeJpAnimation = true) } else null
                         val aniAnimeDef = async { repo.aniList.fetchDiscovery("ANIME", "TRENDING_DESC", page = page, perPage = 22) }
@@ -2283,39 +2398,18 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         if (resetPage) {
                             val tmdbAnticipatedDef = if (tmdbReady) async { repo.tmdb.fetchAnticipatedMovies(page = 1, posterWidth = width) } else null
                             val tmdbUpcomingTvDef = if (tmdbReady) async { repo.tmdb.fetchUpcomingTv(page = 1, posterWidth = width) } else null
-                            val tmdbActionMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|53", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
-                            val tmdbActionTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10759|80", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
-                            val tmdbSciFiMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "878|14", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
-                            val tmdbSciFiTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10765", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
-                            val tmdbTopMovieDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedMovies(page = 1, posterWidth = width) } else null
-                            val tmdbTopTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
                             val tmdbKdramaDef = if (tmdbReady) async { repo.tmdb.fetchKoreanDramas(page = 1, posterWidth = width) } else null
-
                             val aniUpDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", status = "NOT_YET_RELEASED", page = 1, perPage = 16) }
-                            val aniActionDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Action", "Thriller"), page = 1, perPage = 18) }
-                            val aniSciFiDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Sci-Fi", "Fantasy"), page = 1, perPage = 18) }
-                            val aniTopDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", page = 1, perPage = 18) }
-                            val mangaTopDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", page = 1, perPage = 12) }
 
                             val movieTrend = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val tvTrend = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val kdramas = tmdbKdramaDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val anticipatedMovies = tmdbAnticipatedDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val upcomingTv = tmdbUpcomingTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val actionMovies = tmdbActionMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val actionTv = tmdbActionTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val sciFiMovies = tmdbSciFiMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val sciFiTv = tmdbSciFiTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val topMovies = tmdbTopMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
-                            val topTv = tmdbTopTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
 
                             val animeTrend = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniAnimeDef.await()), 20))
                             val mangaTrend = UniverseMixer.strictlyManga(trackAniResult(aniMangaDef.await()), 14)
                             val animeUp = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniUpDef.await()), 16))
-                            val animeAction = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniActionDef.await()), 18))
-                            val animeSciFi = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniSciFiDef.await()), 18))
-                            val animeTop = enrichAndDedupe(UniverseMixer.strictlyAnime(trackAniResult(aniTopDef.await()), 18))
-                            val mangaTop = UniverseMixer.strictlyManga(trackAniResult(mangaTopDef.await()), 12)
 
                             val seriesMixPool = UniverseMixer.dedupe(tvTrend + kdramas.take(6))
                             val trendingRow = UniverseMixer.mixAllTab(movieTrend, seriesMixPool, animeTrend, mangaTrend, targetCount = 20)
@@ -2327,18 +2421,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                                 ),
                                 targetCount = 20
                             )
-                            val actionRow = UniverseMixer.mixAllTab(actionMovies, actionTv, animeAction, mangaTrend, targetCount = 20)
-                            val sciFiRow = UniverseMixer.mixAllTab(sciFiMovies, sciFiTv, animeSciFi, mangaTop, targetCount = 20)
-                            val topRow = UniverseMixer.mixAllTab(topMovies, topTv, animeTop, mangaTop, targetCount = 20)
 
                             results.addAll(trendingRow)
                             upcomingList = upcomingRow
 
                             if (trendingRow.isNotEmpty()) newSections.add(UnifiedSection("all_trending_now", "Trending Now", "Movies · Series · Anime · Manga", trendingRow))
                             if (upcomingRow.isNotEmpty()) newSections.add(UnifiedSection("all_upcoming_hype", "Upcoming Hype", "Most anticipated", upcomingRow))
-                            if (actionRow.isNotEmpty()) newSections.add(UnifiedSection("all_action_thriller", "Action & Thriller", "Global adrenaline", actionRow))
-                            if (sciFiRow.isNotEmpty()) newSections.add(UnifiedSection("all_scifi_fantasy", "Sci-Fi & Fantasy", "Otherworldly picks", sciFiRow))
-                            if (topRow.isNotEmpty()) newSections.add(UnifiedSection("all_top_worldwide", "Top Rated Worldwide", "Highest acclaim", topRow))
                         } else {
                             val movieMore = tmdbMovieDef?.let { trackTmdbResult(it.await()) }.orEmpty()
                             val tvMore = tmdbTvDef?.let { trackTmdbResult(it.await()) }.orEmpty()
@@ -2389,10 +2477,29 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 val todaySaveKey = com.example.domain.MediaTerminology.todayIsoDate()
                 val bentoSeed = UniverseMixer.dedupe(heroPool + merged + finalSections.flatMap { it.items })
                 launch(Dispatchers.IO) {
+                    val dailyTtl = NovaRepository.DAILY_FEED_TTL_MS
                     repo.saveDailyFeedPage(normalizedCategory, todaySaveKey, page = 1, items = bentoSeed, hasMore = true)
-                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", heroPool)
-                    if (upcomingList.isNotEmpty()) repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24))
-                    finalSections.forEach { sec -> repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL)) }
+                    repo.saveCachedSummaries("universe_${normalizedCategory}_main", heroPool, ttlMs = dailyTtl)
+                    if (upcomingList.isNotEmpty()) {
+                        repo.saveCachedSummaries("universe_${normalizedCategory}_up", upcomingList.take(24), ttlMs = dailyTtl)
+                    }
+                    val metaArr = org.json.JSONArray()
+                    finalSections.forEach { sec ->
+                        repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL), ttlMs = dailyTtl)
+                        metaArr.put(
+                            org.json.JSONObject().apply {
+                                put("id", sec.id)
+                                put("title", sec.title)
+                                put("meta", sec.meta)
+                            }
+                        )
+                    }
+                    repo.setSetting("universe_secs_meta_${normalizedCategory}_$todaySaveKey", metaArr.toString())
+                    // Safety guard: never mark 'all' day cache complete after Wave 1 alone!
+                    repo.setSetting(
+                        "universe_secs_complete_${normalizedCategory}_$todaySaveKey",
+                        if (normalizedCategory == "all") "false" else "true"
+                    )
                 }
             }
 
@@ -2439,6 +2546,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     hasMoreSections = if (resetPage) true else _universeState.value.hasMoreSections,
                     tmdbAuthNotice = authNotice
                 )
+                if (resetPage && normalizedCategory == "all" && anySuccess && merged.isNotEmpty()) {
+                    val mangaSeed = merged.filter { it.mediaType == "manga" || it.mediaType == "manhwa" || it.mediaType == "novel" }
+                    scheduleAllTabWave2(
+                        seq = seq,
+                        todaySaveKey = com.example.domain.MediaTerminology.todayIsoDate(),
+                        width = width,
+                        tmdbReady = tmdbReady,
+                        mangaTrendSeed = mangaSeed
+                    )
+                }
             }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
@@ -4206,7 +4323,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // ONE coalesced release-alert sync after the entire batch finishes (never per item!)
+            // ONE coalesced release-alert sync + deduplicated sequential timeline enrichment enqueue after batch commit
             if (addedViews.isNotEmpty()) {
                 runCatching {
                     com.example.platform.ReleaseDropAlertScheduler.syncUpcomingAlerts(
@@ -4216,6 +4333,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         mutedItemIds = _mutedReleaseItemIds.value
                     )
                 }
+                enqueueTimelineEnrichmentForViews(addedViews)
             }
 
             // Keep Remaining in queue (deletes bulk_import_draft.json automatically when emptied!)
@@ -4758,6 +4876,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     syncLinkedSystemsForItem(outcome.item)
+                    enqueueTimelineEnrichmentForViews(listOf(outcome.item))
                     onSaved(outcome.item)
                     if (!saveAndAddAnother) closePlusSheet()
                 }
@@ -5114,6 +5233,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                             currentMap[bp.name.lowercase()] = url
                             changed = true
                         }
+                        delay(com.example.domain.TimelineEnrichmentQueue.LOGO_FETCH_SPACING_MS + (Math.random() * 140.0).toLong())
                     }
                 }
             }
@@ -5132,6 +5252,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     currentMap[officialName.lowercase()] = url
                     changed = true
                 }
+                delay(com.example.domain.TimelineEnrichmentQueue.LOGO_FETCH_SPACING_MS + (Math.random() * 140.0).toLong())
             }
             if (changed) _franchiseLogos.value = currentMap
         }
@@ -5212,6 +5333,131 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun runVaultVerificationNow() {
         com.example.platform.VaultVerificationWorker.enqueueVerifyNow(getApplication())
         showToast("Verifying Vault metadata in background…", accent = FrostCyan)
+    }
+
+    fun setVerificationIntervalHours(hours: Long) {
+        val applied = com.example.platform.VaultVerificationWorker.setVerificationIntervalHours(getApplication(), hours)
+        _verificationIntervalHours.value = applied
+        showToast("Background checks set to every ${applied}h", accent = FrostCyan)
+    }
+
+    /** Enqueues deduplicated franchise keys into the persistent sequential enrichment queue (safe for 200–300 title bulk adds). */
+    fun enqueueTimelineEnrichmentForViews(views: List<VaultWorkView>) {
+        if (views.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val catalog = _blueprintCatalog.value
+            val nowMs = NovaTextUtils.utcNowMs()
+            val incoming = views
+                .filter { it.source.lowercase() in setOf("anilist", "tmdb") && it.providerId.isNotBlank() }
+                .map { v ->
+                    val identity = SmartIdentityEngine.resolveForItem(v, catalog)
+                    com.example.domain.TimelineEnrichmentItem(
+                        franchiseKey = identity.franchiseKey,
+                        source = v.source.lowercase(),
+                        providerId = v.providerId,
+                        mediaType = v.mediaType,
+                        title = v.title,
+                        enqueuedAtMs = nowMs
+                    )
+                }
+            if (incoming.isEmpty()) return@launch
+            val existing = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+            )
+            val merged = com.example.domain.TimelineEnrichmentQueue.enqueueDeduplicated(existing, incoming)
+            repo.setSetting(
+                com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE,
+                com.example.domain.TimelineEnrichmentQueue.encodeQueue(merged)
+            )
+            startTimelineEnrichmentWorker()
+        }
+    }
+
+    private fun startTimelineEnrichmentWorker() {
+        if (timelineEnrichmentJob?.isActive == true) return
+        timelineEnrichmentJob = viewModelScope.launch(Dispatchers.IO) {
+            var processed = 0
+            try {
+                while (true) {
+                    val queue = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                        repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+                    )
+                    if (queue.isEmpty()) break
+                    val total = processed + queue.size
+                    val next = queue.first()
+                    _timelineEnrichmentState.value = com.example.domain.TimelineEnrichmentState(
+                        isRunning = true,
+                        processed = processed,
+                        total = total,
+                        activeTitle = next.title
+                    )
+
+                    val matchedLocal = activeItems.value.firstOrNull {
+                        it.source.equals(next.source, true) && it.providerId == next.providerId
+                    }
+                    var hitRateLimit = false
+                    var hitOffline = false
+                    if (matchedLocal != null) {
+                        val outcome = runCatching {
+                            repo.hydrateArtworkAndSeasons(matchedLocal)
+                        }
+                        val errMsg = outcome.exceptionOrNull()?.message?.lowercase().orEmpty()
+                        if (errMsg.contains("429") || errMsg.contains("rate limit")) {
+                            hitRateLimit = true
+                        } else if (errMsg.contains("offline") || errMsg.contains("unknownhost") || errMsg.contains("timeout")) {
+                            hitOffline = true
+                        }
+                    }
+
+                    if (hitOffline) {
+                        _timelineEnrichmentState.value = com.example.domain.TimelineEnrichmentState(
+                            isRunning = true,
+                            processed = processed,
+                            total = total,
+                            activeTitle = next.title,
+                            pausedReason = "Waiting for connection"
+                        )
+                        delay(15_000L)
+                        continue
+                    }
+
+                    if (hitRateLimit) {
+                        _timelineEnrichmentState.value = com.example.domain.TimelineEnrichmentState(
+                            isRunning = true,
+                            processed = processed,
+                            total = total,
+                            activeTitle = next.title,
+                            pausedReason = "Cooling down (rate limit)"
+                        )
+                        delay(com.example.domain.TimelineEnrichmentQueue.RATE_LIMIT_BACKOFF_MS)
+                        continue
+                    }
+
+                    // Persist remaining queue after each single franchise completes
+                    val latestQueue = com.example.domain.TimelineEnrichmentQueue.decodeQueue(
+                        repo.getSetting(com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE, "")
+                    )
+                    val remaining = latestQueue.filterNot { it.franchiseKey == next.franchiseKey }
+                    repo.setSetting(
+                        com.example.domain.TimelineEnrichmentQueue.KEY_QUEUE,
+                        com.example.domain.TimelineEnrichmentQueue.encodeQueue(remaining)
+                    )
+                    processed++
+                    _timelineEnrichmentState.value = com.example.domain.TimelineEnrichmentState(
+                        isRunning = remaining.isNotEmpty(),
+                        processed = processed,
+                        total = processed + remaining.size,
+                        activeTitle = next.title
+                    )
+                    if (remaining.isNotEmpty()) {
+                        val baseSpacing = com.example.domain.TimelineEnrichmentQueue.spacingForSource(next.source)
+                        delay(baseSpacing + (Math.random() * 160.0).toLong())
+                    }
+                }
+            } finally {
+                _timelineEnrichmentState.value = com.example.domain.TimelineEnrichmentState()
+            }
+        }
     }
 
     fun switchActiveSeasonUnit(workId: String, unitId: String) {
@@ -5786,6 +6032,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         repo.observeEpisodeMemoriesForUnit(workId, unitId)
 
     fun observeAllMediaAssetRefs() = repo.observeAllMediaAssetRefs()
+    fun observeMaxManualNotePageIndex(itemId: String) = repo.observeMaxManualNotePageIndex(itemId)
+    fun observeMediaAssetRefsForWork(workId: String, provider: String, providerWorkId: String) =
+        repo.observeMediaAssetRefsForWork(workId, provider, providerWorkId)
 
     fun observeProgressLogsForWork(workId: String) = repo.observeProgressLogsForWork(workId)
 
@@ -6049,6 +6298,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             _timelineFillerOverrides.value = updatedLegacy
             viewModelScope.launch { repo.saveTimelineFillerOverrides(updatedLegacy) }
         }
+
+        // Toggle-ON behavior: reveal cached entries immediately, otherwise trigger lazy refresh & show calm obsidian toast
+        if (enabled && !category.isCore) {
+            val hub = timelineHubs.value.firstOrNull { it.franchiseKey == franchiseKey }
+            val franchiseName = hub?.franchiseName ?: franchiseKey
+            val hasCategory = when (category) {
+                com.example.domain.TimelineContentCategory.FILLERS ->
+                    hub?.timeline?.availableOptionalCategories?.contains(category) == true ||
+                        (hub?.timeline?.hiddenFillerNodeCount ?: 0) > 0
+                else ->
+                    hub?.timeline?.availableOptionalCategories?.contains(category) == true ||
+                        hub?.timeline?.nodes?.any { it.contentCategory == category } == true
+            }
+            if (!hasCategory) {
+                // Lazy fetch if hub has provider items, while showing calm feedback immediately
+                hub?.vaultItems?.firstOrNull { it.source.lowercase() in setOf("anilist", "tmdb") && it.providerId.isNotBlank() }?.let { sample ->
+                    enqueueTimelineEnrichmentForViews(listOf(sample))
+                }
+                showToast(
+                    message = com.example.domain.TimelineContentClassifier.emptyCategoryToast(franchiseName, category),
+                    accent = com.example.ui.theme.TextSecondary
+                )
+            }
+        }
     }
 
     fun resetFranchiseContentFilter(franchiseKey: String) {
@@ -6173,6 +6446,146 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         obj.keys().forEach { key -> map[key] = obj.optLong(key, 0L) }
         map
     }.getOrDefault(emptyMap())
+
+    private fun scheduleAllTabWave2(
+        seq: Int,
+        todaySaveKey: String,
+        width: Int,
+        tmdbReady: Boolean,
+        mangaTrendSeed: List<UnifiedMediaSummary>
+    ) {
+        universeColdWave2Job?.cancel()
+        universeColdWave2Job = viewModelScope.launch {
+            kotlinx.coroutines.delay(250L)
+            if (universeDiscoverySeq.get() != seq) return@launch
+            if (!com.example.platform.ConnectivityObserver.isCurrentlyOnline(getApplication())) return@launch
+
+            val wave2Sections = mutableListOf<UnifiedSection>()
+            var sawTmdbError = false
+            var anyTmdbSuccess = false
+
+            fun trackTmdb(res: ProviderResult<List<UnifiedMediaSummary>>): List<UnifiedMediaSummary> = when (res) {
+                is ProviderResult.Success -> {
+                    if (res.data.isNotEmpty()) anyTmdbSuccess = true
+                    res.data
+                }
+                is ProviderResult.Error -> {
+                    sawTmdbError = true
+                    emptyList()
+                }
+            }
+
+            fun trackAni(res: ProviderResult<List<UnifiedMediaSummary>>): List<UnifiedMediaSummary> = when (res) {
+                is ProviderResult.Success -> res.data
+                is ProviderResult.Error -> emptyList()
+            }
+
+            try {
+                // Wave 2 (deferred below-the-fold): 6 TMDB + 4 AniList = 10 calls.
+                coroutineScope {
+                    val tmdbActionMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "28|53", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                    val tmdbActionTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10759|80", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                    val tmdbSciFiMovieDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverMovies(sortBy = "popularity.desc", withGenres = "878|14", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                    val tmdbSciFiTvDef = if (tmdbReady) async { repo.tmdb.fetchDiscoverTv(sortBy = "popularity.desc", withGenres = "10765", page = 1, posterWidth = width, excludeJpAnimation = true) } else null
+                    val tmdbTopMovieDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedMovies(page = 1, posterWidth = width) } else null
+                    val tmdbTopTvDef = if (tmdbReady) async { repo.tmdb.fetchTopRatedTv(page = 1, posterWidth = width) } else null
+
+                    val aniActionDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Action", "Thriller"), page = 1, perPage = 18) }
+                    val aniSciFiDef = async { repo.aniList.fetchDiscovery("ANIME", "POPULARITY_DESC", genres = listOf("Sci-Fi", "Fantasy"), page = 1, perPage = 18) }
+                    val aniTopDef = async { repo.aniList.fetchDiscovery("ANIME", "SCORE_DESC", page = 1, perPage = 18) }
+                    val mangaTopDef = async { repo.aniList.fetchDiscovery("MANGA", "SCORE_DESC", page = 1, perPage = 12) }
+
+                    val actionMovies = tmdbActionMovieDef?.let { trackTmdb(it.await()) }.orEmpty()
+                    val actionTv = tmdbActionTvDef?.let { trackTmdb(it.await()) }.orEmpty()
+                    val sciFiMovies = tmdbSciFiMovieDef?.let { trackTmdb(it.await()) }.orEmpty()
+                    val sciFiTv = tmdbSciFiTvDef?.let { trackTmdb(it.await()) }.orEmpty()
+                    val topMovies = tmdbTopMovieDef?.let { trackTmdb(it.await()) }.orEmpty()
+                    val topTv = tmdbTopTvDef?.let { trackTmdb(it.await()) }.orEmpty()
+
+                    val animeAction = UniverseMixer.strictlyAnime(trackAni(aniActionDef.await()), 18)
+                    val animeSciFi = UniverseMixer.strictlyAnime(trackAni(aniSciFiDef.await()), 18)
+                    val animeTop = UniverseMixer.strictlyAnime(trackAni(aniTopDef.await()), 18)
+                    val mangaTop = UniverseMixer.strictlyManga(trackAni(mangaTopDef.await()), 12)
+
+                    val mangaForAction = mangaTrendSeed.ifEmpty { mangaTop }
+                    val actionRow = UniverseMixer.mixAllTab(actionMovies, actionTv, animeAction, mangaForAction, targetCount = 20)
+                    val sciFiRow = UniverseMixer.mixAllTab(sciFiMovies, sciFiTv, animeSciFi, mangaTop, targetCount = 20)
+                    val topRow = UniverseMixer.mixAllTab(topMovies, topTv, animeTop, mangaTop, targetCount = 20)
+
+                    if (actionRow.isNotEmpty()) wave2Sections.add(UnifiedSection("all_action_thriller", "Action & Thriller", "Global adrenaline", actionRow))
+                    if (sciFiRow.isNotEmpty()) wave2Sections.add(UnifiedSection("all_scifi_fantasy", "Sci-Fi & Fantasy", "Otherworldly picks", sciFiRow))
+                    if (topRow.isNotEmpty()) wave2Sections.add(UnifiedSection("all_top_worldwide", "Top Rated Worldwide", "Highest acclaim", topRow))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("NOVA_UNIVERSE", "Universe Wave 2 deferred load failed: ${t.message}")
+                return@launch
+            }
+
+            if (universeDiscoverySeq.get() != seq || wave2Sections.isEmpty()) return@launch
+            val current = _universeState.value
+            if (current.selectedCategory != "all") return@launch
+
+            val pureWave2 = wave2Sections.mapNotNull { sec ->
+                val pure = com.example.domain.UniverseDiscoveryFeedEngine.strictlyFilterForCategory("all", sec.items)
+                if (pure.isNotEmpty()) sec.copy(items = pure) else null
+            }
+            if (pureWave2.isEmpty()) return@launch
+
+            val byId = LinkedHashMap<String, UnifiedSection>()
+            current.sections.forEach { byId[it.id] = it }
+            pureWave2.forEach { byId[it.id] = it }
+            val mergedSections = byId.values.toList()
+            val mergedBento = UniverseMixer.dedupe(current.bentoItems + pureWave2.flatMap { it.items })
+            val mergedHero = com.example.domain.UniverseDiscoveryFeedEngine.buildHeroPool(
+                primary = current.trending.ifEmpty { mergedBento },
+                overflow = mergedSections.flatMap { it.items }
+            )
+
+            _universeState.value = current.copy(
+                trending = mergedHero,
+                sections = mergedSections,
+                bentoItems = mergedBento
+            )
+
+            val fullyComplete = pureWave2.size == 3 && !(tmdbReady && !anyTmdbSuccess && sawTmdbError)
+            universeSessionCache["all"]?.let { prev ->
+                universeSessionCache["all"] = prev.copy(
+                    trending = mergedBento,
+                    sections = mergedSections
+                )
+            }
+            launch(Dispatchers.IO) {
+                val dailyTtl = NovaRepository.DAILY_FEED_TTL_MS
+                repo.saveDailyFeedPage("all", todaySaveKey, page = 1, items = mergedBento, hasMore = true)
+                repo.saveCachedSummaries("universe_all_main", mergedHero, ttlMs = dailyTtl)
+                val metaArr = org.json.JSONArray()
+                mergedSections.forEach { sec ->
+                    repo.saveCachedSummaries("universe_sec_${sec.id}", sec.items.take(TrendingLoopBuffer.MAX_TRENDING_POOL), ttlMs = dailyTtl)
+                    metaArr.put(
+                        org.json.JSONObject().apply {
+                            put("id", sec.id)
+                            put("title", sec.title)
+                            put("meta", sec.meta)
+                        }
+                    )
+                }
+                repo.setSetting("universe_secs_meta_all_$todaySaveKey", metaArr.toString())
+                repo.setSetting("universe_secs_complete_all_$todaySaveKey", if (fullyComplete) "true" else "false")
+            }
+        }
+    }
+
+    override fun onCleared() {
+        universeColdWave2Job?.cancel()
+        universeDiscoveryJob?.cancel()
+        universeWaveJob?.cancel()
+        bentoPaginationJob?.cancel()
+        repo.aniList.cancelInFlight()
+        repo.tmdb.cancelInFlight()
+        super.onCleared()
+    }
 
     companion object {
         private const val MAX_BACKUP_FILE_BYTES = 25 * 1024 * 1024

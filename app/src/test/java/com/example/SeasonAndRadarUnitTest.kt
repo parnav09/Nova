@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.RadarStateEntity
 import com.example.data.remote.UnifiedMediaDetails
 import com.example.data.remote.UnifiedMediaSummary
@@ -38,7 +38,7 @@ class SeasonAndRadarUnitTest {
         isOngoing: Boolean = false,
         posterUrl: String? = "https://img/poster.jpg",
         providerSyncedAt: Long? = 1000L
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

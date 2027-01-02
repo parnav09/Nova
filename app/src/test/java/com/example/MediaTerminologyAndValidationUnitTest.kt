@@ -313,7 +313,7 @@ class MediaTerminologyAndValidationUnitTest {
             currentSummary = entries[3],
             graph = graph
         )
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolved.seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2"), resolved.seasons.map { it.label })
         assertTrue(resolved.seasons.last().isUpcoming)
 
         // Even if a provider titles an upcoming entry "Season 4 Part 2" directly after S3 with no S4 P1
@@ -351,7 +351,7 @@ class MediaTerminologyAndValidationUnitTest {
             graph = bogusGraph
         )
         assertFalse("Must never emit orphan S4 P2", resolvedBogus.seasons.any { it.label == "S4 P2" })
-        assertEquals(listOf("S1", "S2", "S3", "S3 P2"), resolvedBogus.seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3 · Part 1", "Season 3 · Part 2"), resolvedBogus.seasons.map { it.label })
     }
 
     @Test
@@ -447,7 +447,7 @@ class MediaTerminologyAndValidationUnitTest {
         )
 
         // 1. Clean mainline SEASONS row: S1 (28), S2 (10), S3 (null/TBA)
-        assertEquals(listOf("S1", "S2", "S3"), resolved.seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2", "Season 3"), resolved.seasons.map { it.label })
         assertEquals(listOf(28, 10, null), resolved.seasons.map { it.episodeCount })
         assertTrue(resolved.seasons.last().isUpcoming)
 
@@ -495,13 +495,13 @@ class MediaTerminologyAndValidationUnitTest {
             )
         )
         val resolved = FranchiseTimelineResolver.resolve(currentSummary = onaS1, graph = graph)
-        assertEquals(listOf("S1", "S2"), resolved.seasons.map { it.label })
+        assertEquals(listOf("Season 1", "Season 2"), resolved.seasons.map { it.label })
         assertTrue(resolved.extras.isEmpty())
     }
 
     @Test
     fun canonicalMediaMatcher_neverCrossMatchesDistinctSameProviderIds() {
-        val s1Entity = com.example.data.local.MediaItemEntity(
+        val s1Entity = com.example.data.local.VaultWorkView.create(
             id = "local-frieren-s1",
             source = "anilist",
             providerId = "154587",

@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.data.remote.UnifiedSeasonInfo
 import com.example.domain.BlueprintNode
@@ -37,7 +37,7 @@ class TimelineAndUniverseUpgradeUnitTest {
         episode: Int = 0,
         franchiseId: String? = null,
         releaseDate: String = "2023-07-06"
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,
@@ -79,19 +79,19 @@ class TimelineAndUniverseUpgradeUnitTest {
             UnifiedSeasonInfo(seasonNumber = 2, title = "Show Season 2", episodeCount = 12, airingStatus = "finished", partNumber = null, label = "S2")
         )
         val consolidated = SeasonPartConsolidator.consolidateSeasons(standaloneCompleted)
-        assertEquals("S1", consolidated[0].label)
+        assertEquals("Season 1", consolidated[0].label)
         assertNull(consolidated[0].partNumber)
         assertEquals("Show Season 1", consolidated[0].title)
-        assertEquals("S2", consolidated[1].label)
+        assertEquals("Season 2", consolidated[1].label)
 
         val trueSplitCour = listOf(
             UnifiedSeasonInfo(seasonNumber = 3, title = "Arc Name Part 1", episodeCount = 12, airingStatus = "finished", partNumber = 1, label = "S3 P1"),
             UnifiedSeasonInfo(seasonNumber = 3, title = "Arc Name Part 2", episodeCount = 12, airingStatus = "upcoming", isUpcoming = true, partNumber = 2, label = "S3 P2")
         )
         val splitResult = SeasonPartConsolidator.consolidateSeasons(trueSplitCour)
-        assertEquals("S3", splitResult[0].label)
-        assertEquals("S3 P2", splitResult[1].label)
-        assertNull(splitResult[0].partNumber)
+        assertEquals("Season 3 · Part 1", splitResult[0].label)
+        assertEquals("Season 3 · Part 2", splitResult[1].label)
+        assertEquals(1, splitResult[0].partNumber)
         assertEquals(2, splitResult[1].partNumber)
         assertTrue(SeasonPartConsolidator.isSymbolicPlaceholderId("upcoming_jjk_s4_culling_game_pt2"))
         assertFalse(SeasonPartConsolidator.isSymbolicPlaceholderId("172463"))

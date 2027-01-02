@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.remote.UnifiedMediaSummary
 import com.example.domain.SearchTierGrouper
 import com.example.domain.StoryBlueprintCatalog
@@ -54,7 +54,7 @@ class SearchRelevanceUnitTest {
     )
 
     private fun vaultEntity(source: String, providerId: String, title: String, mediaType: String = "series") =
-        MediaItemEntity(
+        VaultWorkView.create(
             id = "$source:$providerId",
             source = source,
             providerId = providerId,

@@ -156,8 +156,8 @@ object VaultVerificationEngine {
         val type = item.mediaType.trim().lowercase()
         if (src !in setOf("anilist", "tmdb")) return false
         if (item.providerId.isBlank()) return false
-        // Lightweight airing schedule endpoint verifies episodic anime & series safely
-        return type in setOf("anime", "series")
+        // Lightweight schedule endpoint verifies anime, series, movies (release dates), and manga/manhwa (chapters/status)
+        return type in setOf("anime", "series", "movie", "manga", "manhwa", "webtoon")
     }
 
     fun isActivelyAiringLike(item: VaultWorkView, nowMs: Long): Boolean {
@@ -175,9 +175,11 @@ object VaultVerificationEngine {
 
         val status = item.status.trim().lowercase()
         val airingLike = isActivelyAiringLike(item, nowMs)
+        val isUpcomingMovie = item.isMovie &&
+            item.airingStatus.trim().lowercase() in setOf("upcoming", "not_yet_released")
 
         return when {
-            status in setOf("watching", "watchlist") && airingLike -> VerificationTier.ONGOING_DAILY
+            status in setOf("watching", "watchlist") && (airingLike || isUpcomingMovie) -> VerificationTier.ONGOING_DAILY
             !item.isMetadataVerifiedFinal -> VerificationTier.ONE_TIME_PASS
             else -> VerificationTier.FINAL_SKIP
         }
@@ -311,20 +313,21 @@ object VaultVerificationEngine {
             else -> currentStatusNorm
         }
 
+        val isReading = item.mediaType.trim().lowercase() in setOf("manga", "manhwa", "manhua", "webtoon", "comic", "novel", "light_novel")
         val diffs = buildList {
-            if (proposedTotal != item.totalEpisodes && proposedTotal != null) {
+            if (!item.isMovie && proposedTotal != item.totalEpisodes && proposedTotal != null) {
                 add(
                     MetadataFieldDiff(
-                        field = "Total",
+                        field = if (isReading) "Chapters" else "Total",
                         before = item.totalEpisodes?.toString() ?: "?",
                         after = proposedTotal.toString()
                     )
                 )
             }
-            if (proposedAired != item.airedCount && proposedAired != null) {
+            if (!item.isMovie && proposedAired != item.airedCount && proposedAired != null) {
                 add(
                     MetadataFieldDiff(
-                        field = "Aired",
+                        field = if (isReading) "Released" else "Aired",
                         before = item.airedCount?.toString() ?: "?",
                         after = proposedAired.toString()
                     )

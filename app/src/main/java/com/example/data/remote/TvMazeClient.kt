@@ -24,10 +24,11 @@ import kotlin.math.abs
  * - Resolved image URLs stay strictly on-device (`media_asset_refs`) and are never uploaded.
  */
 class TvMazeClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = NovaHttpPool.derive(
+        connectTimeoutSec = 8L,
+        readTimeoutSec = 10L,
+        writeTimeoutSec = 8L
+    ),
     private val rateLimiter: ProviderRateLimiter = ProviderRateLimiter(350L)
 ) {
     @Volatile

@@ -3,7 +3,7 @@ package com.example
 import androidx.compose.ui.graphics.Color
 import com.example.data.local.BackupEngine
 import com.example.data.local.BackupParseResult
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.domain.ContentClassifierAndRuntimeResolver
 import com.example.domain.FranchiseSeasonEngine
 import com.example.domain.FuzzySearchEngine
@@ -71,7 +71,7 @@ class NovaEnginesUnitTest {
         assertEquals("estimated", anime.runtimeSource)
 
         val kdrama = ContentClassifierAndRuntimeResolver.resolve("series", originCountry = "KR")
-        assertEquals("drama_asian", kdrama.subtype)
+        assertEquals("kdrama", kdrama.subtype)
         assertEquals(60, kdrama.runtimeMin)
 
         val western = ContentClassifierAndRuntimeResolver.resolve("series", originCountry = "US", totalEpisodes = 10)
@@ -122,7 +122,7 @@ class NovaEnginesUnitTest {
 
     @Test
     fun backupEngine_roundTripBomAndMergeProtectNewerProgress() {
-        val item = MediaItemEntity(
+        val item = VaultWorkView.create(
             id = "id-1",
             source = "anilist",
             providerId = "21",
@@ -136,7 +136,9 @@ class NovaEnginesUnitTest {
             lastProgressAt = 2000L
         )
         val jsonWithBom = "\uFEFF" + BackupEngine.serialize(
-            items = listOf(item),
+            vaultWorks = listOf(item.work),
+            seasonUnits = item.units,
+            franchiseGroups = emptyList(),
             tags = emptyList(),
             itemTags = emptyList(),
             links = emptyList(),
@@ -148,13 +150,13 @@ class NovaEnginesUnitTest {
         val parsed = BackupEngine.parseAndValidate(jsonWithBom)
         assertTrue(parsed is BackupParseResult.Valid)
         val valid = parsed as BackupParseResult.Valid
-        assertEquals(1, valid.payload.items.size)
-        assertEquals(100, valid.payload.items.first().episode)
+        assertEquals(1, valid.payload.vaultWorks.size)
+        assertEquals(100, valid.payload.vaultWorks.first().rolledProgress)
 
         // Merge keeps newer UTC progress
-        val older = item.copy(episode = 50, lastProgressAt = 1500L)
-        assertEquals(100, BackupEngine.mergeItem(older, item).episode)
-        assertEquals(100, BackupEngine.mergeItem(item, older).episode)
+        val older = item.withFields(episode = 50, lastProgressAt = 1500L)
+        assertEquals(100, BackupEngine.mergeWork(older.work, item.work).rolledProgress)
+        assertEquals(100, BackupEngine.mergeWork(item.work, older.work).rolledProgress)
 
         // Corrupt JSON rejected gracefully
         val bad = BackupEngine.parseAndValidate("not valid json {{{")

@@ -8,7 +8,8 @@ enum class TimelineMediaProfile(val key: String) {
     K_DRAMA("kdrama"),
     LIVE_ACTION_SERIES("series"),
     MOVIE_FRANCHISE("movie_franchise"),
-    MANGA("manga")
+    MANGA("manga"),
+    MANHWA("manhwa")
 }
 
 enum class TimelineContentCategory(
@@ -18,21 +19,33 @@ enum class TimelineContentCategory(
     val isCore: Boolean,
     val defaultEnabled: Boolean
 ) {
-    SERIES("series", "Series", "Main TV seasons", true, true),
-    MOVIES("movies", "Movies", "Feature films", true, true),
-    MAIN_STORY("main_story", "Main Story", "Core serialization", true, true),
-    FILLERS("fillers", "Fillers", "Non-canon episodes", false, false),
+    SERIES("series", "Series", "Main TV seasons & cours", true, true),
+    MOVIES("movies", "Movies", "Main feature films", true, true),
+    MAIN_STORY("main_story", "Main Story", "Core serialization & arcs", true, true),
+    FILLERS("fillers", "Fillers", "Curated guide · non-canon eps", false, false),
     OVA("ova", "OVA", "Original video releases", false, false),
     ONA("ona", "ONA", "Original net animations", false, false),
-    SPECIALS("specials", "Specials", "TV specials & recaps", false, false),
-    SHORTS("shorts", "Shorts", "Short-form tie-ins", false, false),
-    ONE_SHOTS("one_shots", "One-Shots", "Standalone chapters", false, false),
-    SIDE_STORIES("side_stories", "Side Stories", "Gaiden & bonus arcs", false, false),
-    SPINOFFS("spinoffs", "Spin-offs", "Companion series", false, false)
+    SPECIALS("specials", "Specials", "Special episodes & broadcasts", false, false),
+    RECAPS("recaps", "Recaps", "Recap & compilation releases", false, false),
+    SHORTS("shorts", "Shorts", "Webisodes, TV shorts & minis", false, false),
+    MUSIC("music", "Music", "Music videos & concerts", false, false),
+    DOCUMENTARIES("documentaries", "Documentaries", "Companion documentaries", false, false),
+    BEHIND_THE_SCENES("bts", "Making-of", "Behind-the-scenes featurettes", false, false),
+    INTERVIEWS("interviews", "Interviews", "Talk shows & cast panels", false, false),
+    VARIETY("variety", "Variety", "Variety shows & reunions", false, false),
+    ONE_SHOTS("one_shots", "One-Shots", "Standalone pilot chapters", false, false),
+    SIDE_STORIES("side_stories", "Side Stories", "Gaiden & companion arcs", false, false),
+    SPINOFFS("spinoffs", "Spin-offs", "Related spin-off series", false, false),
+    LIGHT_NOVELS("light_novels", "Light Novels", "Companion prose volumes", false, false),
+    FANBOOKS("fanbooks", "Fanbooks", "Guidebooks & artbooks", false, false),
+    PROMOS("promos", "Promos", "Trailers & promo chapters", false, false),
+    BONUS_EXTRAS("bonus_extras", "Bonus Extras", "Omake & bonus chapters", false, false);
+
+    val isMainLineup: Boolean get() = isCore
 }
 
 /**
- * Per-franchise content visibility settings.
+ * Per-franchise (or global default) content visibility settings.
  * Core categories default ON; optional extras default OFF.
  * Hiding a category NEVER deletes any logged user progress.
  */
@@ -44,10 +57,20 @@ data class TimelineContentFilter(
     val includeOva: Boolean = false,
     val includeOna: Boolean = false,
     val includeSpecials: Boolean = false,
+    val includeRecaps: Boolean = false,
     val includeShorts: Boolean = false,
+    val includeMusic: Boolean = false,
+    val includeDocumentaries: Boolean = false,
+    val includeBehindTheScenes: Boolean = false,
+    val includeInterviews: Boolean = false,
+    val includeVariety: Boolean = false,
     val includeOneShots: Boolean = false,
     val includeSideStories: Boolean = false,
-    val includeSpinoffs: Boolean = false
+    val includeSpinoffs: Boolean = false,
+    val includeLightNovels: Boolean = false,
+    val includeFanbooks: Boolean = false,
+    val includePromos: Boolean = false,
+    val includeBonusExtras: Boolean = false
 ) {
     fun isEnabled(category: TimelineContentCategory): Boolean = when (category) {
         TimelineContentCategory.SERIES -> includeSeries
@@ -57,10 +80,20 @@ data class TimelineContentFilter(
         TimelineContentCategory.OVA -> includeOva
         TimelineContentCategory.ONA -> includeOna
         TimelineContentCategory.SPECIALS -> includeSpecials
+        TimelineContentCategory.RECAPS -> includeRecaps
         TimelineContentCategory.SHORTS -> includeShorts
+        TimelineContentCategory.MUSIC -> includeMusic
+        TimelineContentCategory.DOCUMENTARIES -> includeDocumentaries
+        TimelineContentCategory.BEHIND_THE_SCENES -> includeBehindTheScenes
+        TimelineContentCategory.INTERVIEWS -> includeInterviews
+        TimelineContentCategory.VARIETY -> includeVariety
         TimelineContentCategory.ONE_SHOTS -> includeOneShots
         TimelineContentCategory.SIDE_STORIES -> includeSideStories
         TimelineContentCategory.SPINOFFS -> includeSpinoffs
+        TimelineContentCategory.LIGHT_NOVELS -> includeLightNovels
+        TimelineContentCategory.FANBOOKS -> includeFanbooks
+        TimelineContentCategory.PROMOS -> includePromos
+        TimelineContentCategory.BONUS_EXTRAS -> includeBonusExtras
     }
 
     fun withToggle(category: TimelineContentCategory, enabled: Boolean): TimelineContentFilter = when (category) {
@@ -71,10 +104,20 @@ data class TimelineContentFilter(
         TimelineContentCategory.OVA -> copy(includeOva = enabled)
         TimelineContentCategory.ONA -> copy(includeOna = enabled)
         TimelineContentCategory.SPECIALS -> copy(includeSpecials = enabled)
+        TimelineContentCategory.RECAPS -> copy(includeRecaps = enabled)
         TimelineContentCategory.SHORTS -> copy(includeShorts = enabled)
+        TimelineContentCategory.MUSIC -> copy(includeMusic = enabled)
+        TimelineContentCategory.DOCUMENTARIES -> copy(includeDocumentaries = enabled)
+        TimelineContentCategory.BEHIND_THE_SCENES -> copy(includeBehindTheScenes = enabled)
+        TimelineContentCategory.INTERVIEWS -> copy(includeInterviews = enabled)
+        TimelineContentCategory.VARIETY -> copy(includeVariety = enabled)
         TimelineContentCategory.ONE_SHOTS -> copy(includeOneShots = enabled)
         TimelineContentCategory.SIDE_STORIES -> copy(includeSideStories = enabled)
         TimelineContentCategory.SPINOFFS -> copy(includeSpinoffs = enabled)
+        TimelineContentCategory.LIGHT_NOVELS -> copy(includeLightNovels = enabled)
+        TimelineContentCategory.FANBOOKS -> copy(includeFanbooks = enabled)
+        TimelineContentCategory.PROMOS -> copy(includePromos = enabled)
+        TimelineContentCategory.BONUS_EXTRAS -> copy(includeBonusExtras = enabled)
     }
 
     fun isCustomizedFor(
@@ -115,10 +158,20 @@ data class TimelineContentFilter(
         put("ova", includeOva)
         put("ona", includeOna)
         put("specials", includeSpecials)
+        put("recaps", includeRecaps)
         put("shorts", includeShorts)
+        put("music", includeMusic)
+        put("documentaries", includeDocumentaries)
+        put("bts", includeBehindTheScenes)
+        put("interviews", includeInterviews)
+        put("variety", includeVariety)
         put("oneShots", includeOneShots)
         put("sideStories", includeSideStories)
         put("spinoffs", includeSpinoffs)
+        put("lightNovels", includeLightNovels)
+        put("fanbooks", includeFanbooks)
+        put("promos", includePromos)
+        put("bonusExtras", includeBonusExtras)
     }
 
     companion object {
@@ -134,10 +187,20 @@ data class TimelineContentFilter(
                 includeOva = obj.optBoolean("ova", false),
                 includeOna = obj.optBoolean("ona", false),
                 includeSpecials = obj.optBoolean("specials", false),
+                includeRecaps = obj.optBoolean("recaps", false),
                 includeShorts = obj.optBoolean("shorts", false),
+                includeMusic = obj.optBoolean("music", false),
+                includeDocumentaries = obj.optBoolean("documentaries", false),
+                includeBehindTheScenes = obj.optBoolean("bts", false),
+                includeInterviews = obj.optBoolean("interviews", false),
+                includeVariety = obj.optBoolean("variety", false),
                 includeOneShots = obj.optBoolean("oneShots", false),
                 includeSideStories = obj.optBoolean("sideStories", false),
-                includeSpinoffs = obj.optBoolean("spinoffs", false)
+                includeSpinoffs = obj.optBoolean("spinoffs", false),
+                includeLightNovels = obj.optBoolean("lightNovels", false),
+                includeFanbooks = obj.optBoolean("fanbooks", false),
+                includePromos = obj.optBoolean("promos", false),
+                includeBonusExtras = obj.optBoolean("bonusExtras", false)
             )
         }
 
@@ -167,20 +230,29 @@ data class TimelineContentFilter(
 }
 
 /**
- * Single source of truth for media-type-aware Timelines menus,
- * node classification, and verified per-item badges.
+ * Single source of truth for 6-media-type-aware Timelines menus,
+ * node classification, dynamic toggle discovery, calm empty toasts, and verified badges.
  */
 object TimelineContentClassifier {
 
-    private val RECAP_REGEX = Regex("(?i)\\b(recap|summary|digest|soushuuhen|sōshūhen)\\b|総集編")
-    private val SHORT_REGEX = Regex("(?i)\\b(short|shorts|one[- ]shot|mini[- ]episode|chibi|special presentation)\\b")
+    private val RECAP_REGEX = Regex("(?i)\\b(recap|summary|digest|compilation|soushuuhen|sōshūhen)\\b|総集編")
+    private val SHORT_REGEX = Regex("(?i)\\b(short|shorts|mini[- ]episode|webisode|chibi|special presentation)\\b")
+    private val MUSIC_REGEX = Regex("(?i)\\b(music video|mv|concert|live performance|soundtrack|opening theme|ending theme)\\b")
+    private val DOCUMENTARY_REGEX = Regex("(?i)\\b(documentary|docuseries|the story of)\\b")
+    private val BTS_REGEX = Regex("(?i)\\b(behind[- ]the[- ]scenes|making[- ]of|bts|featurette|blooper|gag reel|production diary)\\b")
+    private val INTERVIEW_REGEX = Regex("(?i)\\b(interview|talk show|roundtable|cast panel|q&a|press conference)\\b")
+    private val VARIETY_REGEX = Regex("(?i)\\b(variety|reunion|special broadcast|after[- ]show|cast trip)\\b")
     private val ONE_SHOT_REGEX = Regex("(?i)\\b(one[- ]?shot|pilot chapter)\\b")
-    private val SIDE_STORY_REGEX = Regex("(?i)\\b(gaiden|side story|side[- ]story|extra chapter|bonus chapter|special chapter|omake)\\b")
+    private val SIDE_STORY_REGEX = Regex("(?i)\\b(gaiden|side story|side[- ]story)\\b")
+    private val BONUS_EXTRA_REGEX = Regex("(?i)\\b(extra chapter|bonus chapter|special chapter|omake|epilogue extra)\\b")
+    private val LIGHT_NOVEL_REGEX = Regex("(?i)\\b(light novel|novelization|novel)\\b")
+    private val FANBOOK_REGEX = Regex("(?i)\\b(fanbook|artbook|art book|guidebook|databook|data book|character book)\\b")
+    private val PROMO_REGEX = Regex("(?i)\\b(promo|trailer|teaser|pv|prologue promo)\\b")
     private val SPINOFF_REGEX = Regex("(?i)\\b(spin[- ]?off|spinoff)\\b")
     private val OVA_REGEX = Regex("(?i)\\b(ova|oad|original video animation)\\b")
     private val ONA_REGEX = Regex("(?i)\\b(ona|original net animation)\\b")
 
-    /** Resolves a franchise's strict media profile from its verified entries. */
+    /** Resolves a franchise's strict 6-media profile from its verified entries. */
     fun resolveProfile(
         mediaTypes: List<String>,
         sources: List<String> = emptyList(),
@@ -190,32 +262,44 @@ object TimelineContentClassifier {
         val src = sources.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotBlank() }
         val origins = originCountries.map { it.trim().uppercase(Locale.ROOT) }.filter { it.isNotBlank() }
 
-        val mangaCount = types.count { it in setOf("manga", "manhwa", "manhua", "comic", "novel", "light_novel") }
+        val manhwaCount = types.count { it in setOf("manhwa", "webtoon") }
+        val mangaCount = types.count { it in setOf("manga", "manhua", "comic", "novel", "light_novel") }
         val animeCount = types.count { it == "anime" }
         val movieCount = types.count { it == "movie" }
         val seriesCount = types.count { it == "series" || it == "tv" }
+        val isKorean = origins.any { it == "KR" || it == "KO" }
 
         return when {
-            mangaCount > 0 && mangaCount >= (animeCount + movieCount + seriesCount) -> TimelineMediaProfile.MANGA
-            animeCount > 0 || (src.isNotEmpty() && src.all { it == "anilist" } && mangaCount == 0) -> TimelineMediaProfile.ANIME
-            origins.any { it == "KR" || it == "KO" } && seriesCount > 0 -> TimelineMediaProfile.K_DRAMA
+            manhwaCount > 0 && manhwaCount >= (mangaCount + animeCount + movieCount + seriesCount) ->
+                TimelineMediaProfile.MANHWA
+            mangaCount > 0 && mangaCount >= (animeCount + movieCount + seriesCount) ->
+                if (isKorean) TimelineMediaProfile.MANHWA else TimelineMediaProfile.MANGA
+            animeCount > 0 || (src.isNotEmpty() && src.all { it == "anilist" } && mangaCount == 0 && manhwaCount == 0) ->
+                TimelineMediaProfile.ANIME
+            isKorean && seriesCount > 0 -> TimelineMediaProfile.K_DRAMA
             movieCount > 0 && movieCount > seriesCount -> TimelineMediaProfile.MOVIE_FRANCHISE
             else -> TimelineMediaProfile.LIVE_ACTION_SERIES
         }
     }
 
     /**
-     * Returns strictly media-type-appropriate (core, optional) toggles.
-     * - Anime: Series (ON), Movies (ON) | Fillers, OVA, ONA, Specials (OFF)
-     * - Live-Action / K-Drama: Series (ON), Movies (ON) | contextual Specials, Shorts (OFF)
-     * - Movie Franchises: Movies (ON), optional contextual Series (ON when present) | Specials, Shorts (OFF)
-     * - Manga / Manhwa: Main Story (ON) | One-Shots, Side Stories, Spin-offs (OFF)
+     * Returns strictly 6-media-appropriate `(core, optional)` toggles with dynamic discovery:
+     * - Anime: Core [SERIES, MOVIES] | Optional [FILLERS, OVA, ONA, SPECIALS, RECAPS] (+ SHORTS, SIDE_STORIES, SPINOFFS, MUSIC when present)
+     * - Live-Action Series: Core [SERIES] | Optional [SPECIALS, BEHIND_THE_SCENES, INTERVIEWS, SHORTS, RECAPS, SPINOFFS]
+     * - K-Drama: Core [SERIES, MOVIES] | Optional [SPECIALS, VARIETY, BEHIND_THE_SCENES, SPINOFFS]
+     * - Movies: Core [MOVIES] | Optional [SHORTS, DOCUMENTARIES, RECAPS, BEHIND_THE_SCENES, SPINOFFS]
+     * - Manga: Core [MAIN_STORY] | Optional [ONE_SHOTS, SIDE_STORIES, SPINOFFS, LIGHT_NOVELS, FANBOOKS, BONUS_EXTRAS]
+     * - Manhwa/Webtoon: Core [MAIN_STORY] | Optional [SIDE_STORIES, SPINOFFS, PROMOS, BONUS_EXTRAS]
+     *
+     * Any extra category present in [discoveredCategories] (or [optionalOverride]) is surfaced
+     * automatically so no franchise item is ever silently hidden behind an unavailable toggle.
      */
     fun menuOptionsFor(
         profile: TimelineMediaProfile,
         optionalOverride: Set<TimelineContentCategory>? = null,
         hasSeriesEntries: Boolean = true,
-        hasMovieEntries: Boolean = true
+        hasMovieEntries: Boolean = true,
+        discoveredCategories: Set<TimelineContentCategory> = emptySet()
     ): Pair<List<TimelineContentCategory>, List<TimelineContentCategory>> {
         val core: List<TimelineContentCategory>
         val defaultOptional: List<TimelineContentCategory>
@@ -226,15 +310,32 @@ object TimelineContentClassifier {
                     TimelineContentCategory.FILLERS,
                     TimelineContentCategory.OVA,
                     TimelineContentCategory.ONA,
-                    TimelineContentCategory.SPECIALS
+                    TimelineContentCategory.SPECIALS,
+                    TimelineContentCategory.RECAPS
                 )
             }
-            TimelineMediaProfile.K_DRAMA,
             TimelineMediaProfile.LIVE_ACTION_SERIES -> {
+                core = if (hasMovieEntries && !hasSeriesEntries) {
+                    listOf(TimelineContentCategory.MOVIES)
+                } else {
+                    listOf(TimelineContentCategory.SERIES)
+                }
+                defaultOptional = listOf(
+                    TimelineContentCategory.SPECIALS,
+                    TimelineContentCategory.BEHIND_THE_SCENES,
+                    TimelineContentCategory.INTERVIEWS,
+                    TimelineContentCategory.SHORTS,
+                    TimelineContentCategory.RECAPS,
+                    TimelineContentCategory.SPINOFFS
+                )
+            }
+            TimelineMediaProfile.K_DRAMA -> {
                 core = listOf(TimelineContentCategory.SERIES, TimelineContentCategory.MOVIES)
                 defaultOptional = listOf(
                     TimelineContentCategory.SPECIALS,
-                    TimelineContentCategory.SHORTS
+                    TimelineContentCategory.VARIETY,
+                    TimelineContentCategory.BEHIND_THE_SCENES,
+                    TimelineContentCategory.SPINOFFS
                 )
             }
             TimelineMediaProfile.MOVIE_FRANCHISE -> {
@@ -244,8 +345,11 @@ object TimelineContentClassifier {
                     listOf(TimelineContentCategory.MOVIES)
                 }
                 defaultOptional = listOf(
-                    TimelineContentCategory.SPECIALS,
-                    TimelineContentCategory.SHORTS
+                    TimelineContentCategory.SHORTS,
+                    TimelineContentCategory.DOCUMENTARIES,
+                    TimelineContentCategory.RECAPS,
+                    TimelineContentCategory.BEHIND_THE_SCENES,
+                    TimelineContentCategory.SPINOFFS
                 )
             }
             TimelineMediaProfile.MANGA -> {
@@ -253,16 +357,39 @@ object TimelineContentClassifier {
                 defaultOptional = listOf(
                     TimelineContentCategory.ONE_SHOTS,
                     TimelineContentCategory.SIDE_STORIES,
-                    TimelineContentCategory.SPINOFFS
+                    TimelineContentCategory.SPINOFFS,
+                    TimelineContentCategory.LIGHT_NOVELS,
+                    TimelineContentCategory.FANBOOKS,
+                    TimelineContentCategory.BONUS_EXTRAS
+                )
+            }
+            TimelineMediaProfile.MANHWA -> {
+                core = listOf(TimelineContentCategory.MAIN_STORY)
+                defaultOptional = listOf(
+                    TimelineContentCategory.SIDE_STORIES,
+                    TimelineContentCategory.SPINOFFS,
+                    TimelineContentCategory.PROMOS,
+                    TimelineContentCategory.BONUS_EXTRAS
                 )
             }
         }
-        val filteredOptional = if (optionalOverride != null && optionalOverride.isNotEmpty()) {
-            defaultOptional.filter { it in optionalOverride }
-        } else {
-            defaultOptional
+
+        // Dynamic toggle discovery: surface any valid non-core category returned by this franchise
+        // even if it isn't in the baseline list (e.g., MUSIC or TV_SHORT on an anime hub).
+        val baseOptionalSet = LinkedHashSet<TimelineContentCategory>(defaultOptional)
+        if (optionalOverride != null && optionalOverride.isNotEmpty()) {
+            optionalOverride.filter { !it.isCore }.forEach { baseOptionalSet.add(it) }
         }
-        return core to filteredOptional
+        discoveredCategories.filter { !it.isCore }.forEach { baseOptionalSet.add(it) }
+
+        // Keep baseline ordering first, followed by dynamically discovered categories.
+        val orderedOptional = if (optionalOverride != null && optionalOverride.isNotEmpty()) {
+            val present = optionalOverride + discoveredCategories
+            baseOptionalSet.filter { it in present || it in defaultOptional }
+        } else {
+            baseOptionalSet.toList()
+        }
+        return core to orderedOptional
     }
 
     /**
@@ -281,14 +408,18 @@ object TimelineContentClassifier {
         val mt = mediaType.trim().lowercase(Locale.ROOT)
         val rel = relationHint.trim().uppercase(Locale.ROOT)
 
-        // 1. Manga / Manhwa / Comics family
-        if (mt in setOf("manga", "manhwa", "manhua", "comic", "novel", "light_novel") ||
-            fmt in setOf("MANGA", "ONE_SHOT", "NOVEL", "LIGHT_NOVEL")
+        // 1. Manga / Manhwa / Webtoon / Novels family
+        if (mt in setOf("manga", "manhwa", "manhua", "webtoon", "comic", "novel", "light_novel") ||
+            fmt in setOf("MANGA", "ONE_SHOT", "NOVEL", "LIGHT_NOVEL", "MANHWA", "WEBTOON")
         ) {
             return when {
                 fmt == "ONE_SHOT" || rel == "ONE_SHOT" || ONE_SHOT_REGEX.containsMatchIn(title) -> TimelineContentCategory.ONE_SHOTS
+                fmt in setOf("NOVEL", "LIGHT_NOVEL") || rel == "LIGHT_NOVEL" || LIGHT_NOVEL_REGEX.containsMatchIn(title) -> TimelineContentCategory.LIGHT_NOVELS
+                rel == "FANBOOK" || FANBOOK_REGEX.containsMatchIn(title) -> TimelineContentCategory.FANBOOKS
+                rel == "PROMO" || PROMO_REGEX.containsMatchIn(title) -> TimelineContentCategory.PROMOS
                 rel == "SPIN_OFF" || SPINOFF_REGEX.containsMatchIn(title) -> TimelineContentCategory.SPINOFFS
                 rel == "SIDE_STORY" || SIDE_STORY_REGEX.containsMatchIn(title) -> TimelineContentCategory.SIDE_STORIES
+                BONUS_EXTRA_REGEX.containsMatchIn(title) -> TimelineContentCategory.BONUS_EXTRAS
                 else -> TimelineContentCategory.MAIN_STORY
             }
         }
@@ -296,7 +427,18 @@ object TimelineContentClassifier {
         // 2. Explicit pure filler classification
         if (canonClass == StoryCanonClass.FILLER) return TimelineContentCategory.FILLERS
 
-        // 3. Explicit verified video extra formats (never override real TV/MOVIE mainline seasons!)
+        // 3. Explicit cross-media extra formats
+        if (fmt == "MUSIC" || rel == "MUSIC" || MUSIC_REGEX.containsMatchIn(title)) return TimelineContentCategory.MUSIC
+        if (fmt == "DOCUMENTARY" || rel == "DOCUMENTARY" || DOCUMENTARY_REGEX.containsMatchIn(title)) return TimelineContentCategory.DOCUMENTARIES
+        if (rel == "BTS" || rel == "MAKING_OF" || BTS_REGEX.containsMatchIn(title)) return TimelineContentCategory.BEHIND_THE_SCENES
+        if (rel == "INTERVIEW" || INTERVIEW_REGEX.containsMatchIn(title)) return TimelineContentCategory.INTERVIEWS
+        if (rel == "VARIETY" || VARIETY_REGEX.containsMatchIn(title)) return TimelineContentCategory.VARIETY
+        if (rel == "PROMO" || PROMO_REGEX.containsMatchIn(title)) return TimelineContentCategory.PROMOS
+        if (fmt == "RECAP" || rel == "RECAP" || rel == "SUMMARY" || RECAP_REGEX.containsMatchIn(title)) {
+            return TimelineContentCategory.RECAPS
+        }
+
+        // 4. Verified movie / film entries
         val isExplicitMovie = fmt == "MOVIE" || (mt == "movie" && fmt !in setOf("OVA", "OAD", "ONA", "SPECIAL", "TV_SHORT"))
         if (isExplicitMovie) {
             if (runtimeMin != null && runtimeMin in 1..25 && SHORT_REGEX.containsMatchIn(title)) {
@@ -307,10 +449,10 @@ object TimelineContentClassifier {
 
         if (fmt == "OVA" || fmt == "OAD" || rel == "OVA" || rel == "OAD") return TimelineContentCategory.OVA
         if (fmt == "ONA" || rel == "ONA") return TimelineContentCategory.ONA
-        if (fmt == "RECAP" || rel == "RECAP" || rel == "SUMMARY" || RECAP_REGEX.containsMatchIn(title)) {
-            return TimelineContentCategory.SPECIALS
-        }
-        if (fmt == "SPECIAL" || fmt == "TV_SHORT" || rel == "SPECIAL") {
+        if (rel == "SPIN_OFF" || SPINOFF_REGEX.containsMatchIn(title)) return TimelineContentCategory.SPINOFFS
+        if (rel == "SIDE_STORY" || SIDE_STORY_REGEX.containsMatchIn(title)) return TimelineContentCategory.SIDE_STORIES
+        if (fmt == "TV_SHORT") return TimelineContentCategory.SHORTS
+        if (fmt == "SPECIAL" || rel == "SPECIAL") {
             return if (mt == "series" && runtimeMin != null && runtimeMin in 1..15) {
                 TimelineContentCategory.SHORTS
             } else {
@@ -347,16 +489,53 @@ object TimelineContentClassifier {
         return when {
             canonClass == StoryCanonClass.FILLER -> "FILLER"
             canonClass == StoryCanonClass.ANIME_CANON -> "ANIME CANON"
+            fmt == "MUSIC" || rel == "MUSIC" || MUSIC_REGEX.containsMatchIn(title) -> "MUSIC"
+            fmt == "DOCUMENTARY" || rel == "DOCUMENTARY" || DOCUMENTARY_REGEX.containsMatchIn(title) -> "DOC"
+            rel == "BTS" || rel == "MAKING_OF" || BTS_REGEX.containsMatchIn(title) -> "MAKING-OF"
+            rel == "INTERVIEW" || INTERVIEW_REGEX.containsMatchIn(title) -> "INTERVIEW"
+            rel == "VARIETY" || VARIETY_REGEX.containsMatchIn(title) -> "VARIETY"
             fmt == "RECAP" || rel == "RECAP" || rel == "SUMMARY" || RECAP_REGEX.containsMatchIn(title) -> "RECAP"
             fmt == "OAD" || rel == "OAD" -> "OAD"
             fmt == "OVA" || rel == "OVA" -> "OVA"
             fmt == "ONA" || rel == "ONA" -> "ONA"
             fmt == "ONE_SHOT" || rel == "ONE_SHOT" || ONE_SHOT_REGEX.containsMatchIn(title) -> "ONE-SHOT"
+            fmt in setOf("NOVEL", "LIGHT_NOVEL") || rel == "LIGHT_NOVEL" || LIGHT_NOVEL_REGEX.containsMatchIn(title) -> "LIGHT NOVEL"
+            rel == "FANBOOK" || FANBOOK_REGEX.containsMatchIn(title) -> "FANBOOK"
+            rel == "PROMO" || PROMO_REGEX.containsMatchIn(title) -> "PROMO"
             rel == "SIDE_STORY" || SIDE_STORY_REGEX.containsMatchIn(title) -> "SIDE STORY"
             rel == "SPIN_OFF" || SPINOFF_REGEX.containsMatchIn(title) -> "SPIN-OFF"
+            BONUS_EXTRA_REGEX.containsMatchIn(title) -> "BONUS"
             fmt == "TV_SHORT" || (mediaType.equals("series", true) && SHORT_REGEX.containsMatchIn(title) && (runtimeMin == null || runtimeMin <= 20)) -> "SHORT"
             fmt == "SPECIAL" || rel == "SPECIAL" -> "SPECIAL"
             else -> null
+        }
+    }
+
+    /** Calm bottom obsidian toast message when a user toggles ON a category with zero available entries. */
+    fun emptyCategoryToast(franchiseName: String, category: TimelineContentCategory): String {
+        val cleanName = franchiseName.trim().ifBlank { "this title" }
+        return when (category) {
+            TimelineContentCategory.FILLERS -> "No mapped fillers found for $cleanName"
+            TimelineContentCategory.OVA -> "No OVAs available for $cleanName"
+            TimelineContentCategory.ONA -> "No ONAs available for $cleanName"
+            TimelineContentCategory.SPECIALS -> "No specials available for $cleanName"
+            TimelineContentCategory.RECAPS -> "No recaps available for $cleanName"
+            TimelineContentCategory.SHORTS -> "No shorts available for $cleanName"
+            TimelineContentCategory.MUSIC -> "No music entries available for $cleanName"
+            TimelineContentCategory.DOCUMENTARIES -> "No documentaries available for $cleanName"
+            TimelineContentCategory.BEHIND_THE_SCENES -> "No making-of extras available for $cleanName"
+            TimelineContentCategory.INTERVIEWS -> "No interviews available for $cleanName"
+            TimelineContentCategory.VARIETY -> "No variety specials available for $cleanName"
+            TimelineContentCategory.ONE_SHOTS -> "No one-shots available for $cleanName"
+            TimelineContentCategory.SIDE_STORIES -> "No side stories available for $cleanName"
+            TimelineContentCategory.SPINOFFS -> "No spin-offs available for $cleanName"
+            TimelineContentCategory.LIGHT_NOVELS -> "No light novels available for $cleanName"
+            TimelineContentCategory.FANBOOKS -> "No fanbooks available for $cleanName"
+            TimelineContentCategory.PROMOS -> "No promos available for $cleanName"
+            TimelineContentCategory.BONUS_EXTRAS -> "No bonus extras available for $cleanName"
+            TimelineContentCategory.MOVIES -> "No movies available for $cleanName"
+            TimelineContentCategory.SERIES -> "No series seasons available for $cleanName"
+            TimelineContentCategory.MAIN_STORY -> "No main story entries available for $cleanName"
         }
     }
 
@@ -366,24 +545,12 @@ object TimelineContentClassifier {
         profile: TimelineMediaProfile
     ): String {
         val enabledCategories = TimelineContentCategory.entries.filter { filter.isEnabled(it) }
-        val activeForProfile = TimelineContentClassifier.menuOptionsFor(profile).let { (c, o) -> (c + o).toSet() }
+        val activeForProfile = menuOptionsFor(profile).let { (c, o) -> (c + o).toSet() }
         val activeEnabled = enabledCategories.filter { it in activeForProfile }
         return when {
             activeEnabled.isEmpty() -> "All categories are hidden"
-            activeEnabled.size == 1 -> when (activeEnabled.first()) {
-                TimelineContentCategory.MOVIES -> "No movies in this timeline"
-                TimelineContentCategory.SERIES -> "No series in this timeline"
-                TimelineContentCategory.MAIN_STORY -> "No main story entries in this timeline"
-                TimelineContentCategory.FILLERS -> "No filler episodes in this timeline"
-                TimelineContentCategory.OVA -> "No OVAs in this timeline"
-                TimelineContentCategory.ONA -> "No ONAs in this timeline"
-                TimelineContentCategory.SPECIALS -> "No specials in this timeline"
-                TimelineContentCategory.SHORTS -> "No shorts in this timeline"
-                TimelineContentCategory.ONE_SHOTS -> "No one-shots in this timeline"
-                TimelineContentCategory.SIDE_STORIES -> "No side stories in this timeline"
-                TimelineContentCategory.SPINOFFS -> "No spin-offs in this timeline"
-            }
-            profile == TimelineMediaProfile.MANGA && !filter.includeMainStory ->
+            activeEnabled.size == 1 -> "No ${activeEnabled.first().label.lowercase(Locale.ROOT)} in this timeline"
+            (profile == TimelineMediaProfile.MANGA || profile == TimelineMediaProfile.MANHWA) && !filter.includeMainStory ->
                 "Main story is hidden in this timeline"
             !filter.includeSeries && !filter.includeMovies && !filter.includeMainStory ->
                 "No extras match your active filters"
@@ -398,17 +565,10 @@ object TimelineContentClassifier {
         profile: TimelineMediaProfile
     ): Boolean {
         val (core, optional) = menuOptionsFor(profile, optionalOverride = null)
-        // Always allow entries belonging to a core category toggled on, or an optional category toggled on
         return if (category in core || category in optional) {
             filter.isEnabled(category)
         } else {
-            // Unexpected cross-type entry (e.g., an OVA inside a movie hub): honor its own flag safely
-            when (category) {
-                TimelineContentCategory.SERIES -> filter.includeSeries
-                TimelineContentCategory.MOVIES -> filter.includeMovies
-                TimelineContentCategory.MAIN_STORY -> filter.includeMainStory
-                else -> filter.isEnabled(category)
-            }
+            filter.isEnabled(category)
         }
     }
 }

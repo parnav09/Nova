@@ -164,7 +164,8 @@ fun DetailsScreen(
     remindedKeys: Set<String> = emptySet(),
     onToggleRemindMe: (String, String) -> Unit = { _, _ -> },
     spoilerShatterSoundEnabled: Boolean = true,
-    onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> }
+    onSwitchSeasonUnit: (String, String) -> Unit = { _, _ -> },
+    previewMode: Boolean = false
 ) {
     val tier = LocalNovaTier.current
     val view = LocalView.current
@@ -324,7 +325,7 @@ fun DetailsScreen(
             contentPadding = PaddingValues(bottom = 128.dp)
         ) {
             // 1. Immersive Cinematic Header with clipped parallax & smooth solid fade to VoidBlack
-            item {
+            item(contentType = "hero_banner") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -434,7 +435,7 @@ fun DetailsScreen(
             }
 
             // 2. Bento Content Grid
-            item {
+            item(contentType = "details_body") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -577,23 +578,25 @@ fun DetailsScreen(
                                             }
                                         }
                                     }
-                                    Surface(
-                                        onClick = {
-                                            haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
-                                            onEditItem(localItem.id)
-                                        },
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = GlassFillBright,
-                                        border = BorderStroke(1.dp, GlassBorder),
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    if (!previewMode) {
+                                        Surface(
+                                            onClick = {
+                                                haptics.tick(view, tier.hapticsEnabled, tier.activeTier)
+                                                onEditItem(localItem.id)
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = GlassFillBright,
+                                            border = BorderStroke(1.dp, GlassBorder),
+                                            modifier = Modifier.heightIn(min = 48.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
-                                            Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Edit, contentDescription = "Edit title", tint = TextPrimary, modifier = Modifier.size(14.dp))
+                                                Text("Edit", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                            }
                                         }
                                     }
                                 }
@@ -612,7 +615,11 @@ fun DetailsScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        items(sortedUnits, key = { it.unitId }) { unit ->
+                                        items(
+                                            items = sortedUnits,
+                                            key = { it.unitId },
+                                            contentType = { "season_unit_chip" }
+                                        ) { unit ->
                                             val isSelected = unit.unitId == activeUnitId
                                             val chipBg by animateColorAsState(
                                                 targetValue = if (isSelected) accent.copy(alpha = 0.22f) else OnyxRaised.copy(alpha = 0.72f),
@@ -833,7 +840,11 @@ fun DetailsScreen(
                             }
                             if (genres.isNotEmpty()) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(genres, key = { it }) { genre ->
+                                    items(
+                                        items = genres,
+                                        key = { it },
+                                        contentType = { "genre_chip" }
+                                    ) { genre ->
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = GlassFillBright,
@@ -853,7 +864,7 @@ fun DetailsScreen(
                     }
 
                     // Secret Notes Entry (when tracked)
-                    if (localItem != null) {
+                    if (localItem != null && !previewMode) {
                         val resolvedNotesLimit = effectiveNotesPageLimit ?: localItem.notesPageLimit
                         SpatialGlassSurface(
                             modifier = Modifier
@@ -918,7 +929,8 @@ fun DetailsScreen(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     items(
                                         items = activeRemote.relations,
-                                        key = { "col_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
+                                        key = { "col_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" },
+                                        contentType = { "collection_poster_card" }
                                     ) { rel ->
                                         val isCurrentFilm = CanonicalMediaMatcher.canonicalKey(rel.summary.source, rel.summary.providerId) == currentColKey
                                         Column(
@@ -999,7 +1011,11 @@ fun DetailsScreen(
                                     Text(seasonCountLabel, color = BulkObsidianTokens.AccentIvory, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(activeRemote.seasons, key = { "${it.source}_${it.providerId}_${it.label}" }) { season ->
+                                    items(
+                                        items = activeRemote.seasons,
+                                        key = { "${it.source}_${it.providerId}_${it.label}" },
+                                        contentType = { "remote_season_chip" }
+                                    ) { season ->
                                         val isActive = season.isCurrent
                                         val bg = when {
                                             isActive -> BulkObsidianTokens.AccentIvorySoft
@@ -1153,7 +1169,11 @@ fun DetailsScreen(
                                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                items(listOf("All") + availableGroups, key = { "extra_grp_$it" }) { grp ->
+                                                items(
+                                                    items = listOf("All") + availableGroups,
+                                                    key = { "extra_grp_$it" },
+                                                    contentType = { "extra_group_chip" }
+                                                ) { grp ->
                                                     val active = selectedExtraGroup == grp
                                                     val grpCount = if (grp == "All") extrasList.size else groupedExtras[grp]?.size ?: 0
                                                     Surface(
@@ -1194,7 +1214,8 @@ fun DetailsScreen(
                                         ) {
                                             items(
                                                 items = visibleExtras,
-                                                key = { "extra_${it.relationType}_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" }
+                                                key = { "extra_${it.relationType}_${CanonicalMediaMatcher.canonicalKey(it.summary.source, it.summary.providerId)}" },
+                                                contentType = { "extra_poster_card" }
                                             ) { rel ->
                                                 val formatBadge = FranchiseTimelineResolver.formatBadgeLabel(rel.summary, rel.relationType)
                                                 val extraIsUpcoming = rel.summary.airingStatus.equals("upcoming", ignoreCase = true)
@@ -1325,7 +1346,11 @@ fun DetailsScreen(
                             }
                         }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(previewCast, key = { com.example.domain.CastSyncEngine.memberKey(it) }) { member ->
+                            items(
+                                items = previewCast,
+                                key = { com.example.domain.CastSyncEngine.memberKey(it) },
+                                contentType = { "cast_portrait_card" }
+                            ) { member ->
                                 Column(
                                     modifier = Modifier
                                         .width(78.dp)
@@ -1538,7 +1563,8 @@ fun DetailsScreen(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     items(
                                         items = resolvedTimeline.nodes,
-                                        key = { it.nodeId }
+                                        key = { it.nodeId },
+                                        contentType = { "timeline_strip_card" }
                                     ) { node ->
                                         Column(
                                             modifier = Modifier
@@ -1744,8 +1770,8 @@ fun DetailsScreen(
                                                     showFullStorySheet = false
                                                     if (!node.isCurrentDetail) onOpenTimelineNode(node)
                                                 },
-                                                onMarkNodeWatched = onMarkTimelineNodeWatched,
-                                                onJumpToEpisode = onJumpToTimelineEpisode,
+                                                onMarkNodeWatched = if (previewMode) null else onMarkTimelineNodeWatched,
+                                                onJumpToEpisode = if (previewMode) null else onJumpToTimelineEpisode,
                                                 onShowFiller = { showSheetAddPopover = true },
                                                 onResetFilters = { onResetContentFilter(resolvedTimeline.universeKey) },
                                                 remindedKeys = remindedKeys,
@@ -1777,7 +1803,7 @@ fun DetailsScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 18.dp)
         ) {
-            if (localItem != null) {
+            if (localItem != null && !previewMode) {
                 val pillInteraction = remember { MutableInteractionSource() }
                 val pillPressed by pillInteraction.collectIsPressedAsState()
                 val effectiveAiredCount = TrackingEngine.effectiveProgressCap(
@@ -1912,7 +1938,7 @@ fun DetailsScreen(
                         )
                     }
                 }
-            } else {
+            } else if (localItem == null) {
                 val targetSummary = activeRemote?.summary ?: fallbackSummary
                 if (targetSummary != null) {
                     val targetKey = CanonicalMediaMatcher.canonicalKey(targetSummary.source, targetSummary.providerId)

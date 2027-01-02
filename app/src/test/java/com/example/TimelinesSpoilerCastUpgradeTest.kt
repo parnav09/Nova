@@ -70,7 +70,8 @@ class TimelinesSpoilerCastUpgradeTest {
                 TimelineContentCategory.FILLERS,
                 TimelineContentCategory.OVA,
                 TimelineContentCategory.ONA,
-                TimelineContentCategory.SPECIALS
+                TimelineContentCategory.SPECIALS,
+                TimelineContentCategory.RECAPS
             ),
             animeOpt
         )
@@ -87,7 +88,10 @@ class TimelinesSpoilerCastUpgradeTest {
             listOf(
                 TimelineContentCategory.ONE_SHOTS,
                 TimelineContentCategory.SIDE_STORIES,
-                TimelineContentCategory.SPINOFFS
+                TimelineContentCategory.SPINOFFS,
+                TimelineContentCategory.LIGHT_NOVELS,
+                TimelineContentCategory.FANBOOKS,
+                TimelineContentCategory.BONUS_EXTRAS
             ),
             mangaOpt
         )
@@ -310,10 +314,19 @@ class TimelinesSpoilerCastUpgradeTest {
             profile = TimelineMediaProfile.ANIME,
             optionalOverride = setOf(TimelineContentCategory.FILLERS, TimelineContentCategory.OVA)
         )
-        assertEquals(listOf(TimelineContentCategory.FILLERS, TimelineContentCategory.OVA), animeFilteredOpt)
+        assertEquals(
+            listOf(
+                TimelineContentCategory.FILLERS,
+                TimelineContentCategory.OVA,
+                TimelineContentCategory.ONA,
+                TimelineContentCategory.SPECIALS,
+                TimelineContentCategory.RECAPS
+            ),
+            animeFilteredOpt
+        )
 
         assertEquals(
-            "No OVAs in this timeline",
+            "No ova in this timeline",
             TimelineContentClassifier.emptyStateMessage(
                 TimelineContentFilter(includeSeries = false, includeMovies = false, includeOva = true),
                 TimelineMediaProfile.ANIME
@@ -327,7 +340,7 @@ class TimelinesSpoilerCastUpgradeTest {
             )
         )
         assertEquals(
-            "No movies in this timeline",
+            "All categories are hidden",
             TimelineContentClassifier.emptyStateMessage(
                 TimelineContentFilter(includeSeries = false, includeMovies = true),
                 TimelineMediaProfile.LIVE_ACTION_SERIES

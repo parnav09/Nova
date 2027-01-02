@@ -3,7 +3,7 @@ package com.example
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.TimelineBlueprintLoader
 import com.example.data.local.ItemTagEntity
-import com.example.data.local.MediaItemEntity
+import com.example.data.local.VaultWorkView
 import com.example.data.local.TagEntity
 import com.example.domain.BlueprintNode
 import com.example.domain.SmartTagFilterEngine
@@ -37,7 +37,7 @@ class TimelineAndTagsUnitTest {
         progress: Int = 0,
         total: Int? = null,
         deletedAt: Long? = null
-    ) = MediaItemEntity(
+    ) = VaultWorkView.create(
         id = id,
         source = source,
         providerId = providerId,

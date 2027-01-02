@@ -28,10 +28,11 @@ data class MangaDexReleaseInfo(
  * HTTP 429 cooldown, and coroutine-cancellable OkHttp requests.
  */
 class MangaDexClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = NovaHttpPool.derive(
+        connectTimeoutSec = 10L,
+        readTimeoutSec = 12L,
+        writeTimeoutSec = 10L
+    ),
     private val rateLimiter: ProviderRateLimiter = ProviderRateLimiter(300L)
 ) {
     @Volatile
